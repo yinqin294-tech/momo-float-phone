@@ -1294,6 +1294,85 @@ function normalizeLegacyTextToolHistory(messages: ChatMessage[]): {
     };
 }
 
+/**
+ * 启动时自动瘦身：
+ * 1. 同一 responseBatchId 的多条气泡只保留第一条的 rawResponseText，剔除后续气泡的重复拷贝；
+ * 2. 同一 responseRoundId 的多条群聊气泡只保留第一条的 editableResponseText；
+ * 3. 每个会话超过最近 30 条之前的历史消息，剥离庞大的原生工具重放推理快照
+ *    （nativeToolReasoning / nativeToolOpenRouterReasoningDetails）。
+ */
+const NATIVE_TOOL_SNAPSHOT_KEEP_RECENT = 30;
+
+function deduplicateBatchMetadataAndCompactHistory(messages: ChatMessage[]): {
+    items: ChatMessage[];
+    changedMessages: ChatMessage[];
+} {
+    const byId = new Map(messages.map(m => [m.id, m]));
+    const changed = new Map<string, ChatMessage>();
+    const sorted = [...messages].sort(compareChatMessages);
+
+    const seenBatchRaw = new Set<string>();
+    const seenRoundEditable = new Set<string>();
+
+    for (const original of sorted) {
+        let current = byId.get(original.id) || original;
+        let modified = false;
+
+        if (current.responseBatchId && current.rawResponseText !== undefined) {
+            const batchKey = `${current.sessionId}\u0000${current.responseBatchId}`;
+            if (seenBatchRaw.has(batchKey)) {
+                current = { ...current, rawResponseText: undefined };
+                modified = true;
+            } else {
+                seenBatchRaw.add(batchKey);
+            }
+        }
+
+        if (current.responseRoundId && current.editableResponseText !== undefined) {
+            const roundKey = `${current.sessionId}\u0000${current.responseRoundId}`;
+            if (seenRoundEditable.has(roundKey)) {
+                current = { ...current, editableResponseText: undefined };
+                modified = true;
+            } else {
+                seenRoundEditable.add(roundKey);
+            }
+        }
+
+        if (modified) {
+            byId.set(current.id, current);
+            changed.set(current.id, current);
+        }
+    }
+
+    // 按会话统计倒数位置，清理超过最近 NATIVE_TOOL_SNAPSHOT_KEEP_RECENT 条的庞大推理重放快照
+    const sessionCounts = new Map<string, number>();
+    for (let i = sorted.length - 1; i >= 0; i -= 1) {
+        const original = sorted[i];
+        const count = (sessionCounts.get(original.sessionId) || 0) + 1;
+        sessionCounts.set(original.sessionId, count);
+        if (count <= NATIVE_TOOL_SNAPSHOT_KEEP_RECENT) continue;
+
+        const current = byId.get(original.id) || original;
+        if (
+            current.nativeToolReasoning !== undefined
+            || current.nativeToolOpenRouterReasoningDetails !== undefined
+        ) {
+            const cleaned: ChatMessage = {
+                ...current,
+                nativeToolReasoning: undefined,
+                nativeToolOpenRouterReasoningDetails: undefined,
+            };
+            byId.set(cleaned.id, cleaned);
+            changed.set(cleaned.id, cleaned);
+        }
+    }
+
+    return {
+        items: messages.map(m => byId.get(m.id) || m),
+        changedMessages: [...changed.values()],
+    };
+}
+
 function refreshSessionPreviewMetadata(sessions: ChatSession[]): NormalizedList<ChatSession> {
     let changed = false;
     const items = sessions.map(session => {
@@ -1329,11 +1408,15 @@ export function hydrateChatStorage(): Promise<void> {
     if (_hydratePromise) return _hydratePromise;
     _hydratePromise = initChatDb().then(data => {
         const normalizedToolHistory = normalizeLegacyTextToolHistory(data.messages);
-        _messagesCache = normalizedToolHistory.items;
+        const compacted = deduplicateBatchMetadataAndCompactHistory(normalizedToolHistory.items);
+        _messagesCache = compacted.items;
         _nextMessageOrderCache = new Map();
         for (const message of _messagesCache) rememberMessageOrder(message);
-        if (normalizedToolHistory.changedMessages.length > 0) {
-            dbPutMessages(normalizedToolHistory.changedMessages);
+        const allChanged = new Map<string, ChatMessage>();
+        for (const msg of normalizedToolHistory.changedMessages) allChanged.set(msg.id, msg);
+        for (const msg of compacted.changedMessages) allChanged.set(msg.id, msg);
+        if (allChanged.size > 0) {
+            dbPutMessages([...allChanged.values()]);
         }
         let normalizedContacts = normalizeChatContacts(data.contacts);
         const normalizedSessions = normalizeChatSessions(data.sessions);
@@ -1657,6 +1740,16 @@ export async function bulkUpsertImportedMessages(
     if (messages.length === 0) return { insertedCount: 0, skippedCount: 0 };
 
     const existingIds = new Set(_messagesCache.map(item => item.id));
+    const seenBatchRaw = new Set<string>();
+    const seenRoundEditable = new Set<string>();
+    for (const item of _messagesCache) {
+        if (item.responseBatchId && item.rawResponseText !== undefined) {
+            seenBatchRaw.add(`${item.sessionId}\u0000${item.responseBatchId}`);
+        }
+        if (item.responseRoundId && item.editableResponseText !== undefined) {
+            seenRoundEditable.add(`${item.sessionId}\u0000${item.responseRoundId}`);
+        }
+    }
     const nextOrderBySession = new Map<string, number>();
     const inserted: ChatMessage[] = [];
     let skippedCount = 0;
@@ -1673,8 +1766,22 @@ export async function bulkUpsertImportedMessages(
             nextOrderBySession.set(sessionId, next + 1);
             order = next;
         }
+        let rawResponseText = source.rawResponseText;
+        if (source.responseBatchId && rawResponseText !== undefined) {
+            const batchKey = `${source.sessionId}\u0000${source.responseBatchId}`;
+            if (seenBatchRaw.has(batchKey)) rawResponseText = undefined;
+            else seenBatchRaw.add(batchKey);
+        }
+        let editableResponseText = source.editableResponseText;
+        if (source.responseRoundId && editableResponseText !== undefined) {
+            const roundKey = `${source.sessionId}\u0000${source.responseRoundId}`;
+            if (seenRoundEditable.has(roundKey)) editableResponseText = undefined;
+            else seenRoundEditable.add(roundKey);
+        }
         const newMsg: ChatMessage = {
             ...source,
+            rawResponseText,
+            editableResponseText,
             status: source.status || "sent",
             createdAt: source.createdAt || new Date().toISOString(),
             order,
@@ -1847,11 +1954,13 @@ function syncDeletedResponseBatchMetadata(deletedMessages: ChatMessage[]): void 
             const rebuilt = rebuildEditableRawFromRemainingBatch(remainingBatch);
             if (rebuilt) nextRaw = rebuilt;
         }
-        if (nextRaw === rawCarrier.rawResponseText) continue;
-
-        for (const message of remainingBatch) {
-            if (message.rawResponseText === undefined || message.rawResponseText === nextRaw) continue;
-            changed.set(message.id, { ...message, rawResponseText: nextRaw });
+        const sortedRemainingBatch = [...remainingBatch].sort(compareChatMessages);
+        const batchAnchor = sortedRemainingBatch[0];
+        if (!batchAnchor) continue;
+        for (const message of sortedRemainingBatch) {
+            const desiredRaw = message.id === batchAnchor.id ? nextRaw : undefined;
+            if (message.rawResponseText === desiredRaw) continue;
+            changed.set(message.id, { ...message, rawResponseText: desiredRaw });
         }
     }
 
@@ -1875,12 +1984,14 @@ function syncDeletedResponseBatchMetadata(deletedMessages: ChatMessage[]): void 
             ) continue;
             nextEditable = removeFirstExactResponsePart(nextEditable, deleted.content);
         }
-        if (nextEditable === editableCarrier.editableResponseText) continue;
-
-        for (const message of remainingRound) {
-            if (message.editableResponseText === undefined || message.editableResponseText === nextEditable) continue;
+        const sortedRemainingRound = [...remainingRound].sort(compareChatMessages);
+        const roundAnchor = sortedRemainingRound[0];
+        if (!roundAnchor) continue;
+        for (const message of sortedRemainingRound) {
+            const desiredEditable = message.id === roundAnchor.id ? nextEditable : undefined;
+            if (message.editableResponseText === desiredEditable) continue;
             const current = changed.get(message.id) || message;
-            changed.set(message.id, { ...current, editableResponseText: nextEditable });
+            changed.set(message.id, { ...current, editableResponseText: desiredEditable });
         }
     }
 
@@ -2344,6 +2455,28 @@ function replacePhotoDirectiveDescription(
     });
 }
 
+export function resolveBatchRawResponseText(msg: Pick<ChatMessage, "sessionId" | "responseBatchId" | "rawResponseText">): string | undefined {
+    if (msg.rawResponseText) return msg.rawResponseText;
+    if (!msg.responseBatchId) return undefined;
+    for (const item of _messagesCache) {
+        if (item.sessionId === msg.sessionId && item.responseBatchId === msg.responseBatchId && item.rawResponseText) {
+            return item.rawResponseText;
+        }
+    }
+    return undefined;
+}
+
+export function resolveRoundEditableResponseText(msg: Pick<ChatMessage, "sessionId" | "responseRoundId" | "editableResponseText">): string | undefined {
+    if (msg.editableResponseText) return msg.editableResponseText;
+    if (!msg.responseRoundId) return undefined;
+    for (const item of _messagesCache) {
+        if (item.sessionId === msg.sessionId && item.responseRoundId === msg.responseRoundId && item.editableResponseText) {
+            return item.editableResponseText;
+        }
+    }
+    return undefined;
+}
+
 export function syncChatGeneratedImagePromptText(
     messageId: string,
     oldDescription: string,
@@ -2354,27 +2487,29 @@ export function syncChatGeneratedImagePromptText(
     if (!target) return [];
 
     const changed = new Map<string, ChatMessage>();
-    const targetNextRaw = replacePhotoDirectiveDescription(target.rawResponseText, oldDescription, nextDescription, nextUseReferenceImage);
-    const targetNextEditable = replacePhotoDirectiveDescription(target.editableResponseText, oldDescription, nextDescription, nextUseReferenceImage);
+    const currentRaw = resolveBatchRawResponseText(target);
+    const currentEditable = resolveRoundEditableResponseText(target);
+    const targetNextRaw = replacePhotoDirectiveDescription(currentRaw, oldDescription, nextDescription, nextUseReferenceImage);
+    const targetNextEditable = replacePhotoDirectiveDescription(currentEditable, oldDescription, nextDescription, nextUseReferenceImage);
 
-    if (target.rawResponseText && targetNextRaw && targetNextRaw !== target.rawResponseText && target.responseBatchId) {
+    if (currentRaw && targetNextRaw && targetNextRaw !== currentRaw && target.responseBatchId) {
         for (const msg of _messagesCache) {
             if (
                 msg.sessionId === target.sessionId
                 && msg.responseBatchId === target.responseBatchId
-                && msg.rawResponseText === target.rawResponseText
+                && msg.rawResponseText !== undefined
             ) {
                 changed.set(msg.id, { ...(changed.get(msg.id) || msg), rawResponseText: targetNextRaw });
             }
         }
     }
 
-    if (target.editableResponseText && targetNextEditable && targetNextEditable !== target.editableResponseText && target.responseRoundId) {
+    if (currentEditable && targetNextEditable && targetNextEditable !== currentEditable && target.responseRoundId) {
         for (const msg of _messagesCache) {
             if (
                 msg.sessionId === target.sessionId
                 && msg.responseRoundId === target.responseRoundId
-                && msg.editableResponseText === target.editableResponseText
+                && msg.editableResponseText !== undefined
             ) {
                 changed.set(msg.id, { ...(changed.get(msg.id) || msg), editableResponseText: targetNextEditable });
             }
@@ -2421,9 +2556,9 @@ export function replaceMessageWithParts(
             createdAt: original.createdAt,
             order: baseOrder + i * 0.001,
             responseBatchId: original.responseBatchId,
-            rawResponseText: original.rawResponseText,
+            rawResponseText: i === 0 ? original.rawResponseText : undefined,
             responseRoundId: original.responseRoundId,
-            editableResponseText: original.editableResponseText,
+            editableResponseText: i === 0 ? original.editableResponseText : undefined,
             statusPanel: i === 0 ? original.statusPanel : undefined,
             innerMonologue: i === 0 ? original.innerMonologue : undefined,
             reasoningText: i === 0 ? original.reasoningText : undefined,
@@ -2468,6 +2603,7 @@ export function replaceResponseBatchWithParts(
     if (batchMessages.length === 0) return [];
 
     const firstMessage = batchMessages[0];
+    const roundEditableText = batchMessages.find(m => m.editableResponseText !== undefined)?.editableResponseText;
     const baseOrder = getStableMessageOrder(firstMessage) ?? getNextMessageOrder(sessionId);
     const insertIdx = _messagesCache.findIndex(m => m.id === firstMessage.id);
     if (insertIdx === -1) return [];
@@ -2489,9 +2625,9 @@ export function replaceResponseBatchWithParts(
         createdAt: new Date(baseTime + index).toISOString(),
         order: baseOrder + index * 0.001,
         responseBatchId,
-        rawResponseText,
+        rawResponseText: index === 0 ? rawResponseText : undefined,
         responseRoundId: firstMessage.responseRoundId,
-        editableResponseText: firstMessage.editableResponseText,
+        editableResponseText: index === 0 ? roundEditableText : undefined,
         // 云消息身份必须跟着走：丢了它，微信云同步下一轮会把原文当成「还没导入过」
         // 再导一遍，编辑后的版本和原文并存（编辑一次多一条）。
         cloudSync: firstMessage.cloudSync,
@@ -2518,7 +2654,6 @@ export function replaceResponseBatchWithParts(
             order: baseOrder + parts.length * 0.001,
             responseBatchId,
             responseRoundId: firstMessage.responseRoundId,
-            editableResponseText: firstMessage.editableResponseText,
             cloudSync: firstMessage.cloudSync,
             followUpIndex: firstMessage.followUpIndex,
             senderCharacterId: firstMessage.senderCharacterId,
@@ -2599,32 +2734,37 @@ export function replaceGroupResponseRound(
     dbDeleteMessagesByIds(deletedIds);
 
     const baseTime = new Date(firstMessage.createdAt).getTime();
-    const newMessages: ChatMessage[] = messages.map((msg, index) => ({
-        id: createMessageId(),
-        sessionId,
-        role: firstMessage.role,
-        content: msg.content,
-        mediaType: msg.mediaType,
-        origin: firstMessage.origin,
-        mediaData: msg.mediaData,
-        status: firstMessage.status,
-        createdAt: new Date(baseTime + index).toISOString(),
-        order: baseOrder + index * 0.001,
-        responseBatchId: msg.responseBatchId,
-        rawResponseText: msg.rawResponseText,
-        responseRoundId,
-        editableResponseText,
-        cloudSync: firstMessage.cloudSync,
-        statusPanel: msg.statusPanel,
-        statusRegionMode: msg.statusRegionMode,
-        innerMonologue: msg.innerMonologue,
-        reasoningText: msg.reasoningText,
-        stateValues: msg.stateValues,
-        freshStateValues: msg.freshStateValues,
-        followUpIndex: firstMessage.followUpIndex,
-        senderCharacterId: msg.senderCharacterId,
-        senderName: msg.senderName,
-    }));
+    const seenBatches = new Set<string>();
+    const newMessages: ChatMessage[] = messages.map((msg, index) => {
+        const isFirstInBatch = msg.responseBatchId ? !seenBatches.has(msg.responseBatchId) : true;
+        if (msg.responseBatchId) seenBatches.add(msg.responseBatchId);
+        return {
+            id: createMessageId(),
+            sessionId,
+            role: firstMessage.role,
+            content: msg.content,
+            mediaType: msg.mediaType,
+            origin: firstMessage.origin,
+            mediaData: msg.mediaData,
+            status: firstMessage.status,
+            createdAt: new Date(baseTime + index).toISOString(),
+            order: baseOrder + index * 0.001,
+            responseBatchId: msg.responseBatchId,
+            rawResponseText: isFirstInBatch ? msg.rawResponseText : undefined,
+            responseRoundId,
+            editableResponseText: index === 0 ? editableResponseText : undefined,
+            cloudSync: firstMessage.cloudSync,
+            statusPanel: msg.statusPanel,
+            statusRegionMode: msg.statusRegionMode,
+            innerMonologue: msg.innerMonologue,
+            reasoningText: msg.reasoningText,
+            stateValues: msg.stateValues,
+            freshStateValues: msg.freshStateValues,
+            followUpIndex: firstMessage.followUpIndex,
+            senderCharacterId: msg.senderCharacterId,
+            senderName: msg.senderName,
+        };
+    });
 
     _messagesCache.splice(insertIdx, 0, ...newMessages);
     dbPutMessages(newMessages);

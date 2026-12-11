@@ -97,10 +97,10 @@ function normalizeTurn(value: unknown): ChatOfflineTurn | null {
         assistantContent: item.assistantContent,
         summary: typeof item.summary === "string" ? item.summary : "",
         summaryTag: typeof item.summaryTag === "string" && item.summaryTag.trim() ? item.summaryTag.trim() : "summary",
-        rawText: typeof item.rawText === "string" ? item.rawText : undefined,
-        reasoningText: typeof item.reasoningText === "string" ? item.reasoningText : undefined,
-        thinkingText: typeof item.thinkingText === "string" ? item.thinkingText : undefined,
-        thinkingTag: typeof item.thinkingTag === "string" ? item.thinkingTag : undefined,
+        // rawText 与 assistantContent + summary + thinkingText 完全重合，落库时剥离以消除双倍存储
+        reasoningText: typeof item.reasoningText === "string" && item.reasoningText ? item.reasoningText : undefined,
+        thinkingText: typeof item.thinkingText === "string" && item.thinkingText ? item.thinkingText : undefined,
+        thinkingTag: typeof item.thinkingTag === "string" && item.thinkingTag ? item.thinkingTag : undefined,
         createdAt: item.createdAt,
     };
 }
@@ -110,10 +110,15 @@ export function loadChatOfflineTurns(sessionId: string): ChatOfflineTurn[] {
         const raw = kvGet(storageKey(sessionId));
         const parsed = raw ? JSON.parse(raw) as unknown : [];
         if (!Array.isArray(parsed)) return [];
-        return parsed
+        const hasLegacyRawText = parsed.some(item => item && typeof item === "object" && "rawText" in item && (item as ChatOfflineTurn).rawText !== undefined);
+        const normalized = parsed
             .map(normalizeTurn)
             .filter((turn): turn is ChatOfflineTurn => Boolean(turn))
             .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+        if (hasLegacyRawText) {
+            kvSet(storageKey(sessionId), JSON.stringify(normalized));
+        }
+        return normalized;
     } catch {
         return [];
     }
@@ -149,7 +154,6 @@ export function appendChatOfflineTurn(input: {
         assistantContent: input.assistantContent,
         summary: input.summary,
         summaryTag: input.summaryTag.trim() || "summary",
-        rawText: input.rawText,
         reasoningText: input.reasoningText,
         thinkingText: input.thinkingText,
         thinkingTag: input.thinkingTag,
@@ -170,6 +174,7 @@ export function updateChatOfflineTurn(
         updated = {
             ...turn,
             ...patch,
+            rawText: undefined,
             summaryTag: patch.summaryTag?.trim() || turn.summaryTag || "summary",
         };
         return updated;

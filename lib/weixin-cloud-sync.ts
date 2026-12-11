@@ -2085,7 +2085,7 @@ function makeCloudImportedMessage(
     // 同一条云端回复的所有分段共享批次：长按编辑时可以像普通消息一样
     // 编辑整个批次的原始输出（含状态栏），保存后重新分段。
     responseBatchId: `wxcloud_batch_${cloudMessageId(stored)}`,
-    rawResponseText,
+    rawResponseText: index === 0 ? rawResponseText : undefined,
     ...patch,
     cloudSync: {
       source: "weixin-cloud",

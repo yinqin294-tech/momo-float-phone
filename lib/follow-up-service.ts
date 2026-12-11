@@ -1167,7 +1167,7 @@ export async function parseAndSaveResponse(
             mediaUrl: generatedPart.mediaUrl,
             mediaData: generatedPart.mediaData,
             responseBatchId,
-            rawResponseText,
+            rawResponseText: i === 0 ? rawResponseText : undefined,
             statusPanel: i === metaIdx && statusPanel ? statusPanel : undefined,
             statusRegionMode: i === metaIdx && statusPanel ? statusRegionMode : undefined,
             innerMonologue: i === metaIdx && innerMonologue ? innerMonologue : undefined,

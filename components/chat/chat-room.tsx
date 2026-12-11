@@ -1,7 +1,7 @@
 "use client";
 
 import { forwardRef, Fragment, memo, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { ChatSession, ChatMessage, CHAT_APP_SETTINGS_UPDATED_EVENT, CHAT_INITIAL_VISIBLE_MESSAGE_COUNT, CHAT_LOAD_MORE_MESSAGE_COUNT, CHAT_REQUEST_REPLY_EVENT, loadChatAppSettings, loadChatMessages, loadChatContacts, loadChatSessions, saveChatSessions, pushChatMessage, updateChatMessage, deleteChatMessage, deleteChatMessagesFrom, deleteChatMessagesByIds, retractChatMessage, editChatMessage, updateMessageMediaData, replaceResponseBatchWithParts, replaceGroupResponseRound, isReadingDiscussMessage, isSystemInstructionMessage, getSystemInstructionDisplayContent, createResponseBatchId, createResponseRoundId, getLatestStateValues, getLatestCharacterStateValues, compareChatMessages, isSessionStreamingEnabled, resolveChatBackgroundImage, resolveChatCharacterAvatar, resolveChatUserAvatar } from "@/lib/chat-storage";
+import { ChatSession, ChatMessage, CHAT_APP_SETTINGS_UPDATED_EVENT, CHAT_INITIAL_VISIBLE_MESSAGE_COUNT, CHAT_LOAD_MORE_MESSAGE_COUNT, CHAT_REQUEST_REPLY_EVENT, loadChatAppSettings, loadChatMessages, loadChatContacts, loadChatSessions, saveChatSessions, pushChatMessage, updateChatMessage, deleteChatMessage, deleteChatMessagesFrom, deleteChatMessagesByIds, retractChatMessage, editChatMessage, updateMessageMediaData, replaceResponseBatchWithParts, replaceGroupResponseRound, resolveBatchRawResponseText, resolveRoundEditableResponseText, isReadingDiscussMessage, isSystemInstructionMessage, getSystemInstructionDisplayContent, createResponseBatchId, createResponseRoundId, getLatestStateValues, getLatestCharacterStateValues, compareChatMessages, isSessionStreamingEnabled, resolveChatBackgroundImage, resolveChatCharacterAvatar, resolveChatUserAvatar } from "@/lib/chat-storage";
 import { cleanStreamText, splitStreamPreviewSegments, stripLiteralTexts, stripXmlTagBlocks } from "@/lib/stream-preview";
 import type { StateValue } from "@/lib/chat-storage";
 import { parseStateValues, mergeStateValues } from "@/lib/state-value-parser";
@@ -2602,6 +2602,12 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
         throwIfGenerationStopped(guard);
         const responseRoundId = createResponseRoundId();
         const editableResponseText = buildEditableGroupRoundText(results);
+        let roundEditableAttached = !editableResponseText;
+        const takeRoundEditableText = (): string | undefined => {
+            if (roundEditableAttached) return undefined;
+            roundEditableAttached = true;
+            return editableResponseText;
+        };
         // 群聊一轮回复只有一份思维链，挂到本轮第一条落库消息上
         let reasoningAttached = !roundReasoning;
         const takeRoundReasoning = (): string | undefined => {
@@ -2625,6 +2631,12 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
             if (!(session.participantIds || []).includes(r.characterId)) continue;
             if (isGroupMuted(session, r.characterId)) continue;
             const responseBatchId = createResponseBatchId();
+            let batchRawAttached = !r.responseText;
+            const takeBatchRawText = (): string | undefined => {
+                if (batchRawAttached) return undefined;
+                batchRawAttached = true;
+                return r.responseText;
+            };
             const groupResponseText = applyListeningRoomReply(r.responseText, session.id, r.characterId, responseBatchId);
             const { parts: rawParts, stateValues, freshStateValues, statusPanel, innerMonologue } = parseAIResponse(groupResponseText, getCurrentStateForCharacter(r.characterId));
             const parts = stripInvalidStickerParts(rawParts, r.characterId);
@@ -2705,9 +2717,9 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                         mediaType: "group_admin_notice",
                         mediaData: applied.mediaData,
                         responseBatchId,
-                        rawResponseText: r.responseText,
+                        rawResponseText: takeBatchRawText(),
                         responseRoundId,
-                        editableResponseText,
+                        editableResponseText: takeRoundEditableText(),
                         // 系统小字样式不显示面板，不在这里挂载（见 canCarryFoldedPanel）
                         senderCharacterId: r.characterId,
                         senderName: applied.senderName,
@@ -2729,9 +2741,9 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                         mediaType: "poke",
                         mediaData: { pokeSender, pokeTarget },
                         responseBatchId,
-                        rawResponseText: r.responseText,
+                        rawResponseText: takeBatchRawText(),
                         responseRoundId,
-                        editableResponseText,
+                        editableResponseText: takeRoundEditableText(),
                         // 系统小字样式不显示面板，不在这里挂载（见 canCarryFoldedPanel）
                         senderCharacterId: r.characterId,
                         senderName: pokeSender,
@@ -2757,9 +2769,9 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                     mediaType: part.mediaType,
                     mediaData: part.mediaData,
                     responseBatchId,
-                    rawResponseText: r.responseText,
+                    rawResponseText: takeBatchRawText(),
                     responseRoundId,
-                    editableResponseText,
+                    editableResponseText: takeRoundEditableText(),
                     statusPanel: attachHere && statusPanel ? statusPanel : undefined,
                     statusRegionMode: customStatusActive && attachHere && statusPanel ? "custom" as const : undefined,
                     innerMonologue: attachHere && innerMonologue ? innerMonologue : undefined,
@@ -2794,9 +2806,9 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                     role: "assistant",
                     content: "",
                     responseBatchId,
-                    rawResponseText: r.responseText,
+                    rawResponseText: takeBatchRawText(),
                     responseRoundId,
-                    editableResponseText,
+                    editableResponseText: takeRoundEditableText(),
                     statusPanel,
                     statusRegionMode: customStatusActive && statusPanel ? "custom" as const : undefined,
                     innerMonologue,
@@ -3220,7 +3232,7 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                 mediaType,
                 mediaData: part.mediaData,
                 responseBatchId,
-                rawResponseText,
+                rawResponseText: idx === 0 ? rawResponseText : undefined,
                 statusPanel: idx === metaIdx && statusPanel ? statusPanel : undefined,
                 statusRegionMode: customStatusActive && idx === metaIdx && statusPanel ? "custom" as const : undefined,
                 innerMonologue: idx === metaIdx && innerMonologue ? innerMonologue : undefined,
@@ -3940,6 +3952,7 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                 const streamedImageReplacementTasks: Promise<unknown>[] = [];
                 // 每轮 LLM 调用的思维链：中间轮挂到该轮首条气泡，最终轮传给 processGroupParts
                 let pendingGroupReasoning: string | undefined;
+                const attachedEditableRoundIds = new Set<string>();
                 const results = await generateGroupChatCompletion(session, latestMessages, {
                     onReasoning: (t) => { pendingGroupReasoning = t; },
                     onStreamDelta: (delta) => {
@@ -3980,6 +3993,17 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                         const rawResponseText = options?.rawResponseText ?? text;
                         const responseRoundId = senderInfo.responseRoundId || createResponseRoundId();
                         const editableResponseText = senderInfo.editableResponseText || `[${senderInfo.characterName}]: ${cleanedEditableText}`;
+                        let batchRawAttached = !rawResponseText;
+                        const takeBatchRawText = (): string | undefined => {
+                            if (batchRawAttached) return undefined;
+                            batchRawAttached = true;
+                            return rawResponseText;
+                        };
+                        const takeRoundEditableText = (): string | undefined => {
+                            if (!editableResponseText || attachedEditableRoundIds.has(responseRoundId)) return undefined;
+                            attachedEditableRoundIds.add(responseRoundId);
+                            return editableResponseText;
+                        };
                         const previousState = getLatestCharacterStateValues(senderInfo.characterId);
                         const { parts: rawParts, stateValues, freshStateValues, statusPanel, innerMonologue } = parseAIResponse(text, previousState);
                         const parts = stripInvalidStickerParts(rawParts, senderInfo.characterId);
@@ -3995,9 +4019,9 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                                 mediaType: part.mediaType,
                                 mediaData: part.mediaData,
                                 responseBatchId,
-                                rawResponseText,
+                                rawResponseText: takeBatchRawText(),
                                 responseRoundId,
-                                editableResponseText,
+                                editableResponseText: takeRoundEditableText(),
                                 statusPanel: !attachedState && statusPanel ? statusPanel : undefined,
                                 statusRegionMode: customStatusActive && !attachedState && statusPanel ? "custom" as const : undefined,
                                 innerMonologue: !attachedState && innerMonologue ? innerMonologue : undefined,
@@ -4022,9 +4046,9 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                                 content: "",
                                 mediaType: undefined,
                                 responseBatchId,
-                                rawResponseText,
+                                rawResponseText: takeBatchRawText(),
                                 responseRoundId,
-                                editableResponseText,
+                                editableResponseText: takeRoundEditableText(),
                                 statusPanel,
                                 statusRegionMode: customStatusActive && statusPanel ? "custom" as const : undefined,
                                 innerMonologue,
@@ -5035,16 +5059,20 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
     };
 
     const handleEditResponseStart = (msg: ChatMessage) => {
-        if (session.isGroup && msg.responseRoundId && msg.editableResponseText) {
+        const roundEditableText = session.isGroup && msg.responseRoundId
+            ? resolveRoundEditableResponseText(msg)
+            : undefined;
+        if (session.isGroup && msg.responseRoundId && roundEditableText) {
             setEditingMessageId(null);
             setEditingContent("");
             setEditingResponseBatchId(null);
             setEditingResponseRoundId(msg.responseRoundId);
-            setEditingResponseContent(msg.editableResponseText);
+            setEditingResponseContent(roundEditableText);
             setActiveMessageId(null);
             return;
         }
-        if (!msg.responseBatchId || !msg.rawResponseText) {
+        const batchRawText = msg.responseBatchId ? resolveBatchRawResponseText(msg) : msg.rawResponseText;
+        if (!msg.responseBatchId || !batchRawText) {
             handleEditMessageStart(msg);
             return;
         }
@@ -5052,7 +5080,7 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
         setEditingContent("");
         setEditingResponseBatchId(msg.responseBatchId);
         setEditingResponseRoundId(null);
-        setEditingResponseContent(msg.rawResponseText);
+        setEditingResponseContent(batchRawText);
         setActiveMessageId(null);
     };
 
@@ -5461,7 +5489,7 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                         setActiveMessageId(null);
                     }} className="ctx-menu-btn">复制</button>
                     <button onClick={() => (m.role === "assistant" ? handleEditResponseStart(m) : handleEditMessageStart(m))} className="ctx-menu-btn">
-                        {m.role === "assistant" && (m.rawResponseText || m.editableResponseText) ? "编辑回复" : "编辑"}
+                        {m.role === "assistant" && (m.rawResponseText || m.editableResponseText || resolveBatchRawResponseText(m) || resolveRoundEditableResponseText(m)) ? "编辑回复" : "编辑"}
                     </button>
                     {m.mediaType === "audio" && m.mediaData?.label && (
                         <button onClick={() => { setVoiceTextIds(prev => { const next = new Set(prev); if (next.has(m.id)) next.delete(m.id); else next.add(m.id); return next; }); setActiveMessageId(null); }} className="ctx-menu-btn">转文字</button>
@@ -5594,7 +5622,7 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                     }}
                     className="ctx-menu-btn"
                 >复制</button>
-                {(msg.rawResponseText || msg.responseBatchId || msg.editableResponseText) && (
+                {(msg.rawResponseText || msg.responseBatchId || msg.editableResponseText || msg.responseRoundId) && (
                     <button
                         onClick={() => {
                             handleEditResponseStart(msg);
@@ -5634,10 +5662,34 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
     }, [displayMessages]);
 
     const projectedMessages = useMemo<RenderChatMessage[]>(() => {
+        const rawByBatchId = new Map<string, string>();
+        for (const msg of dedupedMessages) {
+            if (!msg.responseBatchId || rawByBatchId.has(msg.responseBatchId)) continue;
+            const trimmed = msg.rawResponseText?.trim();
+            if (trimmed) rawByBatchId.set(msg.responseBatchId, trimmed);
+        }
+        const getBatchRaw = (msg: ChatMessage): string => {
+            if (!msg.responseBatchId) return "";
+            const cached = rawByBatchId.get(msg.responseBatchId);
+            if (cached !== undefined) return cached;
+            const resolved = resolveBatchRawResponseText(msg)?.trim() || "";
+            rawByBatchId.set(msg.responseBatchId, resolved);
+            return resolved;
+        };
+        const isBatchProjectionMember = (msg: ChatMessage): boolean => (
+            msg.role === "assistant"
+            && Boolean(msg.responseBatchId)
+            && msg.mediaType !== "tool_call"
+            && msg.mediaType !== "tool_result"
+            && msg.mediaType !== "tool_notice"
+        );
+
         const batches = new Map<string, ChatMessage[]>();
         for (const msg of dedupedMessages) {
-            if (msg.role !== "assistant" || !msg.responseBatchId || !msg.rawResponseText?.trim()) continue;
-            const key = `${msg.responseRoundId || ""}\x1f${msg.responseBatchId}\x1f${msg.rawResponseText}`;
+            if (!isBatchProjectionMember(msg)) continue;
+            const raw = getBatchRaw(msg);
+            if (!raw) continue;
+            const key = `${msg.responseRoundId || ""}\x1f${msg.responseBatchId}\x1f${raw}`;
             const batch = batches.get(key) || [];
             batch.push(msg);
             batches.set(key, batch);
@@ -5646,8 +5698,9 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
         const projected: RenderChatMessage[] = [];
         const consumedBatchKeys = new Set<string>();
         for (const msg of dedupedMessages) {
-            const batchKey = msg.role === "assistant" && msg.responseBatchId && msg.rawResponseText?.trim()
-                ? `${msg.responseRoundId || ""}\x1f${msg.responseBatchId}\x1f${msg.rawResponseText}`
+            const raw = isBatchProjectionMember(msg) ? getBatchRaw(msg) : "";
+            const batchKey = raw
+                ? `${msg.responseRoundId || ""}\x1f${msg.responseBatchId}\x1f${raw}`
                 : "";
             if (!batchKey) {
                 projected.push(msg);
@@ -5657,7 +5710,6 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
             consumedBatchKeys.add(batchKey);
 
             const batch = batches.get(batchKey) || [msg];
-            const raw = batch[0]?.rawResponseText?.trim();
             if (!raw) {
                 projected.push(...batch);
                 continue;
@@ -5888,15 +5940,25 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
             : computedStartIndex;
         const nextMessages = allMsgs.slice(startIndex);
         const targetMsg = allMsgs[targetIndex];
-        const batchKey = targetMsg?.role === "assistant" && targetMsg.responseBatchId && targetMsg.rawResponseText?.trim()
-            ? `${targetMsg.responseRoundId || ""}\x1f${targetMsg.responseBatchId}\x1f${targetMsg.rawResponseText}`
+        const targetIsBatchMember = Boolean(
+            targetMsg
+            && targetMsg.role === "assistant"
+            && targetMsg.responseBatchId
+            && targetMsg.mediaType !== "tool_call"
+            && targetMsg.mediaType !== "tool_result"
+            && targetMsg.mediaType !== "tool_notice"
+        );
+        const targetBatchRaw = targetIsBatchMember && targetMsg
+            ? (resolveBatchRawResponseText(targetMsg)?.trim() || "")
             : "";
-        const fallbackMessageId = batchKey
+        const fallbackMessageId = targetBatchRaw && targetMsg
             ? nextMessages.find(msg => (
                 msg.role === "assistant" &&
-                msg.responseBatchId &&
-                msg.rawResponseText?.trim() &&
-                `${msg.responseRoundId || ""}\x1f${msg.responseBatchId}\x1f${msg.rawResponseText}` === batchKey
+                msg.mediaType !== "tool_call" &&
+                msg.mediaType !== "tool_result" &&
+                msg.mediaType !== "tool_notice" &&
+                msg.responseBatchId === targetMsg.responseBatchId &&
+                (msg.responseRoundId || "") === (targetMsg.responseRoundId || "")
             ))?.id
             : undefined;
 
