@@ -29,6 +29,8 @@ export type MemoryConfig = {
     summarizationPrompt: string;            // user-editable prompt template for memory summarization
     coreMemoryPrompt: string;               // user-editable prompt template for core-memory extraction
     vnSummaryPrompt: string;                // user-editable prompt for VN chapter summarization
+    /** 删除聊天或其他软件记录时，将短期记忆独立留存在记忆库（不再连带清除） */
+    preserveShortTermMemoryOnSourceDelete?: boolean;
     shortTermAllowedSources?: {
         chat?: boolean;
         group_chat?: boolean;
@@ -117,6 +119,7 @@ export const DEFAULT_MEMORY_CONFIG: MemoryConfig = {
     summarizationPrompt: DEFAULT_SUMMARIZATION_PROMPT,
     coreMemoryPrompt: DEFAULT_CORE_MEMORY_PROMPT,
     vnSummaryPrompt: "",
+    preserveShortTermMemoryOnSourceDelete: true,
     shortTermAllowedSources: {
         chat: true,
         group_chat: true,

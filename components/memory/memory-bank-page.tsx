@@ -1,7 +1,7 @@
 "use client";
 
 import { Component, useState, useEffect, useCallback, useMemo, useRef, useDeferredValue, type CSSProperties, type ReactNode } from "react";
-import { Trash2, Zap, Clock, Users, Archive, AlertCircle, Search, Brain, FileText, MoreHorizontal, Plus, Edit3, X, Check, ChevronRight, Filter, type LucideIcon } from "lucide-react";
+import { Trash2, Zap, Clock, Users, Archive, AlertCircle, Search, Brain, FileText, MoreHorizontal, Plus, Edit3, X, Check, ChevronRight, Filter, ShieldCheck, HardDrive, type LucideIcon } from "lucide-react";
 import { ConfirmDialog } from "@/components/ui/modal";
 import { getMemoryEventSourceTag, MEMORY_SOURCE_TAG_ORDER, MemoryTimeline } from "./memory-timeline";
 import { Toggle } from "@/components/ui/form";
@@ -29,6 +29,7 @@ import { generateEmbedding, resolveEmbeddingModel } from "@/lib/memory-embedding
 import { BINDING_ACCENTS } from "@/lib/ui-accent-colors";
 import { MemoryRepairDialog } from "./memory-repair-dialog";
 import { entriesForMemoryTab } from "@/lib/short-term-memory-repair";
+import { preserveAllShortTermMemoriesForAllCharacters } from "@/lib/short-term-memory-snapshot";
 
 type MemoryView = "list" | "detail" | "settings";
 type MemoryTab = "short" | "shared" | "core" | "long";
@@ -210,6 +211,8 @@ export function MemoryBankPage({
     const [loading, setLoading] = useState(false);
     const [summarizing, setSummarizing] = useState(false);
     const [rebuildingCore, setRebuildingCore] = useState(false);
+    const [preservingMemories, setPreservingMemories] = useState(false);
+    const [preserveProgress, setPreserveProgress] = useState<{ done: number; total: number } | null>(null);
     const [editingPrompt, setEditingPrompt] = useState<string | null>(null);
     const [editingCorePrompt, setEditingCorePrompt] = useState<string | null>(null);
     const [confirmDeleteEntryId, setConfirmDeleteEntryId] = useState<string | null>(null);
@@ -480,6 +483,31 @@ export function MemoryBankPage({
             showNotice("核心记忆重建失败: " + String(err));
         } finally {
             setRebuildingCore(false);
+        }
+    };
+
+    const handlePreserveAllShortMemories = async () => {
+        if (preservingMemories) return;
+        setPreservingMemories(true);
+        setPreserveProgress(null);
+        try {
+            const result = await preserveAllShortTermMemoriesForAllCharacters((done, total) => {
+                setPreserveProgress({ done, total });
+            });
+            if (selectedCharId) {
+                void loadDetailData(selectedCharId);
+            }
+            if (result.savedCount > 0) {
+                showNotice(`已为 ${result.characterCount} 个角色沉淀 ${result.savedCount} 条独立短期记忆，现在可以放心清理聊天和其他软件记录`);
+            } else {
+                showNotice(`已核对 ${result.characterCount} 个角色的 ${result.totalTimeline} 条短期记忆，均已独立留存`);
+            }
+        } catch (err) {
+            console.error("[MemoryBank] Preserve short-term memories failed:", err);
+            showNotice("沉淀短期记忆失败: " + (err instanceof Error ? err.message : String(err)));
+        } finally {
+            setPreservingMemories(false);
+            setPreserveProgress(null);
         }
     };
 
@@ -1075,6 +1103,44 @@ export function MemoryBankPage({
                         ) : null}
                     </>
                 )}
+
+                {/* Independent short-term memory protection */}
+                <p className="menu-group-desc mx-2">独立短期记忆保护</p>
+                <div className="menu-group">
+                    <div className="menu-item">
+                        <MemorySettingsIcon icon={ShieldCheck} color={BINDING_ACCENTS.memory} />
+                        <div className="menu-label-group">
+                            <span className="menu-label">删除记录时保留短期记忆</span>
+                            <span className="menu-desc">删除聊天、朋友圈、手记、小红书、剧情、面对面等记录或清空对应模块时，自动留存纯文本短期记忆，不连带清除长期/核心记忆</span>
+                        </div>
+                        <div className="menu-right">
+                            <Toggle checked={config.preserveShortTermMemoryOnSourceDelete !== false} onChange={(v) => {
+                                const next = { ...config, preserveShortTermMemoryOnSourceDelete: v };
+                                setConfig(next);
+                                saveMemoryConfig(next);
+                            }} />
+                        </div>
+                    </div>
+                    <div className="menu-item">
+                        <MemorySettingsIcon icon={HardDrive} color={BINDING_ACCENTS.voice} />
+                        <div className="menu-label-group">
+                            <span className="menu-label">一键沉淀全部软件短期记忆</span>
+                            <span className="menu-desc">将全部角色在各软件中的现有记录提前转存为轻量纯文本短期记忆，清理其他软件前点一次即可安心删记录</span>
+                        </div>
+                        <div className="menu-right">
+                            <button
+                                className="ui-btn ui-btn-outline py-1 px-3 ts-12"
+                                onClick={() => void handlePreserveAllShortMemories()}
+                                disabled={preservingMemories}
+                            >
+                                <HardDrive size={12} className="mr-1" />
+                                {preservingMemories
+                                    ? (preserveProgress ? `沉淀中 ${preserveProgress.done}/${preserveProgress.total}` : "沉淀中...")
+                                    : "立即沉淀"}
+                            </button>
+                        </div>
+                    </div>
+                </div>
 
                 {/* Memory source filter — one entry row, full picker lives in a bottom sheet */}
                 <p className="menu-group-desc mx-2">记忆来源</p>

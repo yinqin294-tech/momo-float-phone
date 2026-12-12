@@ -1,5 +1,6 @@
 import { kvGet, kvKeysWithPrefix, kvSet, registerDynamicPrefix } from "./kv-db";
 import { formatChatTimestamp } from "./llm-prompt-assembler";
+import { preserveNoteWallEventsToShortTermMemory } from "./short-term-memory-preserve";
 import type { NoteWallComment, NoteWallNote } from "./notewall-types";
 
 const NOTE_WALL_EVENT_PREFIX = "ai_phone_notewall_events_";
@@ -129,10 +130,12 @@ function belongsToNote(entry: NoteWallProjectionEntry, noteId: string): boolean 
 export function deleteNoteWallProjectionEventsForNote(noteId: string): void {
   if (!noteId || typeof window === "undefined") return;
   for (const key of kvKeysWithPrefix(NOTE_WALL_EVENT_PREFIX)) {
+    const characterId = key.slice(NOTE_WALL_EVENT_PREFIX.length);
     const events = loadEventsByKey(key);
-    const next = events.filter(entry => !belongsToNote(entry, noteId));
-    if (next.length !== events.length) {
-      saveEventsByKey(key, next);
+    const removed = events.filter(entry => belongsToNote(entry, noteId));
+    if (removed.length > 0) {
+      preserveNoteWallEventsToShortTermMemory(characterId, removed);
+      saveEventsByKey(key, events.filter(entry => !belongsToNote(entry, noteId)));
     }
   }
 }
@@ -140,10 +143,14 @@ export function deleteNoteWallProjectionEventsForNote(noteId: string): void {
 export function deleteNoteWallProjectionEventForComment(commentId: string): void {
   if (!commentId || typeof window === "undefined") return;
   for (const key of kvKeysWithPrefix(NOTE_WALL_EVENT_PREFIX)) {
+    const characterId = key.slice(NOTE_WALL_EVENT_PREFIX.length);
     const events = loadEventsByKey(key);
-    const next = events.filter(entry => entry.commentId !== commentId && entry.id !== `notewall_comment_${commentId}`);
-    if (next.length !== events.length) {
-      saveEventsByKey(key, next);
+    const isTarget = (entry: NoteWallProjectionEntry) =>
+      entry.commentId === commentId || entry.id === `notewall_comment_${commentId}`;
+    const removed = events.filter(isTarget);
+    if (removed.length > 0) {
+      preserveNoteWallEventsToShortTermMemory(characterId, removed);
+      saveEventsByKey(key, events.filter(entry => !isTarget(entry)));
     }
   }
 }

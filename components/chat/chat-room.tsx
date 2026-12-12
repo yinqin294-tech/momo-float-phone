@@ -4934,8 +4934,8 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
 
         const contextMessages = messages.slice(0, msgIndex);
 
-        // Delete this message and everything after it
-        deleteChatMessagesFrom(msgId);
+        // Delete this message and everything after it (retry discards old drafts; do not preserve them as short-term memory)
+        deleteChatMessagesFrom(msgId, { preserveShortTermMemory: false });
         setMessages(prev => prev.slice(0, msgIndex));
         setActiveMessageId(null);
 

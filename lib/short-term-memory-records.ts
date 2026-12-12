@@ -6,7 +6,21 @@ import { isNativeMemorySourceDeleted } from "./memory-source-deletions";
 
 const HIDDEN = "ai_phone_hidden_short_term_memory:";
 const MANUAL = "ai_phone_manual_short_term_memory:";
+const MEMORY_CONFIG_KEY = "ai_phone_memory_config_v1";
 registerDynamicPrefix(HIDDEN); registerDynamicPrefix(MANUAL);
+
+/** 是否开启「删除记录时将短期记忆独立留存」（默认开启）。 */
+export function isShortTermMemoryIndependentEnabled(): boolean {
+  if (typeof window === "undefined") return false;
+  try {
+    const raw = kvGet(MEMORY_CONFIG_KEY);
+    if (!raw) return true;
+    const parsed = JSON.parse(raw) as { preserveShortTermMemoryOnSourceDelete?: boolean } | null;
+    return parsed?.preserveShortTermMemoryOnSourceDelete !== false;
+  } catch {
+    return true;
+  }
+}
 export const SHORT_MEMORY_CHANGED = "short-term-memory-changed";
 const cache = new Map<string, { raw: string | null; values: unknown[] }>();
 function read(key: string): unknown[] {
@@ -25,9 +39,28 @@ function changed(characterId: string) { if (typeof window !== "undefined") windo
 export function hideNativeTimelineEntries(characterId: string, entries: NativeTimelineEntry[]): number {
   if (!characterId || !entries.length) return 0;
   const keys = hiddenMemoryKeys(characterId), before = keys.size;
-  entries.forEach(entry => keys.add(getNativeTimelineEntryKey(entry)));
+  const removedKeys = new Set<string>();
+  entries.forEach(entry => {
+    const key = getNativeTimelineEntryKey(entry);
+    keys.add(key);
+    removedKeys.add(key);
+    const legacy = legacyKey(entry);
+    if (legacy) removedKeys.add(legacy);
+  });
   // Never expire old deletions when newer entries are removed.
-  kvSet(HIDDEN + characterId, JSON.stringify([...keys])); changed(characterId);
+  kvSet(HIDDEN + characterId, JSON.stringify([...keys]));
+  // 用户在记忆库主动删除短期记忆时，同步清理独立短期记忆表中的对应副本，避免继续占空间。
+  const manual = loadManualShortMemories(characterId);
+  if (manual.length) {
+    const remaining = manual.filter(entry => {
+      const key = getNativeTimelineEntryKey(entry);
+      return !removedKeys.has(key) && !removedKeys.has(legacyKey(entry));
+    });
+    if (remaining.length !== manual.length) {
+      kvSet(MANUAL + characterId, JSON.stringify(remaining));
+    }
+  }
+  changed(characterId);
   return keys.size - before;
 }
 
@@ -44,13 +77,65 @@ export function loadManualShortMemories(characterId: string): NativeTimelineEntr
     .map(entry => ({ ...entry, memorySupplement: true }));
 }
 
+function sanitizePreservedShortMemoryEntry(entry: NativeTimelineEntry): NativeTimelineEntry {
+  const next: NativeTimelineEntry = {
+    ...entry,
+    memorySupplement: true,
+    preservedSnapshot: true,
+  };
+  // 剥离大体积图片 URL，仅保留纯文字描述，确保独立短期记忆表极致轻量。
+  if (next.momentsMeta?.photoUrl) {
+    const { photoUrl: _omitPhotoUrl, ...restMeta } = next.momentsMeta;
+    next.momentsMeta = restMeta;
+  }
+  return next;
+}
+
+/**
+ * 将原生记录的纯文本短期记忆安全沉淀到独立短期记忆库。
+ * - 跳过已被用户在记忆库主动隐藏/删除的条目（绝不复活已删记忆）；
+ * - 不覆盖用户手动导入或修改过的非保底快照条目；
+ * - 仅在确实有新增或更新时写盘。
+ */
+export function preserveShortMemories(characterId: string, entries: NativeTimelineEntry[]): number {
+  if (typeof window === "undefined" || !characterId || !entries.length) return 0;
+  const hidden = hiddenMemoryKeys(characterId);
+  const map = new Map(loadManualShortMemories(characterId).map(entry => [getNativeTimelineEntryKey(entry), entry]));
+  let saved = 0;
+  for (const entry of entries) {
+    if (!entry || typeof entry.id !== "string" || !entry.id || typeof entry.content !== "string" || !entry.content.trim()) continue;
+    if (!Number.isFinite(Date.parse(entry.timestamp))) continue;
+    if (isMemoryEntryDeleted(entry, hidden) || isNativeMemorySourceDeleted(characterId, entry)) continue;
+    const key = getNativeTimelineEntryKey(entry);
+    const existing = map.get(key);
+    if (existing && !existing.preservedSnapshot) continue;
+    const sanitized = sanitizePreservedShortMemoryEntry(entry);
+    if (
+      existing
+      && existing.content === sanitized.content
+      && existing.timestamp === sanitized.timestamp
+      && existing.memoryRawContent === sanitized.memoryRawContent
+    ) {
+      continue;
+    }
+    map.set(key, sanitized);
+    saved++;
+  }
+  if (saved > 0) {
+    kvSet(MANUAL + characterId, JSON.stringify([...map.values()]));
+    changed(characterId);
+  }
+  return saved;
+}
+
 export function importShortMemories(characterId: string, entries: NativeTimelineEntry[]): { added: number; overwritten: number } {
   const map = new Map(loadManualShortMemories(characterId).map(entry => [getNativeTimelineEntryKey(entry), entry]));
   let added = 0, overwritten = 0;
   for (const entry of entries) {
     const key = getNativeTimelineEntryKey(entry);
     if (map.has(key)) overwritten++; else added++;
-    map.set(key, { ...entry, memorySupplement: true });
+    const { preservedSnapshot: _clearSnapshot, ...manualEntry } = entry;
+    map.set(key, { ...manualEntry, memorySupplement: true });
   }
   kvSet(MANUAL + characterId, JSON.stringify([...map.values()]));
   restoreNativeTimelineEntries(characterId, entries);
@@ -75,7 +160,13 @@ export function removeManualShortMemoryUpdate(characterId: string, id: string) {
 
 export function mergeShortMemoryEntries(characterId: string, native: NativeTimelineEntry[], includeDeleted = false, after?: string): NativeTimelineEntry[] {
   const map = new Map(native.map(entry => [getNativeTimelineEntryKey(entry), entry]));
-  loadManualShortMemories(characterId).forEach(entry => { if (!after || entry.timestamp > after) map.set(getNativeTimelineEntryKey(entry), entry); });
+  loadManualShortMemories(characterId).forEach(entry => {
+    if (after && entry.timestamp <= after) return;
+    const key = getNativeTimelineEntryKey(entry);
+    // 自动沉淀的保底快照：只要原记录还在，永远以最新的原记录为准；原记录被删后自动无缝顶上。
+    if (entry.preservedSnapshot && map.has(key)) return;
+    map.set(key, entry);
+  });
   const hidden = hiddenMemoryKeys(characterId);
   return [...map.values()].filter(entry => !isNativeMemorySourceDeleted(characterId, entry) && (includeDeleted || !isMemoryEntryDeleted(entry, hidden))).sort((a, b) => a.timestamp.localeCompare(b.timestamp));
 }
@@ -84,7 +175,8 @@ export function mergeShortMemoryEntries(characterId: string, native: NativeTimel
 export function applyShortMemoryToChatHistory(characterId: string, history: ChatMessage[], appId: string): ChatMessage[] {
   if (appId !== "chat" && appId !== "group_chat") return history;
   const hidden = hiddenMemoryKeys(characterId);
-  const manual = new Map(loadManualShortMemories(characterId).filter(entry => entry.sourceApp === "chat")
+  const manual = new Map(loadManualShortMemories(characterId)
+    .filter(entry => entry.sourceApp === "chat" && !entry.preservedSnapshot)
     .map(entry => [`${entry.groupSessionId || entry.sessionId}\u0000${entry.id}`, entry]));
   return history.filter(message => {
     const entry: NativeTimelineEntry = { id: message.id, sourceApp: "chat", sourceDetail: appId === "group_chat" ? "group" : "direct",

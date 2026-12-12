@@ -15,6 +15,7 @@ import { parseAIResponse } from "./rich-message-parser";
 import { extractTextToolDirectiveText } from "./text-tool-protocol";
 import { findUserAvatarChangeIntent, inferAvatarDecisionFromReply } from "./chat-avatar-intent";
 import { loadChatScope, resolveChatAccountUserIdentity } from "./chat-scope-storage";
+import { preserveChatMessagesToShortTermMemory } from "./short-term-memory-preserve";
 import type { Character } from "./character-types";
 import type { ChineseThinkingPromptLength } from "./chinese-thinking-prompt";
 
@@ -1558,12 +1559,36 @@ export function createGroupSession(groupName: string, participantIds: string[], 
     return newSession;
 }
 
-export function deleteChatSession(sessionId: string) {
+function preserveDeletedChatMessages(
+    session: ChatSession | undefined,
+    messages: ChatMessage[],
+    preserveShortTermMemory?: boolean,
+): void {
+    if (!session || messages.length === 0) return;
+    preserveChatMessagesToShortTermMemory(session, messages, {
+        preserve: preserveShortTermMemory,
+        resolveUserName: (characterId) => resolveChatAccountUserIdentity(
+            session.chatAccountId,
+            characterId,
+            session.isGroup ? "group_chat" : "chat",
+        )?.name,
+    });
+}
+
+export function deleteChatSession(sessionId: string, options?: { preserveShortTermMemory?: boolean }) {
     const sessions = loadChatSessions();
+    const targetSession = sessions.find(s => s.id === sessionId);
+    if (targetSession) {
+        preserveDeletedChatMessages(
+            targetSession,
+            _messagesCache.filter(m => m.sessionId === sessionId),
+            options?.preserveShortTermMemory,
+        );
+    }
     const filtered = sessions.filter(s => s.id !== sessionId);
     saveChatSessions(filtered);
     dbDeleteSession(sessionId);
-    clearChatSessionMessages(sessionId); // Cleanup associated messages
+    clearChatSessionMessages(sessionId, { preserveShortTermMemory: false }); // Cleanup associated messages
 }
 
 // 把一个会话的全部消息挪到另一个会话名下（重复会话合并用）。
@@ -2024,12 +2049,15 @@ function expandToolExecutionDeleteSet(messages: ChatMessage[]): ChatMessage[] {
     return expanded;
 }
 
-export function deleteChatMessage(messageId: string) {
+export function deleteChatMessage(messageId: string, options?: { preserveShortTermMemory?: boolean }) {
     const targetMsg = _messagesCache.find(m => m.id === messageId);
     if (!targetMsg) return;
     const sessionId = targetMsg.sessionId;
 
     const deletedMessages = expandToolExecutionDeleteSet([targetMsg]);
+    const targetSession = _sessionsCache.find(s => s.id === sessionId) ?? loadChatSessions().find(s => s.id === sessionId);
+    preserveDeletedChatMessages(targetSession, deletedMessages, options?.preserveShortTermMemory);
+
     const deletedIds = new Set(deletedMessages.map(message => message.id));
     _messagesCache = _messagesCache.filter(message => !deletedIds.has(message.id));
     syncDeletedResponseBatchMetadata(deletedMessages);
@@ -2056,7 +2084,7 @@ export function deleteChatMessage(messageId: string) {
 }
 
 /** Delete a message and all messages after it in the same session. */
-export function deleteChatMessagesFrom(messageId: string) {
+export function deleteChatMessagesFrom(messageId: string, options?: { preserveShortTermMemory?: boolean }) {
     const targetMsg = _messagesCache.find(m => m.id === messageId);
     if (!targetMsg) return;
     const sessionId = targetMsg.sessionId;
@@ -2064,6 +2092,9 @@ export function deleteChatMessagesFrom(messageId: string) {
     const deletedMessages = expandToolExecutionDeleteSet(
         _messagesCache.filter(m => m.sessionId === sessionId && compareChatMessages(m, targetMsg) >= 0),
     );
+    const targetSession = _sessionsCache.find(s => s.id === sessionId) ?? loadChatSessions().find(s => s.id === sessionId);
+    preserveDeletedChatMessages(targetSession, deletedMessages, options?.preserveShortTermMemory);
+
     const deletedIds = deletedMessages.map(m => m.id);
     const deletedIdSet = new Set(deletedIds);
 
@@ -2090,7 +2121,11 @@ export function deleteChatMessagesFrom(messageId: string) {
     dispatchDeletedMessages(deletedMessages);
 }
 
-export function deleteChatMessagesByIds(sessionId: string, messageIds: string[]): number {
+export function deleteChatMessagesByIds(
+    sessionId: string,
+    messageIds: string[],
+    options?: { preserveShortTermMemory?: boolean },
+): number {
     const targetIds = new Set(messageIds);
     if (targetIds.size === 0) return 0;
 
@@ -2099,6 +2134,9 @@ export function deleteChatMessagesByIds(sessionId: string, messageIds: string[])
     );
     const deletedIds = deletedMessages.map(m => m.id);
     if (deletedIds.length === 0) return 0;
+
+    const targetSession = _sessionsCache.find(s => s.id === sessionId) ?? loadChatSessions().find(s => s.id === sessionId);
+    preserveDeletedChatMessages(targetSession, deletedMessages, options?.preserveShortTermMemory);
 
     const deletedIdSet = new Set(deletedIds);
     _messagesCache = _messagesCache.filter(m => m.sessionId !== sessionId || !deletedIdSet.has(m.id));
@@ -2161,8 +2199,11 @@ export function retractChatMessage(messageId: string) {
     }
 }
 
-export function clearChatSessionMessages(sessionId: string) {
+export function clearChatSessionMessages(sessionId: string, options?: { preserveShortTermMemory?: boolean }) {
     const deletedMessages = _messagesCache.filter(m => m.sessionId === sessionId);
+    const targetSession = _sessionsCache.find(s => s.id === sessionId) ?? loadChatSessions().find(s => s.id === sessionId);
+    preserveDeletedChatMessages(targetSession, deletedMessages, options?.preserveShortTermMemory);
+
     _messagesCache = _messagesCache.filter(m => m.sessionId !== sessionId);
     dbDeleteMessagesBySession(sessionId);
 

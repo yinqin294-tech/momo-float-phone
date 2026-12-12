@@ -1,7 +1,7 @@
 import { loadMemoryEntries } from "./memory-storage";
 import { announceMemorySourceDeletion, appendMemorySourceDeletions, isNativeMemorySourceDeleted, memorySourceDeletionKey } from "./memory-source-deletions";
 import { kvGet, kvUpdatePersistedEntries, registerKvMigration } from "./kv-db";
-import { hiddenMemoryKeys, isMemoryEntryDeleted, loadManualShortMemories, removeManualShortMemoryUpdate } from "./short-term-memory-records";
+import { hiddenMemoryKeys, isMemoryEntryDeleted, isShortTermMemoryIndependentEnabled, loadManualShortMemories, preserveShortMemories, removeManualShortMemoryUpdate } from "./short-term-memory-records";
 import type { PersonalNote } from "./personal-notes-storage";
 import type { NativeTimelineEntry } from "./short-term-assembler";
 
@@ -100,6 +100,33 @@ export function savePersonalNoteReaction(
 export function deletePersonalNoteReaction(reaction: NoteReaction, identityId: string | null): Promise<void> {
   return serialize(async () => {
     const memoryId = noteReactionMemoryId(reaction.id);
+    const preserveMemory = isShortTermMemoryIndependentEnabled();
+    if (preserveMemory) {
+      const existing = parseReactions(kvGet(REACTIONS_KEY)).find(item => item?.id === reaction.id);
+      if (existing?.memoryText) {
+        preserveShortMemories(existing.characterId, [{
+          id: memoryId,
+          sourceApp: "diary",
+          sourceDetail: "personal_note_reaction",
+          authorType: "character",
+          memoryScope: "short",
+          timestamp: existing.createdAt,
+          content: existing.memoryText,
+        }]);
+      }
+      await kvUpdatePersistedEntries({
+        [REACTIONS_KEY]: raw => {
+          const entries = parseReactions(raw);
+          const entry = entries.find(item => item?.id === reaction.id);
+          if (!entry || entry.identityId !== identityId || entry.characterId !== reaction.characterId) throw new Error("记录已变化，请重新打开。");
+          return JSON.stringify(entries.filter(item => item?.id !== reaction.id));
+        },
+      });
+      announce();
+      announceMemorySourceDeletion([reaction.characterId]);
+      return;
+    }
+
     const chat = await import("./chat-storage");
     await chat.hydrateChatStorage();
     await kvUpdatePersistedEntries({

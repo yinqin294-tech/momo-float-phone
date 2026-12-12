@@ -1,8 +1,12 @@
 import { kvGet, kvKeysWithPrefix, kvUpdatePersistedEntries } from "./kv-db";
-import { FACING_MEETING_PREFIX, facingCompletedRounds, facingParticipantIds, loadFacingMeeting, type FacingMeeting } from "./facing-storage";
+import { FACING_MEETING_PREFIX, facingCompletedRounds, facingEffectiveSettings, facingParticipantIds, facingTurnText, loadFacingMeeting, loadFacingSettings, type FacingMeeting } from "./facing-storage";
 import { FACING_MAP_PREFIX, loadFacingAtlas, type FacingAtlas } from "./facing-map-storage";
 import { announceMemorySourceDeletion, appendMemorySourceDeletions, memorySourceDeletionKey, type DeletedMemorySource } from "./memory-source-deletions";
 import { loadMemoryEntries } from "./memory-storage";
+import { loadCharacters } from "./character-storage";
+import { resolveUserIdentity } from "./settings-storage";
+import { isShortTermMemoryIndependentEnabled, persistShortMemoryChanges, preserveShortMemories } from "./short-term-memory-records";
+import type { NativeTimelineEntry } from "./short-term-assembler";
 
 function parse<T>(raw: string | null): T | undefined {
   try { return raw ? JSON.parse(raw) ?? undefined : undefined; } catch { return undefined; }
@@ -119,14 +123,65 @@ async function deleteFacingContent(request: Request) {
         deletedVisitIds: [...new Set([...(current.deletedVisitIds ?? []), ...ids])], updatedAt: now });
     };
   }
-  for (const [characterId, entries] of sources) {
-    updates[memorySourceDeletionKey(characterId)] = raw => appendMemorySourceDeletions(raw, entries);
+  const preserveMemory = isShortTermMemoryIndependentEnabled();
+  const preservedCharacterIds = new Set<string>();
+  if (preserveMemory) {
+    const facingSettings = loadFacingSettings();
+    const chars = loadCharacters();
+    const charNameById = new Map(chars.map(char => [char.id, char.name]));
+    const pad = (n: number) => (n < 10 ? `0${n}` : `${n}`);
+    const formatFacingLabel = (isoStr: string) => {
+      const date = new Date(isoStr);
+      if (Number.isNaN(date.getTime())) return "[面对面]";
+      return `[面对面 (${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())})]`;
+    };
+    const entriesByCharacter = new Map<string, NativeTimelineEntry[]>();
+    for (const meeting of meetings) {
+      if (meeting.type === "independent") continue;
+      for (const turn of meeting.turns) {
+        if (!eventIds.has(turn.id)) continue;
+        const body = facingTurnText(turn);
+        if (!body) continue;
+        const label = formatFacingLabel(turn.at);
+        for (const characterId of turn.participantIds ?? facingParticipantIds(meeting)) {
+          if (!characterId) continue;
+          if (facingEffectiveSettings(characterId, facingSettings, meeting).memory === false) continue;
+          const userName = resolveUserIdentity(characterId, "facing")?.name ?? "用户";
+          const charName = charNameById.get(characterId) ?? "角色";
+          const author = turn.role === "user" ? userName : (turn.speakerName ?? charName);
+          const list = entriesByCharacter.get(characterId) ?? [];
+          list.push({
+            id: turn.id,
+            sessionId: turn.memorySessionId ?? meeting.id,
+            sourceApp: "facing",
+            authorType: turn.role === "user" ? "user" : "character",
+            timestamp: turn.at,
+            content: `${label} ${author}（${turn.sceneName}）：${body}`,
+          });
+          entriesByCharacter.set(characterId, list);
+        }
+      }
+    }
+    for (const [characterId, entries] of entriesByCharacter) {
+      if (preserveShortMemories(characterId, entries) > 0) {
+        preservedCharacterIds.add(characterId);
+      }
+    }
+  } else {
+    for (const [characterId, entries] of sources) {
+      updates[memorySourceDeletionKey(characterId)] = raw => appendMemorySourceDeletions(raw, entries);
+    }
   }
   if (!Object.keys(updates).length) return;
   await kvUpdatePersistedEntries(updates);
+  if (preservedCharacterIds.size > 0) {
+    await Promise.allSettled([...preservedCharacterIds].map(persistShortMemoryChanges));
+  }
   announceMemorySourceDeletion([...sources.keys()]);
-  // The readers also enforce the ledger and retry physical cleanup if this attempt is interrupted.
-  await Promise.allSettled([...sources.keys()].map(loadMemoryEntries));
+  if (!preserveMemory) {
+    // The readers also enforce the ledger and retry physical cleanup if this attempt is interrupted.
+    await Promise.allSettled([...sources.keys()].map(loadMemoryEntries));
+  }
 }
 
 export async function deleteFacingMessages(meetingId: string, turnIds: string[]): Promise<FacingMeeting> {

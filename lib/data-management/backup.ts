@@ -612,9 +612,26 @@ export async function importBackupBlob(blob: Blob, moduleIds?: DataModuleId[], o
   return total;
 }
 
+const MEMORY_SOURCE_CLEAR_MODULES = new Set<DataModuleId>(["chat", "social", "apps", "creative"]);
+
 export async function clearModules(moduleIds: DataModuleId[]): Promise<ClearResult> {
   const selected = getSelectedModules(moduleIds);
   const total: ClearResult = { removed: 0, errors: [] };
+
+  // 清空聊天/社交/内容应用/创作模块且未勾选清空「记忆」模块时，先将所有短期记忆沉淀到独立的记忆模块中。
+  const clearsMemory = selected.some((item) => item.id === "memory");
+  const clearsMemorySource = selected.some((item) => MEMORY_SOURCE_CLEAR_MODULES.has(item.id));
+  if (!clearsMemory && clearsMemorySource) {
+    try {
+      const { isShortTermMemoryIndependentEnabled } = await import("../short-term-memory-records");
+      if (isShortTermMemoryIndependentEnabled()) {
+        const { preserveAllShortTermMemoriesForAllCharacters } = await import("../short-term-memory-snapshot");
+        await preserveAllShortTermMemoriesForAllCharacters();
+      }
+    } catch (error) {
+      console.warn("[DataManagement] Preserve short-term memory before clear failed:", error);
+    }
+  }
 
   for (const dataModule of selected) {
     for (const source of dataModule.sources) {

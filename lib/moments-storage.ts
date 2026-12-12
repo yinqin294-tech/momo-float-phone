@@ -5,7 +5,8 @@ import type { MomentPost, MomentComment, AIMomentSchedule, PendingReaction } fro
 import { loadCharacters } from "./character-storage";
 import { kvGet, kvSet, registerKvMigration } from "./kv-db";
 import { DEFAULT_MOMENTS_BILINGUAL_PROMPT } from "./bilingual-prompt-defaults";
-import { canCharacterSeeMomentPost, getVisibleMomentCommentsForCharacter } from "./character-world-storage";
+import { canCharacterSeeMomentPost, getVisibleMomentCommentsForCharacter, getVisibleMomentLikesForCharacter } from "./character-world-storage";
+import { preserveMomentPostToShortTermMemory } from "./short-term-memory-preserve";
 import {
     initMomentsDb,
     dbPutPost,
@@ -131,7 +132,20 @@ export function updateMomentPost(postId: string, patch: Partial<MomentPost>): Mo
     return updated;
 }
 
-export function deleteMomentPost(postId: string): void {
+export function deleteMomentPost(postId: string, options?: { preserveShortTermMemory?: boolean }): void {
+    const targetPost = loadMomentPosts().find(p => p.id === postId);
+    if (targetPost) {
+        preserveMomentPostToShortTermMemory(
+            targetPost,
+            loadMomentComments(postId),
+            {
+                canSee: canCharacterSeeMomentPost,
+                visibleComments: getVisibleMomentCommentsForCharacter,
+                visibleLikes: getVisibleMomentLikesForCharacter,
+            },
+            { preserve: options?.preserveShortTermMemory },
+        );
+    }
     _postsCache = loadMomentPosts().filter(p => p.id !== postId);
     dbDeletePost(postId);
     // Also delete all comments for this post

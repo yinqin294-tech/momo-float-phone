@@ -1,6 +1,8 @@
 import { kvGet, kvSet, registerDynamicPrefix } from "./kv-db";
 import { formatChatTimestamp } from "./llm-prompt-assembler";
 import { deleteMemoryEntries, loadMemoryEntries } from "./memory-storage";
+import { isShortTermMemoryIndependentEnabled } from "./short-term-memory-records";
+import { preserveCoCreateEventsToShortTermMemory } from "./short-term-memory-preserve";
 
 const COCREATE_EVENT_PREFIX = "ai_phone_cocreate_events_";
 const MAX_COCREATE_EVENTS = 40;
@@ -131,12 +133,17 @@ export function deleteCoCreateProjectionEntriesBySession(characterId: string, se
   if (!cleanCharacterId || !cleanSessionId) return 0;
   const key = storageKey(cleanCharacterId);
   const current = loadEventsByKey(key);
+  const removed = current.filter((entry) => entry.sessionId === cleanSessionId);
+  if (removed.length > 0) {
+    preserveCoCreateEventsToShortTermMemory(cleanCharacterId, removed);
+  }
   const next = current.filter((entry) => entry.sessionId !== cleanSessionId);
   saveEventsByKey(key, next);
   return current.length - next.length;
 }
 
 export async function deleteCoCreateLongTermMemoriesBySession(characterId: string, sessionId: string): Promise<number> {
+  if (isShortTermMemoryIndependentEnabled()) return 0;
   const cleanCharacterId = cleanText(characterId, 160);
   const cleanSessionId = cleanText(sessionId, 160);
   if (!cleanCharacterId || !cleanSessionId) return 0;

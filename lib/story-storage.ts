@@ -4,6 +4,7 @@ import { formatChatTimestamp } from "./llm-prompt-assembler";
 import { hydrateKvDb, kvGet, kvSet, registerKvMigration } from "./kv-db";
 import type { StoryAppearance, StoryAppearanceMode, StoryChromeAppearance, StoryReadingPanelMode } from "./story-appearance";
 import { stripStateAndInnerForPrompt } from "./prompt-sanitizer";
+import { preserveStoryMessagesToShortTermMemory } from "./short-term-memory-preserve";
 import type { OpeningRecentMemory } from "./opening-recent-memory";
 
 export type StoryUiPrefs = {
@@ -956,14 +957,16 @@ export async function createStorySessionWithOpeningMemory(characterId: string,
   try { return await creation; } finally { pendingStoryCreations.delete(key); }
 }
 
-export function deleteStorySessions(sessionIds: string[], options?: { allowMain?: boolean }): void {
+export function deleteStorySessions(sessionIds: string[], options?: { allowMain?: boolean; preserveShortTermMemory?: boolean }): void {
   const requested = new Set(sessionIds);
-  const deletable = _sessionsCache
-    .filter((session) => requested.has(session.id) && (options?.allowMain || (session.branchId || "main") !== "main"))
-    .map((session) => session.id);
+  const deletableSessions = _sessionsCache
+    .filter((session) => requested.has(session.id) && (options?.allowMain || (session.branchId || "main") !== "main"));
+  const deletable = deletableSessions.map((session) => session.id);
   if (!deletable.length) return;
   const ids = new Set(deletable);
-  const messageIds = _messagesCache.filter((message) => ids.has(message.sessionId)).map((message) => message.id);
+  const removedMessages = _messagesCache.filter((message) => ids.has(message.sessionId));
+  preserveStoryMessagesToShortTermMemory(deletableSessions, removedMessages, { preserve: options?.preserveShortTermMemory });
+  const messageIds = removedMessages.map((message) => message.id);
   _sessionsCache = _sessionsCache.filter((session) => !ids.has(session.id));
   _messagesCache = _messagesCache.filter((message) => !ids.has(message.sessionId));
   storyDb.transaction("rw", storyDb.sessions, storyDb.messages, async () => {
@@ -972,10 +975,15 @@ export function deleteStorySessions(sessionIds: string[], options?: { allowMain?
   }).catch(() => undefined);
 }
 
-export async function deleteStorySessionsPersisted(sessionIds:string[]) {
+export async function deleteStorySessionsPersisted(sessionIds:string[], options?: { preserveShortTermMemory?: boolean }) {
   await (await import("./generated-image-products")).collectStoryImageProducts();
   const ids=new Set(sessionIds),sessions=_sessionsCache.filter(session=>ids.has(session.id)&&(session.branchId||"main")!=="main");
   const removed=new Set(sessions.map(session=>session.id));
+  preserveStoryMessagesToShortTermMemory(
+    sessions,
+    _messagesCache.filter(message=>removed.has(message.sessionId)),
+    { preserve: options?.preserveShortTermMemory },
+  );
   await storyDb.transaction("rw",storyDb.sessions,storyDb.messages,async()=>{
     await storyDb.sessions.bulkDelete([...removed]);
     for(const id of removed)await storyDb.messages.where("sessionId").equals(id).delete();
@@ -1226,23 +1234,34 @@ export function saveStoryLaunchTarget(session: StorySession): void {
 }
 
 /** Delete a single story message */
-export function deleteStoryMessage(messageId: string): void {
+export function deleteStoryMessage(messageId: string, options?: { preserveShortTermMemory?: boolean }): void {
+    const target = _messagesCache.find(m => m.id === messageId);
+    if (target) {
+        const session = _sessionsCache.find(s => s.id === target.sessionId);
+        if (session) preserveStoryMessagesToShortTermMemory([session], [target], { preserve: options?.preserveShortTermMemory });
+    }
     _messagesCache = _messagesCache.filter(m => m.id !== messageId);
     storyDb.messages.delete(messageId).catch(() => undefined);
 }
 
 /** Delete a message and all messages after it (by createdAt in same session) */
-export function deleteStoryMessagesFrom(sessionId: string, messageId: string): void {
+export function deleteStoryMessagesFrom(sessionId: string, messageId: string, options?: { preserveShortTermMemory?: boolean }): void {
     const msg = _messagesCache.find(m => m.id === messageId);
     if (!msg) return;
+    const removedMessages: StoryMessage[] = [];
     const idsToDelete: string[] = [];
     _messagesCache = _messagesCache.filter(m => {
         if (m.sessionId === sessionId && m.createdAt >= msg.createdAt) {
+            removedMessages.push(m);
             idsToDelete.push(m.id);
             return false;
         }
         return true;
     });
+    const session = _sessionsCache.find(s => s.id === sessionId);
+    if (session && removedMessages.length > 0) {
+        preserveStoryMessagesToShortTermMemory([session], removedMessages, { preserve: options?.preserveShortTermMemory });
+    }
     storyDb.messages.bulkDelete(idsToDelete).catch(() => undefined);
 }
 

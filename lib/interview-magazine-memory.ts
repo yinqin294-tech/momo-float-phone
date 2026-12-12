@@ -1,6 +1,7 @@
 import { kvGet, kvKeysWithPrefix, kvRemove, kvSet, registerDynamicPrefix } from "./kv-db";
 import { formatChatTimestamp } from "./llm-prompt-assembler";
 import { normalizeUserNameToMacro, USER_NAME_MACRO } from "./user-macro";
+import { preserveInterviewEventsToShortTermMemory } from "./short-term-memory-preserve";
 
 const INTERVIEW_MAGAZINE_EVENT_PREFIX = "ai_phone_interview_magazine_events_";
 const MAX_INTERVIEW_PROJECTION_EVENTS = 120;
@@ -133,9 +134,12 @@ export function deleteInterviewMagazineProjectionEventForIssue(issueId: string):
   if (!issueId || typeof window === "undefined") return;
   const entryId = `interview_issue_${issueId}`;
   for (const key of kvKeysWithPrefix(INTERVIEW_MAGAZINE_EVENT_PREFIX)) {
+    const characterId = key.slice(INTERVIEW_MAGAZINE_EVENT_PREFIX.length);
     const current = loadEventsByKey(key);
+    const removed = current.filter((entry) => entry.issueId === issueId || entry.id === entryId);
+    if (removed.length === 0) continue;
+    preserveInterviewEventsToShortTermMemory(characterId, removed);
     const next = current.filter((entry) => entry.issueId !== issueId && entry.id !== entryId);
-    if (next.length === current.length) continue;
     if (next.length === 0) {
       kvRemove(key);
     } else {

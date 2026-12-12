@@ -23,9 +23,9 @@ export function removeChatSessionCompletely(sessionId: string): void {
     cancelFollowUp(sessionId);
     clearTimedWakeSchedule(sessionId);
 
-    // 会话本体 + 线上消息 + 线下记录
-    deleteChatSession(sessionId);
+    // 先清线下记录（仍可查到会话元信息以沉淀短期记忆），再删会话本体与线上消息
     clearChatOfflineTurns(sessionId);
+    deleteChatSession(sessionId);
 
     // 按 sessionId 存的零散开关
     kvRemove(GENERATING_PREFIX + sessionId);

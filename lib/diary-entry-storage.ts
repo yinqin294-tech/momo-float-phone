@@ -1,4 +1,5 @@
 import { kvGet, kvRemove, kvSet, registerKvMigration } from "./kv-db";
+import { preserveDiaryEntryToShortTermMemory } from "./short-term-memory-preserve";
 import {
   DEFAULT_DIARY_ENTRY_TIMER_SETTINGS,
   type DiaryEntry,
@@ -249,9 +250,14 @@ export function createDiaryEntry(input: DiaryEntryInput): DiaryEntry {
   return entry;
 }
 
-export function deleteDiaryEntry(id: string): void {
+export function deleteDiaryEntry(id: string, options?: { preserveShortTermMemory?: boolean }): void {
   if (!id) return;
-  saveDiaryEntries(loadDiaryEntries().filter(entry => entry.id !== id));
+  const entries = loadDiaryEntries();
+  const target = entries.find(entry => entry.id === id);
+  if (target) {
+    preserveDiaryEntryToShortTermMemory(target, { preserve: options?.preserveShortTermMemory });
+  }
+  saveDiaryEntries(entries.filter(entry => entry.id !== id));
 }
 
 export function loadDiaryEntryTimerSettings(): DiaryEntryTimerSettings {

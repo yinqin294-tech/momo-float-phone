@@ -73,6 +73,8 @@ export type NativeTimelineEntry = {
     content: string;   // formatted content for display / summarization
     momentsMeta?: NativeMomentMeta;
     memorySupplement?: boolean;
+    /** 删除源记录前自动沉淀的保底纯文本快照；原记录存在时优先显示最新原记录，删除后无缝顶上。 */
+    preservedSnapshot?: boolean;
     memoryRawContent?: string;
     memoryScope?: "short" | "shared";
     sourceLabel?: string;

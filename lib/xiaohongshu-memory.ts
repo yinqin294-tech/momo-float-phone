@@ -1,5 +1,6 @@
 import { kvGet, kvKeysWithPrefix, kvRemove, kvSet, registerDynamicPrefix } from "./kv-db";
 import { formatChatTimestamp } from "./llm-prompt-assembler";
+import { preserveXiaohongshuEventsToShortTermMemory } from "./short-term-memory-preserve";
 import type { XiaohongshuComment, XiaohongshuNote } from "./xiaohongshu-types";
 
 const XIAOHONGSHU_EVENT_PREFIX = "ai_phone_xiaohongshu_events_";
@@ -198,9 +199,12 @@ export function recordXiaohongshuFollowUserEvent(input: RecordXiaohongshuFollowU
 export function deleteXiaohongshuProjectionEventsForNote(noteId: string): void {
   if (!noteId || typeof window === "undefined") return;
   for (const key of kvKeysWithPrefix(XIAOHONGSHU_EVENT_PREFIX)) {
+    const characterId = key.slice(XIAOHONGSHU_EVENT_PREFIX.length);
     const events = loadEventsByKey(key);
-    const next = events.filter(entry => !belongsToNote(entry, noteId));
-    if (next.length !== events.length) {
+    const removed = events.filter(entry => belongsToNote(entry, noteId));
+    if (removed.length > 0) {
+      preserveXiaohongshuEventsToShortTermMemory(characterId, removed);
+      const next = events.filter(entry => !belongsToNote(entry, noteId));
       saveEventsByKey(key, next);
     }
   }
@@ -209,14 +213,16 @@ export function deleteXiaohongshuProjectionEventsForNote(noteId: string): void {
 export function deleteXiaohongshuProjectionEventForComment(commentId: string): void {
   if (!commentId || typeof window === "undefined") return;
   for (const key of kvKeysWithPrefix(XIAOHONGSHU_EVENT_PREFIX)) {
+    const characterId = key.slice(XIAOHONGSHU_EVENT_PREFIX.length);
     const events = loadEventsByKey(key);
-    const next = events.filter(entry =>
-      entry.commentId !== commentId
-      && entry.id !== `xiaohongshu_comment_${commentId}`
-      && entry.id !== `xiaohongshu_reply_${commentId}`
-    );
-    if (next.length !== events.length) {
-      saveEventsByKey(key, next);
+    const isTarget = (entry: XiaohongshuProjectionEntry) =>
+      entry.commentId === commentId
+      || entry.id === `xiaohongshu_comment_${commentId}`
+      || entry.id === `xiaohongshu_reply_${commentId}`;
+    const removed = events.filter(isTarget);
+    if (removed.length > 0) {
+      preserveXiaohongshuEventsToShortTermMemory(characterId, removed);
+      saveEventsByKey(key, events.filter(entry => !isTarget(entry)));
     }
   }
 }
@@ -224,6 +230,11 @@ export function deleteXiaohongshuProjectionEventForComment(commentId: string): v
 export function clearXiaohongshuProjectionEvents(): void {
   if (typeof window === "undefined") return;
   for (const key of kvKeysWithPrefix(XIAOHONGSHU_EVENT_PREFIX)) {
+    const characterId = key.slice(XIAOHONGSHU_EVENT_PREFIX.length);
+    const events = loadEventsByKey(key);
+    if (events.length > 0) {
+      preserveXiaohongshuEventsToShortTermMemory(characterId, events);
+    }
     kvRemove(key);
   }
 }

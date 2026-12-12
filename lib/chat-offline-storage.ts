@@ -1,6 +1,7 @@
 import { loadChatSessions } from "./chat-storage";
 import { formatChatTimestamp } from "./llm-prompt-assembler";
 import { kvGet, kvRemove, kvSet, registerDynamicPrefix } from "./kv-db";
+import { preserveChatOfflineTurnsToShortTermMemory } from "./short-term-memory-preserve";
 
 const CHAT_OFFLINE_TURNS_PREFIX = "ai_phone_chat_offline_turns:";
 const CHAT_OFFLINE_MIGRATED_SUMMARIES_PREFIX = "ai_phone_chat_offline_migrated_summaries:";
@@ -132,7 +133,12 @@ export function saveChatOfflineTurns(sessionId: string, turns: ChatOfflineTurn[]
     kvSet(storageKey(sessionId), JSON.stringify(normalized));
 }
 
-export function clearChatOfflineTurns(sessionId: string): void {
+export function clearChatOfflineTurns(sessionId: string, options?: { preserveShortTermMemory?: boolean }): void {
+    const turns = loadChatOfflineTurns(sessionId);
+    if (turns.length > 0) {
+        const session = loadChatSessions().find(item => item.id === sessionId);
+        preserveChatOfflineTurnsToShortTermMemory(session, turns, { preserve: options?.preserveShortTermMemory });
+    }
     kvRemove(storageKey(sessionId));
 }
 
@@ -183,16 +189,35 @@ export function updateChatOfflineTurn(
     return updated;
 }
 
-export function deleteChatOfflineTurn(sessionId: string, turnId: string): ChatOfflineTurn[] {
-    const next = loadChatOfflineTurns(sessionId).filter((turn) => turn.id !== turnId);
+export function deleteChatOfflineTurn(
+    sessionId: string,
+    turnId: string,
+    options?: { preserveShortTermMemory?: boolean },
+): ChatOfflineTurn[] {
+    const turns = loadChatOfflineTurns(sessionId);
+    const target = turns.find((turn) => turn.id === turnId);
+    if (target) {
+        const session = loadChatSessions().find(item => item.id === sessionId);
+        preserveChatOfflineTurnsToShortTermMemory(session, [target], { preserve: options?.preserveShortTermMemory });
+    }
+    const next = turns.filter((turn) => turn.id !== turnId);
     saveChatOfflineTurns(sessionId, next);
     return next;
 }
 
-export function deleteChatOfflineTurnsFrom(sessionId: string, turnId: string): ChatOfflineTurn[] {
+export function deleteChatOfflineTurnsFrom(
+    sessionId: string,
+    turnId: string,
+    options?: { preserveShortTermMemory?: boolean },
+): ChatOfflineTurn[] {
     const turns = loadChatOfflineTurns(sessionId);
     const idx = turns.findIndex((turn) => turn.id === turnId);
     if (idx < 0) return turns;
+    const removed = turns.slice(idx);
+    if (removed.length > 0) {
+        const session = loadChatSessions().find(item => item.id === sessionId);
+        preserveChatOfflineTurnsToShortTermMemory(session, removed, { preserve: options?.preserveShortTermMemory });
+    }
     const next = turns.slice(0, idx);
     saveChatOfflineTurns(sessionId, next);
     return next;
