@@ -1563,10 +1563,12 @@ function preserveDeletedChatMessages(
     session: ChatSession | undefined,
     messages: ChatMessage[],
     preserveShortTermMemory?: boolean,
+    onlyUnsummarized?: boolean,
 ): void {
     if (!session || messages.length === 0) return;
     preserveChatMessagesToShortTermMemory(session, messages, {
         preserve: preserveShortTermMemory,
+        onlyUnsummarized,
         resolveUserName: (characterId) => resolveChatAccountUserIdentity(
             session.chatAccountId,
             characterId,
@@ -2124,7 +2126,7 @@ export function deleteChatMessagesFrom(messageId: string, options?: { preserveSh
 export function deleteChatMessagesByIds(
     sessionId: string,
     messageIds: string[],
-    options?: { preserveShortTermMemory?: boolean },
+    options?: { preserveShortTermMemory?: boolean; onlyUnsummarized?: boolean },
 ): number {
     const targetIds = new Set(messageIds);
     if (targetIds.size === 0) return 0;
@@ -2136,7 +2138,7 @@ export function deleteChatMessagesByIds(
     if (deletedIds.length === 0) return 0;
 
     const targetSession = _sessionsCache.find(s => s.id === sessionId) ?? loadChatSessions().find(s => s.id === sessionId);
-    preserveDeletedChatMessages(targetSession, deletedMessages, options?.preserveShortTermMemory);
+    preserveDeletedChatMessages(targetSession, deletedMessages, options?.preserveShortTermMemory, options?.onlyUnsummarized);
 
     const deletedIdSet = new Set(deletedIds);
     _messagesCache = _messagesCache.filter(m => m.sessionId !== sessionId || !deletedIdSet.has(m.id));
@@ -2217,6 +2219,56 @@ export function clearChatSessionMessages(sessionId: string, options?: { preserve
     }
 
     dispatchDeletedMessages(deletedMessages);
+}
+
+export type TrimMemoryPreserveMode = "unsummarized" | "all" | "none";
+
+/**
+ * 按条数清理较早的线上聊天消息，仅保留最近 keepCount 条。
+ * - preserveMode: "unsummarized"（仅将未总结进长期记忆的留作短期记忆，避免记忆膨胀）、"all"（全部留存）、"none"（彻底删除）。
+ */
+export function trimChatSessionMessagesKeepRecent(
+    sessionId: string,
+    keepCount: number,
+    options?: { preserveMode?: TrimMemoryPreserveMode },
+): number {
+    const safeKeep = Math.max(0, Math.floor(keepCount));
+    const ordered = getSortedSessionMessages(sessionId);
+    if (ordered.length <= safeKeep) return 0;
+
+    const toDelete = safeKeep === 0 ? ordered : ordered.slice(0, ordered.length - safeKeep);
+    const mode = options?.preserveMode ?? "unsummarized";
+    return deleteChatMessagesByIds(sessionId, toDelete.map(m => m.id), {
+        preserveShortTermMemory: mode !== "none",
+        onlyUnsummarized: mode === "unsummarized",
+    });
+}
+
+/**
+ * 清理较早消息中的思维链（reasoningText），保留最近 keepRecentCount 条完整不变。
+ * 正文、状态栏、内心独白与编辑回复原文全部完整保留。
+ */
+export function stripOlderChatReasoning(sessionId: string, keepRecentCount = 30): number {
+    const safeKeep = Math.max(0, Math.floor(keepRecentCount));
+    const ordered = getSortedSessionMessages(sessionId);
+    const cutoff = Math.max(0, ordered.length - safeKeep);
+    if (cutoff === 0) return 0;
+
+    const cleaned: ChatMessage[] = [];
+    for (let i = 0; i < cutoff; i++) {
+        const msg = ordered[i];
+        if (msg.reasoningText) {
+            const next: ChatMessage = { ...msg };
+            delete next.reasoningText;
+            cleaned.push(next);
+        }
+    }
+    if (cleaned.length === 0) return 0;
+
+    const byId = new Map(cleaned.map(m => [m.id, m]));
+    _messagesCache = _messagesCache.map(m => byId.get(m.id) || m);
+    dbPutMessages(cleaned);
+    return cleaned.length;
 }
 
 function dispatchDeletedMessages(messages: ChatMessage[]): void {

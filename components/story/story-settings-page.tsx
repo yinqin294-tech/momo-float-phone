@@ -14,13 +14,16 @@ import type { Character } from "@/lib/character-types";
 import type { PresetConfig } from "@/lib/settings-types";
 import type { StoryCharacterSettings, StoryGlobalSettings, StoryGroup, StoryProseStyleScheme, StoryQuickInputScheme, StorySchemeRepository, StorySession, StorySettingsPreset, StoryTailScheme, StoryUiPrefs } from "@/lib/story-storage";
 import {
+  loadStoryMessages,
   loadStorySettingsPresets,
   saveStorySettingsPresets,
   STORY_DEFAULT_STATUS_RENDER,
   STORY_DEFAULT_THEATER_RENDER,
   STORY_DEFAULT_QUICK_INPUT_OPTIONS,
   STORY_ILLUSTRATION_INTERVAL,
+  trimStorySessionMessagesKeepRecent,
   type StoryIllustrationSettings,
+  type StoryTrimMemoryPreserveMode,
 } from "@/lib/story-storage";
 
 // 兼容旧导入（story-app-base 从这里取渲染画布常量）
@@ -66,6 +69,7 @@ type StorySettingsPageProps = {
   onCustomCSSChange: (css: string) => void;
   onOpenCss: () => void;
   onRebuildCache: () => void;
+  onMessagesChanged?: () => void;
 };
 
 function normalizeSettings(value: StoryCharacterSettings, repo: StorySchemeRepository): StoryCharacterSettings {
@@ -528,8 +532,12 @@ export function StorySettingsPage(props: StorySettingsPageProps) {
   const [fontUrlDraft, setFontUrlDraft] = useState(props.uiPrefs.customFontUrl || "");
   const [settingsPresets, setSettingsPresets] = useState<StorySettingsPreset[]>(() => loadStorySettingsPresets());
   const [activeSettingsPresetId, setActiveSettingsPresetId] = useState("");
+  const [trimKeepCount, setTrimKeepCount] = useState(60);
+  const [trimMemoryMode, setTrimMemoryMode] = useState<StoryTrimMemoryPreserveMode>("unsummarized");
+  const [sessionMsgCount, setSessionMsgCount] = useState(() => loadStoryMessages(props.activeSessionId).length);
   useEffect(() => {
     setFontUrlDraft(props.uiPrefs.customFontUrl || "");
+    setSessionMsgCount(loadStoryMessages(props.activeSessionId).length);
   }, [props.activeSessionId, props.uiPrefs.customFontUrl]);
   const selectedSession = props.ownerSessions.find((item) => item.id === props.activeSessionId);
   const independentStory = selectedSession?.independentStory === true;
@@ -887,6 +895,60 @@ export function StorySettingsPage(props: StorySettingsPageProps) {
           <button className="story-settings-row-button" type="button" onClick={() => setWallpaperOpen(true)}><span><strong>背景壁纸</strong><small>{props.uiPrefs.wallpaper ? "已设置 · 仅当前角色" : "未设置"}</small></span><ChevronLeftIcon width={17} style={{ transform: "rotate(180deg)" }} /></button>
           <button className="story-settings-row-button" type="button" onClick={props.onOpenCss}><span><strong>页面 CSS 样式</strong><small>进入完整样式编辑页面</small></span><ChevronLeftIcon width={17} style={{ transform: "rotate(180deg)" }} /></button>
           <button className="story-settings-row-button" type="button" onClick={props.onRebuildCache}><span><strong>重建剧情渲染缓存</strong><small>方案或标签变化后使用</small></span><ChevronLeftIcon width={17} style={{ transform: "rotate(180deg)" }} /></button>
+        </SettingCard>
+
+        <SettingCard title="剧情记录精简（防闪退）" hint={`当前分页共 ${sessionMsgCount} 条剧情消息；清理更早消息可显著减少长剧情占用的运行内存，不会影响长期记忆与向量库`}>
+          <div className="story-generation-three-grid">
+            <label className="story-generation-control">
+              <span>仅保留最近条数</span>
+              <select value={trimKeepCount} onChange={(e) => setTrimKeepCount(Number(e.target.value))}>
+                {[20, 40, 60, 100, 150, 200, 300].map((n) => (
+                  <option key={n} value={n}>最近 {n} 条</option>
+                ))}
+              </select>
+            </label>
+            <label className="story-generation-control">
+              <span>短期记忆留存</span>
+              <select value={trimMemoryMode} onChange={(e) => setTrimMemoryMode(e.target.value as StoryTrimMemoryPreserveMode)}>
+                <option value="unsummarized">仅留存未总结进长期记忆的摘要（推荐）</option>
+                <option value="all">全部留存到短期记忆</option>
+                <option value="none">不留存到短期记忆</option>
+              </select>
+            </label>
+          </div>
+          <div className="story-font-actions">
+            <button
+              type="button"
+              className="story-font-reset"
+              disabled={sessionMsgCount <= trimKeepCount}
+              onClick={() => {
+                const removable = Math.max(0, sessionMsgCount - trimKeepCount);
+                if (removable <= 0) {
+                  window.alert(`当前剧情共 ${sessionMsgCount} 条，未超过 ${trimKeepCount} 条，无需清理。`);
+                  return;
+                }
+                const modeLabel =
+                  trimMemoryMode === "unsummarized"
+                    ? "仅将尚未总结进长期记忆的剧情摘要留存进短期记忆"
+                    : trimMemoryMode === "all"
+                      ? "全部留存进短期记忆"
+                      : "不留存短期记忆";
+                if (!window.confirm(`确认清理当前剧情分页最早的 ${removable} 条记录，仅保留最近 ${trimKeepCount} 条吗？\n\n（${modeLabel}；长期记忆与向量数据完全不受影响）`)) {
+                  return;
+                }
+                const res = trimStorySessionMessagesKeepRecent(props.activeSessionId, trimKeepCount, {
+                  memoryMode: trimMemoryMode,
+                });
+                setSessionMsgCount(res.remainingCount);
+                props.onMessagesChanged?.();
+                window.alert(`已清理 ${res.removedCount} 条旧剧情记录，当前保留最近 ${res.remainingCount} 条。`);
+              }}
+            >
+              {sessionMsgCount > trimKeepCount
+                ? `清理最早的 ${sessionMsgCount - trimKeepCount} 条剧情记录`
+                : `当前未超过 ${trimKeepCount} 条`}
+            </button>
+          </div>
         </SettingCard>
       </main>
     </div>

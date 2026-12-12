@@ -97,14 +97,20 @@ function sanitizePreservedShortMemoryEntry(entry: NativeTimelineEntry): NativeTi
  * - 不覆盖用户手动导入或修改过的非保底快照条目；
  * - 仅在确实有新增或更新时写盘。
  */
-export function preserveShortMemories(characterId: string, entries: NativeTimelineEntry[]): number {
+export function preserveShortMemories(
+  characterId: string,
+  entries: NativeTimelineEntry[],
+  options?: { skipBeforeOrAtTimestamp?: string | null },
+): number {
   if (typeof window === "undefined" || !characterId || !entries.length) return 0;
   const hidden = hiddenMemoryKeys(characterId);
+  const skipBeforeOrAt = options?.skipBeforeOrAtTimestamp || null;
   const map = new Map(loadManualShortMemories(characterId).map(entry => [getNativeTimelineEntryKey(entry), entry]));
   let saved = 0;
   for (const entry of entries) {
     if (!entry || typeof entry.id !== "string" || !entry.id || typeof entry.content !== "string" || !entry.content.trim()) continue;
     if (!Number.isFinite(Date.parse(entry.timestamp))) continue;
+    if (skipBeforeOrAt && entry.timestamp <= skipBeforeOrAt) continue;
     if (isMemoryEntryDeleted(entry, hidden) || isNativeMemorySourceDeleted(characterId, entry)) continue;
     const key = getNativeTimelineEntryKey(entry);
     const existing = map.get(key);
@@ -126,6 +132,49 @@ export function preserveShortMemories(characterId: string, entries: NativeTimeli
     changed(characterId);
   }
   return saved;
+}
+
+/**
+ * 清理已经总结进长期记忆、且不在最近 keepRecentCount 条以内的自动沉淀短期记忆快照。
+ * - 绝不触碰长期记忆和向量数据（embedding）；
+ * - 绝不删除用户手动导入/补充的非保底快照条目；
+ * - 绝不删除尚未总结的新短期记忆。
+ */
+export function pruneSummarizedShortTermSnapshots(
+  characterId: string,
+  summarizedUntilTimestamp: string | null | undefined,
+  keepRecentCount = 200,
+): { removedCount: number; freedBytes: number } {
+  if (typeof window === "undefined" || !characterId || !summarizedUntilTimestamp) {
+    return { removedCount: 0, freedBytes: 0 };
+  }
+  const key = MANUAL + characterId;
+  const beforeRaw = kvGet(key) ?? "";
+  const all = loadManualShortMemories(characterId).sort((a, b) => a.timestamp.localeCompare(b.timestamp));
+  const safeKeep = Math.max(0, Math.floor(keepRecentCount));
+  if (all.length <= safeKeep) return { removedCount: 0, freedBytes: 0 };
+
+  const cutoffIndex = all.length - safeKeep;
+  const survivors: NativeTimelineEntry[] = [];
+  let removedCount = 0;
+
+  for (let i = 0; i < all.length; i++) {
+    const entry = all[i];
+    if (i < cutoffIndex && entry.preservedSnapshot && entry.timestamp <= summarizedUntilTimestamp) {
+      removedCount++;
+      continue;
+    }
+    survivors.push(entry);
+  }
+
+  if (removedCount === 0) return { removedCount: 0, freedBytes: 0 };
+  const afterRaw = JSON.stringify(survivors);
+  kvSet(key, afterRaw);
+  changed(characterId);
+  return {
+    removedCount,
+    freedBytes: Math.max(0, beforeRaw.length - afterRaw.length),
+  };
 }
 
 export function importShortMemories(characterId: string, entries: NativeTimelineEntry[]): { added: number; overwritten: number } {

@@ -14,6 +14,9 @@ import {
     ChatSession,
     clearChatSessionMessages,
     clearChatSessionToolHistory,
+    trimChatSessionMessagesKeepRecent,
+    stripOlderChatReasoning,
+    type TrimMemoryPreserveMode,
     saveChatSessions,
     loadChatSessions,
     loadChatMessages,
@@ -43,7 +46,7 @@ import {
     pruneExpiredGroupMutes,
     type GroupAdminAction,
 } from "@/lib/group-admin";
-import { clearChatOfflineTurns } from "@/lib/chat-offline-storage";
+import { clearChatOfflineTurns, loadChatOfflineTurns, stripOlderChatOfflineReasoning, trimChatOfflineTurnsKeepRecent } from "@/lib/chat-offline-storage";
 import { removeChatSessionCompletely } from "@/lib/chat-session-remove";
 import { triggerDeleteFriendReaction } from "@/lib/friend-request-engine";
 import { loadCharacters, saveCharacters } from "@/lib/character-storage";
@@ -350,6 +353,17 @@ export function ChatSettingsPanel({
     const [statusRegion, setStatusRegion] = useState<StatusRegionConfig>(() => getStatusRegionConfig(session.id, !session.isGroup));
     const [statusUsesGlobal, setStatusUsesGlobal] = useState(() => !session.isGroup && !hasOwnStatusRegionConfig(session.id));
     const [showStatusRegionDialog, setShowStatusRegionDialog] = useState(false);
+    // 按条数精简聊天记录弹窗
+    const [showTrimHistoryDialog, setShowTrimHistoryDialog] = useState(false);
+    const [trimOnlineEnabled, setTrimOnlineEnabled] = useState(true);
+    const [trimOnlineKeep, setTrimOnlineKeep] = useState("100");
+    const [trimOfflineEnabled, setTrimOfflineEnabled] = useState(false);
+    const [trimOfflineKeep, setTrimOfflineKeep] = useState("30");
+    const [trimReasoningEnabled, setTrimReasoningEnabled] = useState(true);
+    const [trimReasoningKeep, setTrimReasoningKeep] = useState("30");
+    const [trimPreserveMode, setTrimPreserveMode] = useState<TrimMemoryPreserveMode>("unsummarized");
+    const [trimCountsVersion, setTrimCountsVersion] = useState(0);
+    const [trimStatusNotice, setTrimStatusNotice] = useState<string | null>(null);
     const [draftContract, setDraftContract] = useState("");
     const [draftRender, setDraftRender] = useState("");
     const [statusPreviewRaw, setStatusPreviewRaw] = useState(STATUS_REGION_STARTER_PREVIEW);
@@ -906,6 +920,66 @@ export function ChatSettingsPanel({
         clearChatSessionToolHistory(session.id);
         onToolHistoryCleared?.();
         setShowConfirmClearTools(false);
+    };
+
+    const currentOnlineCount = useMemo(() => {
+        void trimCountsVersion;
+        return loadChatMessages(session.id).length;
+    }, [session.id, trimCountsVersion]);
+
+    const currentOfflineCount = useMemo(() => {
+        void trimCountsVersion;
+        return loadChatOfflineTurns(session.id).length;
+    }, [session.id, trimCountsVersion]);
+
+    const parseKeepNumber = (raw: string, fallback: number): number => {
+        const n = Number(raw.trim());
+        if (!Number.isFinite(n) || n < 0) return fallback;
+        return Math.floor(n);
+    };
+
+    const openTrimHistoryDialog = () => {
+        setTrimStatusNotice(null);
+        setTrimCountsVersion(v => v + 1);
+        setTrimOfflineEnabled(false);
+        setShowTrimHistoryDialog(true);
+    };
+
+    const handleConfirmTrimHistory = () => {
+        const parts: string[] = [];
+        const onlineKeep = parseKeepNumber(trimOnlineKeep, 100);
+        const offlineKeep = parseKeepNumber(trimOfflineKeep, 30);
+        const reasoningKeep = parseKeepNumber(trimReasoningKeep, 30);
+
+        if (trimOnlineEnabled) {
+            const deleted = trimChatSessionMessagesKeepRecent(session.id, onlineKeep, {
+                preserveMode: trimPreserveMode,
+            });
+            if (deleted > 0) parts.push(`清理线上旧消息 ${deleted} 条`);
+        }
+
+        if (trimOfflineEnabled && !offlineHistoryBusy) {
+            const deletedOffline = trimChatOfflineTurnsKeepRecent(session.id, offlineKeep, {
+                preserveMode: trimPreserveMode,
+            });
+            if (deletedOffline > 0) parts.push(`清理线下旧回合 ${deletedOffline} 轮`);
+        }
+
+        if (trimReasoningEnabled) {
+            const cleanedOnline = stripOlderChatReasoning(session.id, reasoningKeep);
+            const cleanedOffline = offlineHistoryBusy ? 0 : stripOlderChatOfflineReasoning(session.id, reasoningKeep);
+            const totalCleaned = cleanedOnline + cleanedOffline;
+            if (totalCleaned > 0) parts.push(`清理早期思维链 ${totalCleaned} 条`);
+        }
+
+        setTrimCountsVersion(v => v + 1);
+        onToolHistoryCleared?.();
+
+        if (parts.length > 0) {
+            setTrimStatusNotice(`精简完成：${parts.join("，")}。`);
+        } else {
+            setTrimStatusNotice("当前记录数已在保留范围内，无需清理。");
+        }
     };
 
     const handleDeleteSession = () => {
@@ -1675,6 +1749,16 @@ export function ChatSettingsPanel({
                             <span className="menu-desc">切换到文本协议 API 前使用</span>
                         </div>
                     </button>
+                    <button className="menu-item" onClick={openTrimHistoryDialog}>
+                        <ChatInfoIcon icon={RefreshCw} color={BINDING_ACCENTS.memory} />
+                        <div className="menu-label-group">
+                            <span className="menu-label">按条数精简聊天记录</span>
+                            <span className="menu-desc">只按条数保留最近记录、清理早期思维链，不展开正文列表</span>
+                        </div>
+                        <div className="menu-right">
+                            <ChevronRight size={16} />
+                        </div>
+                    </button>
                     <button className="menu-item" onClick={() => setShowConfirmClear(true)}>
                         <ChatInfoIcon icon={Trash2} color="var(--c-danger)" />
                         <div className="menu-label-group">
@@ -1937,6 +2021,188 @@ export function ChatSettingsPanel({
 
             {/* Modal: Screen Effects */}
             {showScreenEffects && <ScreenEffectSettingsModal onClose={() => setShowScreenEffects(false)} />}
+
+            {/* Modal: Trim chat history by count */}
+            {showTrimHistoryDialog && (() => {
+                const onlineKeepNum = parseKeepNumber(trimOnlineKeep, 100);
+                const offlineKeepNum = parseKeepNumber(trimOfflineKeep, 30);
+                const onlineWillDelete = trimOnlineEnabled ? Math.max(0, currentOnlineCount - onlineKeepNum) : 0;
+                const offlineWillDelete = trimOfflineEnabled && !offlineHistoryBusy ? Math.max(0, currentOfflineCount - offlineKeepNum) : 0;
+                const canExecute = trimOnlineEnabled || (trimOfflineEnabled && !offlineHistoryBusy) || trimReasoningEnabled;
+
+                return (
+                    <div className="modal-overlay" data-ui="modal" role="dialog" aria-modal="true" aria-label="按条数精简聊天记录" onClick={() => setShowTrimHistoryDialog(false)}>
+                        <div className="modal-dialog" style={{ maxWidth: 420, maxHeight: "84vh", overflowY: "auto" }} onClick={e => e.stopPropagation()}>
+                            <div className="flex items-center justify-between w-full">
+                                <span className="modal-header-title">按条数精简聊天记录</span>
+                                <button type="button" className="modal-header-btn modal-header-btn-muted" aria-label="关闭" onClick={() => setShowTrimHistoryDialog(false)}>
+                                    <X size={18} />
+                                </button>
+                            </div>
+                            <p className="menu-desc w-full">
+                                当前会话：线上共 {currentOnlineCount} 条消息{currentOfflineCount > 0 ? ` · 线下共 ${currentOfflineCount} 轮` : ""}。选择要清理的项目与保留条数即可，不加载正文列表。
+                            </p>
+
+                            {/* 1. 线上消息按条数清理 */}
+                            <div className="w-full rounded-xl p-3 flex flex-col gap-2" style={{ background: "color-mix(in srgb, var(--c-text) 5%, transparent)" }}>
+                                <label className="flex items-center justify-between gap-2 cursor-pointer">
+                                    <span className="ts-13 font-medium text-[var(--c-text-title)]">清理早期线上消息</span>
+                                    <input type="checkbox" checked={trimOnlineEnabled} onChange={e => setTrimOnlineEnabled(e.target.checked)} />
+                                </label>
+                                {trimOnlineEnabled && (
+                                    <>
+                                        <div className="flex items-center gap-2">
+                                            <span className="ts-12 opacity-70 shrink-0">保留最近</span>
+                                            <input
+                                                type="number"
+                                                min={0}
+                                                inputMode="numeric"
+                                                className="ui-input flex-1"
+                                                style={{ padding: "6px 10px", fontSize: 13 }}
+                                                value={trimOnlineKeep}
+                                                onChange={e => setTrimOnlineKeep(e.target.value)}
+                                            />
+                                            <span className="ts-12 opacity-70 shrink-0">条</span>
+                                        </div>
+                                        <div className="flex flex-wrap gap-1.5">
+                                            {[50, 100, 200, 500].map(preset => (
+                                                <button
+                                                    key={preset}
+                                                    type="button"
+                                                    className={`ui-btn py-1 px-2.5 ts-11 ${trimOnlineKeep === String(preset) ? "ui-btn-primary" : "ui-btn-outline"}`}
+                                                    onClick={() => setTrimOnlineKeep(String(preset))}
+                                                >
+                                                    留 {preset} 条
+                                                </button>
+                                            ))}
+                                        </div>
+                                        <span className="ts-11 opacity-65">
+                                            {onlineWillDelete > 0
+                                                ? `将删除最早的 ${onlineWillDelete} 条，保留最新 ${Math.min(currentOnlineCount, onlineKeepNum)} 条`
+                                                : `当前共 ${currentOnlineCount} 条，未超出保留条数`}
+                                        </span>
+                                    </>
+                                )}
+                            </div>
+
+                            {/* 2. 线下回合按条数清理 */}
+                            {currentOfflineCount > 0 && (
+                                <div className="w-full rounded-xl p-3 flex flex-col gap-2" style={{ background: "color-mix(in srgb, var(--c-text) 5%, transparent)" }}>
+                                    <label className="flex items-center justify-between gap-2 cursor-pointer">
+                                        <span className="ts-13 font-medium text-[var(--c-text-title)]">清理早期线下回合</span>
+                                        <input
+                                            type="checkbox"
+                                            disabled={offlineHistoryBusy}
+                                            checked={trimOfflineEnabled}
+                                            onChange={e => setTrimOfflineEnabled(e.target.checked)}
+                                        />
+                                    </label>
+                                    {trimOfflineEnabled && !offlineHistoryBusy && (
+                                        <>
+                                            <div className="flex items-center gap-2">
+                                                <span className="ts-12 opacity-70 shrink-0">保留最近</span>
+                                                <input
+                                                    type="number"
+                                                    min={0}
+                                                    inputMode="numeric"
+                                                    className="ui-input flex-1"
+                                                    style={{ padding: "6px 10px", fontSize: 13 }}
+                                                    value={trimOfflineKeep}
+                                                    onChange={e => setTrimOfflineKeep(e.target.value)}
+                                                />
+                                                <span className="ts-12 opacity-70 shrink-0">轮</span>
+                                            </div>
+                                            <div className="flex flex-wrap gap-1.5">
+                                                {[10, 30, 50, 100].map(preset => (
+                                                    <button
+                                                        key={preset}
+                                                        type="button"
+                                                        className={`ui-btn py-1 px-2.5 ts-11 ${trimOfflineKeep === String(preset) ? "ui-btn-primary" : "ui-btn-outline"}`}
+                                                        onClick={() => setTrimOfflineKeep(String(preset))}
+                                                    >
+                                                        留 {preset} 轮
+                                                    </button>
+                                                ))}
+                                            </div>
+                                            <span className="ts-11 opacity-65">
+                                                {offlineWillDelete > 0
+                                                    ? `将删除最早的 ${offlineWillDelete} 轮，保留最新 ${Math.min(currentOfflineCount, offlineKeepNum)} 轮`
+                                                    : `当前共 ${currentOfflineCount} 轮，未超出保留轮数`}
+                                            </span>
+                                        </>
+                                    )}
+                                </div>
+                            )}
+
+                            {/* 3. 清理早期思维链 */}
+                            <div className="w-full rounded-xl p-3 flex flex-col gap-2" style={{ background: "color-mix(in srgb, var(--c-text) 5%, transparent)" }}>
+                                <label className="flex items-center justify-between gap-2 cursor-pointer">
+                                    <span className="ts-13 font-medium text-[var(--c-text-title)]">清理剩余消息的早期思维链</span>
+                                    <input type="checkbox" checked={trimReasoningEnabled} onChange={e => setTrimReasoningEnabled(e.target.checked)} />
+                                </label>
+                                <span className="ts-11 opacity-65">仅移除思考过程，正文、状态栏、内心独白与编辑功能全部完整保留。</span>
+                                {trimReasoningEnabled && (
+                                    <div className="flex items-center gap-2">
+                                        <span className="ts-12 opacity-70 shrink-0">保留最近</span>
+                                        <input
+                                            type="number"
+                                            min={0}
+                                            inputMode="numeric"
+                                            className="ui-input flex-1"
+                                            style={{ padding: "6px 10px", fontSize: 13 }}
+                                            value={trimReasoningKeep}
+                                            onChange={e => setTrimReasoningKeep(e.target.value)}
+                                        />
+                                        <span className="ts-12 opacity-70 shrink-0">条的思维链</span>
+                                    </div>
+                                )}
+                            </div>
+
+                            {/* 4. 删旧消息时的记忆留存策略 */}
+                            {(trimOnlineEnabled || (trimOfflineEnabled && !offlineHistoryBusy)) && (
+                                <div className="w-full rounded-xl p-3 flex flex-col gap-1.5" style={{ background: "color-mix(in srgb, var(--c-text) 5%, transparent)" }}>
+                                    <span className="ts-12 font-medium text-[var(--c-text-title)]">删除旧消息时的短期记忆处理</span>
+                                    {([
+                                        ["unsummarized", "仅留存未总结的（推荐）", "已总结进长期记忆的老消息直接删除，记忆不膨胀；未总结的自动留存"],
+                                        ["all", "全部留存为短期记忆", "被删除的旧消息全部转成轻量纯文本存进短期记忆"],
+                                        ["none", "直接彻底删除（不留短期记忆）", "最省空间，适合确认不再需要保留的记录"],
+                                    ] as const).map(([mode, title, desc]) => (
+                                        <label key={mode} className="flex items-start gap-2 py-1 cursor-pointer">
+                                            <input
+                                                type="radio"
+                                                name={`trim-preserve-mode-${session.id}`}
+                                                checked={trimPreserveMode === mode}
+                                                onChange={() => setTrimPreserveMode(mode)}
+                                                style={{ marginTop: 3 }}
+                                            />
+                                            <span className="flex flex-col">
+                                                <span className="ts-12 text-[var(--c-text-title)]">{title}</span>
+                                                <span className="ts-10 opacity-60">{desc}</span>
+                                            </span>
+                                        </label>
+                                    ))}
+                                </div>
+                            )}
+
+                            {trimStatusNotice && (
+                                <p className="ts-12 w-full text-center text-[var(--c-icon-active)]">{trimStatusNotice}</p>
+                            )}
+
+                            <div className="flex gap-2 w-full">
+                                <button type="button" className="ui-btn ui-btn-ghost flex-1" onClick={() => setShowTrimHistoryDialog(false)}>关闭</button>
+                                <button
+                                    type="button"
+                                    className="ui-btn ui-btn-primary flex-1"
+                                    disabled={!canExecute}
+                                    onClick={handleConfirmTrimHistory}
+                                >
+                                    执行精简
+                                </button>
+                            </div>
+                        </div>
+                    </div>
+                );
+            })()}
 
             {/* Modal: Confirm Clear History */}
             {showConfirmClear && (

@@ -29,7 +29,7 @@ import { generateEmbedding, resolveEmbeddingModel } from "@/lib/memory-embedding
 import { BINDING_ACCENTS } from "@/lib/ui-accent-colors";
 import { MemoryRepairDialog } from "./memory-repair-dialog";
 import { entriesForMemoryTab } from "@/lib/short-term-memory-repair";
-import { preserveAllShortTermMemoriesForAllCharacters } from "@/lib/short-term-memory-snapshot";
+import { preserveAllShortTermMemoriesForAllCharacters, pruneAllSummarizedShortTermSnapshots } from "@/lib/short-term-memory-snapshot";
 
 type MemoryView = "list" | "detail" | "settings";
 type MemoryTab = "short" | "shared" | "core" | "long";
@@ -47,9 +47,9 @@ const MEMORY_TOKEN_BUDGET_STEP: Record<MemoryBudgetKey, number> = {
     longTermTokenBudget: 1000,
 };
 const MANUAL_MEMORY_CONTENT_LIMIT = 3000;
-// 详情页时间线最多解析渲染的条数：全量历史可能有几万条，
-// 一次性解析+渲染会把 iOS Safari 的单页内存顶爆（灰屏杀页）
-const MEMORY_TIMELINE_ENTRY_CAP = 2000;
+// 详情页时间线首屏解析条数与每次加载增量：避免 iOS Safari / PWA 一次性解析数千条导致卡顿闪退
+const MEMORY_TIMELINE_INITIAL_CAP = 160;
+const MEMORY_TIMELINE_STEP_CAP = 200;
 
 /** 详情页兜底：时间线渲染抛错时显示提示，而不是整页白屏 */
 class MemoryDetailBoundary extends Component<{ children?: ReactNode }, { failed: boolean }> {
@@ -213,6 +213,8 @@ export function MemoryBankPage({
     const [rebuildingCore, setRebuildingCore] = useState(false);
     const [preservingMemories, setPreservingMemories] = useState(false);
     const [preserveProgress, setPreserveProgress] = useState<{ done: number; total: number } | null>(null);
+    const [pruningSnapshots, setPruningSnapshots] = useState(false);
+    const [timelineDisplayCap, setTimelineDisplayCap] = useState(MEMORY_TIMELINE_INITIAL_CAP);
     const [editingPrompt, setEditingPrompt] = useState<string | null>(null);
     const [editingCorePrompt, setEditingCorePrompt] = useState<string | null>(null);
     const [confirmDeleteEntryId, setConfirmDeleteEntryId] = useState<string | null>(null);
@@ -233,10 +235,20 @@ export function MemoryBankPage({
     const query = useDeferredValue(search.trim().toLocaleLowerCase());
     const detailRequest = useRef(0);
     const matchesSearch = (text: string) => !query || text.toLocaleLowerCase().includes(query);
-    const searchEvents = (events: NativeTimelineEntry[]) => events.filter(event => matchesSearch([
-        event.content, getMemoryEventSourceTag(event), event.groupName, event.userNickname,
-        event.customAppName, selectedChar?.name,
-    ].filter(Boolean).join(" "))).slice(-MEMORY_TIMELINE_ENTRY_CAP);
+    const filterAndCapEvents = (events: NativeTimelineEntry[]) => {
+        const matched = query
+            ? events.filter(event => matchesSearch([
+                event.content, getMemoryEventSourceTag(event), event.groupName, event.userNickname,
+                event.customAppName, selectedChar?.name,
+            ].filter(Boolean).join(" ")))
+            : events;
+        const hiddenCount = Math.max(0, matched.length - timelineDisplayCap);
+        return {
+            items: hiddenCount > 0 ? matched.slice(-timelineDisplayCap) : matched,
+            hiddenCount,
+            totalMatched: matched.length,
+        };
+    };
 
     const disabledSourceCount = MEMORY_SOURCE_OPTIONS
         .filter(source => (config.shortTermAllowedSources ?? {})[source.key] === false).length;
@@ -280,8 +292,13 @@ export function MemoryBankPage({
         setBulkSelectMode(false);
         setSelectedTimelineIds(new Set());
         setConfirmBulkDelete(false);
+        setTimelineDisplayCap(MEMORY_TIMELINE_INITIAL_CAP);
         onFilterOpenChange?.(false);
     }, [activeTab, onFilterOpenChange, selectedCharId]);
+
+    useEffect(() => {
+        setTimelineDisplayCap(MEMORY_TIMELINE_INITIAL_CAP);
+    }, [query]);
 
     const loadCharacterList = useCallback(async (isCancelled?: () => boolean) => {
         const allChars = loadCharacters();
@@ -508,6 +525,30 @@ export function MemoryBankPage({
         } finally {
             setPreservingMemories(false);
             setPreserveProgress(null);
+        }
+    };
+
+    const handlePruneSummarizedSnapshots = async () => {
+        if (pruningSnapshots) return;
+        setPruningSnapshots(true);
+        try {
+            const result = await pruneAllSummarizedShortTermSnapshots(config.shortTermSnapshotKeepRecent ?? 200);
+            if (selectedCharId) {
+                void loadDetailData(selectedCharId);
+            }
+            if (result.removedCount > 0) {
+                const kb = result.freedBytes >= 1024 * 1024
+                    ? `${(result.freedBytes / (1024 * 1024)).toFixed(2)} MB`
+                    : `${Math.max(1, Math.round(result.freedBytes / 1024))} KB`;
+                showNotice(`已清理 ${result.removedCount} 条已总结的旧短期记忆快照（约释放 ${kb}），长期记忆与向量数据均完整保留`);
+            } else {
+                showNotice(`暂无可清理的已总结陈年快照（会保留未总结记录及最近 ${result.keepRecentCount} 条）`);
+            }
+        } catch (err) {
+            console.error("[MemoryBank] Prune summarized short-term snapshots failed:", err);
+            showNotice("清理失败: " + (err instanceof Error ? err.message : String(err)));
+        } finally {
+            setPruningSnapshots(false);
         }
     };
 
@@ -786,33 +827,61 @@ export function MemoryBankPage({
                             加载中...
                         </p>
                     ) : activeTab === "short" ? (
-                        /* ── Short-term: card view ── */
-                        <>
-                            <MemoryTimeline
-                                events={searchEvents(shortTermEvents)}
-                                userName={resolveUserIdentity(selectedCharId!)?.name || "用户"}
-                                activeTags={activeTimelineTags}
-                                selectionMode={bulkSelectMode}
-                                selectedEventIds={selectedTimelineIds}
-                                onToggleCluster={toggleTimelineCluster}
-                            />
-                        </>
+                        /* ── Short-term: card view (windowed to avoid iOS memory spikes) ── */
+                        (() => {
+                            const windowed = filterAndCapEvents(shortTermEvents);
+                            return (
+                                <>
+                                    <MemoryTimeline
+                                        events={windowed.items}
+                                        userName={resolveUserIdentity(selectedCharId!)?.name || "用户"}
+                                        activeTags={activeTimelineTags}
+                                        selectionMode={bulkSelectMode}
+                                        selectedEventIds={selectedTimelineIds}
+                                        onToggleCluster={toggleTimelineCluster}
+                                    />
+                                    {windowed.hiddenCount > 0 ? (
+                                        <button
+                                            type="button"
+                                            className="mem-tl-load-more"
+                                            onClick={() => setTimelineDisplayCap(prev => prev + MEMORY_TIMELINE_STEP_CAP)}
+                                        >
+                                            继续展开更早记录（还有 {windowed.hiddenCount} 条未载入）
+                                        </button>
+                                    ) : null}
+                                </>
+                            );
+                        })()
                     ) : activeTab === "shared" ? (
                         /* ── Shared events: card view ── */
                         sharedEvents.length === 0 ? (
                             <p className="text-center ts-14 mt-10 text-secondary">
                                 暂无共享事件。用户发朋友圈或参与群聊后会自动显示。
                             </p>
-                        ) : (
-                            <MemoryTimeline
-                                events={searchEvents(sharedEvents)}
-                                userName={resolveUserIdentity(selectedCharId!)?.name || "用户"}
-                                activeTags={activeTimelineTags}
-                                selectionMode={bulkSelectMode}
-                                selectedEventIds={selectedTimelineIds}
-                                onToggleCluster={toggleTimelineCluster}
-                            />
-                        )
+                        ) : (() => {
+                            const windowed = filterAndCapEvents(sharedEvents);
+                            return (
+                                <>
+                                    <MemoryTimeline
+                                        events={windowed.items}
+                                        userName={resolveUserIdentity(selectedCharId!)?.name || "用户"}
+                                        activeTags={activeTimelineTags}
+                                        selectionMode={bulkSelectMode}
+                                        selectedEventIds={selectedTimelineIds}
+                                        onToggleCluster={toggleTimelineCluster}
+                                    />
+                                    {windowed.hiddenCount > 0 ? (
+                                        <button
+                                            type="button"
+                                            className="mem-tl-load-more"
+                                            onClick={() => setTimelineDisplayCap(prev => prev + MEMORY_TIMELINE_STEP_CAP)}
+                                        >
+                                            继续展开更早共享事件（还有 {windowed.hiddenCount} 条未载入）
+                                        </button>
+                                    ) : null}
+                                </>
+                            );
+                        })()
                     ) : activeTab === "core" ? (
                         renderMemoryEntries("core", coreEntries, "暂无核心记忆。长期记忆累计到设定条数后会自动提炼，也可以手动新增。")
                     ) : (
@@ -1137,6 +1206,37 @@ export function MemoryBankPage({
                                 {preservingMemories
                                     ? (preserveProgress ? `沉淀中 ${preserveProgress.done}/${preserveProgress.total}` : "沉淀中...")
                                     : "立即沉淀"}
+                            </button>
+                        </div>
+                    </div>
+                    <div className="menu-item">
+                        <MemorySettingsIcon icon={Clock} color={BINDING_ACCENTS.api} />
+                        <div className="menu-label-group">
+                            <span className="menu-label">总结后自动精简旧短期快照</span>
+                            <span className="menu-desc">每次生成长期记忆后，自动清理已总结且早于最近 {config.shortTermSnapshotKeepRecent ?? 200} 条的独立短期快照（不删长期记忆与向量）</span>
+                        </div>
+                        <div className="menu-right">
+                            <Toggle checked={config.autoPruneSummarizedShortTermSnapshots !== false} onChange={(v) => {
+                                const next = { ...config, autoPruneSummarizedShortTermSnapshots: v };
+                                setConfig(next);
+                                saveMemoryConfig(next);
+                            }} />
+                        </div>
+                    </div>
+                    <div className="menu-item">
+                        <MemorySettingsIcon icon={Trash2} color={BINDING_ACCENTS.preset} />
+                        <div className="menu-label-group">
+                            <span className="menu-label">清理已总结的旧短期记忆</span>
+                            <span className="menu-desc">只清理已总结进长期记忆的陈年短期快照，保留未总结事件与最近 {config.shortTermSnapshotKeepRecent ?? 200} 条衔接，不动向量数据</span>
+                        </div>
+                        <div className="menu-right">
+                            <button
+                                className="ui-btn ui-btn-outline py-1 px-3 ts-12"
+                                onClick={() => void handlePruneSummarizedSnapshots()}
+                                disabled={pruningSnapshots}
+                            >
+                                <Trash2 size={12} className="mr-1" />
+                                {pruningSnapshots ? "清理中..." : "立即清理"}
                             </button>
                         </div>
                     </div>

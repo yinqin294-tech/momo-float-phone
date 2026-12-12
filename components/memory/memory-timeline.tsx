@@ -451,12 +451,20 @@ function formatClusterDate(cluster: TimelineCluster): string {
    Inline detail — renders the former modal content inside cards
    ================================================================ */
 
+const CLUSTER_DETAIL_PAGE_SIZE = 30;
+
 function ClusterDetail({ cluster }: { cluster: TimelineCluster }) {
+    const [detailLimit, setDetailLimit] = useState(CLUSTER_DETAIL_PAGE_SIZE);
+    const visibleEntries = cluster.entries.length > detailLimit
+        ? cluster.entries.slice(0, detailLimit)
+        : cluster.entries;
+    const remainingCount = Math.max(0, cluster.entries.length - visibleEntries.length);
+
     return (
         <div className="mem-tl-card-detail" onClick={(event) => event.stopPropagation()}>
             {(() => {
                 const groups: { type: "chat-group" | "moment" | "projection"; entries: ParsedEntry[] }[] = [];
-                for (const entry of cluster.entries) {
+                for (const entry of visibleEntries) {
                     if (entry.type === "moments") {
                         groups.push({ type: "moment", entries: [entry] });
                     } else if (entry.type === "projection") {
@@ -612,6 +620,16 @@ function ClusterDetail({ cluster }: { cluster: TimelineCluster }) {
                     </div>
                 ));
             })()}
+            {remainingCount > 0 ? (
+                <button
+                    type="button"
+                    className="mem-tl-load-more"
+                    style={{ marginTop: 8 }}
+                    onClick={() => setDetailLimit(prev => prev + CLUSTER_DETAIL_PAGE_SIZE)}
+                >
+                    展开本段剩余 {remainingCount} 条记录
+                </button>
+            ) : null}
         </div>
     );
 }
@@ -632,8 +650,8 @@ type Props = {
 
 const EMPTY_ACTIVE_TAGS: ReadonlySet<string> = new Set<string>();
 
-// 每批渲染的簇数：全部一次性渲染会在重数据账号上把 DOM 撑爆
-const CLUSTER_PAGE_SIZE = 30;
+// 每批渲染的簇数：降低单屏挂载节点数，避免 iOS Safari / PWA 内存爆表闪退
+const CLUSTER_PAGE_SIZE = 12;
 
 export function MemoryTimeline({
     events,

@@ -1265,6 +1265,48 @@ export function deleteStoryMessagesFrom(sessionId: string, messageId: string, op
     storyDb.messages.bulkDelete(idsToDelete).catch(() => undefined);
 }
 
+export type StoryTrimMemoryPreserveMode = "unsummarized" | "all" | "none";
+
+export function trimStorySessionMessagesKeepRecent(
+  sessionId: string,
+  keepRecent: number,
+  options?: { memoryMode?: StoryTrimMemoryPreserveMode }
+): { removedCount: number; remainingCount: number } {
+  const safeKeep = Math.max(0, Math.floor(Number.isFinite(keepRecent) ? keepRecent : 0));
+  const sessionMessages = loadStoryMessages(sessionId);
+  if (sessionMessages.length <= safeKeep) {
+    return { removedCount: 0, remainingCount: sessionMessages.length };
+  }
+  const removeCount = sessionMessages.length - safeKeep;
+  const removedMessages = sessionMessages.slice(0, removeCount);
+  const removedIds = new Set(removedMessages.map((m) => m.id));
+  const remainingMessages = sessionMessages.slice(removeCount);
+
+  const session = _sessionsCache.find((s) => s.id === sessionId);
+  const memoryMode = options?.memoryMode ?? "unsummarized";
+  if (session && removedMessages.length > 0 && memoryMode !== "none") {
+    preserveStoryMessagesToShortTermMemory([session], removedMessages, {
+      preserve: true,
+      onlyUnsummarized: memoryMode === "unsummarized",
+    });
+  }
+
+  _messagesCache = _messagesCache.filter((m) => !removedIds.has(m.id));
+  const lastMsg = remainingMessages.at(-1);
+  if (session) {
+    const previewSource = lastMsg ? (lastMsg.renderedContent || lastMsg.rawContent) : "";
+    const preview = previewSource.replace(/\s+/g, " ").trim().slice(0, 64);
+    updateStorySession(sessionId, {
+      lastMessageId: lastMsg?.id,
+      lastMessagePreview: lastMsg ? preview : undefined,
+      lastMessageAt: lastMsg?.createdAt,
+      updatedAt: new Date().toISOString(),
+    });
+  }
+  storyDb.messages.bulkDelete([...removedIds]).catch(() => undefined);
+  return { removedCount: removedMessages.length, remainingCount: remainingMessages.length };
+}
+
 /** Edit a story message's rawContent (renderedContent will be rebuilt by cache invalidation) */
 export function editStoryMessage(messageId: string, newRawContent: string): void {
     const idx = _messagesCache.findIndex(m => m.id === messageId);

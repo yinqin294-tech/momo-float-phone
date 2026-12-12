@@ -10,7 +10,15 @@ import { formatShoppingPaymentRequestHistory } from "./shopping-payment-request"
 import { buildTwoLevelMomentThreads } from "./moments-comment-threading";
 import { isNativeMemorySourceDeleted } from "./memory-source-deletions";
 import { renderUserNameMacro } from "./user-macro";
+import { kvGet } from "./kv-db";
 import { isShortTermMemoryIndependentEnabled, preserveShortMemories } from "./short-term-memory-records";
+
+const LAST_SUMMARY_TS_PREFIX = "ai_phone_mem_last_sum_";
+
+function getCharacterLastSummarizedAt(characterId: string): string | null {
+  if (typeof window === "undefined" || !characterId) return null;
+  return kvGet(LAST_SUMMARY_TS_PREFIX + characterId) || null;
+}
 import type { ChatMessage, ChatSession } from "./chat-storage";
 import type { ChatOfflineTurn } from "./chat-offline-storage";
 import type { MomentComment, MomentLike, MomentPost } from "./moments-types";
@@ -114,6 +122,8 @@ export function preserveChatMessagesToShortTermMemory(
   messages: ChatMessage[],
   options?: {
     preserve?: boolean;
+    /** 仅保留尚未总结进长期记忆的条目（跳过 timestamp <= lastSummarizedAt 的旧记录） */
+    onlyUnsummarized?: boolean;
     resolveUserName?: (characterId?: string) => string | undefined;
   },
 ): number {
@@ -217,7 +227,11 @@ export function preserveChatMessagesToShortTermMemory(
     }
 
     for (const characterId of participants) {
-      totalSaved += preserveShortMemories(characterId, entries);
+      totalSaved += preserveShortMemories(
+        characterId,
+        entries,
+        options?.onlyUnsummarized ? { skipBeforeOrAtTimestamp: getCharacterLastSummarizedAt(characterId) } : undefined,
+      );
     }
     return totalSaved;
   }
@@ -344,7 +358,11 @@ export function preserveChatMessagesToShortTermMemory(
     });
   }
 
-  return preserveShortMemories(characterId, entries);
+  return preserveShortMemories(
+    characterId,
+    entries,
+    options?.onlyUnsummarized ? { skipBeforeOrAtTimestamp: getCharacterLastSummarizedAt(characterId) } : undefined,
+  );
 }
 
 /**
@@ -353,7 +371,7 @@ export function preserveChatMessagesToShortTermMemory(
 export function preserveChatOfflineTurnsToShortTermMemory(
   session: ChatSession | undefined,
   turns: ChatOfflineTurn[],
-  options?: { preserve?: boolean },
+  options?: { preserve?: boolean; onlyUnsummarized?: boolean },
 ): number {
   if (!shouldPreserveShortTermMemory(options?.preserve) || !session || turns.length === 0) return 0;
 
@@ -380,7 +398,11 @@ export function preserveChatOfflineTurnsToShortTermMemory(
 
   let total = 0;
   for (const characterId of characterIds) {
-    total += preserveShortMemories(characterId, entries);
+    total += preserveShortMemories(
+      characterId,
+      entries,
+      options?.onlyUnsummarized ? { skipBeforeOrAtTimestamp: getCharacterLastSummarizedAt(characterId) } : undefined,
+    );
   }
   return total;
 }
@@ -548,7 +570,7 @@ export function preserveDiaryEntryToShortTermMemory(
 export function preserveStoryMessagesToShortTermMemory(
   sessions: StorySession[],
   messages: StoryMessage[],
-  options?: { preserve?: boolean },
+  options?: { preserve?: boolean; onlyUnsummarized?: boolean },
 ): number {
   if (!shouldPreserveShortTermMemory(options?.preserve) || sessions.length === 0 || messages.length === 0) return 0;
 
@@ -584,7 +606,11 @@ export function preserveStoryMessagesToShortTermMemory(
 
   let total = 0;
   for (const [characterId, entries] of byCharacter) {
-    total += preserveShortMemories(characterId, entries);
+    total += preserveShortMemories(
+      characterId,
+      entries,
+      options?.onlyUnsummarized ? { skipBeforeOrAtTimestamp: getCharacterLastSummarizedAt(characterId) } : undefined,
+    );
   }
   return total;
 }

@@ -9,7 +9,8 @@ import { hydrateStoryStorage } from "./story-storage";
 import { hydrateVnStorage } from "./vn-storage";
 import { hydrateCheckPhoneStorage } from "./checkphone-storage";
 import { loadNativeTimelineAsync } from "./short-term-assembler";
-import { persistShortMemoryChanges, preserveShortMemories } from "./short-term-memory-records";
+import { getLastSummarizedTimestamp, loadMemoryConfig } from "./memory-storage";
+import { persistShortMemoryChanges, preserveShortMemories, pruneSummarizedShortTermSnapshots } from "./short-term-memory-records";
 
 async function hydrateAllTimelineSources(): Promise<void> {
   await Promise.allSettled([
@@ -80,5 +81,43 @@ export async function preserveAllShortTermMemoriesForAllCharacters(
     characterCount: characters.length,
     savedCount,
     totalTimeline,
+  };
+}
+
+export type PruneAllShortTermResult = {
+  characterCount: number;
+  removedCount: number;
+  freedBytes: number;
+  keepRecentCount: number;
+};
+
+/**
+ * 清理所有角色已经总结进长期记忆、且不在最近保留条数内的陈年短期记忆保底快照。
+ * 绝不删除长期记忆、核心记忆或任何向量（embedding）数据。
+ */
+export async function pruneAllSummarizedShortTermSnapshots(
+  keepRecentCount?: number,
+): Promise<PruneAllShortTermResult> {
+  const effectiveKeep = keepRecentCount ?? loadMemoryConfig().shortTermSnapshotKeepRecent ?? 200;
+  const characters = loadCharacters();
+  let removedCount = 0;
+  let freedBytes = 0;
+
+  for (const char of characters) {
+    const lastSummarized = getLastSummarizedTimestamp(char.id);
+    if (!lastSummarized) continue;
+    const res = pruneSummarizedShortTermSnapshots(char.id, lastSummarized, effectiveKeep);
+    if (res.removedCount > 0) {
+      removedCount += res.removedCount;
+      freedBytes += res.freedBytes;
+      await persistShortMemoryChanges(char.id).catch(() => {});
+    }
+  }
+
+  return {
+    characterCount: characters.length,
+    removedCount,
+    freedBytes,
+    keepRecentCount: effectiveKeep,
   };
 }

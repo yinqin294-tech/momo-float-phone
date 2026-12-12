@@ -2416,6 +2416,10 @@ export function StoryApp({ onClose }: StoryAppProps) {
               alert(error instanceof Error ? error.message : "缓存重建失败，请检查 API 绑定配置");
             }
           }}
+          onMessagesChanged={() => {
+            setMessages(loadStoryMessages(currentSession.id));
+            setStorageVersion((value) => value + 1);
+          }}
         />
       </div>
     );

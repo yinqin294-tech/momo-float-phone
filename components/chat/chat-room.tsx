@@ -7114,14 +7114,18 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                         session={session}
                         onClose={() => {
                             setShowSettings(false);
-                            // Reload messages in case history was cleared
+                            // Reload messages and offline turns in case history was cleared or trimmed
                             syncMessagesFromStorage();
+                            setOfflineTurns(loadChatOfflineTurns(session.id));
                         }}
                         onJumpToMessage={(messageId) => {
                             setShowSettings(false);
                             jumpToStoredMessage(messageId);
                         }}
-                        onToolHistoryCleared={syncMessagesFromStorage}
+                        onToolHistoryCleared={() => {
+                            syncMessagesFromStorage();
+                            setOfflineTurns(loadChatOfflineTurns(session.id));
+                        }}
                         offlineHistoryBusy={isOfflineGenerating}
                         onOfflineHistoryCleared={() => {
                             setOfflineTurns([]);

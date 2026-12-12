@@ -23,6 +23,7 @@ import { simpleLLMCall } from "./api-helpers";
 import { maybeRunCoreMemoryPipeline } from "./core-memory-builder";
 import { getNativeTimelineEntryKey } from "./native-timeline-key";
 import { memorySourceEventKey } from "./memory-source-deletions";
+import { persistShortMemoryChanges, pruneSummarizedShortTermSnapshots } from "./short-term-memory-records";
 
 /** Per-character lock to prevent concurrent summarization. */
 const summarizingSet = new Set<string>();
@@ -179,6 +180,16 @@ export async function runSummarizationPipeline(
     // Update last summarized timestamp + reset counter
     setLastSummarizedTimestamp(characterId, latest);
     resetEventCounter(characterId);
+    if (config.autoPruneSummarizedShortTermSnapshots !== false) {
+        const pruned = pruneSummarizedShortTermSnapshots(
+            characterId,
+            latest,
+            config.shortTermSnapshotKeepRecent ?? 200,
+        );
+        if (pruned.removedCount > 0) {
+            await persistShortMemoryChanges(characterId).catch(() => {});
+        }
+    }
 
     // Enforce long-term limit
     const allLongTerm = await loadMemoryEntries(characterId);

@@ -142,6 +142,61 @@ export function clearChatOfflineTurns(sessionId: string, options?: { preserveSho
     kvRemove(storageKey(sessionId));
 }
 
+/**
+ * 按轮数清理较早的线下记录，仅保留最近 keepCount 轮。
+ */
+export function trimChatOfflineTurnsKeepRecent(
+    sessionId: string,
+    keepCount: number,
+    options?: { preserveMode?: "unsummarized" | "all" | "none" },
+): number {
+    const safeKeep = Math.max(0, Math.floor(keepCount));
+    const turns = loadChatOfflineTurns(sessionId);
+    if (turns.length <= safeKeep) return 0;
+
+    const removed = safeKeep === 0 ? turns : turns.slice(0, turns.length - safeKeep);
+    const mode = options?.preserveMode ?? "unsummarized";
+    if (mode !== "none") {
+        const session = loadChatSessions().find(item => item.id === sessionId);
+        preserveChatOfflineTurnsToShortTermMemory(session, removed, {
+            preserve: true,
+            onlyUnsummarized: mode === "unsummarized",
+        });
+    }
+    if (safeKeep === 0) {
+        kvRemove(storageKey(sessionId));
+    } else {
+        saveChatOfflineTurns(sessionId, turns.slice(turns.length - safeKeep));
+    }
+    return removed.length;
+}
+
+/**
+ * 清理较早线下回合中的思维链（reasoningText / thinkingText），保留最近 keepRecentCount 轮不变。
+ */
+export function stripOlderChatOfflineReasoning(sessionId: string, keepRecentCount = 20): number {
+    const safeKeep = Math.max(0, Math.floor(keepRecentCount));
+    const turns = loadChatOfflineTurns(sessionId);
+    const cutoff = Math.max(0, turns.length - safeKeep);
+    if (cutoff === 0) return 0;
+
+    let cleanedCount = 0;
+    const next = turns.map((turn, index) => {
+        if (index >= cutoff) return turn;
+        if (!turn.reasoningText && !turn.thinkingText) return turn;
+        cleanedCount++;
+        const updated: ChatOfflineTurn = { ...turn };
+        delete updated.reasoningText;
+        delete updated.thinkingText;
+        delete updated.thinkingTag;
+        return updated;
+    });
+    if (cleanedCount > 0) {
+        saveChatOfflineTurns(sessionId, next);
+    }
+    return cleanedCount;
+}
+
 export function appendChatOfflineTurn(input: {
     sessionId: string;
     userContent: string;

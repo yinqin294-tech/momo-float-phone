@@ -31,6 +31,10 @@ export type MemoryConfig = {
     vnSummaryPrompt: string;                // user-editable prompt for VN chapter summarization
     /** 删除聊天或其他软件记录时，将短期记忆独立留存在记忆库（不再连带清除） */
     preserveShortTermMemoryOnSourceDelete?: boolean;
+    /** 长期记忆总结完成后，自动清理已总结且超出保留窗口的旧短期记忆快照（不动长期记忆与向量） */
+    autoPruneSummarizedShortTermSnapshots?: boolean;
+    /** 自动/手动清理已总结短期快照时，至少保留的最近条数 */
+    shortTermSnapshotKeepRecent?: number;
     shortTermAllowedSources?: {
         chat?: boolean;
         group_chat?: boolean;
@@ -120,6 +124,8 @@ export const DEFAULT_MEMORY_CONFIG: MemoryConfig = {
     coreMemoryPrompt: DEFAULT_CORE_MEMORY_PROMPT,
     vnSummaryPrompt: "",
     preserveShortTermMemoryOnSourceDelete: true,
+    autoPruneSummarizedShortTermSnapshots: true,
+    shortTermSnapshotKeepRecent: 200,
     shortTermAllowedSources: {
         chat: true,
         group_chat: true,
