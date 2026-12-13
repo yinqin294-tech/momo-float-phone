@@ -43,7 +43,8 @@ import {
 } from "./chat-engine";
 import type { CustomAppPromptProfile } from "./custom-app-types";
 import { isNeteaseConfigured } from "./music-service";
-import { buildCalendarScheduleMarker, getCurrentCalendarScheduleForPrompt } from "./calendar-storage";
+import { buildCalendarScheduleMarker, getCurrentCalendarScheduleForPrompt, isCalendarLinkedToApps } from "./calendar-storage";
+import { buildCalendarReminderPromptRule } from "./life-memory-bridge";
 import { getWeekStartIso } from "./calendar-utils";
 import {
     resolveBinding,
@@ -517,6 +518,12 @@ async function buildGroupChatPromptMessages(
         llmMessages.push({role: "system", content: CHARACTER_LISTENING_INVITE_PROTOCOL + "\n" + MUSIC_LISTENING_INSTRUCTION});
         const listening = groupListeningRoomPrompt(session.id, participantIds);
         if (listening) llmMessages.push({role: "system", content: listening});
+        if (isCalendarLinkedToApps()) {
+            llmMessages.push({
+                role: "system",
+                content: `${buildCalendarReminderPromptRule(now)}\n- 群聊中由提出或敲定该约定的角色在自己发言末尾附带上述标记即可，系统会自动同步记到参与成员与用户的日历备忘录里。`,
+            });
+        }
     }
 
     if (chineseThinkingEnabled) {

@@ -48,7 +48,7 @@ import { CalendarMonthPage } from "./calendar/month-page";
 import { CalendarDetailPage } from "./calendar/detail-page";
 import { CalendarEventEditModal, type CalendarEventDraft } from "./calendar/event-edit-modal";
 import { CalendarLifeDrawer, CalendarLifeStatusBar } from "./calendar/life-panel";
-import { LIFE_ENGINE_UPDATED_EVENT, loadCharacterLifeState } from "@/lib/life-engine-storage";
+import { LIFE_ENGINE_UPDATED_EVENT, loadCharacterLifeState, runLifeRoutinePruneNow } from "@/lib/life-engine-storage";
 import { maybeAutoSyncCharacterLife, simulateCharacterLifeToNow } from "@/lib/life-engine";
 import type { CharacterLifeState } from "@/lib/life-engine-types";
 
@@ -151,6 +151,7 @@ export function PhoneCalendarApp({
   const [isGenerating, setIsGenerating] = useState(false);
   const [isLifeSyncing, setIsLifeSyncing] = useState(false);
   const [showLifeDrawer, setShowLifeDrawer] = useState(false);
+  const [lifeDrawerTab, setLifeDrawerTab] = useState<"overview" | "milestones">("overview");
   const [lifeState, setLifeState] = useState<CharacterLifeState | null>(null);
   const [showGenerateConfirm, setShowGenerateConfirm] = useState(false);
   const [showAutoConfirm, setShowAutoConfirm] = useState(false);
@@ -252,13 +253,18 @@ export function PhoneCalendarApp({
 
   useEffect(() => {
     if (!selectedOwner) return;
-    setOwnerPlans(loadOwnerCalendarPlans(selectedOwner.ownerType, selectedOwner.ownerId));
     if (selectedOwner.ownerType === "character") {
-      setLifeState(loadCharacterLifeState(selectedOwner.ownerId));
+      let currentLife = loadCharacterLifeState(selectedOwner.ownerId);
+      if (currentLife.autoForgetRoutineAfter7Days !== false) {
+        const pruned = runLifeRoutinePruneNow(selectedOwner.ownerId);
+        currentLife = pruned.state;
+      }
+      setLifeState(currentLife);
     } else {
       setLifeState(null);
       setShowLifeDrawer(false);
     }
+    setOwnerPlans(loadOwnerCalendarPlans(selectedOwner.ownerType, selectedOwner.ownerId));
   }, [selectedOwner]);
 
   // 聊天/工具调用/生活引擎改动日程或状态后刷新
@@ -351,8 +357,12 @@ export function PhoneCalendarApp({
       title: item.title,
       emoji: item.emoji || "",
       colorKey: item.colorKey,
+      source: item.source,
       availability: item.availability,
       kind: item.kind,
+      importanceTier: item.importanceTier,
+      memoryPromoted: item.memoryPromoted,
+      reminderSource: item.reminderSource,
       detail: item.detail,
       moodNote: item.moodNote,
       isSuddenEvent: item.isSuddenEvent,
@@ -402,6 +412,9 @@ export function PhoneCalendarApp({
         colorKey: editingItem.colorKey ?? pickScheduleColorKey(editingItem.startTime),
         ...(editingItem.availability ? { availability: editingItem.availability } : {}),
         ...(editingItem.kind ? { kind: editingItem.kind } : {}),
+        ...(editingItem.importanceTier ? { importanceTier: editingItem.importanceTier } : {}),
+        ...(editingItem.memoryPromoted ? { memoryPromoted: editingItem.memoryPromoted } : {}),
+        ...(editingItem.reminderSource ? { reminderSource: editingItem.reminderSource } : {}),
         ...(editingItem.detail ? { detail: editingItem.detail } : {}),
         ...(editingItem.moodNote ? { moodNote: editingItem.moodNote } : {}),
         ...(editingItem.isSuddenEvent ? { isSuddenEvent: true } : {}),
@@ -583,7 +596,8 @@ export function PhoneCalendarApp({
       linkedToApps={linkCalendarToApps}
       syncing={isLifeSyncing}
       onSyncNow={() => { void handleSyncLifeNow(); }}
-      onOpenDrawer={() => setShowLifeDrawer(true)}
+      onOpenDrawer={() => { setLifeDrawerTab("overview"); setShowLifeDrawer(true); }}
+      onOpenMilestones={() => { setLifeDrawerTab("milestones"); setShowLifeDrawer(true); }}
       onToggleLink={handleToggleLinkCalendarToApps}
     />
   ) : null;
@@ -855,12 +869,14 @@ export function PhoneCalendarApp({
           characterName={selectedOwner.name}
           state={lifeState}
           config={config}
+          initialTab={lifeDrawerTab}
           syncing={isLifeSyncing}
           onChangeState={next => setLifeState(next)}
           onChangeConfig={next => {
             setConfig(next);
             saveCalendarConfig(next);
           }}
+          onPlansChanged={refreshPlans}
           onSyncNow={() => { void handleSyncLifeNow(); }}
           onClose={() => setShowLifeDrawer(false)}
           onNotice={onNotice}

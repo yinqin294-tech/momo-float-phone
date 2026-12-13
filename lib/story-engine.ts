@@ -16,7 +16,9 @@ import { loadMemoryConfig } from "./memory-storage";
 import { retrieveCoreMemoriesForPrompt, retrieveMemoriesForPrompt } from "./memory-service";
 import { formatCoreMemories, formatLongTermMemories } from "./memory-injector";
 import { loadNativeTimelineAsync, prepareShortTermContext } from "./short-term-assembler";
-import { buildCalendarScheduleMarker, getCurrentCalendarScheduleForPrompt } from "./calendar-storage";
+import { buildCalendarScheduleMarker, getCurrentCalendarScheduleForPrompt, isCalendarLinkedToApps } from "./calendar-storage";
+import { buildCalendarReminderPromptRule, recordCalendarRemindersFromInteraction } from "./life-memory-bridge";
+import { upsertLifeCommitment } from "./life-engine-storage";
 import { getWeekStartIso } from "./calendar-utils";
 import { parseStoryResponse } from "./story-parser";
 import { STORY_PARSER_VERSION } from "./story-parser";
@@ -327,6 +329,27 @@ export async function generateStoryCompletion(
     macroEngine,
     activeTags: ["story"],
   });
+  const isIndependent = options?.storyMemory?.independent ?? sourceSession?.independentStory ?? false;
+  if (!isIndependent && parsed.calendarReminders?.length && isCalendarLinkedToApps()) {
+    const targetIds = Array.from(new Set([characterId, ...(options?.participantIds || [])])).filter(Boolean);
+    recordCalendarRemindersFromInteraction({
+      characterIds: targetIds,
+      reminders: parsed.calendarReminders,
+      source: "story",
+      alsoWriteUserCalendar: true,
+      sourceLabel: "剧情约定",
+    });
+    for (const cid of targetIds) {
+      for (const rem of parsed.calendarReminders) {
+        upsertLifeCommitment(cid, {
+          kind: "once",
+          title: rem.title,
+          targetDate: rem.date,
+          detail: rem.location ? `地点：${rem.location}` : undefined,
+        });
+      }
+    }
+  }
   return {
     rawText: parsed.rawText,
     renderedText: parsed.renderedText,
@@ -497,6 +520,9 @@ async function buildStoryPromptMessages(
     messages.push({ role: "system", content: `# 悬浮小手机最近线上聊天\n以下记录用于衔接线上与线下剧情，不要逐字复述：\n${floatingChatContext.trim()}` });
   }
   messages.push({ role: "system", content: buildStoryBodyFormatPrompt(settings) });
+  if (!independent && isCalendarLinkedToApps()) {
+    messages.push({ role: "system", content: buildCalendarReminderPromptRule(now) });
+  }
   return messages;
 }
 

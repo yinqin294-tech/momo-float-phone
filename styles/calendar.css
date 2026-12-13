@@ -2013,3 +2013,172 @@
   font-size: calc(11.5px * var(--app-text-scale, 1));
   color: var(--c-calendar-sub);
 }
+
+/* ── 记忆曲线淡化、记忆印章与成就墙 ── */
+.calendar-tl-event[data-memory-stage="fuzzy"] {
+  opacity: 0.72;
+}
+
+.calendar-tl-event[data-memory-stage="fading"] {
+  opacity: 0.48;
+  filter: saturate(0.55);
+}
+
+.calendar-tl-event[data-kind="reminder"] {
+  border-style: dashed;
+}
+
+.calendar-life-avail-badge[data-memory="core"] {
+  color: #7c3aed;
+  background: rgba(124, 58, 237, 0.14);
+}
+.calendar-life-avail-badge[data-memory="long_term"] {
+  color: #0284c7;
+  background: rgba(2, 132, 199, 0.14);
+}
+
+.calendar-life-tabs {
+  display: flex;
+  gap: 6px;
+  padding: 6px 14px 4px;
+  border-bottom: 1px solid var(--c-calendar-line);
+  flex-shrink: 0;
+}
+
+.calendar-life-tab {
+  flex: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 34px;
+  border-radius: 10px;
+  border: 1px solid transparent;
+  background: var(--c-calendar-surface);
+  color: var(--c-calendar-sub);
+  font-size: calc(12px * var(--app-text-scale, 1));
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.calendar-life-tab[data-active="true"] {
+  background: var(--c-calendar-today);
+  color: #fff;
+}
+
+.calendar-life-prune-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: calc(11px * var(--app-text-scale, 1));
+  color: var(--c-calendar-sub);
+  padding: 2px 2px 0;
+}
+
+.calendar-life-ms-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.calendar-life-ms-filter {
+  border: 1px solid var(--c-calendar-line);
+  background: var(--c-calendar-bg);
+  color: var(--c-calendar-sub);
+  border-radius: 999px;
+  padding: 4px 10px;
+  font-size: calc(11px * var(--app-text-scale, 1));
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.calendar-life-ms-filter[data-active="true"] {
+  background: var(--c-calendar-today);
+  border-color: var(--c-calendar-today);
+  color: #fff;
+}
+
+.calendar-life-ms-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.calendar-life-ms-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 11px 12px;
+  border-radius: 12px;
+  background: var(--c-calendar-bg);
+  border: 1px solid var(--c-calendar-line);
+}
+
+.calendar-life-ms-card[data-tier="imprint"] {
+  border-color: rgba(124, 58, 237, 0.42);
+  box-shadow: 0 2px 10px rgba(124, 58, 237, 0.08);
+}
+
+.calendar-life-ms-card[data-tier="milestone"] {
+  border-color: rgba(245, 158, 11, 0.4);
+}
+
+.calendar-life-ms-head {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
+
+.calendar-life-ms-emoji {
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  background: var(--c-calendar-surface);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 18px;
+  flex-shrink: 0;
+}
+
+.calendar-life-ms-meta {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.calendar-life-ms-meta strong {
+  font-size: calc(13px * var(--app-text-scale, 1));
+  font-weight: 700;
+}
+
+.calendar-life-ms-meta span {
+  font-size: calc(10.5px * var(--app-text-scale, 1));
+  color: var(--c-calendar-sub);
+}
+
+.calendar-life-ms-summary {
+  font-size: calc(12px * var(--app-text-scale, 1));
+  line-height: 1.5;
+  color: var(--c-calendar-ink);
+}
+
+.calendar-life-ms-quote {
+  margin: 0;
+  padding: 6px 10px;
+  border-left: 2px solid var(--c-calendar-today);
+  background: var(--c-calendar-surface);
+  border-radius: 0 8px 8px 0;
+  font-size: calc(11.5px * var(--app-text-scale, 1));
+  font-style: italic;
+  color: var(--c-calendar-sub);
+}
+
+.calendar-life-ms-foot {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}

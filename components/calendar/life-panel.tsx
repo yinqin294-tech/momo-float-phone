@@ -3,6 +3,7 @@
 import { useState } from "react";
 import {
   Activity,
+  Brain,
   Check,
   ChevronLeft,
   Compass,
@@ -13,24 +14,34 @@ import {
   SlidersHorizontal,
   Sparkles,
   Trash2,
+  Trophy,
   Zap,
 } from "lucide-react";
 import { Input } from "../ui/form";
 import type { CalendarConfig } from "@/lib/calendar-storage";
 import { getRealCalendarDayContext } from "@/lib/calendar-china";
 import { formatIsoDate } from "@/lib/calendar-utils";
-import type { CharacterLifeState, LifeCommitmentKind } from "@/lib/life-engine-types";
+import type {
+  CharacterLifeState,
+  LifeCommitmentKind,
+  LifeMilestoneCategory,
+  LifeMilestoneTier,
+} from "@/lib/life-engine-types";
 import {
   applyMoodDecay,
   formatAvailabilityLabel,
   isSchoolBreakEffectiveForCharacter,
   recoverFromUnreachableNow,
   removeLifeCommitment,
+  removeLifeMilestone,
   resolveEffectiveCurrentStatus,
+  runLifeRoutinePruneNow,
   saveCharacterLifeState,
   updatePlacePoolTag,
   upsertLifeCommitment,
+  upsertLifeMilestone,
 } from "@/lib/life-engine-storage";
+import { promoteLifeEventToNativeMemory } from "@/lib/life-memory-bridge";
 
 const MOOD_AXES: Array<{ key: keyof ReturnType<typeof applyMoodDecay>; label: string; neg: string; pos: string }> = [
   { key: "pleasure", label: "愉悦度", neg: "低落", pos: "舒展" },
@@ -51,6 +62,19 @@ const COMMITMENT_KIND_LABELS: Record<LifeCommitmentKind, string> = {
   once: "一次性约定",
   habit: "长期习惯/目标",
   restraint: "在意用户的克制",
+};
+
+const MILESTONE_CATEGORY_META: Record<LifeMilestoneCategory, { label: string; emoji: string }> = {
+  relationship: { label: "关系纪念", emoji: "💫" },
+  growth: { label: "个人突破", emoji: "🏆" },
+  habit: { label: "习惯克制", emoji: "🌿" },
+  footprint: { label: "足迹探索", emoji: "🗺️" },
+};
+
+const MILESTONE_TIER_LABELS: Record<LifeMilestoneTier, string> = {
+  moment: "纪念时刻",
+  milestone: "珍贵里程碑",
+  imprint: "人生印记",
 };
 
 function formatLastSync(iso: string | null): string {
@@ -74,6 +98,7 @@ export function CalendarLifeStatusBar({
   syncing,
   onSyncNow,
   onOpenDrawer,
+  onOpenMilestones,
   onToggleLink,
 }: {
   characterName: string;
@@ -82,6 +107,7 @@ export function CalendarLifeStatusBar({
   syncing: boolean;
   onSyncNow: () => void;
   onOpenDrawer: () => void;
+  onOpenMilestones?: () => void;
   onToggleLink: () => void;
 }) {
   const { status } = resolveEffectiveCurrentStatus(state);
@@ -128,6 +154,19 @@ export function CalendarLifeStatusBar({
           <RefreshCw size={12} className={syncing ? "animate-spin" : undefined} />
           {syncing ? "补全中" : "补全"}
         </button>
+        {onOpenMilestones ? (
+          <button
+            type="button"
+            className="calendar-mini-btn"
+            data-variant="ghost"
+            onClick={onOpenMilestones}
+            title="查看永久留存的里程碑成就墙"
+            aria-label="里程碑成就墙"
+          >
+            <Trophy size={12} />
+            {state.milestones.length > 0 ? state.milestones.length : "成就"}
+          </button>
+        ) : null}
         <button
           type="button"
           className="calendar-mini-btn"
@@ -147,9 +186,11 @@ export function CalendarLifeDrawer({
   characterName,
   state,
   config,
+  initialTab = "overview",
   syncing,
   onChangeState,
   onChangeConfig,
+  onPlansChanged,
   onSyncNow,
   onClose,
   onNotice,
@@ -157,17 +198,29 @@ export function CalendarLifeDrawer({
   characterName: string;
   state: CharacterLifeState;
   config: CalendarConfig;
+  initialTab?: "overview" | "milestones";
   syncing: boolean;
   onChangeState: (next: CharacterLifeState) => void;
   onChangeConfig: (next: CalendarConfig) => void;
+  onPlansChanged?: () => void;
   onSyncNow: () => void;
   onClose: () => void;
   onNotice?: (text: string) => void;
 }) {
+  const [activeTab, setActiveTab] = useState<"overview" | "milestones">(initialTab);
+  const [msFilter, setMsFilter] = useState<"all" | LifeMilestoneCategory>("all");
   const [newPlace, setNewPlace] = useState("");
   const [newCommitKind, setNewCommitKind] = useState<LifeCommitmentKind>("once");
   const [newCommitTitle, setNewCommitTitle] = useState("");
   const [newCommitDate, setNewCommitDate] = useState("");
+  const [msCategory, setMsCategory] = useState<LifeMilestoneCategory>("relationship");
+  const [msTier, setMsTier] = useState<LifeMilestoneTier>("milestone");
+  const [msTitle, setMsTitle] = useState("");
+  const [msDate, setMsDate] = useState(() => formatIsoDate(new Date()));
+  const [msSummary, setMsSummary] = useState("");
+  const [msQuote, setMsQuote] = useState("");
+  const [msSyncToMemory, setMsSyncToMemory] = useState(true);
+  const [savingMs, setSavingMs] = useState(false);
 
   const { status } = resolveEffectiveCurrentStatus(state);
   const axes = applyMoodDecay(state.mood);
@@ -205,6 +258,61 @@ export function CalendarLifeDrawer({
     onNotice?.("已记录到生活档案");
   };
 
+  const handleManualPrune = () => {
+    const res = runLifeRoutinePruneNow(state.characterId);
+    onChangeState(res.state);
+    onPlansChanged?.();
+    onNotice?.(res.removedCount > 0 ? `已清理 ${res.removedCount} 条 7 天前的日常小事，释放存储空间` : "暂无满 7 天可清理的日常小事");
+  };
+
+  const handleAddMilestone = async () => {
+    const title = msTitle.trim();
+    const summary = msSummary.trim();
+    if (!title || !summary || savingMs) {
+      if (!title || !summary) onNotice?.("请填写里程碑标题和纪念经过");
+      return;
+    }
+    setSavingMs(true);
+    try {
+      let promoted: "long_term" | "core" | undefined;
+      if (msSyncToMemory) {
+        const res = await promoteLifeEventToNativeMemory({
+          characterId: state.characterId,
+          title: `里程碑：${title}`,
+          summary: `${summary}${msQuote.trim() ? `（${characterName}：“${msQuote.trim()}”）` : ""}`,
+          date: msDate || todayIso,
+          importance: msTier === "imprint" ? 0.92 : msTier === "milestone" ? 0.78 : 0.68,
+          forceType: msTier === "imprint" ? "core" : "long_term",
+          sourceKey: `milestone:${msDate || todayIso}:${title}`,
+          category: `milestone_${msCategory}`,
+        });
+        if (res.promoted) promoted = res.promoted;
+      }
+      const saved = upsertLifeMilestone(state.characterId, {
+        title,
+        category: msCategory,
+        tier: msTier,
+        emoji: MILESTONE_CATEGORY_META[msCategory].emoji,
+        date: msDate || todayIso,
+        summary,
+        characterQuote: msQuote.trim() || undefined,
+        memoryPromoted: promoted,
+        source: "manual",
+      });
+      onChangeState(saved);
+      setMsTitle("");
+      setMsSummary("");
+      setMsQuote("");
+      onNotice?.(promoted ? `已刻录里程碑并同步至${promoted === "core" ? "核心记忆" : "长期记忆"}` : "已刻录到里程碑成就墙");
+    } finally {
+      setSavingMs(false);
+    }
+  };
+
+  const filteredMilestones = msFilter === "all"
+    ? state.milestones
+    : state.milestones.filter(m => m.category === msFilter);
+
   return (
     <div className="modal-overlay calendar-edit-modal-overlay" onClick={onClose}>
       <div className="calendar-edit-modal calendar-life-modal" onClick={e => e.stopPropagation()}>
@@ -225,7 +333,190 @@ export function CalendarLifeDrawer({
           </button>
         </div>
 
+        <div className="calendar-life-tabs" role="tablist">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === "overview"}
+            className="calendar-life-tab"
+            data-active={activeTab === "overview" ? "true" : undefined}
+            onClick={() => setActiveTab("overview")}
+          >
+            <SlidersHorizontal size={13} />
+            此刻与记忆设定
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === "milestones"}
+            className="calendar-life-tab"
+            data-active={activeTab === "milestones" ? "true" : undefined}
+            onClick={() => setActiveTab("milestones")}
+          >
+            <Trophy size={13} />
+            里程碑成就墙 ({state.milestones.length})
+          </button>
+        </div>
+
         <div className="modal-body hide-scrollbar flex flex-col gap-3 pb-10" data-ui="modal-body">
+          {activeTab === "milestones" ? (
+            <>
+              <div className="calendar-life-card">
+                <div className="calendar-life-card-title">
+                  <Trophy size={14} />
+                  {characterName} 的里程碑成就墙（永久留存，不随日常遗忘清理）
+                </div>
+                <div className="calendar-life-ms-filters">
+                  <button
+                    type="button"
+                    className="calendar-life-ms-filter"
+                    data-active={msFilter === "all" ? "true" : undefined}
+                    onClick={() => setMsFilter("all")}
+                  >
+                    全部 ({state.milestones.length})
+                  </button>
+                  {(Object.keys(MILESTONE_CATEGORY_META) as LifeMilestoneCategory[]).map(cat => {
+                    const count = state.milestones.filter(m => m.category === cat).length;
+                    return (
+                      <button
+                        key={cat}
+                        type="button"
+                        className="calendar-life-ms-filter"
+                        data-active={msFilter === cat ? "true" : undefined}
+                        onClick={() => setMsFilter(cat)}
+                      >
+                        {MILESTONE_CATEGORY_META[cat].emoji} {MILESTONE_CATEGORY_META[cat].label} ({count})
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {filteredMilestones.length > 0 ? (
+                  <div className="calendar-life-ms-list">
+                    {filteredMilestones.map(ms => (
+                      <div key={ms.id} className="calendar-life-ms-card" data-tier={ms.tier}>
+                        <div className="calendar-life-ms-head">
+                          <span className="calendar-life-ms-emoji">{ms.emoji}</span>
+                          <div className="calendar-life-ms-meta">
+                            <strong>{ms.title}</strong>
+                            <span>
+                              {ms.date} · {MILESTONE_CATEGORY_META[ms.category].label} · {MILESTONE_TIER_LABELS[ms.tier]}
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            className="calendar-menstrual-modal-delete"
+                            title="删除该里程碑"
+                            onClick={() => {
+                              onChangeState(removeLifeMilestone(state.characterId, ms.id));
+                              onNotice?.("已删除里程碑");
+                            }}
+                          >
+                            <Trash2 size={14} />
+                          </button>
+                        </div>
+                        <div className="calendar-life-ms-summary">{ms.summary}</div>
+                        {ms.characterQuote ? (
+                          <blockquote className="calendar-life-ms-quote">“{ms.characterQuote}”</blockquote>
+                        ) : null}
+                        {ms.memoryPromoted ? (
+                          <div className="calendar-life-ms-foot">
+                            <span className="calendar-life-avail-badge" data-memory={ms.memoryPromoted}>
+                              {ms.memoryPromoted === "core" ? "💎 已入核心记忆" : "🧠 已入长期记忆"}
+                            </span>
+                          </div>
+                        ) : null}
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <div className="calendar-life-empty">
+                    还没有解锁的里程碑。当角色经历真正重要的人生突破、关系纪念、习惯克制或难忘旅途时，AI 会克制地为你解锁徽章；你也可以在下方手动刻录一枚。
+                  </div>
+                )}
+              </div>
+
+              <div className="calendar-life-card">
+                <div className="calendar-life-card-title">
+                  <Plus size={14} />
+                  手动刻录新里程碑
+                </div>
+                <div className="calendar-life-ms-filters">
+                  {(Object.keys(MILESTONE_CATEGORY_META) as LifeMilestoneCategory[]).map(cat => (
+                    <button
+                      key={cat}
+                      type="button"
+                      className="calendar-life-ms-filter"
+                      data-active={msCategory === cat ? "true" : undefined}
+                      onClick={() => setMsCategory(cat)}
+                    >
+                      {MILESTONE_CATEGORY_META[cat].emoji} {MILESTONE_CATEGORY_META[cat].label}
+                    </button>
+                  ))}
+                </div>
+                <div className="calendar-period-care-lead-row">
+                  {(["moment", "milestone", "imprint"] as const).map(tier => (
+                    <button
+                      key={tier}
+                      type="button"
+                      className="calendar-period-care-lead"
+                      data-active={msTier === tier ? "true" : undefined}
+                      onClick={() => setMsTier(tier)}
+                    >
+                      {MILESTONE_TIER_LABELS[tier]}
+                    </button>
+                  ))}
+                </div>
+                <div className="calendar-life-inline-form">
+                  <Input
+                    value={msTitle}
+                    onChange={e => setMsTitle(e.target.value)}
+                    placeholder="徽章标题（如：一起度过第一个跨年）"
+                  />
+                  <Input
+                    type="date"
+                    value={msDate}
+                    onChange={e => setMsDate(e.target.value)}
+                    style={{ width: "128px", flex: "none" }}
+                  />
+                </div>
+                <Input
+                  value={msSummary}
+                  onChange={e => setMsSummary(e.target.value)}
+                  placeholder="简要记录发生经过（将同步展示与沉淀记忆）"
+                />
+                <Input
+                  value={msQuote}
+                  onChange={e => setMsQuote(e.target.value)}
+                  placeholder="可选：角色当时的一句纪念语"
+                />
+                <button
+                  type="button"
+                  className="calendar-life-toggle-row"
+                  data-active={msSyncToMemory ? "true" : undefined}
+                  onClick={() => setMsSyncToMemory(v => !v)}
+                >
+                  <div>
+                    <strong>同步沉淀至原生记忆库</strong>
+                    <span>「人生印记」写入核心记忆，「珍贵里程碑 / 纪念时刻」写入长期记忆</span>
+                  </div>
+                  <span className="calendar-menstrual-pill-switch" aria-hidden="true">
+                    <span className="calendar-menstrual-pill-switch-thumb" />
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  disabled={savingMs}
+                  className="calendar-block-btn"
+                  data-variant="primary"
+                  onClick={() => { void handleAddMilestone(); }}
+                >
+                  {savingMs ? "刻录中…" : "刻录到成就墙"}
+                </button>
+              </div>
+            </>
+          ) : (
+            <>
           {/* 1. 跨 APP 联动与运行开关 */}
           <div className="calendar-life-card">
             <div className="calendar-life-card-title">
@@ -299,6 +590,51 @@ export function CalendarLifeDrawer({
                 <span className="calendar-menstrual-pill-switch-thumb" />
               </span>
             </button>
+          </div>
+
+          {/* 1.5 记忆沉淀与 7 天艾宾浩斯遗忘曲线 */}
+          <div className="calendar-life-card">
+            <div className="calendar-life-card-title">
+              <Brain size={14} />
+              记忆曲线与自动沉淀
+            </div>
+
+            <button
+              type="button"
+              className="calendar-life-toggle-row"
+              data-active={state.autoPromoteMajorToMemory !== false ? "true" : undefined}
+              onClick={() => commitState(cur => ({ ...cur, autoPromoteMajorToMemory: cur.autoPromoteMajorToMemory === false }))}
+            >
+              <div>
+                <strong>重大事项自动注入长期 / 核心记忆</strong>
+                <span>重大事件与突发事件完结后自动总结沉淀进原生记忆库（重要度 ≥0.85 进核心记忆，0.65+ 进长期记忆）</span>
+              </div>
+              <span className="calendar-menstrual-pill-switch" aria-hidden="true">
+                <span className="calendar-menstrual-pill-switch-thumb" />
+              </span>
+            </button>
+
+            <button
+              type="button"
+              className="calendar-life-toggle-row"
+              data-active={state.autoForgetRoutineAfter7Days !== false ? "true" : undefined}
+              onClick={() => commitState(cur => ({ ...cur, autoForgetRoutineAfter7Days: cur.autoForgetRoutineAfter7Days === false }))}
+            >
+              <div>
+                <strong>日常小事 7 天记忆曲线自动清理</strong>
+                <span>0-1天清晰 → 1-3天模糊 → 3-7天淡忘 → 满7天自动清理释放存储（手动日程、📌约定备忘与重大里程碑永不清理）</span>
+              </div>
+              <span className="calendar-menstrual-pill-switch" aria-hidden="true">
+                <span className="calendar-menstrual-pill-switch-thumb" />
+              </span>
+            </button>
+
+            <div className="calendar-life-prune-row">
+              <span>已累计自动清理 {state.prunedRoutineCount || 0} 条过期日常小事</span>
+              <button type="button" className="calendar-mini-btn" data-variant="ghost" onClick={handleManualPrune}>
+                立即清理 7 天前日常
+              </button>
+            </div>
           </div>
 
           {/* 2. 此刻状态 & 四轴心情 */}
@@ -620,6 +956,8 @@ export function CalendarLifeDrawer({
               </button>
             </div>
           </div>
+            </>
+          )}
         </div>
       </div>
     </div>

@@ -79,6 +79,7 @@ import { getActiveAppTags } from "./content-tag-utils";
 import { isNeteaseConfigured, getUserPlaylists, getPlaylistTracks, checkLoginStatus, loadMusicApiConfig } from "./music-service";
 import { buildCalendarScheduleMarker, getCurrentCalendarScheduleForPrompt, isCalendarLinkedToApps } from "./calendar-storage";
 import { buildCharacterLifeContextForPrompt, buildEffectiveCurrentScheduleText, loadCharacterLifeState } from "./life-engine-storage";
+import { buildCalendarReminderPromptRule } from "./life-memory-bridge";
 import { getWeekStartIso } from "./calendar-utils";
 import { buildCharacterTimeContext } from "./character-time";
 import { getPromptTimestampOptionsForTimeContext } from "./prompt-time";
@@ -2105,6 +2106,7 @@ export async function buildChatPromptMessages(
                         "生活轨迹实时同步规则（仅在真的发生变化时按需输出，不要每轮强行输出，控制标记不会展示给用户）：",
                         "1. 如果你在本轮对话中当场决定立刻去做某件事、换地点，或进入忙碌/暂不可触达状态（如出门买咖啡、去开会、准备睡觉、现在去找用户），在回复末尾另起一行输出：[生活状态:事项|地点|正常或忙碌或不可触达|预计持续分钟数]",
                         "2. 如果本轮与用户达成新的一次性约定、长期习惯/目标，或因在意用户决定克制某习惯，可在回复末尾另起一行输出：[生活约定:一次性或习惯或克制|简短内容|可选YYYY-MM-DD]",
+                        "3. " + buildCalendarReminderPromptRule(now),
                     ].join("\n"),
                 });
                 const recovered = lifeState.unreachableNotice.justRecoveredContext;

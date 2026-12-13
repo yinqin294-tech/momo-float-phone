@@ -12,7 +12,9 @@ export type CalendarColorKey =
 
 export type CalendarAvailability = "available" | "busy" | "unreachable";
 
-export type CalendarItemKind = "activity" | "chat" | "event" | "anchor";
+export type CalendarItemKind = "activity" | "chat" | "event" | "anchor" | "reminder";
+
+export type CalendarImportanceTier = "routine" | "notable" | "major" | "milestone";
 
 export type CalendarScheduleItem = {
   id: string;
@@ -28,8 +30,14 @@ export type CalendarScheduleItem = {
   source: "manual" | "generated";
   /** 角色生活引擎：该时段可触达性 */
   availability?: CalendarAvailability;
-  /** 角色生活引擎：活动块类型（日常/与用户聊天/突发事件/实时决定锚点） */
+  /** 角色生活引擎：活动块类型（日常/与用户聊天/突发事件/实时决定锚点/约定备忘录） */
   kind?: CalendarItemKind;
+  /** 角色生活引擎：重要程度（routine/notable 走 7 天遗忘曲线，major/milestone 永久留存并沉淀记忆） */
+  importanceTier?: CalendarImportanceTier;
+  /** 重大事项是否已自动总结并注入原生长期记忆或核心记忆 */
+  memoryPromoted?: "long_term" | "core";
+  /** 约定备忘来源（私聊/群聊/剧情/手动） */
+  reminderSource?: "chat" | "group_chat" | "story" | "manual";
   /** 角色生活引擎：生活过程细节、拖尾或克制挣扎 */
   detail?: string;
   /** 角色生活引擎：经历该段活动时的自然语言情绪 */

@@ -1,13 +1,19 @@
 import type { RegexConfig } from "./settings-types";
 import { applyAllOutputRegex, applyAllReasoningRegex } from "./llm-prompt-assembler";
 import type { MacroEngine } from "./macro-engine";
+import {
+  parseCalendarReminderControls,
+  stripCalendarReminderControls,
+  type ParsedCalendarReminder,
+} from "./life-memory-bridge";
 
-export const STORY_PARSER_VERSION = 8;
+export const STORY_PARSER_VERSION = 9;
 
 export type ParsedStoryResponse = {
   rawText: string;
   renderedText: string;
   summaryText: string;
+  calendarReminders?: ParsedCalendarReminder[];
 };
 
 function escapeTagName(tag: string): string {
@@ -66,7 +72,8 @@ export function parseStoryResponse(
   regexes: RegexConfig[],
   options?: { summaryTag?: string; foldTags?: string; macroEngine?: MacroEngine; activeTags?: string[] },
 ): ParsedStoryResponse {
-  const trimmed = rawText.trim();
+  const calendarReminders = parseCalendarReminderControls(rawText);
+  const trimmed = stripCalendarReminderControls(rawText).trim();
   // Strip fold-tag blocks (thinking/think) BEFORE extracting summary,
   // so that <summary> mentioned inside thinking content isn't matched first.
   // 注意跳过摘要标签本身——summary 也可以配进折叠标签（默认已包含），
@@ -131,5 +138,6 @@ export function parseStoryResponse(
     rawText: trimmed,
     renderedText,
     summaryText,
+    calendarReminders: calendarReminders.length > 0 ? calendarReminders : undefined,
   };
 }

@@ -87,6 +87,28 @@ export type LifeTemporaryTrip = {
 
 export type LifeCommitmentKind = "once" | "habit" | "restraint";
 
+export type LifeMilestoneCategory = "relationship" | "growth" | "habit" | "footprint";
+export type LifeMilestoneTier = "moment" | "milestone" | "imprint";
+
+/** 永久留存的重大里程碑 / 成就墙徽章（不受 7 天日常遗忘曲线清理影响） */
+export type LifeMilestone = {
+  id: string;
+  title: string;
+  category: LifeMilestoneCategory;
+  /** moment=纪念时刻, milestone=珍贵里程碑(入长期记忆), imprint=人生印记(入核心记忆) */
+  tier: LifeMilestoneTier;
+  emoji: string;
+  /** 达成日期 YYYY-MM-DD */
+  date: string;
+  summary: string;
+  /** 角色当时的一句真情实感纪念语 */
+  characterQuote?: string;
+  /** 若已同步沉淀进原生记忆库，记录目标层级 */
+  memoryPromoted?: "long_term" | "core";
+  source: "ai" | "manual";
+  createdAt: string;
+};
+
 /** 约定、长期习惯/目标、在意用户的克制项 */
 export type LifeCommitment = {
   id: string;
@@ -162,5 +184,14 @@ export type CharacterLifeState = {
   commitments: LifeCommitment[];
   /** 不可触达期间消息暂缓与恢复语境 */
   unreachableNotice: LifeUnreachableNoticeState;
+  /** 永久留存的重大里程碑与成就墙 */
+  milestones: LifeMilestone[];
+  /** 重大事项/突发事件完结后是否自动总结注入原生长期记忆或核心记忆（默认 true） */
+  autoPromoteMajorToMemory: boolean;
+  /** 普通日常小事是否按 1-3-7 天记忆曲线衰减并在满 7 天后自动清理释放存储（默认 true） */
+  autoForgetRoutineAfter7Days: boolean;
+  /** 上次清理过期日常小事的时间与累计清理条数 */
+  lastMemoryPrunedAt?: string;
+  prunedRoutineCount?: number;
   updatedAt: string;
 };

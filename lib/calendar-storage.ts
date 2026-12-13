@@ -204,6 +204,9 @@ export function upsertCalendarScheduleItem(
     source: item.source,
     ...(item.availability ? { availability: item.availability } : {}),
     ...(item.kind ? { kind: item.kind } : {}),
+    ...(item.importanceTier ? { importanceTier: item.importanceTier } : {}),
+    ...(item.memoryPromoted ? { memoryPromoted: item.memoryPromoted } : {}),
+    ...(item.reminderSource ? { reminderSource: item.reminderSource } : {}),
     ...(item.detail ? { detail: item.detail } : {}),
     ...(item.moodNote ? { moodNote: item.moodNote } : {}),
     ...(item.placeTier !== undefined ? { placeTier: item.placeTier } : {}),
@@ -341,6 +344,9 @@ export function normalizeGeneratedScheduleItems(
     colorKey?: CalendarColorKey;
     availability?: CalendarScheduleItem["availability"];
     kind?: CalendarScheduleItem["kind"];
+    importanceTier?: CalendarScheduleItem["importanceTier"];
+    memoryPromoted?: CalendarScheduleItem["memoryPromoted"];
+    reminderSource?: CalendarScheduleItem["reminderSource"];
     detail?: string;
     moodNote?: string;
     placeTier?: CalendarScheduleItem["placeTier"];
@@ -363,6 +369,9 @@ export function normalizeGeneratedScheduleItems(
         source: "generated" as const,
         ...(item.availability ? { availability: item.availability } : {}),
         ...(item.kind ? { kind: item.kind } : {}),
+        ...(item.importanceTier ? { importanceTier: item.importanceTier } : {}),
+        ...(item.memoryPromoted ? { memoryPromoted: item.memoryPromoted } : {}),
+        ...(item.reminderSource ? { reminderSource: item.reminderSource } : {}),
         ...(item.detail?.trim() ? { detail: item.detail.trim() } : {}),
         ...(item.moodNote?.trim() ? { moodNote: item.moodNote.trim() } : {}),
         ...(item.placeTier !== undefined ? { placeTier: item.placeTier } : {}),
@@ -372,6 +381,21 @@ export function normalizeGeneratedScheduleItems(
       }))
       .filter(item => isCalendarTimeRangeAllowed(item.startTime, item.endTime)),
   );
+}
+
+/** 清理单个 owner 的空周计划对象（用于日常小事 7 天后清理完彻底释放存储）。 */
+export function removeEmptyCalendarWeekPlan(
+  ownerType: CalendarOwnerType,
+  ownerId: string,
+  weekStart: string,
+): void {
+  const store = loadStore();
+  const nextPlans = store.plans.filter(
+    entry => !(entry.ownerType === ownerType && entry.ownerId === ownerId && entry.weekStart === weekStart && (entry.items || []).length === 0),
+  );
+  if (nextPlans.length !== store.plans.length) {
+    saveStore({ plans: nextPlans });
+  }
 }
 
 export function cloneWeekPlanWithManualEdits(

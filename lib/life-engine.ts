@@ -34,12 +34,14 @@ import {
   sortScheduleItems,
   timeToMinutes,
 } from "./calendar-utils";
-import type { CalendarAvailability, CalendarItemKind, CalendarScheduleItem } from "./calendar-types";
+import type { CalendarAvailability, CalendarImportanceTier, CalendarItemKind, CalendarScheduleItem } from "./calendar-types";
 import type {
   CharacterLifeState,
   LifeAvailability,
   LifeCommitmentKind,
   LifeCurrentStatus,
+  LifeMilestoneCategory,
+  LifeMilestoneTier,
   LifeMoodAxes,
   LifeOngoingEvent,
   LifePlaceTag,
@@ -52,8 +54,14 @@ import {
   isSchoolBreakEffectiveForCharacter,
   loadCharacterLifeState,
   loadRecentElapsedScheduleItems,
+  runLifeRoutinePruneNow,
   saveCharacterLifeState,
+  upsertLifeMilestone,
 } from "./life-engine-storage";
+import {
+  loadUpcomingReminders,
+  promoteLifeEventToNativeMemory,
+} from "./life-memory-bridge";
 import type { WorldBookConfig, RegexConfig } from "./settings-types";
 
 export type LifeSimulationResult = {
@@ -82,10 +90,29 @@ type RawLifeBlock = {
   emoji?: string;
   availability?: string;
   kind?: string;
+  importanceTier?: string;
   detail?: string;
   moodNote?: string;
   placeTier?: number;
   isSuddenEvent?: boolean;
+};
+
+type RawMemoryCandidate = {
+  title?: string;
+  summary?: string;
+  date?: string;
+  importance?: number;
+  target?: "long_term" | "core";
+};
+
+type RawUnlockedMilestone = {
+  title?: string;
+  category?: string;
+  tier?: string;
+  emoji?: string;
+  date?: string;
+  summary?: string;
+  characterQuote?: string;
 };
 
 type RawLifeSimulationPayload = {
@@ -136,6 +163,8 @@ type RawLifeSimulationPayload = {
     targetDate?: string;
     frictionNote?: string;
   }>;
+  memoryCandidates?: RawMemoryCandidate[];
+  unlockedMilestone?: RawUnlockedMilestone | null;
 };
 
 const inFlightSimulations = new Map<string, Promise<LifeSimulationResult>>();
@@ -151,8 +180,26 @@ function normalizeAvailability(value: unknown): LifeAvailability {
 }
 
 function normalizeItemKind(value: unknown): CalendarItemKind {
-  if (value === "chat" || value === "event" || value === "anchor") return value;
+  if (value === "chat" || value === "event" || value === "anchor" || value === "reminder") return value;
   return "activity";
+}
+
+function normalizeImportanceTier(value: unknown, isSudden?: boolean): CalendarImportanceTier {
+  if (value === "milestone") return "milestone";
+  if (value === "major") return "major";
+  if (value === "notable") return "notable";
+  if (isSudden) return "notable";
+  return "routine";
+}
+
+function normalizeMilestoneCategory(value: unknown): LifeMilestoneCategory {
+  if (value === "relationship" || value === "growth" || value === "habit" || value === "footprint") return value;
+  return "relationship";
+}
+
+function normalizeMilestoneTier(value: unknown): LifeMilestoneTier {
+  if (value === "imprint" || value === "milestone" || value === "moment") return value;
+  return "milestone";
 }
 
 function normalizePlaceTier(value: unknown): 0 | 1 | 2 | 3 | 4 | undefined {
@@ -339,6 +386,11 @@ function buildLifeSimulationInstruction(params: {
     `- ${item.date} ${item.startTime}-${item.endTime} @${item.location || "未知"} ${item.title}`,
   );
 
+  const upcomingReminders = loadUpcomingReminders(state.characterId, now, 3);
+  const reminderLines = upcomingReminders.length > 0
+    ? upcomingReminders.map(r => `- ${r.date} ${r.startTime}-${r.endTime}${r.location ? ` @${r.location}` : ""} ${r.title}`)
+    : ["无"];
+
   return [
     `你是「角色真实生活轨迹引擎」。${characterName}正在真实地过自己的人生，现在需要【回顾补全】已经发生的时间段。`,
     "",
@@ -370,9 +422,12 @@ function buildLifeSimulationInstruction(params: {
     ...anchorLines,
     `### 2. 该时段与${userName}的真实聊天（请自然作为平等活动块 kind="chat" 或融入相关时段）`,
     ...chatLines,
-    `### 3. 挂在心上的约定、长期习惯与克制`,
+    `### 3. 日历上的约定备忘（若就在今天且时间已过，请自然织入今天轨迹；若在未来 1-3 天，可自然做准备但绝不提前生成未来块）`,
+    ...reminderLines,
+    `### 4. 挂在心上的约定、长期习惯与克制`,
     ...commitmentLines,
     `- 说明：约定与习惯优先织入轨迹，允许「努力但有摩擦」而非机械完美；克制项（如少抽烟/少熬夜等）可在细节里自然体现「想到${userName}，忍住了」或小小的挣扎。`,
+    `- 记忆分层规则：普通日常标注 importanceTier="routine" 或 "notable"（系统将按 1-3-7 天记忆曲线淡忘并在第 7 天清理）；只有真正重要的事件/完结的大突发事件/关键转折才标 "major" 或 "milestone"，并可在 memoryCandidates 给出简洁的第三人称事实摘要（importance 0.65~0.84 进长期记忆，>=0.85 进核心记忆）；unlockedMilestone 极度克制，仅当真正达成珍贵人生或关系里程碑时才输出 1 条，普通日子填 null。`,
     recentLines.length > 0 ? `\n## 此前已有轨迹（衔接用，不要重复生成相同时间段）\n${recentLines.join("\n")}` : "",
     "",
     `## 严格输出格式（只输出一个合法 JSON 对象，不要解释，不要 Markdown 代码块）`,
@@ -393,6 +448,7 @@ function buildLifeSimulationInstruction(params: {
     `      "emoji": "单个贴合emoji",`,
     `      "availability": "available | busy | unreachable",`,
     `      "kind": "activity | chat | event | anchor",`,
+    `      "importanceTier": "routine | notable | major | milestone",`,
     `      "detail": "1~2句细腻生活细节、事件进展或克制挣扎",`,
     `      "moodNote": "简短自然语言情绪变化",`,
     `      "placeTier": 0,`,
@@ -424,8 +480,11 @@ function buildLifeSimulationInstruction(params: {
     `    "dislike": [],`,
     `    "endTrip": false`,
     `  },`,
-    `  "commitmentUpdates": []`,
+    `  "commitmentUpdates": [],`,
+    `  "memoryCandidates": [],`,
+    `  "unlockedMilestone": null`,
     `}`,
+    `注：memoryCandidates 仅在重大事项已完成时输出元素：{ "title": "标题", "summary": "第三人称简洁事实摘要(40~100字)", "date": "${nowIso}", "importance": 0.78 }；unlockedMilestone 仅在真正解锁重要里程碑时输出对象：{ "title": "徽章名", "category": "relationship|growth|habit|footprint", "tier": "moment|milestone|imprint", "emoji": "🏆", "date": "${nowIso}", "summary": "达成经过", "characterQuote": "角色当时的一句纪念话" }，普通日子请保持 null。`,
   ].filter(Boolean).join("\n");
 }
 
@@ -488,9 +547,14 @@ async function runLifeSimulationInternal(
   },
 ): Promise<LifeSimulationResult> {
   const now = options?.now ?? new Date();
-  const state = loadCharacterLifeState(characterId);
+  let state = loadCharacterLifeState(characterId);
   if (!state.enabled && !options?.force) {
     return { success: true, skipped: true, reason: "该角色已关闭生活轨迹引擎", state };
+  }
+  // 每次回顾补全前先按记忆曲线静默清理 7 天前的普通日常小事，释放存储
+  if (state.autoForgetRoutineAfter7Days !== false) {
+    const pruned = runLifeRoutinePruneNow(characterId, now);
+    state = pruned.state;
   }
 
   const character = loadCharacters().find(c => c.id === characterId);
@@ -627,6 +691,8 @@ async function runLifeSimulationInternal(
     emoji?: string;
     availability: CalendarAvailability;
     kind: CalendarItemKind;
+    importanceTier: CalendarImportanceTier;
+    memoryPromoted?: "long_term" | "core";
     detail?: string;
     moodNote?: string;
     placeTier?: 0 | 1 | 2 | 3 | 4;
@@ -662,11 +728,79 @@ async function runLifeSimulationInternal(
       emoji: sanitizeScheduleEmoji(b.emoji),
       availability: normalizeAvailability(b.availability),
       kind: normalizeItemKind(b.kind),
+      importanceTier: normalizeImportanceTier(b.importanceTier, Boolean(b.isSuddenEvent || b.kind === "event")),
       detail: typeof b.detail === "string" ? b.detail.trim().slice(0, 220) : undefined,
       moodNote: typeof b.moodNote === "string" ? b.moodNote.trim().slice(0, 120) : undefined,
       placeTier: normalizePlaceTier(b.placeTier),
       isSuddenEvent: Boolean(b.isSuddenEvent || b.kind === "event"),
     });
+  }
+
+  // ── 1.5 重大事项完成后：按重要程度自动总结并注入原生长期记忆/核心记忆 ──
+  const shouldPromoteMemory = state.autoPromoteMajorToMemory !== false;
+  if (shouldPromoteMemory) {
+    const promotedByTitle = new Map<string, "long_term" | "core">();
+
+    // A) AI 显式提炼的重大记忆候选
+    for (const cand of Array.isArray(payload.memoryCandidates) ? payload.memoryCandidates.slice(0, 3) : []) {
+      const title = String(cand.title || "").trim().slice(0, 50);
+      const summary = String(cand.summary || "").trim().slice(0, 220);
+      const date = typeof cand.date === "string" && /^\d{4}-\d{2}-\d{2}$/.test(cand.date.trim()) ? cand.date.trim() : todayIso;
+      if (!title || !summary || date > todayIso) continue;
+      const importance = typeof cand.importance === "number" && Number.isFinite(cand.importance)
+        ? Math.max(0.5, Math.min(1, cand.importance))
+        : 0.75;
+      const forceType = cand.target === "core" ? "core" : cand.target === "long_term" ? "long_term" : undefined;
+      const res = await promoteLifeEventToNativeMemory({
+        characterId,
+        title,
+        summary,
+        date,
+        importance,
+        forceType,
+        category: "life_major",
+      });
+      if (res.promoted) promotedByTitle.set(title, res.promoted);
+    }
+
+    // B) 重大/里程碑活动块兜底自动沉淀（避免模型漏写 memoryCandidates）
+    for (const block of validRawBlocks) {
+      if (block.importanceTier !== "major" && block.importanceTier !== "milestone") continue;
+      const existingLevel = promotedByTitle.get(block.title);
+      if (existingLevel) {
+        block.memoryPromoted = existingLevel;
+        continue;
+      }
+      const res = await promoteLifeEventToNativeMemory({
+        characterId,
+        title: block.title,
+        summary: block.detail || `${block.date} ${block.startTime}-${block.endTime}在${block.location || "某处"}经历了「${block.title}」。${block.moodNote || ""}`,
+        date: block.date,
+        importance: block.importanceTier === "milestone" ? 0.88 : 0.75,
+        category: block.importanceTier === "milestone" ? "life_milestone" : "life_major",
+      });
+      if (res.promoted) {
+        block.memoryPromoted = res.promoted;
+        promotedByTitle.set(block.title, res.promoted);
+      }
+    }
+
+    // C) 突发事件拖尾迎来完结（resolve）时，自动总结沉淀到长期记忆
+    if (payload.ongoingEvent?.action === "resolve" && state.ongoingEvent) {
+      const title = payload.ongoingEvent.title?.trim() || state.ongoingEvent.title;
+      const summary = payload.ongoingEvent.summary?.trim() || state.ongoingEvent.summary;
+      if (title && summary) {
+        await promoteLifeEventToNativeMemory({
+          characterId,
+          title,
+          summary,
+          date: todayIso,
+          importance: 0.76,
+          sourceKey: `life_event:${state.ongoingEvent.id}`,
+          category: "sudden_event_resolved",
+        });
+      }
+    }
   }
 
   const normalizedItems = normalizeGeneratedScheduleItems(
@@ -917,10 +1051,48 @@ async function runLifeSimulationInternal(
     unreachableNotice: nextUnreachableNotice,
   });
 
+  // ── 3. 成就墙里程碑解锁（极克制，永久留存，高档位自动同步长期/核心记忆） ──
+  let finalState = saved;
+  const um = payload.unlockedMilestone;
+  if (um && typeof um === "object" && um.title?.trim() && um.summary?.trim()) {
+    const msTitle = um.title.trim().slice(0, 40);
+    const msSummary = um.summary.trim().slice(0, 200);
+    const msDate = typeof um.date === "string" && /^\d{4}-\d{2}-\d{2}$/.test(um.date.trim()) && um.date.trim() <= todayIso
+      ? um.date.trim()
+      : todayIso;
+    const msCategory = normalizeMilestoneCategory(um.category);
+    const msTier = normalizeMilestoneTier(um.tier);
+    let msPromoted: "long_term" | "core" | undefined;
+    if (shouldPromoteMemory && (msTier === "imprint" || msTier === "milestone")) {
+      const memRes = await promoteLifeEventToNativeMemory({
+        characterId,
+        title: `里程碑：${msTitle}`,
+        summary: `${msSummary}${um.characterQuote?.trim() ? `（${character.name}当时感慨：“${um.characterQuote.trim()}”）` : ""}`,
+        date: msDate,
+        importance: msTier === "imprint" ? 0.92 : 0.78,
+        forceType: msTier === "imprint" ? "core" : "long_term",
+        sourceKey: `milestone:${msDate}:${msTitle}`,
+        category: `milestone_${msCategory}`,
+      });
+      if (memRes.promoted) msPromoted = memRes.promoted;
+    }
+    finalState = upsertLifeMilestone(characterId, {
+      title: msTitle,
+      category: msCategory,
+      tier: msTier,
+      emoji: sanitizeScheduleEmoji(um.emoji),
+      date: msDate,
+      summary: msSummary,
+      characterQuote: um.characterQuote?.trim(),
+      memoryPromoted: msPromoted,
+      source: "ai",
+    });
+  }
+
   return {
     success: true,
     addedCount,
-    state: saved,
+    state: finalState,
   };
 }
 

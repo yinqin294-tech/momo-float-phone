@@ -7,6 +7,7 @@ import type { MenstrualDayState } from "@/lib/menstrual-storage";
 import { formatIsoDate, parseIsoDate, timeToMinutes } from "@/lib/calendar-utils";
 import { getLunarInfoByIso } from "@/lib/lunar";
 import { getChinaCalendarMark } from "@/lib/calendar-china";
+import { getScheduleMemoryStage } from "@/lib/life-memory-bridge";
 import { ChinaCalendarBadge } from "./china-mark";
 
 const WEEKDAY_CN = ["日", "一", "二", "三", "四", "五", "六"];
@@ -428,7 +429,14 @@ export function CalendarDetailPage({
                     {iso === todayIso ? (
                       <i className="calendar-now-line" style={{ top: `${nowTop}px` }} aria-hidden="true" />
                     ) : null}
-                    {positioned.map(pos => (
+                    {positioned.map(pos => {
+                      const memoryStage = getScheduleMemoryStage(pos.item);
+                      const memoryBadge = pos.item.memoryPromoted === "core"
+                        ? "💎 "
+                        : pos.item.memoryPromoted === "long_term"
+                          ? "🧠 "
+                          : "";
+                      return (
                       <button
                         key={pos.item.id}
                         type="button"
@@ -436,6 +444,8 @@ export function CalendarDetailPage({
                         data-color={pos.item.colorKey}
                         data-availability={pos.item.availability}
                         data-sudden={pos.item.isSuddenEvent ? "true" : undefined}
+                        data-kind={pos.item.kind}
+                        data-memory-stage={memoryStage}
                         style={{
                           top: `${pos.top}px`,
                           height: `${pos.height}px`,
@@ -449,16 +459,26 @@ export function CalendarDetailPage({
                           {pos.item.availability ? (
                             <i className="calendar-tl-avail-dot" data-availability={pos.item.availability} aria-hidden="true" />
                           ) : null}
-                          {pos.item.isSuddenEvent ? "⚡ " : pos.item.kind === "chat" ? "💬 " : ""}
-                          {pos.item.emoji ? `${pos.item.emoji} ` : ""}{pos.item.title}
+                          {memoryBadge}
+                          {pos.item.kind === "reminder" ? "📌 " : pos.item.isSuddenEvent ? "⚡ " : pos.item.kind === "chat" ? "💬 " : ""}
+                          {pos.item.emoji && !(pos.item.kind === "reminder" && pos.item.emoji === "📌") ? `${pos.item.emoji} ` : ""}{pos.item.title}
                         </b>
                         <span>
                           {pos.item.startTime}–{pos.item.endTime}
                           {pos.item.location ? ` · ${pos.item.location}` : ""}
-                          {pos.item.moodNote ? ` · ${pos.item.moodNote}` : pos.item.source === "generated" ? " · AI" : ""}
+                          {memoryStage === "fuzzy"
+                            ? " · 记忆渐模糊"
+                            : memoryStage === "fading"
+                              ? " · 记忆将淡忘"
+                              : pos.item.moodNote
+                                ? ` · ${pos.item.moodNote}`
+                                : pos.item.source === "generated"
+                                  ? " · AI"
+                                  : ""}
                         </span>
                       </button>
-                    ))}
+                      );
+                    })}
                   </div>
                 </div>
               );

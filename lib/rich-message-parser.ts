@@ -14,6 +14,7 @@ import type { StateValue } from "./chat-storage";
 import { parseStateValues, mergeStateValues } from "./state-value-parser";
 import { stripActionShells } from "./action-parser";
 import { stripTextToolDirectives } from "./text-tool-protocol";
+import { parseCalendarReminderControls, stripCalendarReminderControls, type ParsedCalendarReminder } from "./life-memory-bridge";
 import {
     formatCustomAppDirectiveSummary,
     getCustomAppDirectiveSyntaxHead,
@@ -57,6 +58,8 @@ export interface ParsedAIResponse {
     lifeStatusUpdate?: ParsedLifeStatusUpdate;
     /** 角色在聊天中达成的新约定/习惯/克制（隐藏控制标记） */
     lifeCommitmentUpdate?: ParsedLifeCommitmentUpdate;
+    /** 角色在私聊/群聊中明确约定某天要做的事（立即写入日历备忘录，不展示标记） */
+    calendarReminders?: ParsedCalendarReminder[];
 }
 
 // ── Rich-media patterns (non-global, for single match with index) ──
@@ -733,6 +736,7 @@ export function parseAIResponse(rawText: string, previousState: StateValue[]): P
     const characterRemarkForUser = characterRemarkMatch?.[1]?.trim();
     const lifeStatusUpdate = parseLifeStatusControl(rawText);
     const lifeCommitmentUpdate = parseLifeCommitmentControl(rawText);
+    const calendarReminders = parseCalendarReminderControls(rawText);
     // 0. FIRST: extract ```html blocks and <style>+HTML before any processing
     const htmlBlockPlaceholders: { placeholder: string; original: string }[] = [];
     let protected_ = rawText;
@@ -776,6 +780,7 @@ export function parseAIResponse(rawText: string, previousState: StateValue[]): P
         .replace(/[\[【]\s*生活状态\s*[：:]\s*[^\]】\n]{1,120}\s*[\]】]/g, "")
         .replace(/[\[【]\s*生活约定\s*[：:]\s*[^\]】\n]{1,120}\s*[\]】]/g, "")
         .trim();
+    actionCleaned = stripCalendarReminderControls(actionCleaned).trim();
     // 模型只返回控制标记时也保留一条自然可见的答复；否则没有消息落库，
     // 共享消息层便无法执行这次头像选择。
     if (!actionCleaned && acceptedAvatarRecommendation) actionCleaned = "我换上了你推荐的头像。";
@@ -842,5 +847,6 @@ export function parseAIResponse(rawText: string, previousState: StateValue[]): P
         characterRemarkForUser,
         lifeStatusUpdate,
         lifeCommitmentUpdate,
+        calendarReminders: calendarReminders.length > 0 ? calendarReminders : undefined,
     };
 }

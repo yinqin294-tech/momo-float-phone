@@ -9,10 +9,18 @@ import type {
   LifeCommitment,
   LifeCommitmentKind,
   LifeCurrentStatus,
+  LifeMilestone,
+  LifeMilestoneCategory,
+  LifeMilestoneTier,
   LifeMoodAxes,
   LifeMoodState,
   LifePlaceTag,
 } from "./life-engine-types";
+import {
+  getScheduleMemoryStage,
+  loadUpcomingReminders,
+  pruneForgottenRoutineSchedules,
+} from "./life-memory-bridge";
 
 const LIFE_ENGINE_STORAGE_KEY = "ai_phone_life_engine_v1";
 registerKvMigration(LIFE_ENGINE_STORAGE_KEY);
@@ -65,6 +73,9 @@ export function createDefaultLifeState(characterId: string): CharacterLifeState 
     temporaryTrip: null,
     commitments: [],
     unreachableNotice: { pendingCount: 0 },
+    milestones: [],
+    autoPromoteMajorToMemory: true,
+    autoForgetRoutineAfter7Days: true,
     updatedAt: now,
   };
 }
@@ -117,6 +128,9 @@ export function loadCharacterLifeState(characterId: string): CharacterLifeState 
       ...base.unreachableNotice,
       ...(saved.unreachableNotice || {}),
     },
+    milestones: Array.isArray(saved.milestones) ? saved.milestones : [],
+    autoPromoteMajorToMemory: saved.autoPromoteMajorToMemory !== false,
+    autoForgetRoutineAfter7Days: saved.autoForgetRoutineAfter7Days !== false,
   };
 }
 
@@ -426,6 +440,74 @@ export function removeLifeCommitment(characterId: string, commitmentId: string):
   }));
 }
 
+export function upsertLifeMilestone(
+  characterId: string,
+  input: {
+    id?: string;
+    title: string;
+    category: LifeMilestoneCategory;
+    tier: LifeMilestoneTier;
+    emoji?: string;
+    date: string;
+    summary: string;
+    characterQuote?: string;
+    memoryPromoted?: "long_term" | "core";
+    source?: "ai" | "manual";
+  },
+): CharacterLifeState {
+  const title = input.title.trim().slice(0, 40);
+  if (!title) return loadCharacterLifeState(characterId);
+  const nowIso = new Date().toISOString();
+  return updateCharacterLifeState(characterId, current => {
+    const existingIdx = input.id
+      ? current.milestones.findIndex(m => m.id === input.id)
+      : current.milestones.findIndex(m => m.title === title && m.date === input.date);
+    const nextList = [...current.milestones];
+    const entry: LifeMilestone = {
+      id: existingIdx >= 0 ? nextList[existingIdx].id : (input.id || `ms_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`),
+      title,
+      category: input.category,
+      tier: input.tier,
+      emoji: input.emoji?.trim() || (input.category === "relationship" ? "💫" : input.category === "habit" ? "🌿" : input.category === "footprint" ? "🗺️" : "🏆"),
+      date: input.date,
+      summary: input.summary.trim().slice(0, 200),
+      characterQuote: input.characterQuote?.trim().slice(0, 120) || undefined,
+      memoryPromoted: input.memoryPromoted ?? (existingIdx >= 0 ? nextList[existingIdx].memoryPromoted : undefined),
+      source: input.source ?? (existingIdx >= 0 ? nextList[existingIdx].source : "ai"),
+      createdAt: existingIdx >= 0 ? nextList[existingIdx].createdAt : nowIso,
+    };
+    if (existingIdx >= 0) {
+      nextList[existingIdx] = entry;
+    } else {
+      nextList.unshift(entry);
+    }
+    return { ...current, milestones: nextList.slice(0, 120) };
+  });
+}
+
+export function removeLifeMilestone(characterId: string, milestoneId: string): CharacterLifeState {
+  return updateCharacterLifeState(characterId, current => ({
+    ...current,
+    milestones: current.milestones.filter(m => m.id !== milestoneId),
+  }));
+}
+
+/**
+ * 立即执行一次 7 天日常遗忘清理，并更新角色状态中的清理统计。
+ */
+export function runLifeRoutinePruneNow(
+  characterId: string,
+  now = new Date(),
+): { removedCount: number; cleanedWeeks: number; state: CharacterLifeState } {
+  const { removedCount, cleanedWeeks } = pruneForgottenRoutineSchedules(characterId, now);
+  const state = updateCharacterLifeState(characterId, current => ({
+    ...current,
+    lastMemoryPrunedAt: now.toISOString(),
+    prunedRoutineCount: (current.prunedRoutineCount || 0) + removedCount,
+  }));
+  return { removedCount, cleanedWeeks, state };
+}
+
 export function updatePlacePoolTag(
   characterId: string,
   action:
@@ -568,7 +650,15 @@ export function buildCharacterLifeContextForPrompt(
   });
 
   const todayElapsed = loadElapsedScheduleItemsForDate(characterId, todayIso, now);
-  const hasLifeData = Boolean(state.lastSimulatedAt || state.currentStatus || state.ongoingEvent || state.commitments.length > 0);
+  const upcomingReminders = loadUpcomingReminders(characterId, now, 7);
+  const hasLifeData = Boolean(
+    state.lastSimulatedAt
+    || state.currentStatus
+    || state.ongoingEvent
+    || state.commitments.length > 0
+    || state.milestones.length > 0
+    || upcomingReminders.length > 0,
+  );
   if (!hasLifeData && todayElapsed.length === 0) return "";
 
   const lines: string[] = [];
@@ -615,24 +705,58 @@ export function buildCharacterLifeContextForPrompt(
     }
   }
 
+  // 即将到来的真实约定备忘（仅限已明确约好的备忘，不算预告虚构未来）
+  if (upcomingReminders.length > 0) {
+    const tomorrowObj = new Date(now);
+    tomorrowObj.setDate(tomorrowObj.getDate() + 1);
+    const tomorrowIso = formatIsoDate(tomorrowObj);
+    const maxRem = options?.compact ? 3 : 6;
+    lines.push("📌 日历上的真实约定备忘（双方此前约好的，到来时记得主动提起，不要忘记）：");
+    for (const rem of upcomingReminders.slice(0, maxRem)) {
+      const dayTag = rem.date === todayIso ? "【就是今天】" : rem.date === tomorrowIso ? "【就是明天】" : rem.date;
+      lines.push(`- ${dayTag} ${rem.startTime}-${rem.endTime}${rem.location ? ` @${rem.location}` : ""} ${rem.title}`);
+    }
+  }
+
+  // 0~1天清晰记忆（今天已发生）
   if (todayElapsed.length > 0) {
     const maxItems = options?.compact ? 6 : 10;
     const recentToday = todayElapsed.slice(-maxItems);
-    lines.push("今天已发生的生活轨迹（严禁预告或虚构尚未到来的未来安排）：");
+    lines.push("今天已发生的生活轨迹（清晰记忆；严禁预告尚未到来的普通生活安排）：");
     for (const item of recentToday) {
       const detailPart = !options?.compact && item.detail ? ` — ${item.detail}` : "";
       const locPart = item.location ? ` @${item.location}` : "";
       lines.push(`- ${item.startTime}-${item.endTime}${locPart} ${item.title}${detailPart}`);
     }
-  } else if (!options?.compact) {
-    // 若今天暂无，补充昨天最近几条已发生记录保持连续感
-    const recent = loadRecentElapsedScheduleItems(characterId, 1, now).slice(-5);
-    if (recent.length > 0) {
-      lines.push("最近已发生的生活轨迹：");
-      for (const item of recent) {
-        lines.push(`- ${item.date} ${item.startTime}-${item.endTime}${item.location ? ` @${item.location}` : ""} ${item.title}`);
-      }
+  }
+
+  // 1~7天按记忆曲线分层衰减：1~3天模糊印象，3~7天淡忘残影（重大事项仍清晰）
+  if (!options?.compact) {
+    const pastWeek = loadRecentElapsedScheduleItems(characterId, 6, now).filter(item => item.date < todayIso);
+    const fuzzyItems: CalendarScheduleItem[] = [];
+    const fadingItems: CalendarScheduleItem[] = [];
+    for (const item of pastWeek) {
+      const stage = getScheduleMemoryStage(item, now);
+      if (stage === "fuzzy" || (stage === "vivid" && item.date < todayIso)) fuzzyItems.push(item);
+      else if (stage === "fading") fadingItems.push(item);
     }
+    if (fuzzyItems.length > 0) {
+      lines.push(`前 1-3 天的模糊日常印象（细节已开始模糊，只记得大概）：${fuzzyItems.slice(-5).map(i => `${i.date.slice(5)} ${i.title}${i.location ? `@${i.location}` : ""}`).join("；")}`);
+    }
+    if (fadingItems.length > 0) {
+      lines.push(`前 4-6 天的淡忘残影（只剩零星印象）：${fadingItems.slice(-3).map(i => i.title).join("、")}`);
+    }
+  }
+
+  // 永久里程碑成就墙高光（只挑最高分量 2~3 条，让角色偶尔能念起珍贵回忆）
+  if (state.milestones.length > 0) {
+    const featured = [...state.milestones]
+      .sort((a, b) => {
+        const rank = (t: LifeMilestone["tier"]) => (t === "imprint" ? 3 : t === "milestone" ? 2 : 1);
+        return rank(b.tier) - rank(a.tier) || b.date.localeCompare(a.date);
+      })
+      .slice(0, options?.compact ? 2 : 3);
+    lines.push(`🏆 珍贵里程碑印记：${featured.map(m => `${m.date}「${m.title}」`).join("；")}`);
   }
 
   return lines.join("\n");

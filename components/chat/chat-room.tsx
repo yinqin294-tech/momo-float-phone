@@ -41,6 +41,7 @@ import {
     upsertLifeCommitment,
 } from "@/lib/life-engine-storage";
 import { maybeAutoSyncCharacterLife, simulateCharacterLifeToNow } from "@/lib/life-engine";
+import { recordCalendarRemindersFromInteraction } from "@/lib/life-memory-bridge";
 import type { CharacterLifeState } from "@/lib/life-engine-types";
 import { generateChatCompletion, generateOfflineChatCompletion, flattenCompletionResult, ChatEngineError } from "@/lib/chat-engine";
 import { formatOfflineTurnXml as formatOfflineTurnXmlShared, buildOfflinePromptHistory as buildOfflinePromptHistoryShared } from "@/lib/offline-prompt-builder";
@@ -2711,7 +2712,50 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                 return r.responseText;
             };
             const groupResponseText = applyListeningRoomReply(r.responseText, session.id, r.characterId, responseBatchId);
-            const { parts: rawParts, stateValues, freshStateValues, statusPanel, innerMonologue } = parseAIResponse(groupResponseText, getCurrentStateForCharacter(r.characterId));
+            const {
+                parts: rawParts,
+                stateValues,
+                freshStateValues,
+                statusPanel,
+                innerMonologue,
+                lifeCommitmentUpdate: groupCommitmentUpdate,
+                calendarReminders: groupCalendarReminders,
+            } = parseAIResponse(groupResponseText, getCurrentStateForCharacter(r.characterId));
+            if (isCalendarLinkedToApps()) {
+                const remindersToSave = [...(groupCalendarReminders || [])];
+                if (groupCommitmentUpdate?.kind === "once" && groupCommitmentUpdate.targetDate) {
+                    remindersToSave.push({
+                        date: groupCommitmentUpdate.targetDate,
+                        startTime: "10:00",
+                        endTime: "11:30",
+                        title: groupCommitmentUpdate.title,
+                        location: "",
+                    });
+                }
+                if (remindersToSave.length > 0) {
+                    const targetIds = (session.participantIds || [r.characterId]).filter(Boolean);
+                    const count = recordCalendarRemindersFromInteraction({
+                        characterIds: targetIds,
+                        reminders: remindersToSave,
+                        source: "group_chat",
+                        alsoWriteUserCalendar: true,
+                        sourceLabel: `群聊「${session.groupName || "群聊"}」约定`,
+                    });
+                    for (const cid of targetIds) {
+                        for (const rem of remindersToSave) {
+                            upsertLifeCommitment(cid, {
+                                kind: "once",
+                                title: rem.title,
+                                targetDate: rem.date,
+                                detail: rem.location ? `地点：${rem.location}` : undefined,
+                            });
+                        }
+                    }
+                    if (count > 0) {
+                        showChatToast(`📌 已记入日历备忘：${remindersToSave[0].date.slice(5)} ${remindersToSave[0].title}`);
+                    }
+                }
+            }
             const parts = stripInvalidStickerParts(rawParts, r.characterId);
             let attachedState = false;
             let savedAnyPart = false;
@@ -3179,6 +3223,7 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
             characterRemarkForUser,
             lifeStatusUpdate,
             lifeCommitmentUpdate,
+            calendarReminders,
         } = parseAIResponse(aiResponseText, previousState);
         if (!session.isGroup && isCalendarLinkedToApps()) {
             consumeJustRecoveredContext(session.contactId);
@@ -3187,6 +3232,36 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
             }
             if (lifeCommitmentUpdate) {
                 upsertLifeCommitment(session.contactId, lifeCommitmentUpdate);
+            }
+            const remindersToSave = [...(calendarReminders || [])];
+            if (lifeCommitmentUpdate?.kind === "once" && lifeCommitmentUpdate.targetDate) {
+                remindersToSave.push({
+                    date: lifeCommitmentUpdate.targetDate,
+                    startTime: "10:00",
+                    endTime: "11:30",
+                    title: lifeCommitmentUpdate.title,
+                    location: "",
+                });
+            }
+            if (remindersToSave.length > 0) {
+                const count = recordCalendarRemindersFromInteraction({
+                    characterIds: [session.contactId],
+                    reminders: remindersToSave,
+                    source: "chat",
+                    alsoWriteUserCalendar: true,
+                    sourceLabel: `与${character?.name || "TA"}的约定`,
+                });
+                for (const rem of remindersToSave) {
+                    upsertLifeCommitment(session.contactId, {
+                        kind: "once",
+                        title: rem.title,
+                        targetDate: rem.date,
+                        detail: rem.location ? `地点：${rem.location}` : undefined,
+                    });
+                }
+                if (count > 0) {
+                    showChatToast(`📌 已记入日历备忘：${remindersToSave[0].date.slice(5)} ${remindersToSave[0].title}`);
+                }
             }
         }
         if (!session.isGroup && characterRemarkForUser) {

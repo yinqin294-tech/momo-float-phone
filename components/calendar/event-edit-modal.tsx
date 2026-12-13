@@ -5,7 +5,8 @@ import { Input } from "../ui/form";
 import type { CalendarColorKey } from "@/lib/calendar-types";
 import { CALENDAR_COLOR_KEYS } from "@/lib/calendar-utils";
 
-import type { CalendarAvailability, CalendarItemKind } from "@/lib/calendar-types";
+import type { CalendarAvailability, CalendarImportanceTier, CalendarItemKind } from "@/lib/calendar-types";
+import { formatMemoryStageLabel, getScheduleMemoryStage } from "@/lib/life-memory-bridge";
 
 export type CalendarEventDraft = {
   id?: string;
@@ -18,8 +19,12 @@ export type CalendarEventDraft = {
   title: string;
   emoji: string;
   colorKey?: CalendarColorKey;
+  source?: "manual" | "generated";
   availability?: CalendarAvailability;
   kind?: CalendarItemKind;
+  importanceTier?: CalendarImportanceTier;
+  memoryPromoted?: "long_term" | "core";
+  reminderSource?: "chat" | "group_chat" | "story" | "manual";
   detail?: string;
   moodNote?: string;
   isSuddenEvent?: boolean;
@@ -69,9 +74,17 @@ export function CalendarEventEditModal({
         </div>
 
         <div className="modal-body hide-scrollbar flex flex-col gap-3 pb-10" data-ui="modal-body">
-          {(draft.detail || draft.moodNote || draft.availability) ? (
+          {(draft.detail || draft.moodNote || draft.availability || draft.kind === "reminder" || draft.memoryPromoted || draft.source === "generated") ? (
             <div className="calendar-life-event-preview">
               <div className="calendar-life-event-preview-head">
+                {draft.kind === "reminder" ? (
+                  <span className="calendar-life-avail-badge" data-memory="core">📌 约定备忘（永不遗忘）</span>
+                ) : null}
+                {draft.memoryPromoted === "core" ? (
+                  <span className="calendar-life-avail-badge" data-memory="core">💎 已入核心记忆</span>
+                ) : draft.memoryPromoted === "long_term" ? (
+                  <span className="calendar-life-avail-badge" data-memory="long_term">🧠 已入长期记忆</span>
+                ) : null}
                 {draft.availability ? (
                   <span className="calendar-life-avail-badge" data-availability={draft.availability}>
                     {draft.availability === "unreachable" ? "暂不可触达" : draft.availability === "busy" ? "忙碌中" : "在线可聊"}
@@ -80,6 +93,26 @@ export function CalendarEventEditModal({
                 {draft.isSuddenEvent ? <span className="calendar-life-avail-badge" data-sudden="true">⚡ 突发事件</span> : null}
                 {draft.kind === "chat" ? <span className="calendar-life-avail-badge">💬 聊天轨迹</span> : null}
                 {draft.kind === "anchor" ? <span className="calendar-life-avail-badge">📌 聊天实时决定</span> : null}
+                {draft.id && draft.source === "generated" && !draft.memoryPromoted && draft.kind !== "reminder" ? (
+                  <span className="calendar-life-avail-badge">
+                    {formatMemoryStageLabel(getScheduleMemoryStage({
+                      id: draft.id,
+                      date: draft.date,
+                      weekday: "",
+                      startTime: draft.startTime,
+                      endTime: draft.endTime,
+                      location: draft.location,
+                      title: draft.title,
+                      colorKey: draft.colorKey || "blue",
+                      source: draft.source,
+                      kind: draft.kind,
+                      importanceTier: draft.importanceTier,
+                      memoryPromoted: draft.memoryPromoted,
+                      createdAt: "",
+                      updatedAt: "",
+                    }))}
+                  </span>
+                ) : null}
               </div>
               {draft.detail ? <div className="calendar-life-event-preview-detail">{draft.detail}</div> : null}
               {draft.moodNote ? <div className="calendar-life-event-preview-mood">心情：{draft.moodNote}</div> : null}
