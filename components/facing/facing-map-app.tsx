@@ -9,14 +9,15 @@ import { getCharacterWorldGroup, loadCharacterWorldGroups } from "@/lib/characte
 import { loadChatScope } from "@/lib/chat-scope-storage";
 import { facingId, type FacingMeeting } from "@/lib/facing-storage";
 import { deleteMapVisitAndMemories } from "@/lib/facing-memory-deletion";
-import { loadWorldBooks, resolveUserIdentity, loadApiConfigs, loadBindingConfig, resolveBinding } from "@/lib/settings-storage";
+import { loadWorldBooks, resolveUserIdentity } from "@/lib/settings-storage";
 import { downloadFile } from "@/lib/download-utils";
 import { deleteThemeAsset, getThemeAssetDataUrl } from "@/lib/theme-storage";
-import { answerMapInvitation, enrichMapGenerationSources, calibrateFacingMap, extensionPosition, planFacingMap, refreshMapActivities, renderFacingMap, polishMapTilePlan, refineFacingMapPlan,
+import { answerMapInvitation, enrichMapGenerationSources, calibrateFacingMap, extensionPosition, generatePlaceInteriorPlan, generateRealWorldRegionPlan, hasFacingImageApiConfigured, planFacingMap, refreshMapActivities, renderFacingMap, resolveFacingMapTextApi, polishMapTilePlan, refineFacingMapPlan,
   type MapExtension, type MapPlan } from "@/lib/facing-map-engine";
-import { commitMapTile, createFacingAtlas, createMapInterior, loadFacingAtlases, loadFacingAtlas, loadMapPreferences,
+import { commitMapTextPlan, commitMapTile, createFacingAtlas, createMapInterior, FACING_MAP_UPDATED_EVENT, loadFacingAtlases, loadFacingAtlas, loadMapPreferences,
   mapPlace, mapPlacePath, mapJourneyRoute, mapJourneyFrame, mapActivitySnapshot, mapBoundaryTile, placeOnMapPage, saveMapPage, saveMapPreferences, storeMapTile, updateFacingAtlas, trimFacingMapSnapshots,
-  type FacingAtlas, type MapTile, type MapPlace, type MapPoint, type MapPreferences, type MapTrip } from "@/lib/facing-map-storage";
+  type FacingAtlas, type MapTile, type MapPlace, type MapPlaceCategory, type MapPoint, type MapPreferences, type MapTrip } from "@/lib/facing-map-storage";
+import { detectForeignRegion, getActiveForeignMapJobs, type ForeignMapJobInfo } from "@/lib/facing-calendar-map-bridge";
 import { MapSceneMatcher } from "./facing-map-scene-matcher";
 import { FacingPlaceSettings } from "./facing-place-settings";
 import { FacingMapCanvas } from "./facing-map-canvas";
@@ -56,6 +57,10 @@ export function FacingMapApp({ character, characters, currentMeeting, initialPar
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
   const [mapName, setMapName] = useState(world?.name ?? "我的世界地图");
+  const [createRegion, setCreateRegion] = useState("");
+  const [atlasRevision, setAtlasRevision] = useState(0);
+  const [bgJobs, setBgJobs] = useState<ForeignMapJobInfo[]>(() => getActiveForeignMapJobs(worldId));
+  const [bgNotice, setBgNotice] = useState("");
   const [characterIds, setCharacterIds] = useState(members.map(item => item.id));
   const [bookIds, setBookIds] = useState<string[]>([]);
   const [referenceCharacterIds,setReferenceCharacterIds]=useState<string[]>(members.map(item=>item.id));
@@ -99,10 +104,34 @@ export function FacingMapApp({ character, characters, currentMeeting, initialPar
   useEffect(()=>{onLocation?.(atlas&&(page?.parentPlaceId||userPlaceId)?{atlasId:atlas.id,placeId:page?.parentPlaceId||userPlaceId!}:undefined);},[atlas,page?.id,userPlaceId,onLocation]);
   const invitation = atlas?.invitations.find(item => item.id === invitationId);
   const selectedActivities = atlas && selected && page ? (snapshot?.entries ?? []).filter(entry => placeOnMapPage(atlas, entry.placeId, page.id)?.id === selected.id) : [];
-  const api = loadApiConfigs().find(item => item.id === resolveBinding(loadBindingConfig(), character.id, "facing").apiConfigId);
+  const api = resolveFacingMapTextApi(character.id);
+  const hasImageApi = hasFacingImageApiConfigured(character.id);
+  const atlases = useMemo(() => loadFacingAtlases(worldId), [worldId, atlasRevision, atlas?.id, atlas?.updatedAt]);
   const books = loadWorldBooks();
 
   useEffect(() => () => controller.current?.abort(), []);
+  useEffect(() => {
+    const onUpdated = (event: Event) => {
+      const detail = (event as CustomEvent<{ worldId?: string; atlasId?: string; reason?: string; message?: string }>).detail;
+      setBgJobs(getActiveForeignMapJobs(worldId));
+      setAtlasRevision(v => v + 1);
+      if (detail?.message) setBgNotice(detail.message);
+      setAtlas(current => {
+        if (current) {
+          const fresh = loadFacingAtlas(current.id);
+          if (fresh) return fresh;
+        }
+        return loadFacingAtlases(worldId)[0];
+      });
+    };
+    window.addEventListener(FACING_MAP_UPDATED_EVENT, onUpdated);
+    return () => window.removeEventListener(FACING_MAP_UPDATED_EVENT, onUpdated);
+  }, [worldId]);
+  useEffect(() => {
+    if (!bgNotice) return;
+    const timer = setTimeout(() => setBgNotice(""), 6500);
+    return () => clearTimeout(timer);
+  }, [bgNotice]);
   useEffect(()=>{
     if(!atlas)return;
     let active=true;const id=atlas.id;
@@ -144,11 +173,62 @@ export function FacingMapApp({ character, characters, currentMeeting, initialPar
     setSheet("generate");
     setBookIds([...(atlas?.worldBookIds ?? [])]);
   }
-  async function create() {
-    if (!mapName.trim()) { setError("请填写地图名称。"); return; }
-    await run("创建地图", async () => {
-      const saved = await createFacingAtlas(worldId, mapName.trim(), characterIds, bookIds);
-      setAtlas(saved); setPageId(saved.pages[0].id); setSheet(null);
+  async function create(generateRealWorldNow = false) {
+    const finalName = mapName.trim() || createRegion.trim();
+    if (!finalName) { setError("请填写地图名称或现实地区名。"); return; }
+    await run(generateRealWorldNow ? "正在按现实地理生成纯文本地图…" : "创建地图", async signal => {
+      let saved = await createFacingAtlas(worldId, finalName, characterIds, bookIds);
+      const regionText = createRegion.trim() || finalName;
+      const detectedForeign = detectForeignRegion(regionText);
+      if (detectedForeign) {
+        saved = await updateFacingAtlas(saved.id, cur => ({
+          ...cur,
+          country: detectedForeign.country,
+          city: detectedForeign.city || detectedForeign.country,
+          isForeign: true,
+        }));
+      }
+      if (generateRealWorldNow) {
+        const regionPlan = await generateRealWorldRegionPlan(character, regionText, [], settings, signal);
+        saved = await commitMapTextPlan(saved.id, saved.pages[0].id, regionPlan, { replaceExisting: true });
+      }
+      setAtlas(saved); setPageId(saved.pages[0].id); setCreateRegion(""); setSheet(null);
+    });
+  }
+  async function applyTextPlan() {
+    if (!atlas || !page) return;
+    if (!plan.places.length && !plan.description.trim()) { setError("请先生成或填写文字方案与地点。"); return; }
+    await run("正在应用纯文本矢量地图…", async () => {
+      const saved = await commitMapTextPlan(atlas.id, page.id, {
+        description: plan.description,
+        places: plan.places,
+        vectorLayer: plan.vectorLayer,
+        country: plan.country,
+        city: plan.city,
+      });
+      setAtlas(saved);
+      setSheet(null);
+      setCandidate(undefined);
+      setSelectedId(undefined);
+      setBgNotice(`已更新「${page.name}」纯文本矢量地图（${plan.places.length} 个地点）`);
+    });
+  }
+  async function generateInteriorNow() {
+    if (!atlas || !page || !page.parentPlaceId) return;
+    const parent = mapPlace(atlas, page.parentPlaceId)?.place;
+    if (!parent) return;
+    await run(`正在按现实结构生成「${parent.name}」内部地图…`, async signal => {
+      const interiorPlan = await generatePlaceInteriorPlan(character, atlas, parent, settings, signal);
+      let saved = await commitMapTextPlan(atlas.id, page.id, interiorPlan, { replaceExisting: true });
+      const firstId = saved.pages.find(item => item.id === page.id)?.places[0]?.id;
+      if (firstId) {
+        const updatedPage = saved.pages.find(item => item.id === page.id);
+        if (updatedPage && !updatedPage.entryPlaceId) {
+          saved = await saveMapPage(saved.id, { ...updatedPage, entryPlaceId: firstId });
+        }
+      }
+      setAtlas(saved);
+      setBgNotice(`已按现实结构生成「${parent.name}」内部地图（可随时编辑修改）`);
     });
   }
   function editSources() {
@@ -214,7 +294,7 @@ export function FacingMapApp({ character, characters, currentMeeting, initialPar
       } else {
         Object.assign(tile, extensionPosition(candidate.extension?.tile, candidate.extension?.direction ?? "right", tile.width, tile.height));
         const newPlaces = mapPlanPlaces(candidate.plan, tile);
-        setAtlas(await commitMapTile(atlas.id, page.id, tile, newPlaces, candidate.plan.description));
+        setAtlas(await commitMapTile(atlas.id, page.id, tile, newPlaces, candidate.plan.description, candidate.plan.vectorLayer));
       }
       setSheet(null); setCandidate(undefined); setSelectedId(undefined);
     });
@@ -394,22 +474,63 @@ export function FacingMapApp({ character, characters, currentMeeting, initialPar
         <select aria-label="选择地图" value={atlas.id} disabled={!!busy || !!animation} onChange={event => {
           const next = loadFacingAtlas(event.target.value);
           if (next) { setAtlas(next); setPageId(next.pages[0]?.id); setSelectedId(undefined); setSnapshotId(undefined); }
-        }}>{loadFacingAtlases(worldId).map(item => <option key={item.id} value={item.id}>{item.name}</option>)}</select>
+        }}>{atlases.map(item => <option key={item.id} value={item.id}>{item.isForeign ? "✈️ " : ""}{item.name}</option>)}</select>
+        {page.tiles.length > 0 && (
+          <button
+            type="button"
+            className="facing-small"
+            disabled={!!busy || !!animation}
+            aria-pressed={settings.renderMode === "vector"}
+            onClick={() => {
+              const nextMode = settings.renderMode === "vector" ? "auto" : "vector";
+              setSettings(cur => ({ ...cur, renderMode: nextMode }));
+              void saveMapPreferences({ renderMode: nextMode });
+            }}
+          >
+            {settings.renderMode === "vector" ? "切底图" : "纯文本"}
+          </button>
+        )}
         <button type="button" className="facing-small" disabled={!!busy || !!animation} onClick={() => setSheet("create")}><Plus size={14} />新建</button>
-        <button type="button" className="facing-small" disabled={!!busy || !!animation} onClick={() => { setMapName(atlas.name); setDeleteConfirm(false); setSheet("manage"); }}>管理地图</button>
-        <button type="button" className="facing-small" disabled={!!busy || !!animation} onClick={() => { setEditing(!editing); setTileEditing(false); }} aria-pressed={editing}>{editing ? "完成编辑" : "编辑地图"}</button>
+        <button type="button" className="facing-small" disabled={!!busy || !!animation} onClick={() => { setMapName(atlas.name); setDeleteConfirm(false); setSheet("manage"); }}>管理</button>
+        <button type="button" className="facing-small" disabled={!!busy || !!animation} onClick={() => { setEditing(!editing); setTileEditing(false); }} aria-pressed={editing}>{editing ? "完成" : "编辑"}</button>
       </div>
+      {(bgJobs.length > 0 || bgNotice) && (
+        <div className="fmap-bg-banner" role="status">
+          <strong>
+            {bgJobs.length > 0
+              ? `✈️ 后台正在按现实地理生成国外地图：${bgJobs.map(item => item.regionLabel).join("、")}…`
+              : bgNotice}
+          </strong>
+          {bgJobs.length === 0 && bgNotice && (
+            <button type="button" className="facing-icon" aria-label="关闭提示" onClick={() => setBgNotice("")}><X size={14} /></button>
+          )}
+        </div>
+      )}
       <div className="fmap-stage" data-blurred={animation?.mode === "car" ? "true" : undefined}>
         <FacingMapCanvas atlas={atlas} page={page} characters={characters} snapshot={snapshot} selectedId={selectedId}
+          renderMode={settings.renderMode ?? "auto"}
           userPlaceId={userPlaceId} userAvatar={identity?.avatarUrl} userName={identity?.name ?? "你"}
           editing={editing && !busy && !animation} tileEditing={tileEditing && !busy && !animation} selectedTileId={selectedTileId}
           onTile={setSelectedTileId} onTileMove={(id, point) => { const tile = page.tiles.find(item => item.id === id); if (tile && !busy) void saveTile({ ...tile, ...point }); }}
           travel={animation?.mode === "route" ? { paths: animatedPaths, dashed: settings.line === "dashed" } : undefined}
           onPlace={id => { if (!busy && !animation) void selectPlace(id); }} onPoint={point => { if (!busy && !animation) addPoint(point); }}
           onMove={(id, point) => void movePlace(id, point)} />
+      {page.parentPlaceId && !page.places.length && !busy && !animation && (
+        <div className="fmap-interior-cta">
+          <p>「{page.name}」的内部地图还是空的，可以按现实建筑结构一键生成纯文本平面图（生成后可自由编辑）。</p>
+          <button type="button" className="facing-primary" onClick={() => void generateInteriorNow()}>一键生成内部地图（免生图）</button>
+        </div>
+      )}
       {tileEditing && !animation && <div className="fmap-tile-tools"><span>拖动图块调整位置</span><button type="button" className="facing-small" onClick={() => setSheet("tiles")}>编辑所选图块</button><button type="button" className="facing-small" onClick={() => setTileEditing(false)}>完成移动</button></div>}
       {selected && !tileEditing && !animation && <div className="fmap-detail">
         <div className="facing-row"><h2>{selected.name}</h2><button className="facing-icon" aria-label="关闭地点介绍" onClick={() => setSelectedId(undefined)}><X size={16} /></button></div>
+        {(selected.district || selected.address || selected.source === "calendar") && (
+          <div className="fmap-meta-chips">
+            {selected.source === "calendar" && <span className="fmap-meta-chip" data-source="calendar">📅 来自日程同步</span>}
+            {selected.district && <span className="fmap-meta-chip">{selected.district}</span>}
+            {selected.address && <span className="fmap-meta-chip">{selected.address}</span>}
+          </div>
+        )}
         <p>{selected.description || "可以在编辑模式里补充地点介绍。"}</p>
         {selectedActivities.map(entry => {
           const member = characters.find(item => item.id === entry.characterId);
@@ -425,7 +546,12 @@ export function FacingMapApp({ character, characters, currentMeeting, initialPar
         <div className="facing-choices">
           <button type="button" className="facing-small" disabled={!!busy} onClick={()=>setSheet("place-life")}>家的归属与氛围音</button>
           <button type="button" className="facing-small" disabled={!!busy} onClick={()=>{setSceneMatchPlaceId(selected.id);setSheet("scene-match");}}>设置地点场景</button>
-          <button type="button" className="facing-small" disabled={!!busy} onClick={() => void interior()}>进入内部地图</button>
+          <button type="button" className="facing-small" disabled={!!busy} onClick={() => void interior()}>
+            {(() => {
+              const sub = atlas.pages.find(item => item.parentPlaceId === selected.id);
+              return sub && sub.places.length > 0 ? `进入内部地图（${sub.places.length}个区域）` : "进入内部地图";
+            })()}
+          </button>
           <button type="button" className="facing-small" disabled={!!busy} onClick={() => setSheet("templates")}>套用场所模板</button>
           <button type="button" className="facing-primary" disabled={!!busy} onClick={() => prepareTrip()}>前往这里</button>
           <button type="button" className="facing-small" disabled={!!busy} onClick={() => void exportMap(true)}>导出此地点</button>
@@ -492,15 +618,25 @@ export function FacingMapApp({ character, characters, currentMeeting, initialPar
         </div>}
     </MapSheet>}
     {(sheet === "create" || sheet === "sources") && <MapSheet title={sheet === "create" ? "创建世界地图" : "生活角色"} onClose={closeSheet}>
-      {sheet === "create" && <label>地图名称<input value={mapName} onChange={event => setMapName(event.target.value)} /></label>}
+      {sheet === "create" && <>
+        <label>地图名称<input value={mapName} placeholder="如：上海生活圈 / 日本东京旅途" onChange={event => setMapName(event.target.value)} /></label>
+        <label>现实城市 / 国家（可选，填了可直接按现实地理一键生成纯文本地图）
+          <input value={createRegion} placeholder="如：中国上海、日本东京、法国巴黎（生成后可自由改）" onChange={event => setCreateRegion(event.target.value)} />
+        </label>
+      </>}
       <fieldset><legend>在这个世界生活的角色（可多选）</legend>{characters.map(item => <label key={item.id} className="fmap-check">
         <input type="checkbox" disabled={!characterIds.includes(item.id) && !!mapCharacterResidence(item.id) && mapCharacterResidence(item.id) !== worldId} checked={characterIds.includes(item.id)} onChange={() => setCharacterIds(toggle(characterIds, item.id))} />{item.name}{mapCharacterResidence(item.id) && mapCharacterResidence(item.id) !== worldId && <small>已在其他世界生活</small>}
       </label>)}</fieldset>
       {sheet === "create" && <fieldset><legend>参考世界书（可多选）</legend>{books.map(book => <label key={book.id} className="fmap-check">
         <input type="checkbox" checked={bookIds.includes(book.id)} onChange={() => setBookIds(toggle(bookIds, book.id))} />{book.name}
       </label>)}{!books.length && <p>暂无世界书</p>}</fieldset>}
-      <p className="fmap-note">生活角色决定这个世界的居民、地图动向与同行名单；先从原世界移除，才能加入另一个世界。生成地图时可以另选参考世界书。</p>
-      <button type="button" className="facing-primary" disabled={!!busy} onClick={() => void (sheet === "create" ? create() : saveSources())}>{sheet === "create" ? "创建并打开" : "保存生活角色"}</button>
+      <p className="fmap-note">生活角色决定这个世界的居民、地图动向与同行名单；同一世界下可拥有多张地图（如本地主地图 + 多张国外旅游地图）。</p>
+      {sheet === "create" && (
+        <button type="button" className="facing-primary" disabled={!!busy || !(createRegion.trim() || mapName.trim())} onClick={() => void create(true)}>
+          按现实地理创建纯文本地图 · {api?.defaultModel ?? "需先选文字API"}
+        </button>
+      )}
+      <button type="button" className={sheet === "create" ? "facing-soft" : "facing-primary"} disabled={!!busy} onClick={() => void (sheet === "create" ? create(false) : saveSources())}>{sheet === "create" ? "仅创建空白地图" : "保存生活角色"}</button>
     </MapSheet>}
     {sheet === "scene-match" && atlas && page && <MapSceneMatcher atlas={atlas} page={page} placeId={sceneMatchPlaceId} characters={characters} initialCharacterId={character.id} onClose={closeSheet} onSave={setAtlas}/>}
     {sheet === "place-life" && atlas && (selected||page?.parentPlaceId) && <FacingPlaceSettings atlas={atlas} placeId={selected?.id||page!.parentPlaceId!} characters={members} onSave={setAtlas} onClose={closeSheet} onMatch={(current,id)=>{setAtlas(current);setSceneMatchPlaceId(id);setSheet("scene-match");}}/>}
@@ -553,9 +689,28 @@ export function FacingMapApp({ character, characters, currentMeeting, initialPar
         <button type="button" className="facing-soft" disabled={!!busy || !plan.description.trim()} onClick={() => void saveTilePlan()}>保存描述、地点与区域</button>
       </>}
       {extension && <p className="fmap-note">使用相邻图块的边缘作为参考。保存时保留原图；请预览道路与河流是否衔接。</p>}
+      {!replacement && (
+        <>
+          <button
+            type="button"
+            className={hasImageApi ? "facing-soft" : "facing-primary"}
+            disabled={!!busy || (!plan.description.trim() && !plan.places.length)}
+            onClick={() => void applyTextPlan()}
+          >
+            直接应用为纯文本矢量地图（无需生图 API）
+          </button>
+          <p className="fmap-note">
+            {hasImageApi
+              ? "采用类高德/Apple Maps 现代纯文本矢量视图展示街区、道路与地标，后续也可随时再补生图或上传底图。"
+              : "当前未配置生图 API：点击上方按钮即可直接落地为纯文本现代矢量地图，完整支持缩放、点进内部地图与角色出行。"}
+          </p>
+        </>
+      )}
       <button type="button" className="facing-soft" disabled={!!busy || !plan.description.trim()} onClick={() => uploading.current?.click()}>上传已有地图</button>
       <p className="fmap-note">上传后先预览，点击确认应用，使用当前文字方案的地点清单与坐标，不调用图片API。</p>
-      <button type="button" className="facing-primary" disabled={!!busy || !plan.description.trim()} onClick={() => void generateImage()}>确认生成地图 · 图片API</button>
+      <button type="button" className={hasImageApi ? "facing-primary" : "facing-soft"} disabled={!!busy || !plan.description.trim()} onClick={() => void generateImage()}>
+        {hasImageApi ? "确认生成地图 · 图片API" : "生成地图图片（未配置生图API）"}
+      </button>
       {candidate && <><img className="fmap-candidate" src={candidate.url} alt="地图候选图" />
         {candidate.extension && page && <MapExpansionPreview page={page} source={candidate.url} extension={candidate.extension} />}
         <div className="facing-pair"><button type="button" className="facing-primary" disabled={!!busy} onClick={() => void saveImage()}>{candidate.uploaded ? "确认应用已有地图" : candidate.replacement ? "保存并替换所选图块" : "保存并加入地图"}</button>
@@ -566,6 +721,25 @@ export function FacingMapApp({ character, characters, currentMeeting, initialPar
     </MapSheet>}
     {sheet === "edit" && placeDraft && <MapSheet title="编辑地点" onClose={closeSheet}>
       <label>地点名称<input value={placeDraft.name} onChange={event => setPlaceDraft({ ...placeDraft, name: event.target.value })} /></label>
+      <label>地点类型
+        <select value={placeDraft.category ?? (page?.parentPlaceId ? "room" : "other")} onChange={event => setPlaceDraft({ ...placeDraft, category: event.target.value as MapPlaceCategory })}>
+          <option value="landmark">地标 / 景点</option>
+          <option value="home">住所 / 家</option>
+          <option value="work">工作 / 公司</option>
+          <option value="food">餐饮 / 咖啡</option>
+          <option value="shop">购物 / 商圈</option>
+          <option value="transit">交通枢纽</option>
+          <option value="park">公园 / 自然</option>
+          <option value="culture">文化 / 校园</option>
+          <option value="hotel">酒店 / 住宿</option>
+          <option value="room">室内房间 / 区域</option>
+          <option value="other">其他</option>
+        </select>
+      </label>
+      <div className="facing-pair">
+        <label>街区 / 楼层<input value={placeDraft.district ?? ""} placeholder="如：涩谷区 / 2F" onChange={event => setPlaceDraft({ ...placeDraft, district: event.target.value })} /></label>
+        <label>地址 / 方位<input value={placeDraft.address ?? ""} placeholder="如：神宫前 / 靠窗" onChange={event => setPlaceDraft({ ...placeDraft, address: event.target.value })} /></label>
+      </div>
       <label>地点介绍<textarea aria-label="地点介绍" value={placeDraft.description} onChange={event => setPlaceDraft({ ...placeDraft, description: event.target.value })} /></label>
       <div className="facing-pair">{(["x", "y"] as const).map(axis => <label key={axis}>{axis.toUpperCase()}<input type="number" value={Math.round(placeDraft[axis])}
         onChange={event => setPlaceDraft({ ...placeDraft, [axis]: +event.target.value })} /></label>)}</div>

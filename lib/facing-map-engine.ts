@@ -16,12 +16,65 @@ import { cleanStreamText } from "./stream-preview";
 import { isNovelAiResolution } from "./novelai-image-config";
 import { getThemeAssetDataUrl } from "./theme-storage";
 import { facingId } from "./facing-storage";
-import { loadFacingAtlas, mapPlace, mapPlacePath, updateFacingAtlas,
-  type FacingAtlas, type FacingMapPage, type MapInvitation, type MapPlace, type MapPoint, type MapPreferences, type MapSnapshot, type MapTile } from "./facing-map-storage";
+import { loadFacingAtlas, loadMapPreferences, mapPlace, mapPlacePath, updateFacingAtlas,
+  type FacingAtlas, type FacingMapPage, type MapInvitation, type MapPlace, type MapPlaceCategory, type MapPoint, type MapPreferences, type MapSnapshot, type MapTile,
+  type MapVectorLayer, type MapVectorRoad, type MapVectorRoadKind, type MapVectorZone, type MapVectorZoneKind } from "./facing-map-storage";
 import type { LLMMessage } from "./llm-prompt-assembler";
+import type { ApiConfig } from "./settings-types";
 
-export type MapPlan = { description: string; places: MapPlace[] };
+export type MapPlan = {
+  description: string;
+  places: MapPlace[];
+  vectorLayer?: MapVectorLayer;
+  country?: string;
+  city?: string;
+};
 export type MapExtension = { tile?: MapTile; direction: "right" | "left" | "top" | "bottom" };
+
+const PLACE_CATEGORIES = new Set<MapPlaceCategory>([
+  "home", "work", "food", "shop", "transit", "park", "culture", "hotel", "landmark", "room", "other",
+]);
+const ZONE_KINDS = new Set<MapVectorZoneKind>([
+  "district", "park", "water", "commercial", "residential", "campus", "building", "room", "corridor",
+]);
+const ROAD_KINDS = new Set<MapVectorRoadKind>([
+  "highway", "avenue", "street", "metro", "river", "corridor",
+]);
+
+/** 解析面对面地图专属文字 API：优先面对面内部独立设置，未单独设置时再回退面对面/聊天默认绑定。 */
+export function resolveFacingMapTextApi(characterId?: string): ApiConfig | undefined {
+  const configs = loadApiConfigs();
+  const prefs = loadMapPreferences();
+  if (prefs.textApiConfigId) {
+    const dedicated = configs.find(item => item.id === prefs.textApiConfigId);
+    if (dedicated) return dedicated;
+  }
+  const bindings = loadBindingConfig();
+  if (characterId) {
+    const facingSlot = resolveBinding(bindings, characterId, "facing");
+    const facingApi = configs.find(item => item.id === facingSlot.apiConfigId);
+    if (facingApi) return facingApi;
+    const chatSlot = resolveBinding(bindings, characterId, "chat");
+    const chatApi = configs.find(item => item.id === chatSlot.apiConfigId);
+    if (chatApi) return chatApi;
+  }
+  return configs.find(item => item.apiKey?.trim() || item.baseUrl?.trim()) ?? configs[0];
+}
+
+/** 判断面对面是否已配置可用生图 API（未配置时自动引导走纯文本矢量地图模式）。 */
+export function hasFacingImageApiConfigured(characterId?: string): boolean {
+  try {
+    const configured = resolveConfiguredImageGenerationSettings(characterId, "facing");
+    if (!configured.enabled) return false;
+    if (configured.provider === "novelai") {
+      return Boolean(configured.novelai?.apiKey?.trim());
+    }
+    const active = configured.openaiPresets?.find(p => p.id === configured.activeOpenAiPresetId) ?? configured.openaiPresets?.[0];
+    return Boolean((active?.apiKey || configured.apiKey || "").trim() && (active?.baseUrl || configured.baseUrl || "").trim());
+  } catch {
+    return false;
+  }
+}
 export type MapGenerationSources = { atlas: FacingAtlas; characters: Character[]; worldBookIds?: string[]; referenceCharacterIds?:string[]; includeUser?:boolean; memory?:Awaited<ReturnType<typeof characterMemory>>[] };
 export function mapGenerationSources(sources?: MapGenerationSources) {
   if (!sources) return undefined;
@@ -36,30 +89,97 @@ function object(value: unknown): Record<string, unknown> {
 }
 function text(value: unknown) { return typeof value === "string" ? value.trim() : ""; }
 function coordinate(value: unknown) { return typeof value === "number" && Number.isFinite(value) ? Math.max(0, Math.min(1000, value)) : 500; }
-export function parseMapPlan(raw: string): MapPlan {
-  const data = object(JSON.parse(jsonrepair(raw.trim().replace(/^```(?:json)?\s*|\s*```$/gi, ""))));
-  if (!text(data.description)) throw new Error("地图方案缺少画面描述，请编辑后重试。");
-  const places = Array.isArray(data.places) ? data.places : [];
-  return { description: text(data.description), places: places.map(object).filter(place => text(place.name)).map(place => ({
-    id: facingId(), name: text(place.name).slice(0, 80), description: text(place.description), x: coordinate(place.x), y: coordinate(place.y),
-  })) };
+
+function normalizePlaceCategory(value: unknown, isInterior = false): MapPlaceCategory {
+  const raw = text(value).toLowerCase() as MapPlaceCategory;
+  if (PLACE_CATEGORIES.has(raw)) return raw;
+  return isInterior ? "room" : "other";
 }
+
+function parseVectorLayer(rawLayer: unknown, isInterior: boolean, fallbackRegion?: string): MapVectorLayer | undefined {
+  if (!rawLayer || typeof rawLayer !== "object" || Array.isArray(rawLayer)) return undefined;
+  const obj = rawLayer as Record<string, unknown>;
+  const rawZones = Array.isArray(obj.zones) ? obj.zones : [];
+  const rawRoads = Array.isArray(obj.roads) ? obj.roads : [];
+  const zones: MapVectorZone[] = rawZones.map(object).filter(z => text(z.name)).slice(0, 24).map(z => {
+    const kind = ZONE_KINDS.has(text(z.kind) as MapVectorZoneKind)
+      ? (text(z.kind) as MapVectorZoneKind)
+      : (isInterior ? "room" : "district");
+    const x = coordinate(z.x);
+    const y = coordinate(z.y);
+    const width = typeof z.width === "number" && Number.isFinite(z.width) ? Math.max(60, Math.min(1000 - x, z.width)) : 220;
+    const height = typeof z.height === "number" && Number.isFinite(z.height) ? Math.max(50, Math.min(1000 - y, z.height)) : 160;
+    return { id: facingId(), name: text(z.name).slice(0, 32), kind, x, y, width, height };
+  });
+  const roads: MapVectorRoad[] = rawRoads.map(object).slice(0, 20).flatMap(r => {
+    const pts = Array.isArray(r.points)
+      ? r.points.map(object).filter(p => typeof p.x === "number" && typeof p.y === "number").map(p => ({ x: coordinate(p.x), y: coordinate(p.y) }))
+      : [];
+    if (pts.length < 2) return [];
+    const kind = ROAD_KINDS.has(text(r.kind) as MapVectorRoadKind)
+      ? (text(r.kind) as MapVectorRoadKind)
+      : (isInterior ? "corridor" : "avenue");
+    return [{ id: facingId(), name: text(r.name).slice(0, 32) || undefined, kind, points: pts }];
+  });
+  if (!zones.length && !roads.length) return undefined;
+  return {
+    style: obj.style === "interior" || isInterior ? "interior" : "city",
+    regionLabel: text(obj.regionLabel).slice(0, 48) || fallbackRegion,
+    scaleHint: text(obj.scaleHint).slice(0, 24) || (isInterior ? "室内约 20 m" : "约 2 km"),
+    zones,
+    roads,
+  };
+}
+
+export function parseMapPlan(raw: string, options?: { isInterior?: boolean; fallbackRegion?: string }): MapPlan {
+  const data = object(JSON.parse(jsonrepair(raw.trim().replace(/^```(?:json)?\s*|\s*```$/gi, ""))));
+  const placesRaw = Array.isArray(data.places) ? data.places : [];
+  const isInterior = Boolean(options?.isInterior);
+  const places: MapPlace[] = placesRaw.map(object).filter(place => text(place.name)).map(place => ({
+    id: facingId(),
+    name: text(place.name).slice(0, 80),
+    description: text(place.description),
+    x: coordinate(place.x),
+    y: coordinate(place.y),
+    category: normalizePlaceCategory(place.category, isInterior),
+    ...(text(place.address) ? { address: text(place.address).slice(0, 80) } : {}),
+    ...(text(place.district) ? { district: text(place.district).slice(0, 40) } : {}),
+    ...(text(place.country) ? { country: text(place.country).slice(0, 40) } : {}),
+    ...(text(place.city) ? { city: text(place.city).slice(0, 40) } : {}),
+    source: "ai",
+  }));
+  const description = text(data.description) || (places.length ? `包含 ${places.map(p => p.name).join("、")} 的地图布局。` : "");
+  if (!description) throw new Error("地图方案缺少画面描述，请编辑后重试。");
+  const vectorLayer = parseVectorLayer(data.vectorLayer, isInterior, options?.fallbackRegion);
+  return {
+    description,
+    places,
+    ...(vectorLayer ? { vectorLayer } : {}),
+    ...(text(data.country) ? { country: text(data.country).slice(0, 40) } : {}),
+    ...(text(data.city) ? { city: text(data.city).slice(0, 40) } : {}),
+  };
+}
+
 async function request(lead: Character, instructions: string, content: string | LLMMessage["content"], signal: AbortSignal, vision = false) {
-  const slot = resolveBinding(loadBindingConfig(), lead.id, "facing");
-  const api = loadApiConfigs().find(item => item.id === slot.apiConfigId);
-  if (!api) throw new Error("请先为面对面绑定文字 API。");
-  if (vision && !api.enableImageRecognition) throw new Error("请先在文字 API 设置中开启识图。");
+  const api = resolveFacingMapTextApi(lead.id);
+  if (!api) throw new Error("请先在面对面「地图设置」中选择地图生成文字 API（或在设置 → API 设置中添加）。");
+  if (vision && !api.enableImageRecognition) throw new Error("请先在对应文字 API 设置中开启识图。");
   const raw = await sendLLMRequestPreferStream(api, null, [{ role: "system", content: instructions }, { role: "user", content }], [],
     { characterName: lead.name }, { appId: "facing_map", signal, skipOutputRegex: true });
   throwIfAborted(signal);
   return cleanStreamText(raw, { stripXmlTags: ["think", "thinking", "analysis", "reasoning"] }).replace(/^```(?:json)?\s*|\s*```$/gi, "").trim();
 }
+
 export async function planFacingMap(lead: Character, atlas: FacingAtlas, page: FacingMapPage, characters: Character[],
   requirement: string, preferences: MapPreferences, signal: AbortSignal, extension?: MapExtension, sources?: MapGenerationSources): Promise<MapPlan> {
   const books = loadWorldBooks().filter(book => (sources?.worldBookIds ?? atlas.worldBookIds).includes(book.id));
+  const realWorld = preferences.realWorldGeography !== false;
+  const isInterior = Boolean(page.parentPlaceId);
   const input = {
     参考资料: mapGenerationSources(sources),
-    世界: loadCharacterWorldGroups().find(group => group.id === atlas.worldId)?.description, 地图: page.name,
+    世界: loadCharacterWorldGroups().find(group => group.id === atlas.worldId)?.description,
+    地图: page.name,
+    国家城市: [atlas.country, atlas.city].filter(Boolean).join(" · ") || undefined,
     上级地点: page.parentPlaceId ? mapPlacePath(atlas, page.parentPlaceId) : undefined,
     已有地点: page.places, 扩展方向: extension?.direction,
     用户要求: requirement, 画面描述额外提示词: preferences.descriptionPrompt,
@@ -69,14 +189,78 @@ export async function planFacingMap(lead: Character, atlas: FacingAtlas, page: F
     世界书: books.map(book => ({ name: book.name, entries: book.entries.filter(entry => !entry.disable).map(entry => entry.content) })),
   };
   const raw = await request(lead, [
-    "根据用户选中的世界书、角色与要求，规划一张可交互地图。只返回 JSON，description 是给图片模型的完整地图绘图提示词，places 是地点列表。",
-    "图片采用简洁的半俯视地图插画，保持空间结构清楚，提供地点的可见建筑或房间以及自然相连的通道。前往时程序直接连接起终点。图片里不画角色头像、文字标签、按钮或UI。",
-    page.parentPlaceId ? "这是一个地点的内部平面图，规划房间、设施或楼层区域，保留门与走廊的空间。" : "这是一个世界的局部活动地图，依据人物设定组织住所、工作地和常去地点。",
+    "根据用户选中的世界书、角色与要求，规划一张可交互地图（同时支持纯文本现代矢量地图视图和生图底图）。只返回 JSON。",
+    realWorld
+      ? (isInterior
+        ? "【现实结构原则】严格参考现实中同类或该真实地点的建筑结构与动线来规划内部房间/功能区（如入口、大堂、核心区域、休息区、露台/二楼等），保持真实可信。"
+        : "【现实地理原则】严格依据现实世界中的真实地理方位（北上南下、西左东右）、真实行政区/街区、真实水系公园、真实主干道/地铁线和真实代表性地标来规划坐标与布局。")
+      : "",
+    "description 是完整地图布局与视觉描述；places 是可点击交互地点列表；vectorLayer 是现代地图App风格的纯文本矢量底图（包含 zones 区域/房间色块 和 roads 道路/河流/走廊折线）。",
+    isInterior
+      ? "这是一个地点的内部平面图，规划 4~9 个内部房间、设施或楼层区域，vectorLayer.style 填 \"interior\"，zones 的 kind 用 room/corridor/building，roads 用 corridor。"
+      : "这是一个城市/区域级活动地图，依据现实地理与人物设定组织 6~12 个地点，vectorLayer.style 填 \"city\"，zones 的 kind 用 district/park/water/commercial/residential/campus，roads 用 highway/avenue/street/metro/river。",
     extension ? "只规划新增的区域与新地点，在指定边缘延续现有道路、河流和地图视觉风格。" : "",
-    "每个地点提供 name、description、x、y。坐标相对于本次生成图片归一化到0至1000，左上为(0,0)，右下为(1000,1000)。在description里说明建筑或房间布局与对应坐标。",
-    '返回 {"description":"完整绘图描述","places":[{"name":"地点名","description":"介绍","x":300,"y":450}]}。',
+    "坐标统一归一化到 0~1000（左上 0,0，右下 1000,1000），地点间保留适当间距避免文字重叠。",
+    '严格返回 JSON：{"country":"国家名(可选)","city":"城市名(可选)","description":"完整地图布局与绘图描述","places":[{"name":"地点名","description":"简短介绍","category":"home|work|food|shop|transit|park|culture|hotel|landmark|room|other","district":"所属街区或楼层","address":"现实方位或细节","x":300,"y":450}],"vectorLayer":{"style":"city或interior","regionLabel":"地区或场所标题","scaleHint":"如 约2km 或 室内约20m","zones":[{"name":"区/公园/河/房间名","kind":"district|park|water|commercial|residential|campus|building|room|corridor","x":80,"y":80,"width":280,"height":220}],"roads":[{"name":"道路/地铁/走廊名","kind":"highway|avenue|street|metro|river|corridor","points":[{"x":50,"y":500},{"x":950,"y":480}]}]}}',
   ].filter(Boolean).join("\n"), JSON.stringify(input), signal);
-  return parseMapPlan(raw);
+  return parseMapPlan(raw, { isInterior, fallbackRegion: page.name });
+}
+
+/** 按现实建筑/场所结构，一键生成某个具体地点的内部平面地图方案（免生图即可直接使用）。 */
+export async function generatePlaceInteriorPlan(
+  lead: Character,
+  atlas: FacingAtlas,
+  parentPlace: MapPlace,
+  preferences: MapPreferences,
+  signal: AbortSignal,
+): Promise<MapPlan> {
+  const realWorld = preferences.realWorldGeography !== false;
+  const input = {
+    所属地图: atlas.name,
+    国家城市: [atlas.country, atlas.city].filter(Boolean).join(" · ") || undefined,
+    地点名称: parentPlace.name,
+    地点类型: parentPlace.category,
+    地点地址: parentPlace.address || parentPlace.district,
+    地点介绍: parentPlace.description,
+    额外提示词: preferences.descriptionPrompt || undefined,
+    角色参考: { name: lead.name, persona: lead.persona?.slice(0, 800) },
+  };
+  const raw = await request(lead, [
+    "你要为面对面互动地图中的某个具体地点，规划一张「内部平面地图」，供用户点击进入后在内部各个房间/区域漫游和见面。",
+    realWorld
+      ? "请依据现实世界中该地点（或同类真实场所）的真实建筑动线、楼层与功能分区来设计内部布局，使房间名称、相对位置和连接走廊贴近现实体验。"
+      : "请结合地点介绍与角色设定设计合理的内部房间布局。",
+    "规划 4~8 个可点击互动的内部节点（places），包含清晰的入口位置（放在底部或一侧）和内部核心区域；同时给出 vectorLayer（style 为 \"interior\"），用 zones 画出各房间/功能区矩形轮廓，用 roads（kind: \"corridor\"）画出主通道。",
+    "所有坐标在 0~1000 之间，各节点分散清晰不重叠。只返回合法 JSON：",
+    '{"description":"内部平面布局描述","places":[{"name":"区域/房间名","description":"氛围与细节","category":"room","district":"如 1F/2F/室外露台","address":"方位说明","x":300,"y":450}],"vectorLayer":{"style":"interior","regionLabel":"场所名 · 内部平面","scaleHint":"约 25 m","zones":[{"name":"房间名","kind":"room","x":120,"y":120,"width":260,"height":200}],"roads":[{"name":"主通道","kind":"corridor","points":[{"x":500,"y":880},{"x":500,"y":200}]}]}}',
+  ].join("\n"), JSON.stringify(input), signal);
+  return parseMapPlan(raw, { isInterior: true, fallbackRegion: `${parentPlace.name} · 内部平面` });
+}
+
+/** 按现实地理方位，生成一整张指定城市/国外旅游目的地的纯文本现代矢量地图方案。 */
+export async function generateRealWorldRegionPlan(
+  lead: Character,
+  regionName: string,
+  seedPlaces: Array<{ name: string; note?: string }>,
+  preferences: MapPreferences,
+  signal: AbortSignal,
+  extraContext?: string,
+): Promise<MapPlan> {
+  const input = {
+    目标现实地区: regionName,
+    必须纳入的日程地点: seedPlaces,
+    参考角色: { name: lead.name, persona: lead.persona?.slice(0, 600) },
+    补充背景: extraContext || undefined,
+    额外提示词: preferences.descriptionPrompt || undefined,
+  };
+  const raw = await request(lead, [
+    "你要根据现实世界的真实地理信息，为面对面互动地图生成一整张城市/旅游目的地的现代地图 App 风格纯文本矢量地图。",
+    "严格遵守现实世界地理方位（北上南下、西左东右）：标出该地真实的主要片区/行政区（district/commercial/residential）、真实公园绿地（park）、真实河流/海湾（water）、真实主干道/地铁环线（highway/avenue/metro/river）。",
+    "生成 7~12 个真实存在的代表性地标、商圈、交通枢纽、住宿/餐饮与打卡点，并且必须把「必须纳入的日程地点」全部收录进 places 中，按真实相对位置落点（坐标 80~920 之间，避免重叠）。",
+    "只返回合法 JSON：",
+    '{"country":"所属国家","city":"城市/地区名","description":"该地区真实地理格局与风貌描述","places":[{"name":"真实地标或日程地点","description":"简短特色介绍","category":"landmark|food|shop|transit|park|culture|hotel|home|work|other","district":"所属区/街区","address":"真实方位或地段","x":420,"y":360}],"vectorLayer":{"style":"city","regionLabel":"国家 · 城市","scaleHint":"约 5 km","zones":[{"name":"真实街区/公园/水系名","kind":"district|park|water|commercial|residential|campus","x":100,"y":120,"width":260,"height":200}],"roads":[{"name":"真实主干道/河流/地铁线","kind":"highway|avenue|street|metro|river","points":[{"x":80,"y":500},{"x":920,"y":460}]}]}}',
+  ].join("\n"), JSON.stringify(input), signal);
+  return parseMapPlan(raw, { isInterior: false, fallbackRegion: regionName });
 }
 export async function mapTileReference(tile: MapTile, direction: MapExtension["direction"]) {
   const source = await getThemeAssetDataUrl(tile.mediaId);
@@ -101,11 +285,16 @@ export function extensionPosition(tile: MapTile | undefined, direction: MapExten
 }
 export async function refineFacingMapPlan(lead: Character, plan: MapPlan, requirement: string, preferences: MapPreferences, signal: AbortSignal, sources?: MapGenerationSources): Promise<MapPlan> {
   const raw = await request(lead, [
-    "根据用户补充要求继续扩充、润色已有地图文字方案。以原方案为基础，保留未要求修改的地点名称、坐标与空间关系；可按要求增加地点和区域。返回完整更新后的方案。",
-    '只返回JSON：{"description":"完整画面描述","places":[{"name":"地点名","description":"介绍","x":300,"y":450}]}。坐标归一化至0到1000。',
-  ].join("\n"), JSON.stringify({ 原方案: plan, 参考资料: mapGenerationSources(sources), 补充要求: requirement, 额外提示词: preferences.descriptionPrompt, 宽高: [preferences.width, preferences.height] }), signal);
-  const result = parseMapPlan(raw);
-  return { ...result, places: result.places.map(place => ({ ...place, id: plan.places.find(item => item.name === place.name)?.id ?? place.id })) };
+    "根据用户补充要求继续扩充、润色已有地图文字方案。以原方案为基础，保留未要求修改的地点名称、坐标与空间关系；可按要求增加地点、区域和矢量道路。返回完整更新后的方案。",
+    preferences.realWorldGeography !== false ? "新增或调整的现实地点与街区应尽量符合现实地理方位。" : "",
+    '只返回JSON：{"country":"可选","city":"可选","description":"完整画面描述","places":[{"name":"地点名","description":"介绍","category":"other","district":"街区或楼层","address":"方位","x":300,"y":450}],"vectorLayer":原结构或更新后的zones/roads}。坐标归一化至0到1000。',
+  ].filter(Boolean).join("\n"), JSON.stringify({ 原方案: plan, 参考资料: mapGenerationSources(sources), 补充要求: requirement, 额外提示词: preferences.descriptionPrompt, 宽高: [preferences.width, preferences.height] }), signal);
+  const result = parseMapPlan(raw, { isInterior: plan.vectorLayer?.style === "interior", fallbackRegion: plan.vectorLayer?.regionLabel });
+  return {
+    ...result,
+    vectorLayer: result.vectorLayer ?? plan.vectorLayer,
+    places: result.places.map(place => ({ ...place, id: plan.places.find(item => item.name === place.name)?.id ?? place.id })),
+  };
 }
 export async function polishMapTilePlan(lead: Character, plan: MapPlan, requirement: string, preferences: MapPreferences, signal: AbortSignal, sources?: MapGenerationSources): Promise<MapPlan> {
   const raw = await request(lead, [

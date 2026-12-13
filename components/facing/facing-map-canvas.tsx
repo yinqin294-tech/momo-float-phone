@@ -6,12 +6,59 @@ import { getThemeAssetMap } from "@/lib/theme-storage";
 import { mapImageBounds, coverMapView } from "@/lib/facing-map-viewport";
 import { transformMapTile } from "@/lib/facing-map-editing";
 import { loadMapViewMode, saveMapViewMode } from "@/lib/facing-map-plans";
-import { mapBounds, placeOnMapPage, routePoint, type FacingAtlas, type FacingMapPage, type MapPoint, type MapSnapshot } from "@/lib/facing-map-storage";
+import {
+  mapBounds,
+  placeOnMapPage,
+  routePoint,
+  type FacingAtlas,
+  type FacingMapPage,
+  type MapPlaceCategory,
+  type MapPoint,
+  type MapSnapshot,
+  type MapVectorRoadKind,
+  type MapVectorZoneKind,
+} from "@/lib/facing-map-storage";
+
+const PLACE_CATEGORY_COLORS: Record<MapPlaceCategory, string> = {
+  home: "#d97757",
+  work: "#4a7c9b",
+  food: "#e08e36",
+  shop: "#c26a8b",
+  transit: "#3b82c4",
+  park: "#4b9e62",
+  culture: "#7b63a8",
+  hotel: "#2d9387",
+  landmark: "#d6514d",
+  room: "#5c785f",
+  other: "#5c785f",
+};
+
+const ZONE_STYLE: Record<MapVectorZoneKind, { fill: string; stroke: string; text: string }> = {
+  district: { fill: "#eae7de", stroke: "#dad5c7", text: "#7d796c" },
+  park: { fill: "#d6ebd2", stroke: "#b8d9b2", text: "#4f7c4b" },
+  water: { fill: "#c6e3f7", stroke: "#a4cfee", text: "#4a7fa3" },
+  commercial: { fill: "#f6e7d4", stroke: "#e7cfa9", text: "#967047" },
+  residential: { fill: "#eeece4", stroke: "#dcd8cb", text: "#7b786d" },
+  campus: { fill: "#e7e4f2", stroke: "#d0cae6", text: "#675f8a" },
+  building: { fill: "#e6ebe7", stroke: "#c4d0c7", text: "#536859" },
+  room: { fill: "#ffffff", stroke: "#c2cdc5", text: "#4f6255" },
+  corridor: { fill: "#e8eee9", stroke: "#cfd9d1", text: "#6c7e71" },
+};
+
+const ROAD_STYLE: Record<MapVectorRoadKind, { outer: string; inner: string; width: number; dash?: string }> = {
+  highway: { outer: "#e0aa4a", inner: "#fbd888", width: 12 },
+  avenue: { outer: "#d4d0c5", inner: "#ffffff", width: 9 },
+  street: { outer: "#dcd8cd", inner: "#fbfaf7", width: 6 },
+  metro: { outer: "#ffffff", inner: "#6e82d8", width: 5, dash: "12 8" },
+  river: { outer: "#9ac9eb", inner: "#bfe0f7", width: 14 },
+  corridor: { outer: "#c8d4cb", inner: "#eff4f0", width: 10 },
+};
 
 export function FacingMapCanvas({ atlas, page, characters, snapshot, selectedId, editing, travel, userPlaceId, userAvatar, userName,
-  onPlace, onPoint, onMove, tileEditing = false, selectedTileId, onTile, onTileMove }: {
+  renderMode = "auto", onPlace, onPoint, onMove, tileEditing = false, selectedTileId, onTile, onTileMove }: {
   atlas: FacingAtlas; page: FacingMapPage; characters: Character[]; snapshot?: MapSnapshot; selectedId?: string;
   editing: boolean; tileEditing?: boolean; selectedTileId?: string; onTile?: (id: string) => void; onTileMove?: (id: string, point: MapPoint) => void;
+  renderMode?: "auto" | "vector";
   travel?: { paths: { character?: Character; points: MapPoint[]; progress: number }[]; dashed: boolean };
   userPlaceId?: string; userAvatar?: string; userName: string;
   onPlace: (id: string) => void; onPoint: (point: MapPoint) => void; onMove: (id: string, point: MapPoint) => void;
@@ -182,16 +229,134 @@ export function FacingMapCanvas({ atlas, page, characters, snapshot, selectedId,
     if (place && character) occupants.set(place.id, [...(occupants.get(place.id) ?? []), character]);
   }
   const userPlace = userPlaceId ? placeOnMapPage(atlas, userPlaceId, page.id) : undefined;
-  return <div className="fmap-canvas" ref={frame} data-view-mode={cover ? "cover" : "fit"}>
-    {!!page.tiles.length && <svg className="fmap-backdrop" aria-hidden="true" viewBox={`${imageBounds.x} ${imageBounds.y} ${imageBounds.width} ${imageBounds.height}`} preserveAspectRatio="xMidYMid slice">
+  const useVectorMode = renderMode === "vector" || page.tiles.length === 0;
+  const isInteriorPage = Boolean(page.parentPlaceId) || page.vectorLayer?.style === "interior";
+  const interiorParentIds = new Set(atlas.pages.map(item => item.parentPlaceId).filter((id): id is string => Boolean(id)));
+  const gridPatternId = `${clipPrefix}-grid`;
+  const hasAnyContent = page.tiles.length > 0 || page.places.length > 0 || Boolean(page.vectorLayer?.zones.length || page.vectorLayer?.roads.length);
+  const regionBadge = page.vectorLayer?.regionLabel
+    || (page.parentPlaceId ? `${page.name} · 内部平面` : [atlas.country, atlas.city].filter(Boolean).join(" · ") || atlas.name);
+
+  return <div className="fmap-canvas" ref={frame} data-view-mode={cover ? "cover" : "fit"} data-vector={useVectorMode ? (isInteriorPage ? "interior" : "city") : undefined}>
+    {!useVectorMode && !!page.tiles.length && <svg className="fmap-backdrop" aria-hidden="true" viewBox={`${imageBounds.x} ${imageBounds.y} ${imageBounds.width} ${imageBounds.height}`} preserveAspectRatio="xMidYMid slice">
       {[...page.tiles].reverse().map(tile => images[tile.mediaId] && <image key={tile.id} href={images[tile.mediaId]} x={tile.x} y={tile.y} width={tile.width} height={tile.height} preserveAspectRatio="none" />)}
     </svg>}
     <svg className="fmap-svg" role="application" aria-label="可拖动缩放的地图" onPointerDown={down} onPointerMove={move} onPointerUp={up}
       onPointerCancel={event => { pointers.current.delete(event.pointerId); gesture.current = undefined; setMovedPlace(undefined); setMovedTile(undefined); }}
       onWheel={event => zoom(event.deltaY < 0 ? 1.12 : .89, local(event))}>
+      <defs>
+        <pattern id={gridPatternId} width="80" height="80" patternUnits="userSpaceOnUse">
+          <path d="M 80 0 L 0 0 0 80" fill="none" stroke={isInteriorPage ? "#d6dee5" : "#e3dfd2"} strokeWidth="1" />
+        </pattern>
+      </defs>
       <g transform={`translate(${view.x},${view.y}) scale(${view.scale})`}>
+        {useVectorMode && (
+          <g className="fmap-vector-layer">
+            <rect
+              x={bounds.x - 240}
+              y={bounds.y - 240}
+              width={bounds.width + 480}
+              height={bounds.height + 480}
+              fill={isInteriorPage ? "#eef3f5" : "#f4f2eb"}
+            />
+            <rect
+              x={bounds.x - 240}
+              y={bounds.y - 240}
+              width={bounds.width + 480}
+              height={bounds.height + 480}
+              fill={`url(#${gridPatternId})`}
+              opacity={0.75}
+            />
+            {/* 现代地图 App 区域/公园/水系/室内房间色块 */}
+            {(page.vectorLayer?.zones ?? []).map(zone => {
+              const style = ZONE_STYLE[zone.kind] ?? ZONE_STYLE.district;
+              return (
+                <g key={zone.id}>
+                  <rect
+                    x={zone.x}
+                    y={zone.y}
+                    width={zone.width}
+                    height={zone.height}
+                    rx={isInteriorPage ? 12 : 22}
+                    fill={style.fill}
+                    stroke={style.stroke}
+                    strokeWidth={isInteriorPage ? 3 : 2}
+                    opacity={isInteriorPage ? 0.96 : 0.85}
+                  />
+                  <text
+                    x={zone.x + zone.width / 2}
+                    y={zone.y + (isInteriorPage ? 26 : zone.height / 2 + 5)}
+                    fontSize={Math.max(12, Math.min(20, 15 / Math.max(0.45, view.scale * 0.7)))}
+                    fontWeight={600}
+                    fill={style.text}
+                    textAnchor="middle"
+                    opacity={0.82}
+                  >
+                    {zone.name}
+                  </text>
+                </g>
+              );
+            })}
+            {/* 如果没有显式矢量区域但已有地点，画一个柔和的活动范围底框 */}
+            {!(page.vectorLayer?.zones?.length) && display.places.length > 0 && (
+              <rect
+                x={60}
+                y={60}
+                width={880}
+                height={880}
+                rx={28}
+                fill={isInteriorPage ? "#ffffffcc" : "#edeae099"}
+                stroke={isInteriorPage ? "#c5d1c8" : "#dbd6c8"}
+                strokeWidth={2.5}
+                strokeDasharray={isInteriorPage ? undefined : "10 8"}
+              />
+            )}
+            {/* 道路 / 河流 / 地铁线 / 走廊双层描边 */}
+            {(page.vectorLayer?.roads ?? []).map(road => {
+              const style = ROAD_STYLE[road.kind] ?? ROAD_STYLE.avenue;
+              const pts = road.points.map(p => `${p.x},${p.y}`).join(" ");
+              const mid = road.points[Math.floor(road.points.length / 2)] ?? road.points[0];
+              return (
+                <g key={road.id}>
+                  <polyline
+                    points={pts}
+                    fill="none"
+                    stroke={style.outer}
+                    strokeWidth={style.width + 3}
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  />
+                  <polyline
+                    points={pts}
+                    fill="none"
+                    stroke={style.inner}
+                    strokeWidth={style.width}
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    strokeDasharray={style.dash}
+                  />
+                  {road.name && mid && (
+                    <g>
+                      <rect
+                        x={mid.x - Math.max(24, road.name.length * 6.5)}
+                        y={mid.y - 11}
+                        width={Math.max(48, road.name.length * 13)}
+                        height={20}
+                        rx={8}
+                        fill="#ffffffdf"
+                        stroke="#dcd8ce"
+                        strokeWidth={1}
+                      />
+                      <text x={mid.x} y={mid.y + 3} fontSize={11} fill="#636b65" textAnchor="middle">{road.name}</text>
+                    </g>
+                  )}
+                </g>
+              );
+            })}
+          </g>
+        )}
 
-        {[...visibleTiles].reverse().map((tile, index) => <g key={tile.id} data-tile={tile.id}
+        {!useVectorMode && [...visibleTiles].reverse().map((tile, index) => <g key={tile.id} data-tile={tile.id}
           role={tileEditing ? "button" : undefined} tabIndex={tileEditing ? 0 : undefined} aria-label={tileEditing ? `选择${tile.name || `图块${index + 1}`}` : undefined}
           onKeyDown={event => { if (tileEditing && (event.key === "Enter" || event.key === " ")) { event.preventDefault(); onTile?.(tile.id); } }}>
           {images[tile.mediaId] && <image href={images[tile.mediaId]} x={tile.x} y={tile.y} width={tile.width} height={tile.height} preserveAspectRatio="none" />}
@@ -202,13 +367,32 @@ export function FacingMapCanvas({ atlas, page, characters, snapshot, selectedId,
         {!tileEditing && display.places.map(original => {
           const place = movedPlace?.id === original.id ? { ...original, ...movedPlace.point } : original;
           const members = occupants.get(place.id) ?? [];
+          const pinColor = PLACE_CATEGORY_COLORS[place.category ?? (isInteriorPage ? "room" : "other")] ?? "#5c785f";
+          const hasInterior = interiorParentIds.has(place.id);
+          const isSelected = selectedId === place.id;
+          const labelText = `${place.source === "calendar" ? "📅 " : ""}${place.name}${page.entryPlaceId === place.id ? " · 入口" : ""}${hasInterior ? " ↗" : ""}`;
+          const labelW = Math.max(58, labelText.length * 11.2 + 16) / view.scale;
+          const labelH = 25 / view.scale;
           return <g key={place.id} data-place={place.id} role="button" tabIndex={0} aria-label={place.name}
             onKeyDown={event => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); onPlace(place.id); } }}>
-            <circle cx={place.x} cy={place.y} r={(selectedId === place.id ? 12 : 8) / view.scale} fill={selectedId === place.id ? "#5c785f" : "#fff"}
-              stroke="#5c785f" strokeWidth={2 / view.scale} />
-            <rect x={place.x - Math.max(26, place.name.length * 6) / view.scale} y={place.y + 13 / view.scale}
-              width={Math.max(52, place.name.length * 12) / view.scale} height={25 / view.scale} rx={10 / view.scale} fill="#ffffffed" />
-            <text x={place.x} y={place.y + 30 / view.scale} fontSize={12 / view.scale} fill="#26352b" textAnchor="middle">{place.name}{page.entryPlaceId === place.id ? " · 入口" : ""}</text>
+            {isSelected && (
+              <circle cx={place.x} cy={place.y} r={19 / view.scale} fill={pinColor} opacity={0.18} />
+            )}
+            <circle cx={place.x} cy={place.y} r={(isSelected ? 11.5 : 8.5) / view.scale} fill={isSelected ? pinColor : "#ffffff"}
+              stroke={pinColor} strokeWidth={(isSelected ? 3 : 2.5) / view.scale} />
+            {!isSelected && <circle cx={place.x} cy={place.y} r={3.4 / view.scale} fill={pinColor} />}
+            <rect x={place.x - labelW / 2} y={place.y + 13 / view.scale}
+              width={labelW} height={labelH} rx={10 / view.scale}
+              fill={isSelected ? "#26352b" : "#fffffff2"}
+              stroke={isSelected ? pinColor : "#d8dfd6"}
+              strokeWidth={1 / view.scale} />
+            <text x={place.x} y={place.y + 29.5 / view.scale} fontSize={11.5 / view.scale} fontWeight={isSelected ? 600 : 500}
+              fill={isSelected ? "#ffffff" : "#26352b"} textAnchor="middle">{labelText}</text>
+            {isSelected && (place.district || place.address) && (
+              <text x={place.x} y={place.y + 49 / view.scale} fontSize={10 / view.scale} fill="#5c6c61" textAnchor="middle">
+                {[place.district, place.address].filter(Boolean).join(" · ").slice(0, 28)}
+              </text>
+            )}
             {!travel && members.map((member, index) => avatar(place, member.avatar, member.name, member.id, index - (members.length - 1) / 2))}
           </g>;
         })}
@@ -217,7 +401,13 @@ export function FacingMapCanvas({ atlas, page, characters, snapshot, selectedId,
           path.character?.name ?? userName, `travel-${index}`, index))}
       </g>
     </svg>
-    {!page.tiles.length && <div className="fmap-empty">添加地图图片，或生成这片区域的地图</div>}
+    {useVectorMode && hasAnyContent && (
+      <div className="fmap-vector-badge" aria-label="地图模式信息">
+        <span>{atlas.isForeign ? "✈️ " : isInteriorPage ? "🏠 " : "🗺️ "}{regionBadge}</span>
+        {page.vectorLayer?.scaleHint && <small>{page.vectorLayer.scaleHint}</small>}
+      </div>
+    )}
+    {!hasAnyContent && <div className="fmap-empty">{isInteriorPage ? "点击上方按钮一键按现实结构生成内部地图，或在编辑模式手动添加房间" : "点下方「生成地图」生成纯文本矢量地图（无需生图 API）或图片底图"}</div>}
     {viewError && <div className="fmap-view-error" role="alert">{viewError}</div>}
     <div className="fmap-zoom"><button type="button" aria-label="放大地图" onClick={() => zoom(1.3)}>＋</button>
       <button type="button" aria-label="缩小地图" onClick={() => zoom(1 / 1.3)}>－</button>

@@ -62,6 +62,10 @@ import {
   loadUpcomingReminders,
   promoteLifeEventToNativeMemory,
 } from "./life-memory-bridge";
+import {
+  getFacingMapContextForLifeEngine,
+  syncCalendarLocationsToFacingMap,
+} from "./facing-calendar-map-bridge";
 import type { WorldBookConfig, RegexConfig } from "./settings-types";
 
 export type LifeSimulationResult = {
@@ -364,6 +368,17 @@ function buildLifeSimulationInstruction(params: {
     ? `不喜欢/已拉黑地点（权重为 0，不再主动前往）：${state.dislikedPlaces.join("、")}`
     : "无";
 
+  const facingMapCtx = getFacingMapContextForLifeEngine(state.characterId);
+  const facingMapLines: string[] = [];
+  if (facingMapCtx.localPlaces.length > 0) {
+    facingMapLines.push(`- 面对面联动主地图「${facingMapCtx.localAtlasName || "生活地图"}」已有地点（可自然优先前往或在此基础上探索现实新地点）：${facingMapCtx.localPlaces.join("、")}`);
+  }
+  for (const foreign of facingMapCtx.foreignAtlases) {
+    if (foreign.places.length > 0) {
+      facingMapLines.push(`- 面对面已建国外地图「${foreign.name}」地点：${foreign.places.join("、")}`);
+    }
+  }
+
   const anchorLines = state.pendingAnchors.length > 0
     ? state.pendingAnchors.map(a =>
       `- [${a.createdAt.slice(0, 16).replace("T", " ")}] ${a.activity}${a.location ? ` @${a.location}` : ""}${a.availability ? ` (${a.availability})` : ""}${a.durationMinutes ? ` 约${a.durationMinutes}分钟` : ""}`,
@@ -412,10 +427,11 @@ function buildLifeSimulationInstruction(params: {
     `- 进行中的突发事件拖尾：${state.ongoingEvent && state.ongoingEvent.status === "active" ? `【必须优先延续】${state.ongoingEvent.title}：${state.ongoingEvent.summary}｜未解线索：${state.ongoingEvent.pendingThread}` : "无（仅低概率 ~12% 在贴合人设/社会关系/生活阶层时自然触发一件小或中等突发事件，不可与近期事件重复）"}`,
     `- 最近发生过的突发事件（防重复）：${state.recentSuddenEventTitles.slice(-8).join("、") || "无"}`,
     "",
-    `## 地点标签库（纯文字标签，无地图）`,
+    `## 地点标签库（已与面对面地图联动，新地点将自动同步至面对面地图）`,
     ...placePoolLines,
+    ...facingMapLines,
     `- ${dislikedLine}`,
-    `- 轮换规则：日常优先在常去池按性格权重轮换，最近刚去过的适当降权（去重惩罚）；约 10%~15% 概率探索一个新地点（placeTier=1），喜欢可加入 addPreferred，不喜欢加入 dislike；只有在剧情/工作/假期合理时才启动临时出差/旅行池（startTrip，tier 2~4），结束后 endTrip 切回常去池。`,
+    `- 轮换规则：日常优先在常去池及面对面已有地图地点按性格权重轮换，最近刚去过的适当降权（去重惩罚）；约 10%~15% 概率探索一个现实合理的新地点（placeTier=1），喜欢可加入 addPreferred，不喜欢加入 dislike；只有在剧情/工作/假期合理时才启动临时出差/旅行池（startTrip，tier 2~4；出国旅游或境外目的地务必标 tier=4 并写明真实国家/城市名，面对面地图会自动在后台生成对应的国外现实地图），结束后 endTrip 切回常去池。`,
     "",
     `## 必须织入轨迹的真实锚点`,
     `### 1. 聊天中角色当场做出的实时决定（必须消化织入，不可冲突）`,
@@ -1086,6 +1102,28 @@ async function runLifeSimulationInternal(
       characterQuote: um.characterQuote?.trim(),
       memoryPromoted: msPromoted,
       source: "ai",
+    });
+  }
+
+  // ── 4. 日程 ↔ 面对面地图联动：将本次新地点存入角色面对面地图，境外旅游地点后台自动生成整张国外地图 ──
+  const syncCandidates = [
+    ...normalizedItems
+      .filter(item => item.location.trim())
+      .map(item => ({ name: item.location.trim(), tier: item.placeTier, detail: item.detail, note: item.title })),
+    ...(payload.placeUpdates?.addPreferred ?? [])
+      .filter(p => p.name?.trim())
+      .map(p => ({ name: p.name!.trim(), tier: 0, note: p.note })),
+    ...(nextCurrentStatus?.location?.trim()
+      ? [{ name: nextCurrentStatus.location.trim(), note: nextCurrentStatus.activity }]
+      : []),
+  ];
+  if (syncCandidates.length > 0 || nextTrip) {
+    void syncCalendarLocationsToFacingMap(characterId, {
+      locations: syncCandidates,
+      temporaryTrip: nextTrip,
+      reason: nextTrip?.reason,
+    }).catch(err => {
+      console.warn("[LifeEngine] sync locations to facing map failed:", err);
     });
   }
 

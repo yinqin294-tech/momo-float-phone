@@ -42,6 +42,7 @@ import {
   upsertLifeMilestone,
 } from "@/lib/life-engine-storage";
 import { promoteLifeEventToNativeMemory } from "@/lib/life-memory-bridge";
+import { getFacingMapContextForLifeEngine, syncCalendarLocationsToFacingMap } from "@/lib/facing-calendar-map-bridge";
 
 const MOOD_AXES: Array<{ key: keyof ReturnType<typeof applyMoodDecay>; label: string; neg: string; pos: string }> = [
   { key: "pleasure", label: "愉悦度", neg: "低落", pos: "舒展" },
@@ -241,7 +242,38 @@ export function CalendarLifeDrawer({
     const saved = updatePlacePoolTag(state.characterId, { type: "add", name });
     onChangeState(saved);
     setNewPlace("");
-    onNotice?.(`已添加常去地点「${name}」`);
+    void syncCalendarLocationsToFacingMap(state.characterId, {
+      locations: [{ name, note: "手动添加的常去地点" }],
+    }).then(res => {
+      if (res.triggeredForeignRegions.length > 0) {
+        onNotice?.(`已添加「${name}」，正在后台为「${res.triggeredForeignRegions.join("、")}」生成国外面对面地图`);
+      } else if (res.addedLocalPlaces.length > 0 || res.addedForeignPlaces.length > 0) {
+        onNotice?.(`已添加「${name}」并同步到面对面地图`);
+      } else {
+        onNotice?.(`已添加常去地点「${name}」`);
+      }
+    }).catch(() => {
+      onNotice?.(`已添加常去地点「${name}」`);
+    });
+  };
+
+  const facingMapSummary = getFacingMapContextForLifeEngine(state.characterId);
+  const handleSyncPoolToFacingMap = () => {
+    void syncCalendarLocationsToFacingMap(state.characterId, {
+      locations: state.placePool.map(p => ({ name: p.name, tier: p.tier, note: p.note })),
+      temporaryTrip: state.temporaryTrip,
+    }).then(res => {
+      const added = res.addedLocalPlaces.length + res.addedForeignPlaces.length;
+      if (res.triggeredForeignRegions.length > 0) {
+        onNotice?.(`已同步 ${added} 个地点，并正在后台生成国外地图：${res.triggeredForeignRegions.join("、")}`);
+      } else if (added > 0) {
+        onNotice?.(`已将 ${added} 个新地点同步至面对面地图`);
+      } else {
+        onNotice?.("当前所有日程地点均已在面对面地图中");
+      }
+    }).catch(() => {
+      onNotice?.("同步到面对面地图失败，请稍后重试");
+    });
   };
 
   const handleAddCommitment = () => {
@@ -788,7 +820,18 @@ export function CalendarLifeDrawer({
           <div className="calendar-life-card">
             <div className="calendar-life-card-title">
               <MapPin size={14} />
-              地点标签库（纯文字，按权重轮换）
+              地点标签库（已联动面对面地图）
+            </div>
+
+            <div className="calendar-life-prune-row" style={{ marginBottom: 8 }}>
+              <span>
+                面对面地图：{facingMapSummary.atlasCount > 0
+                  ? `${facingMapSummary.atlasCount} 张地图（本地 ${facingMapSummary.localPlaces.length} 处${facingMapSummary.foreignAtlasCount > 0 ? ` · 国外地图 ${facingMapSummary.foreignAtlasCount} 张` : ""}）`
+                  : "新地点将自动创建并同步到面对面地图"}
+              </span>
+              <button type="button" className="calendar-mini-btn" data-variant="ghost" onClick={handleSyncPoolToFacingMap}>
+                同步到面对面
+              </button>
             </div>
 
             {state.temporaryTrip ? (

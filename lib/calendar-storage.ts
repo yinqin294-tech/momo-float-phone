@@ -216,7 +216,19 @@ export function upsertCalendarScheduleItem(
   };
   const nextItems = existingItems.filter(entry => entry.id !== normalized.id);
   nextItems.push(normalized);
-  return replaceCalendarWeekItems(ownerType, ownerId, weekStart, nextItems);
+  const saved = replaceCalendarWeekItems(ownerType, ownerId, weekStart, nextItems);
+
+  // 角色日程写入新地点时，后台静默联动同步到当前角色绑定的面对面地图（境外地点自动后台建整张国外地图）
+  if (typeof window !== "undefined" && ownerType === "character" && normalized.location) {
+    void import("./facing-calendar-map-bridge")
+      .then(({ syncCalendarLocationsToFacingMap }) => syncCalendarLocationsToFacingMap(ownerId, {
+        locations: [{ name: normalized.location, tier: normalized.placeTier, note: normalized.title, detail: normalized.detail }],
+        reason: normalized.title,
+      }))
+      .catch(() => undefined);
+  }
+
+  return saved;
 }
 
 export function deleteCalendarScheduleItem(

@@ -105,3 +105,19 @@
 .fmap-visit-row small { margin-top: 4px; color: var(--facing-muted); font-size: 12px; }
 .fmap-visit-confirm { margin-top: 12px; border-top: 1px solid var(--facing-line); padding-top: 10px; }
 .fmap-visit-confirm p { font-size: 13px; line-height: 1.7; }
+
+.fmap-canvas[data-vector] { background: #f4f2eb; }
+.fmap-canvas[data-vector=interior] { background: #eef3f5; }
+.fmap-vector-badge { position: absolute; left: 10px; bottom: 10px; z-index: 8; display: inline-flex; align-items: center; gap: 8px; max-width: calc(100% - 90px); padding: 6px 10px; border-radius: 11px; background: #ffffffeb; border: 1px solid #dde3da; box-shadow: 0 2px 10px #1f332412; font-size: 11px; color: #36493c; pointer-events: none; }
+.fmap-vector-badge span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
+.fmap-vector-badge small { flex: none; padding-left: 7px; border-left: 1px solid #d5ddd2; color: #6d7c71; font-size: 10px; }
+
+.fmap-bg-banner { flex: none; display: flex; align-items: center; gap: 8px; margin: 0 12px 6px; padding: 7px 11px; border-radius: 11px; background: #e8f1ea; border: 1px solid #cde0d2; color: #32543d; font-size: 12px; }
+.fmap-bg-banner strong { flex: 1; min-width: 0; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fmap-interior-cta { position: absolute; top: 12px; left: 12px; right: 64px; z-index: 10; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 10px 12px; border-radius: 14px; background: #fffffff2; border: 1px solid #d7e2d9; box-shadow: 0 4px 16px #23382714; }
+.fmap-interior-cta p { flex: 1 1 180px; margin: 0; font-size: 12px; line-height: 1.5; color: #475a4d; }
+.fmap-meta-chips { display: flex; flex-wrap: wrap; gap: 5px; margin: 4px 0 6px; }
+.fmap-meta-chip { display: inline-flex; align-items: center; gap: 3px; padding: 2px 8px; border-radius: 999px; background: #edf2eb; color: #4a6350; font-size: 11px; }
+.fmap-meta-chip[data-source=calendar] { background: #e8f0fa; color: #355f8f; }
+.fmap-settings-section { display: grid; gap: 10px; padding: 12px; border-radius: 14px; background: #ffffffcc; border: 1px solid #e1e6dd; }
+.fmap-settings-section h3 { margin: 0; font-size: 13px; color: #34493b; }
