@@ -30,6 +30,19 @@ export interface ParsedMessagePart {
     mediaData?: ChatMessage["mediaData"];
 }
 
+export interface ParsedLifeStatusUpdate {
+    activity: string;
+    location?: string;
+    availability?: "available" | "busy" | "unreachable";
+    durationMinutes?: number;
+}
+
+export interface ParsedLifeCommitmentUpdate {
+    kind: "once" | "habit" | "restraint";
+    title: string;
+    targetDate?: string;
+}
+
 export interface ParsedAIResponse {
     parts: ParsedMessagePart[];
     /** 与历史合并后的完整状态快照（用于状态链传递与下一轮提示词） */
@@ -40,6 +53,10 @@ export interface ParsedAIResponse {
     innerMonologue: string;
     /** 角色在回复中主动设置的“TA 给用户的备注”；控制标记本身不展示。 */
     characterRemarkForUser?: string;
+    /** 角色在聊天中当场决定的实时生活状态变更（隐藏控制标记） */
+    lifeStatusUpdate?: ParsedLifeStatusUpdate;
+    /** 角色在聊天中达成的新约定/习惯/克制（隐藏控制标记） */
+    lifeCommitmentUpdate?: ParsedLifeCommitmentUpdate;
 }
 
 // ── Rich-media patterns (non-global, for single match with index) ──
@@ -675,11 +692,47 @@ function parseSegment(segment: string, parts: ParsedMessagePart[]) {
 
 // ── Main parser ──────────────────────────────────────────
 
+function parseLifeStatusControl(rawText: string): ParsedLifeStatusUpdate | undefined {
+    const match = rawText.match(/[\[【]\s*生活状态\s*[：:]\s*([^\]】\n]{1,120})\s*[\]】]/);
+    if (!match) return undefined;
+    const segments = match[1].split(/[|｜]/).map(s => s.trim());
+    const activity = segments[0] || "";
+    if (!activity) return undefined;
+    const location = segments[1] || undefined;
+    const rawAvail = (segments[2] || "").toLowerCase();
+    let availability: ParsedLifeStatusUpdate["availability"] = "available";
+    if (rawAvail.includes("不可触达") || rawAvail === "unreachable") availability = "unreachable";
+    else if (rawAvail.includes("忙碌") || rawAvail === "busy") availability = "busy";
+    const durRaw = segments[3] ? parseInt(segments[3].replace(/[^\d]/g, ""), 10) : NaN;
+    const durationMinutes = Number.isFinite(durRaw) && durRaw > 0 ? Math.min(360, durRaw) : undefined;
+    return { activity, location, availability, durationMinutes };
+}
+
+function parseLifeCommitmentControl(rawText: string): ParsedLifeCommitmentUpdate | undefined {
+    const match = rawText.match(/[\[【]\s*生活约定\s*[：:]\s*([^\]】\n]{1,120})\s*[\]】]/);
+    if (!match) return undefined;
+    const segments = match[1].split(/[|｜]/).map(s => s.trim());
+    if (segments.length < 2) {
+        const title = segments[0];
+        return title ? { kind: "once", title } : undefined;
+    }
+    const rawKind = segments[0];
+    let kind: ParsedLifeCommitmentUpdate["kind"] = "once";
+    if (rawKind.includes("习惯") || rawKind.includes("目标") || rawKind === "habit") kind = "habit";
+    else if (rawKind.includes("克制") || rawKind === "restraint") kind = "restraint";
+    const title = segments[1];
+    if (!title) return undefined;
+    const targetDate = segments[2] && /^\d{4}-\d{2}-\d{2}$/.test(segments[2]) ? segments[2] : undefined;
+    return { kind, title, targetDate };
+}
+
 export function parseAIResponse(rawText: string, previousState: StateValue[]): ParsedAIResponse {
     const acceptedAvatarRecommendation = /[\[【]\s*接受头像推荐\s*[\]】]/.test(rawText);
     const declinedAvatarRecommendation = /[\[【]\s*拒绝头像推荐\s*[\]】]/.test(rawText);
     const characterRemarkMatch = rawText.match(/[\[【]\s*(?:给用户备注|给你备注|用户备注)\s*[：:]\s*([^\]】\n]{1,40})\s*[\]】]/);
     const characterRemarkForUser = characterRemarkMatch?.[1]?.trim();
+    const lifeStatusUpdate = parseLifeStatusControl(rawText);
+    const lifeCommitmentUpdate = parseLifeCommitmentControl(rawText);
     // 0. FIRST: extract ```html blocks and <style>+HTML before any processing
     const htmlBlockPlaceholders: { placeholder: string; original: string }[] = [];
     let protected_ = rawText;
@@ -720,6 +773,8 @@ export function parseAIResponse(rawText: string, previousState: StateValue[]): P
     let actionCleaned = stripActionShells(meetingInvite.cleaned)
         .replace(/[\[【]\s*(?:接受|拒绝)头像推荐\s*[\]】]/g, "")
         .replace(/[\[【]\s*(?:给用户备注|给你备注|用户备注)\s*[：:]\s*[^\]】\n]{1,40}\s*[\]】]/g, "")
+        .replace(/[\[【]\s*生活状态\s*[：:]\s*[^\]】\n]{1,120}\s*[\]】]/g, "")
+        .replace(/[\[【]\s*生活约定\s*[：:]\s*[^\]】\n]{1,120}\s*[\]】]/g, "")
         .trim();
     // 模型只返回控制标记时也保留一条自然可见的答复；否则没有消息落库，
     // 共享消息层便无法执行这次头像选择。
@@ -785,5 +840,7 @@ export function parseAIResponse(rawText: string, previousState: StateValue[]): P
         statusPanel: restore(status.content),
         innerMonologue: restore(mono.content),
         characterRemarkForUser,
+        lifeStatusUpdate,
+        lifeCommitmentUpdate,
     };
 }

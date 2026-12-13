@@ -434,6 +434,8 @@ export function CalendarDetailPage({
                         type="button"
                         className="calendar-tl-event"
                         data-color={pos.item.colorKey}
+                        data-availability={pos.item.availability}
+                        data-sudden={pos.item.isSuddenEvent ? "true" : undefined}
                         style={{
                           top: `${pos.top}px`,
                           height: `${pos.height}px`,
@@ -443,11 +445,17 @@ export function CalendarDetailPage({
                         onClick={() => onEditItem(pos.item)}
                         aria-label={`${pos.item.startTime} ${pos.item.title}`}
                       >
-                        <b>{pos.item.emoji ? `${pos.item.emoji} ` : ""}{pos.item.title}</b>
+                        <b>
+                          {pos.item.availability ? (
+                            <i className="calendar-tl-avail-dot" data-availability={pos.item.availability} aria-hidden="true" />
+                          ) : null}
+                          {pos.item.isSuddenEvent ? "⚡ " : pos.item.kind === "chat" ? "💬 " : ""}
+                          {pos.item.emoji ? `${pos.item.emoji} ` : ""}{pos.item.title}
+                        </b>
                         <span>
                           {pos.item.startTime}–{pos.item.endTime}
                           {pos.item.location ? ` · ${pos.item.location}` : ""}
-                          {pos.item.source === "generated" ? " · AI" : ""}
+                          {pos.item.moodNote ? ` · ${pos.item.moodNote}` : pos.item.source === "generated" ? " · AI" : ""}
                         </span>
                       </button>
                     ))}

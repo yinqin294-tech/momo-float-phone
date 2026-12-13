@@ -1,0 +1,639 @@
+import { kvGet, kvSet, registerKvMigration } from "./kv-db";
+import { getRealCalendarDayContext } from "./calendar-china";
+import { isCalendarLinkedToApps, loadCalendarWeekPlan, loadOwnerCalendarPlans } from "./calendar-storage";
+import { formatIsoDate, getWeekStartIso, sortScheduleItems, timeToMinutes } from "./calendar-utils";
+import type { CalendarScheduleItem } from "./calendar-types";
+import type {
+  CharacterLifeState,
+  LifeAvailability,
+  LifeCommitment,
+  LifeCommitmentKind,
+  LifeCurrentStatus,
+  LifeMoodAxes,
+  LifeMoodState,
+  LifePlaceTag,
+} from "./life-engine-types";
+
+const LIFE_ENGINE_STORAGE_KEY = "ai_phone_life_engine_v1";
+registerKvMigration(LIFE_ENGINE_STORAGE_KEY);
+
+export const LIFE_ENGINE_UPDATED_EVENT = "life-engine-updated";
+
+type PersistedLifeEngineStore = {
+  byCharacterId: Record<string, CharacterLifeState>;
+};
+
+export function clampMoodAxis(value: number): number {
+  if (!Number.isFinite(value)) return 0;
+  return Math.max(-100, Math.min(100, Math.round(value)));
+}
+
+export function clampDecayRate(value: number): number {
+  if (!Number.isFinite(value)) return 0.08;
+  return Math.max(0.02, Math.min(0.28, Number(value.toFixed(3))));
+}
+
+export function createDefaultLifeState(characterId: string): CharacterLifeState {
+  const now = new Date().toISOString();
+  return {
+    characterId,
+    enabled: true,
+    blockReplyWhenUnreachable: true,
+    lastSimulatedAt: null,
+    profile: {
+      inferred: false,
+      roleSummary: "",
+      rhythmHint: "",
+      wealthTier: "comfortable",
+      schoolBreakMode: "auto",
+      inferredSchoolBreakAffected: false,
+      cohabiting: false,
+    },
+    mood: {
+      axes: { pleasure: 12, energy: 10, stability: 15, connection: 10 },
+      baseline: { pleasure: 10, energy: 10, stability: 15, connection: 8 },
+      decayRatePerHour: { pleasure: 0.1, energy: 0.12, stability: 0.07, connection: 0.06 },
+      description: "状态平稳，正在按自己的节奏过日子。",
+      updatedAt: now,
+    },
+    currentStatus: null,
+    pendingAnchors: [],
+    ongoingEvent: null,
+    recentSuddenEventTitles: [],
+    placePool: [],
+    dislikedPlaces: [],
+    temporaryTrip: null,
+    commitments: [],
+    unreachableNotice: { pendingCount: 0 },
+    updatedAt: now,
+  };
+}
+
+function loadStore(): PersistedLifeEngineStore {
+  if (typeof window === "undefined") return { byCharacterId: {} };
+  try {
+    const raw = kvGet(LIFE_ENGINE_STORAGE_KEY);
+    if (!raw) return { byCharacterId: {} };
+    const parsed = JSON.parse(raw) as Partial<PersistedLifeEngineStore>;
+    return {
+      byCharacterId: parsed.byCharacterId && typeof parsed.byCharacterId === "object"
+        ? parsed.byCharacterId
+        : {},
+    };
+  } catch {
+    return { byCharacterId: {} };
+  }
+}
+
+function saveStore(store: PersistedLifeEngineStore, characterId?: string): void {
+  if (typeof window === "undefined") return;
+  kvSet(LIFE_ENGINE_STORAGE_KEY, JSON.stringify(store));
+  window.dispatchEvent(new CustomEvent(LIFE_ENGINE_UPDATED_EVENT, { detail: { characterId } }));
+}
+
+export function loadCharacterLifeState(characterId: string): CharacterLifeState {
+  const store = loadStore();
+  const saved = store.byCharacterId[characterId];
+  const base = createDefaultLifeState(characterId);
+  if (!saved) return base;
+  return {
+    ...base,
+    ...saved,
+    characterId,
+    profile: { ...base.profile, ...(saved.profile || {}) },
+    mood: {
+      ...base.mood,
+      ...(saved.mood || {}),
+      axes: { ...base.mood.axes, ...(saved.mood?.axes || {}) },
+      baseline: { ...base.mood.baseline, ...(saved.mood?.baseline || {}) },
+      decayRatePerHour: { ...base.mood.decayRatePerHour, ...(saved.mood?.decayRatePerHour || {}) },
+    },
+    pendingAnchors: Array.isArray(saved.pendingAnchors) ? saved.pendingAnchors : [],
+    recentSuddenEventTitles: Array.isArray(saved.recentSuddenEventTitles) ? saved.recentSuddenEventTitles : [],
+    placePool: Array.isArray(saved.placePool) ? saved.placePool : [],
+    dislikedPlaces: Array.isArray(saved.dislikedPlaces) ? saved.dislikedPlaces : [],
+    commitments: Array.isArray(saved.commitments) ? saved.commitments : [],
+    unreachableNotice: {
+      ...base.unreachableNotice,
+      ...(saved.unreachableNotice || {}),
+    },
+  };
+}
+
+export function hasCharacterLifeState(characterId: string): boolean {
+  const store = loadStore();
+  return Boolean(store.byCharacterId[characterId]?.lastSimulatedAt || store.byCharacterId[characterId]?.currentStatus);
+}
+
+export function saveCharacterLifeState(state: CharacterLifeState): CharacterLifeState {
+  const store = loadStore();
+  const normalized: CharacterLifeState = {
+    ...state,
+    updatedAt: new Date().toISOString(),
+  };
+  store.byCharacterId[state.characterId] = normalized;
+  saveStore(store, state.characterId);
+  return normalized;
+}
+
+export function updateCharacterLifeState(
+  characterId: string,
+  updater: (current: CharacterLifeState) => CharacterLifeState,
+): CharacterLifeState {
+  const current = loadCharacterLifeState(characterId);
+  const next = updater(current);
+  return saveCharacterLifeState(next);
+}
+
+/**
+ * 四轴心情自然衰减：随时间按各自速率平滑回归性格基线。
+ */
+export function applyMoodDecay(mood: LifeMoodState, now = new Date()): LifeMoodAxes {
+  const updatedMs = new Date(mood.updatedAt).getTime();
+  if (!Number.isFinite(updatedMs)) return { ...mood.axes };
+  const elapsedHours = Math.max(0, (now.getTime() - updatedMs) / 3600_000);
+  if (elapsedHours < 0.05) return { ...mood.axes };
+
+  const decayAxis = (current: number, baseline: number, ratePerHour: number): number => {
+    const factor = Math.exp(-clampDecayRate(ratePerHour) * elapsedHours);
+    return clampMoodAxis(baseline + (current - baseline) * factor);
+  };
+
+  return {
+    pleasure: decayAxis(mood.axes.pleasure, mood.baseline.pleasure, mood.decayRatePerHour.pleasure),
+    energy: decayAxis(mood.axes.energy, mood.baseline.energy, mood.decayRatePerHour.energy),
+    stability: decayAxis(mood.axes.stability, mood.baseline.stability, mood.decayRatePerHour.stability),
+    connection: decayAxis(mood.axes.connection, mood.baseline.connection, mood.decayRatePerHour.connection),
+  };
+}
+
+export function isSchoolBreakEffectiveForCharacter(state: CharacterLifeState): boolean {
+  if (state.profile.schoolBreakMode === "on") return true;
+  if (state.profile.schoolBreakMode === "off") return false;
+  return Boolean(state.profile.inferredSchoolBreakAffected);
+}
+
+export function formatAvailabilityLabel(availability: LifeAvailability | undefined): string {
+  if (availability === "unreachable") return "暂不可触达";
+  if (availability === "busy") return "忙碌中";
+  return "在线可聊";
+}
+
+/**
+ * 结合预计结束时间解析当前生效的状态。
+ * 若处于不可触达状态但已过 expectedEndAt，则自动恢复为 available（可选落库，并记录刚刚恢复的语境）。
+ */
+export function resolveEffectiveCurrentStatus(
+  state: CharacterLifeState,
+  now = new Date(),
+  options?: { persistAutoRecovery?: boolean },
+): {
+  status: LifeCurrentStatus | null;
+  autoRecovered: boolean;
+} {
+  const cur = state.currentStatus;
+  if (!cur) return { status: null, autoRecovered: false };
+  if (cur.availability === "unreachable" && cur.expectedEndAt) {
+    const endMs = new Date(cur.expectedEndAt).getTime();
+    if (Number.isFinite(endMs) && now.getTime() >= endMs) {
+      const recoveredStatus: LifeCurrentStatus = {
+        ...cur,
+        availability: "available",
+        reason: "",
+        expectedEndAt: undefined,
+      };
+      if (options?.persistAutoRecovery) {
+        const missed = state.unreachableNotice.pendingCount || 0;
+        saveCharacterLifeState({
+          ...state,
+          currentStatus: recoveredStatus,
+          unreachableNotice: {
+            pendingCount: 0,
+            pendingSince: undefined,
+            justRecoveredContext: missed > 0
+              ? {
+                activity: cur.activity,
+                location: cur.location,
+                reason: cur.reason,
+                missedCount: missed,
+                recoveredAt: now.toISOString(),
+              }
+              : state.unreachableNotice.justRecoveredContext,
+          },
+        });
+      }
+      return { status: recoveredStatus, autoRecovered: true };
+    }
+  }
+  return { status: cur, autoRecovered: false };
+}
+
+/**
+ * 判断当前在聊天里是否应该暂缓回复（仅当：全局联动开启 + 角色引擎开启 + 暂缓开关开启 + 状态确实为 unreachable）。
+ */
+export function getActiveUnreachableBlock(
+  characterId: string,
+  now = new Date(),
+): {
+  blocked: boolean;
+  status: LifeCurrentStatus | null;
+  pendingCount: number;
+} {
+  if (!isCalendarLinkedToApps()) {
+    return { blocked: false, status: null, pendingCount: 0 };
+  }
+  const state = loadCharacterLifeState(characterId);
+  if (!state.enabled || !state.blockReplyWhenUnreachable) {
+    return { blocked: false, status: state.currentStatus, pendingCount: 0 };
+  }
+  const { status } = resolveEffectiveCurrentStatus(state, now, { persistAutoRecovery: true });
+  if (status?.availability === "unreachable") {
+    return {
+      blocked: true,
+      status,
+      pendingCount: state.unreachableNotice.pendingCount || 0,
+    };
+  }
+  return { blocked: false, status, pendingCount: 0 };
+}
+
+/** 用户在角色不可触达期间发了消息：累加待查看计数。 */
+export function noteUserMessageWhileUnreachable(characterId: string, now = new Date()): void {
+  updateCharacterLifeState(characterId, current => ({
+    ...current,
+    unreachableNotice: {
+      ...current.unreachableNotice,
+      pendingSince: current.unreachableNotice.pendingSince || now.toISOString(),
+      pendingCount: (current.unreachableNotice.pendingCount || 0) + 1,
+    },
+  }));
+}
+
+/** 手动跳过等待/提前恢复可触达，并保留「刚才在忙没看到」语境。 */
+export function recoverFromUnreachableNow(characterId: string, now = new Date()): CharacterLifeState {
+  return updateCharacterLifeState(characterId, current => {
+    const cur = current.currentStatus;
+    const missed = Math.max(1, current.unreachableNotice.pendingCount || 0);
+    return {
+      ...current,
+      currentStatus: cur
+        ? {
+          ...cur,
+          availability: "available",
+          reason: "",
+          expectedEndAt: undefined,
+        }
+        : null,
+      unreachableNotice: {
+        pendingCount: 0,
+        pendingSince: undefined,
+        justRecoveredContext: cur
+          ? {
+            activity: cur.activity,
+            location: cur.location,
+            reason: cur.reason,
+            missedCount: missed,
+            recoveredAt: now.toISOString(),
+          }
+          : current.unreachableNotice.justRecoveredContext,
+      },
+    };
+  });
+}
+
+/** 消费一次性「刚才在忙没看到」恢复语境（在成功生成回复后清除）。 */
+export function consumeJustRecoveredContext(characterId: string): void {
+  const current = loadCharacterLifeState(characterId);
+  if (!current.unreachableNotice.justRecoveredContext) return;
+  saveCharacterLifeState({
+    ...current,
+    unreachableNotice: {
+      ...current.unreachableNotice,
+      justRecoveredContext: undefined,
+    },
+  });
+}
+
+/**
+ * 两层结构：聊天中角色当场决定的事立刻生效到 currentStatus，并记为 pendingAnchor 供下次补全织入轨迹。
+ */
+export function recordChatLifeDecision(
+  characterId: string,
+  decision: {
+    activity: string;
+    location?: string;
+    availability?: LifeAvailability;
+    durationMinutes?: number;
+    reason?: string;
+    emoji?: string;
+  },
+  now = new Date(),
+): CharacterLifeState {
+  const activity = decision.activity.trim();
+  if (!activity) return loadCharacterLifeState(characterId);
+  const availability: LifeAvailability = decision.availability || "available";
+  const durationMinutes = decision.durationMinutes && decision.durationMinutes > 0
+    ? Math.min(360, Math.round(decision.durationMinutes))
+    : undefined;
+  const expectedEndAt = durationMinutes
+    ? new Date(now.getTime() + durationMinutes * 60_000).toISOString()
+    : undefined;
+
+  return updateCharacterLifeState(characterId, current => {
+    const location = decision.location?.trim() || current.currentStatus?.location || "";
+    const nextStatus: LifeCurrentStatus = {
+      activity,
+      location,
+      availability,
+      reason: decision.reason?.trim() || (availability === "available" ? "" : activity),
+      emoji: decision.emoji?.trim() || current.currentStatus?.emoji,
+      startedAt: now.toISOString(),
+      expectedEndAt,
+      source: "chat_decision",
+    };
+    const nextAnchors = [
+      ...current.pendingAnchors.slice(-11),
+      {
+        id: `anchor_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        createdAt: now.toISOString(),
+        activity,
+        location: location || undefined,
+        availability,
+        durationMinutes,
+        note: "聊天中当场决定",
+      },
+    ];
+    return {
+      ...current,
+      currentStatus: nextStatus,
+      pendingAnchors: nextAnchors,
+    };
+  });
+}
+
+export function upsertLifeCommitment(
+  characterId: string,
+  input: {
+    id?: string;
+    kind: LifeCommitmentKind;
+    title: string;
+    detail?: string;
+    targetDate?: string;
+    status?: LifeCommitment["status"];
+    lastFrictionNote?: string;
+  },
+): CharacterLifeState {
+  const title = input.title.trim();
+  if (!title) return loadCharacterLifeState(characterId);
+  const now = new Date().toISOString();
+  return updateCharacterLifeState(characterId, current => {
+    const existingIdx = input.id
+      ? current.commitments.findIndex(item => item.id === input.id)
+      : current.commitments.findIndex(item => item.kind === input.kind && item.title === title && item.status === "active");
+    const nextList = [...current.commitments];
+    if (existingIdx >= 0) {
+      nextList[existingIdx] = {
+        ...nextList[existingIdx],
+        kind: input.kind,
+        title,
+        detail: input.detail !== undefined ? input.detail.trim() : nextList[existingIdx].detail,
+        targetDate: input.targetDate !== undefined ? input.targetDate : nextList[existingIdx].targetDate,
+        status: input.status ?? nextList[existingIdx].status,
+        lastFrictionNote: input.lastFrictionNote !== undefined ? input.lastFrictionNote : nextList[existingIdx].lastFrictionNote,
+        updatedAt: now,
+      };
+    } else {
+      nextList.unshift({
+        id: input.id || `commit_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        kind: input.kind,
+        title,
+        detail: input.detail?.trim() || undefined,
+        targetDate: input.targetDate || undefined,
+        status: input.status ?? "active",
+        lastFrictionNote: input.lastFrictionNote?.trim() || undefined,
+        createdAt: now,
+        updatedAt: now,
+      });
+    }
+    return { ...current, commitments: nextList.slice(0, 30) };
+  });
+}
+
+export function removeLifeCommitment(characterId: string, commitmentId: string): CharacterLifeState {
+  return updateCharacterLifeState(characterId, current => ({
+    ...current,
+    commitments: current.commitments.filter(item => item.id !== commitmentId),
+  }));
+}
+
+export function updatePlacePoolTag(
+  characterId: string,
+  action:
+    | { type: "add"; name: string; weight?: number; note?: string }
+    | { type: "remove"; name: string }
+    | { type: "dislike"; name: string }
+    | { type: "undislike"; name: string },
+): CharacterLifeState {
+  return updateCharacterLifeState(characterId, current => {
+    const name = action.name.trim();
+    if (!name) return current;
+    if (action.type === "add") {
+      const exists = current.placePool.some(p => p.name === name);
+      const nextPool: LifePlaceTag[] = exists
+        ? current.placePool.map(p => (p.name === name ? { ...p, weight: action.weight ?? p.weight, note: action.note ?? p.note } : p))
+        : [...current.placePool, { name, tier: 0, weight: action.weight ?? 50, visitCount: 0, note: action.note }];
+      return {
+        ...current,
+        placePool: nextPool.slice(0, 40),
+        dislikedPlaces: current.dislikedPlaces.filter(d => d !== name),
+      };
+    }
+    if (action.type === "remove") {
+      return { ...current, placePool: current.placePool.filter(p => p.name !== name) };
+    }
+    if (action.type === "dislike") {
+      return {
+        ...current,
+        placePool: current.placePool.filter(p => p.name !== name),
+        dislikedPlaces: Array.from(new Set([...current.dislikedPlaces, name])).slice(-30),
+      };
+    }
+    return {
+      ...current,
+      dislikedPlaces: current.dislikedPlaces.filter(d => d !== name),
+    };
+  });
+}
+
+/**
+ * 读取角色今天（及昨天）已发生的日程条目——硬过滤：绝不返回未来时间段的条目。
+ */
+export function loadElapsedScheduleItemsForDate(
+  characterId: string,
+  dateIso: string,
+  now = new Date(),
+): CalendarScheduleItem[] {
+  const todayIso = formatIsoDate(now);
+  if (dateIso > todayIso) return [];
+  const plan = loadCalendarWeekPlan("character", characterId, getWeekStartIso(new Date(`${dateIso}T00:00:00`)));
+  if (!plan) return [];
+  const nowMin = now.getHours() * 60 + now.getMinutes();
+  return sortScheduleItems(plan.items).filter(item => {
+    if (item.date !== dateIso) return false;
+    if (dateIso < todayIso) return true;
+    const startMin = timeToMinutes(item.startTime);
+    return !Number.isNaN(startMin) && startMin <= nowMin;
+  });
+}
+
+/** 读取角色最近几天内（截止 now）已发生的所有日程，用于跨 APP 联动和回顾参考。 */
+export function loadRecentElapsedScheduleItems(
+  characterId: string,
+  daysBack = 2,
+  now = new Date(),
+): CalendarScheduleItem[] {
+  const todayIso = formatIsoDate(now);
+  const nowMin = now.getHours() * 60 + now.getMinutes();
+  const minDateObj = new Date(now);
+  minDateObj.setDate(minDateObj.getDate() - Math.max(0, daysBack));
+  const minIso = formatIsoDate(minDateObj);
+
+  const plans = loadOwnerCalendarPlans("character", characterId);
+  const result: CalendarScheduleItem[] = [];
+  for (const plan of plans) {
+    for (const item of plan.items) {
+      if (item.date < minIso || item.date > todayIso) continue;
+      if (item.date === todayIso) {
+        const startMin = timeToMinutes(item.startTime);
+        if (Number.isNaN(startMin) || startMin > nowMin) continue;
+      }
+      result.push(item);
+    }
+  }
+  return sortScheduleItems(result);
+}
+
+/**
+ * 生成给 {{currentSchedule}} 宏的简短「此刻状态」文本（尊重日历联动开关）。
+ */
+export function buildEffectiveCurrentScheduleText(
+  characterId: string,
+  now = new Date(),
+  options?: { ignoreLinkSwitch?: boolean },
+): string {
+  if (!options?.ignoreLinkSwitch && !isCalendarLinkedToApps()) return "";
+  const state = loadCharacterLifeState(characterId);
+  if (state.enabled) {
+    const { status } = resolveEffectiveCurrentStatus(state, now, { persistAutoRecovery: true });
+    if (status) {
+      const availText = formatAvailabilityLabel(status.availability);
+      const loc = status.location ? `@${status.location}` : "";
+      const reason = status.reason && status.reason !== status.activity ? `（${status.reason}）` : "";
+      return `${status.activity}${loc ? ` ${loc}` : ""} [${availText}${reason}]`;
+    }
+  }
+  // 回退：从今天已开始且覆盖当前时刻的日历项读取
+  const todayIso = formatIsoDate(now);
+  const nowMin = now.getHours() * 60 + now.getMinutes();
+  const items = loadElapsedScheduleItemsForDate(characterId, todayIso, now);
+  const active = items.filter(item => {
+    const s = timeToMinutes(item.startTime);
+    const e = timeToMinutes(item.endTime);
+    return !Number.isNaN(s) && !Number.isNaN(e) && s <= nowMin && nowMin < e;
+  });
+  if (active.length === 0) return "";
+  return active.map(i => `${i.startTime}-${i.endTime} @${i.location || "未定"} ${i.title}`).join("；");
+}
+
+/**
+ * 生成供聊天与所有其他 APP（朋友圈、日记、剧情、小红书、访谈、漫卷、查手机等）使用的完整生活轨迹上下文。
+ * 严格遵守：只呈现「已发生 + 此刻状态 + 情绪 + 拖尾事件 + 约定」，绝不预告未来；受「联动日程」总开关控制。
+ */
+export function buildCharacterLifeContextForPrompt(
+  characterId: string,
+  now = new Date(),
+  options?: {
+    ignoreLinkSwitch?: boolean;
+    compact?: boolean;
+  },
+): string {
+  if (!options?.ignoreLinkSwitch && !isCalendarLinkedToApps()) return "";
+
+  const state = loadCharacterLifeState(characterId);
+  const todayIso = formatIsoDate(now);
+  const includeSchoolBreak = isSchoolBreakEffectiveForCharacter(state);
+  const dayCtx = getRealCalendarDayContext(todayIso, {
+    includeSchoolBreak,
+    schoolBreakRange: state.profile.schoolBreakRange,
+  });
+
+  const todayElapsed = loadElapsedScheduleItemsForDate(characterId, todayIso, now);
+  const hasLifeData = Boolean(state.lastSimulatedAt || state.currentStatus || state.ongoingEvent || state.commitments.length > 0);
+  if (!hasLifeData && todayElapsed.length === 0) return "";
+
+  const lines: string[] = [];
+  lines.push(`现实日期背景：${dayCtx.summaryText}`);
+
+  if (state.enabled) {
+    const { status } = resolveEffectiveCurrentStatus(state, now, { persistAutoRecovery: true });
+    if (status) {
+      const avail = formatAvailabilityLabel(status.availability);
+      const loc = status.location ? `（地点：${status.location}）` : "";
+      const reason = status.reason && status.reason !== status.activity ? `，原因：${status.reason}` : "";
+      lines.push(`此刻状态：${status.activity}${loc}｜可触达性：${avail}${reason}`);
+    }
+
+    const decayedMood = applyMoodDecay(state.mood, now);
+    lines.push(
+      `此刻心情：愉悦 ${decayedMood.pleasure} / 活力 ${decayedMood.energy} / 安定 ${decayedMood.stability} / 连接感 ${decayedMood.connection}（范围 -100~100）。情绪底色：${state.mood.description || "平稳"}`,
+    );
+
+    if (state.temporaryTrip) {
+      lines.push(`当前正处于出行/出差中：目的地「${state.temporaryTrip.destination}」（${state.temporaryTrip.reason}）`);
+    }
+
+    if (state.ongoingEvent && state.ongoingEvent.status === "active") {
+      lines.push(`未处理完的进行中事件：${state.ongoingEvent.title}——${state.ongoingEvent.summary}（悬念/待办：${state.ongoingEvent.pendingThread}）`);
+    }
+
+    if (state.profile.cohabiting) {
+      lines.push("生活关系：目前与用户同居，居家时段用户自然是生活环境的一部分。");
+    }
+
+    if (!options?.compact) {
+      const activeCommitments = state.commitments.filter(c => c.status === "active").slice(0, 6);
+      if (activeCommitments.length > 0) {
+        const labelMap: Record<LifeCommitmentKind, string> = {
+          once: "约定",
+          habit: "习惯/目标",
+          restraint: "克制",
+        };
+        lines.push(
+          `挂在心上的事：${activeCommitments.map(c => `[${labelMap[c.kind]}]${c.title}${c.targetDate ? `(${c.targetDate})` : ""}`).join("；")}`,
+        );
+      }
+    }
+  }
+
+  if (todayElapsed.length > 0) {
+    const maxItems = options?.compact ? 6 : 10;
+    const recentToday = todayElapsed.slice(-maxItems);
+    lines.push("今天已发生的生活轨迹（严禁预告或虚构尚未到来的未来安排）：");
+    for (const item of recentToday) {
+      const detailPart = !options?.compact && item.detail ? ` — ${item.detail}` : "";
+      const locPart = item.location ? ` @${item.location}` : "";
+      lines.push(`- ${item.startTime}-${item.endTime}${locPart} ${item.title}${detailPart}`);
+    }
+  } else if (!options?.compact) {
+    // 若今天暂无，补充昨天最近几条已发生记录保持连续感
+    const recent = loadRecentElapsedScheduleItems(characterId, 1, now).slice(-5);
+    if (recent.length > 0) {
+      lines.push("最近已发生的生活轨迹：");
+      for (const item of recent) {
+        lines.push(`- ${item.date} ${item.startTime}-${item.endTime}${item.location ? ` @${item.location}` : ""} ${item.title}`);
+      }
+    }
+  }
+
+  return lines.join("\n");
+}

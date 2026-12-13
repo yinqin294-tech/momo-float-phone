@@ -5,6 +5,8 @@ import { Input } from "../ui/form";
 import type { CalendarColorKey } from "@/lib/calendar-types";
 import { CALENDAR_COLOR_KEYS } from "@/lib/calendar-utils";
 
+import type { CalendarAvailability, CalendarItemKind } from "@/lib/calendar-types";
+
 export type CalendarEventDraft = {
   id?: string;
   date: string;
@@ -16,6 +18,11 @@ export type CalendarEventDraft = {
   title: string;
   emoji: string;
   colorKey?: CalendarColorKey;
+  availability?: CalendarAvailability;
+  kind?: CalendarItemKind;
+  detail?: string;
+  moodNote?: string;
+  isSuddenEvent?: boolean;
 };
 
 const EMOJI_PRESETS = [
@@ -62,6 +69,22 @@ export function CalendarEventEditModal({
         </div>
 
         <div className="modal-body hide-scrollbar flex flex-col gap-3 pb-10" data-ui="modal-body">
+          {(draft.detail || draft.moodNote || draft.availability) ? (
+            <div className="calendar-life-event-preview">
+              <div className="calendar-life-event-preview-head">
+                {draft.availability ? (
+                  <span className="calendar-life-avail-badge" data-availability={draft.availability}>
+                    {draft.availability === "unreachable" ? "暂不可触达" : draft.availability === "busy" ? "忙碌中" : "在线可聊"}
+                  </span>
+                ) : null}
+                {draft.isSuddenEvent ? <span className="calendar-life-avail-badge" data-sudden="true">⚡ 突发事件</span> : null}
+                {draft.kind === "chat" ? <span className="calendar-life-avail-badge">💬 聊天轨迹</span> : null}
+                {draft.kind === "anchor" ? <span className="calendar-life-avail-badge">📌 聊天实时决定</span> : null}
+              </div>
+              {draft.detail ? <div className="calendar-life-event-preview-detail">{draft.detail}</div> : null}
+              {draft.moodNote ? <div className="calendar-life-event-preview-mood">心情：{draft.moodNote}</div> : null}
+            </div>
+          ) : null}
           <div className="grid grid-cols-2 gap-3">
             <div className="flex flex-col gap-1">
               <label className="menu-desc ml-1">开始日期</label>

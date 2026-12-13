@@ -29,12 +29,18 @@ export type CalendarConfig = {
   theme: string;
   /** 详情页时间轴一页显示的天数（1/2/3/5/7），默认 2 */
   daysPerPage: number;
+  /** 是否将日历日程与角色生活轨迹联动注入聊天及其他 APP（朋友圈/日记/剧情/小红书/访谈等），默认开启 */
+  linkCalendarToApps: boolean;
+  /** 是否在打开日历/聊天时自动懒加载回顾补全角色生活轨迹（距上次同步 ≥ 60 分钟），默认开启 */
+  lifeEngineAutoSync: boolean;
 };
 
 const DEFAULT_CALENDAR_CONFIG: CalendarConfig = {
   autoGenerateEnabled: false,
   theme: "light",
   daysPerPage: 2,
+  linkCalendarToApps: true,
+  lifeEngineAutoSync: true,
 };
 
 export const CALENDAR_DAYS_PER_PAGE_OPTIONS = [1, 2, 3, 5, 7] as const;
@@ -96,6 +102,11 @@ export function loadCalendarConfig(): CalendarConfig {
 export function saveCalendarConfig(config: CalendarConfig): void {
   if (typeof window === "undefined") return;
   kvSet(CALENDAR_CONFIG_KEY, JSON.stringify(config));
+  window.dispatchEvent(new CustomEvent("calendar-config-updated", { detail: config }));
+}
+
+export function isCalendarLinkedToApps(): boolean {
+  return loadCalendarConfig().linkCalendarToApps !== false;
 }
 
 export function loadCalendarWeekPlan(
@@ -191,6 +202,12 @@ export function upsertCalendarScheduleItem(
     emoji: sanitizeScheduleEmoji(item.emoji),
     colorKey: item.colorKey || pickScheduleColorKey(item.startTime),
     source: item.source,
+    ...(item.availability ? { availability: item.availability } : {}),
+    ...(item.kind ? { kind: item.kind } : {}),
+    ...(item.detail ? { detail: item.detail } : {}),
+    ...(item.moodNote ? { moodNote: item.moodNote } : {}),
+    ...(item.placeTier !== undefined ? { placeTier: item.placeTier } : {}),
+    ...(item.isSuddenEvent ? { isSuddenEvent: true } : {}),
     createdAt: item.createdAt ?? now,
     updatedAt: now,
   };
@@ -322,6 +339,12 @@ export function normalizeGeneratedScheduleItems(
     title: string;
     emoji?: string;
     colorKey?: CalendarColorKey;
+    availability?: CalendarScheduleItem["availability"];
+    kind?: CalendarScheduleItem["kind"];
+    detail?: string;
+    moodNote?: string;
+    placeTier?: CalendarScheduleItem["placeTier"];
+    isSuddenEvent?: boolean;
   }>,
 ): CalendarScheduleItem[] {
   const now = new Date().toISOString();
@@ -338,6 +361,12 @@ export function normalizeGeneratedScheduleItems(
         emoji: sanitizeScheduleEmoji(item.emoji),
         colorKey: isCalendarColorKey(item.colorKey) ? item.colorKey : pickScheduleColorKey(item.startTime),
         source: "generated" as const,
+        ...(item.availability ? { availability: item.availability } : {}),
+        ...(item.kind ? { kind: item.kind } : {}),
+        ...(item.detail?.trim() ? { detail: item.detail.trim() } : {}),
+        ...(item.moodNote?.trim() ? { moodNote: item.moodNote.trim() } : {}),
+        ...(item.placeTier !== undefined ? { placeTier: item.placeTier } : {}),
+        ...(item.isSuddenEvent ? { isSuddenEvent: true } : {}),
         createdAt: now,
         updatedAt: now,
       }))

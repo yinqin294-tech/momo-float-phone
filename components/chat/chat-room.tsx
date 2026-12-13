@@ -27,6 +27,21 @@ import { applyListeningRoomReply } from "@/lib/listen-together";
 import { EmojiPanel, StickerPanel } from "./emoji-panel";
 import { StickerSearchSuggest } from "./sticker-search-suggest";
 import { StateValuesPanel } from "./state-values-panel";
+import { ChatLifeStatusModal, ChatLifeStatusPill, ChatLifeUnreachableBanner } from "./chat-life-status";
+import { isCalendarLinkedToApps } from "@/lib/calendar-storage";
+import {
+    LIFE_ENGINE_UPDATED_EVENT,
+    consumeJustRecoveredContext,
+    getActiveUnreachableBlock,
+    loadCharacterLifeState,
+    noteUserMessageWhileUnreachable,
+    recordChatLifeDecision,
+    recoverFromUnreachableNow,
+    resolveEffectiveCurrentStatus,
+    upsertLifeCommitment,
+} from "@/lib/life-engine-storage";
+import { maybeAutoSyncCharacterLife, simulateCharacterLifeToNow } from "@/lib/life-engine";
+import type { CharacterLifeState } from "@/lib/life-engine-types";
 import { generateChatCompletion, generateOfflineChatCompletion, flattenCompletionResult, ChatEngineError } from "@/lib/chat-engine";
 import { formatOfflineTurnXml as formatOfflineTurnXmlShared, buildOfflinePromptHistory as buildOfflinePromptHistoryShared } from "@/lib/offline-prompt-builder";
 import { getStatusRegionConfig, isCustomStatusRegionActive, STATUS_REGION_UPDATED_EVENT } from "@/lib/chat-status-region";
@@ -1251,6 +1266,64 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
     const [activeCustomChatPlus, setActiveCustomChatPlus] = useState<ActiveCustomChatPlus | null>(null);
     const [showSettings, setShowSettings] = useState(false);
     const [showCharacterMoments, setShowCharacterMoments] = useState(false);
+    const [calendarLinked, setCalendarLinked] = useState(() => isCalendarLinkedToApps());
+    const [lifeState, setLifeState] = useState<CharacterLifeState | null>(() =>
+        !session.isGroup ? loadCharacterLifeState(session.contactId) : null
+    );
+    const [showLifeStatusModal, setShowLifeStatusModal] = useState(false);
+    const [lifeClockTick, setLifeClockTick] = useState(0);
+
+    useEffect(() => {
+        if (session.isGroup) {
+            setLifeState(null);
+            return;
+        }
+        const refreshLife = () => {
+            setCalendarLinked(isCalendarLinkedToApps());
+            setLifeState(loadCharacterLifeState(session.contactId));
+        };
+        refreshLife();
+        const onLifeUpdated = () => refreshLife();
+        window.addEventListener(LIFE_ENGINE_UPDATED_EVENT, onLifeUpdated);
+        window.addEventListener("calendar-config-updated", onLifeUpdated);
+        return () => {
+            window.removeEventListener(LIFE_ENGINE_UPDATED_EVENT, onLifeUpdated);
+            window.removeEventListener("calendar-config-updated", onLifeUpdated);
+        };
+    }, [session.contactId, session.isGroup]);
+
+    // 进入单聊时：若开启联动与自动补全且间隔 ≥ 60 分钟，后台懒加载回顾补全角色生活轨迹
+    useEffect(() => {
+        if (session.isGroup || inspection || reversePhone || reverseInvitation) return;
+        void maybeAutoSyncCharacterLife(session.contactId, { fromApp: "chat", intervalMinutes: 60 }).then(res => {
+            if (res.success && !res.skipped && res.state) {
+                setLifeState(res.state);
+            }
+        });
+    }, [session.contactId, session.isGroup, inspection, reversePhone, reverseInvitation]);
+
+    const effectiveLifeStatus = useMemo(() => {
+        void lifeClockTick;
+        if (session.isGroup || !calendarLinked || !lifeState?.enabled) return null;
+        return resolveEffectiveCurrentStatus(lifeState, new Date(), { persistAutoRecovery: true }).status;
+    }, [session.isGroup, calendarLinked, lifeState, lifeClockTick]);
+
+    const isUnreachableBlocked = Boolean(
+        !session.isGroup &&
+        calendarLinked &&
+        lifeState?.enabled &&
+        lifeState.blockReplyWhenUnreachable &&
+        effectiveLifeStatus?.availability === "unreachable"
+    );
+
+    // 不可触达时定时检查是否到达 expectedEndAt，到点自动恢复状态并刷新
+    useEffect(() => {
+        if (!isUnreachableBlocked) return;
+        const timer = window.setInterval(() => {
+            setLifeClockTick(t => t + 1);
+        }, 20_000);
+        return () => window.clearInterval(timer);
+    }, [isUnreachableBlocked]);
     const avatarClickTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
     useEffect(() => () => {
         if (avatarClickTimer.current !== null) clearTimeout(avatarClickTimer.current);
@@ -3097,7 +3170,25 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
             ? getLatestStateValues(session.id)
             : getLatestCharacterStateValues(session.contactId);
 
-        const { parts: rawParts, stateValues, freshStateValues, statusPanel, innerMonologue, characterRemarkForUser } = parseAIResponse(aiResponseText, previousState);
+        const {
+            parts: rawParts,
+            stateValues,
+            freshStateValues,
+            statusPanel,
+            innerMonologue,
+            characterRemarkForUser,
+            lifeStatusUpdate,
+            lifeCommitmentUpdate,
+        } = parseAIResponse(aiResponseText, previousState);
+        if (!session.isGroup && isCalendarLinkedToApps()) {
+            consumeJustRecoveredContext(session.contactId);
+            if (lifeStatusUpdate) {
+                recordChatLifeDecision(session.contactId, lifeStatusUpdate);
+            }
+            if (lifeCommitmentUpdate) {
+                upsertLifeCommitment(session.contactId, lifeCommitmentUpdate);
+            }
+        }
         if (!session.isGroup && characterRemarkForUser) {
             const normalizedRemark = characterRemarkForUser.replace(/[\r\n]/g, " ").trim().slice(0, 20);
             if (normalizedRemark) {
@@ -3915,8 +4006,16 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
         return sent;
     };
 
-    const triggerAIResponse = async () => {
+    const triggerAIResponse = async (options?: { bypassUnreachable?: boolean }) => {
         if (inspection || reversePhone || reverseInvitation) return;
+        if (!session.isGroup && !options?.bypassUnreachable) {
+            const block = getActiveUnreachableBlock(session.contactId);
+            if (block.blocked && block.status) {
+                setLifeState(loadCharacterLifeState(session.contactId));
+                showChatToast(`${character?.name || "对方"}正在${block.status.activity}，暂时没看到手机，可点击下方「跳过等待」`);
+                return;
+            }
+        }
         if (isGeneratingRef.current) {
             if (activeGenerationRuns.has(session.id)) return;
             // 上一轮被外部取消/顶替后收尾提前返回过，标记已是陈旧状态：复位后继续本次请求
@@ -4386,6 +4485,15 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                     content: formatChatDiceResultMessage(diceFace),
                 });
                 setMessages(prev => [...prev, diceAside]);
+            }
+            if (!session.isGroup) {
+                const block = getActiveUnreachableBlock(session.contactId);
+                if (block.blocked) {
+                    noteUserMessageWhileUnreachable(session.contactId);
+                    setLifeState(loadCharacterLifeState(session.contactId));
+                    setPendingGenerate(false);
+                    return;
+                }
             }
             setPendingGenerate(true);
             // 按回复键发送：消息落库后立即触发模型回复（无论插件是否异步改写，
@@ -6100,6 +6208,13 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                                 <span className="imessage-contact-chevron" aria-hidden="true">›</span>
                             </span>
                         </button>
+                        {!session.isGroup && effectiveLifeStatus && (
+                            <ChatLifeStatusPill
+                                status={effectiveLifeStatus}
+                                compact
+                                onClick={() => setShowLifeStatusModal(true)}
+                            />
+                        )}
                         <div className="imessage-header-call-control">
                             <button
                                 className="imessage-header-button imessage-header-video"
@@ -6154,11 +6269,19 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                         <button className="page-back-btn" type="button" data-reverse-target="back" onClick={handleChatBack} aria-label="返回">
                             <ChevronLeft size={24} strokeWidth={1.5} />
                         </button>
-                        <span className="page-title" style={{ position: 'relative' }}>
-                            {offlineMode ? "线下 · " : ""}
-                            {session.isGroup
-                                ? `${session.groupName || "群聊"}(${(session.participantIds?.length || 0) + (session.isSpectator ? 0 : 1)})`
-                                : (session.alias || character?.name || `User_${session.contactId.slice(-4)}`)}
+                        <span className="page-title" style={{ position: 'relative', display: 'inline-flex', alignItems: 'center', gap: '6px', maxWidth: '72%' }}>
+                            <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                                {offlineMode ? "线下 · " : ""}
+                                {session.isGroup
+                                    ? `${session.groupName || "群聊"}(${(session.participantIds?.length || 0) + (session.isSpectator ? 0 : 1)})`
+                                    : (session.alias || character?.name || `User_${session.contactId.slice(-4)}`)}
+                            </span>
+                            {!session.isGroup && !offlineMode && effectiveLifeStatus && !(isGenerating || isOfflineGenerating) && (
+                                <ChatLifeStatusPill
+                                    status={effectiveLifeStatus}
+                                    onClick={() => setShowLifeStatusModal(true)}
+                                />
+                            )}
                             {(isGenerating || isOfflineGenerating) && (
                                 <span className="chat-typing-indicator">
                                     {offlineMode ? "线下生成中" : "对方正在输入"}<span className="chat-typing-dots"><i/><i/><i/></span>
@@ -7026,6 +7149,43 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
             )}
             {reverseInvitation && !inspection && <ReversePhoneInvitation key={reverseInvitation.resumeId ?? "new-invitation"} characterId={session.contactId} chatSessionId={session.id} resumeSessionId={reverseInvitation.resumeId}
                 onAccepted={resumeId => { setReverseInvitation(null); setReversePhone({ resumeId, autoContinue: true }); }} onClose={() => setReverseInvitation(null)} />}
+            {!inspection && !offlineMode && !isMultiSelectMode && isUnreachableBlocked && effectiveLifeStatus && (
+                <ChatLifeUnreachableBanner
+                    characterName={session.alias || character?.name || "对方"}
+                    status={effectiveLifeStatus}
+                    pendingCount={lifeState?.unreachableNotice.pendingCount || 0}
+                    onOpenDetail={() => setShowLifeStatusModal(true)}
+                    onSkipWait={() => {
+                        const updated = recoverFromUnreachableNow(session.contactId);
+                        setLifeState(updated);
+                        setShowLifeStatusModal(false);
+                        void triggerAIResponse({ bypassUnreachable: true });
+                    }}
+                />
+            )}
+            {showLifeStatusModal && !session.isGroup && lifeState && (
+                <ChatLifeStatusModal
+                    characterName={session.alias || character?.name || "对方"}
+                    state={lifeState}
+                    status={effectiveLifeStatus}
+                    onSyncNow={async () => {
+                        const res = await simulateCharacterLifeToNow(session.contactId, { force: true });
+                        if (res.success && res.state) {
+                            setLifeState(res.state);
+                            showChatToast(res.addedCount ? `已补全 ${res.addedCount} 段生活轨迹` : "生活状态已同步到此刻");
+                        } else if (res.error) {
+                            showChatToast(res.error);
+                        }
+                    }}
+                    onRecoverNow={() => {
+                        const updated = recoverFromUnreachableNow(session.contactId);
+                        setLifeState(updated);
+                        setShowLifeStatusModal(false);
+                        void triggerAIResponse({ bypassUnreachable: true });
+                    }}
+                    onClose={() => setShowLifeStatusModal(false)}
+                />
+            )}
             {inspection ? <div className="chat-input-bar rp-chat-draft" data-reverse-target="draft">
                 <span>{inspection.typing ? "他正在打字中" : "手机正在被他控制～"}</span>
                 <textarea aria-label="角色代回复内容" value={inspection.draft ?? ""} readOnly />

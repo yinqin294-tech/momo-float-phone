@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Bot, Check, ChevronLeft, HeartPulse, Plus, Trash2, Wand2, X } from "lucide-react";
+import { Bot, Check, ChevronLeft, HeartPulse, Link2, Plus, RefreshCw, SlidersHorizontal, Trash2, Wand2, X } from "lucide-react";
 import { Avatar } from "./ui/primitives";
 import { SessionCustomCSS } from "@/components/ui/session-custom-css";
 import CSSSchemeBar from "@/components/ui/css-scheme-picker";
@@ -47,6 +47,10 @@ import {
 import { CalendarMonthPage } from "./calendar/month-page";
 import { CalendarDetailPage } from "./calendar/detail-page";
 import { CalendarEventEditModal, type CalendarEventDraft } from "./calendar/event-edit-modal";
+import { CalendarLifeDrawer, CalendarLifeStatusBar } from "./calendar/life-panel";
+import { LIFE_ENGINE_UPDATED_EVENT, loadCharacterLifeState } from "@/lib/life-engine-storage";
+import { maybeAutoSyncCharacterLife, simulateCharacterLifeToNow } from "@/lib/life-engine";
+import type { CharacterLifeState } from "@/lib/life-engine-types";
 
 type OwnerOption = {
   key: string;
@@ -145,12 +149,17 @@ export function PhoneCalendarApp({
   const [showDaysPanel, setShowDaysPanel] = useState(false);
   const [showMenstrualSettings, setShowMenstrualSettings] = useState(false);
   const [isGenerating, setIsGenerating] = useState(false);
+  const [isLifeSyncing, setIsLifeSyncing] = useState(false);
+  const [showLifeDrawer, setShowLifeDrawer] = useState(false);
+  const [lifeState, setLifeState] = useState<CharacterLifeState | null>(null);
   const [showGenerateConfirm, setShowGenerateConfirm] = useState(false);
   const [showAutoConfirm, setShowAutoConfirm] = useState(false);
   const [fabMenuOpen, setFabMenuOpen] = useState(false);
   const autoAttemptedRef = useRef<Set<string>>(new Set());
+  const lifeAutoAttemptedRef = useRef<Set<string>>(new Set());
   const [editingItem, setEditingItem] = useState<(CalendarEventDraft & { originalDate?: string }) | null>(null);
   const autoGenerateEnabled = config.autoGenerateEnabled;
+  const linkCalendarToApps = config.linkCalendarToApps !== false;
 
   const [menstrualDraft, setMenstrualDraft] = useState<{
     cycleLength: string;
@@ -244,17 +253,55 @@ export function PhoneCalendarApp({
   useEffect(() => {
     if (!selectedOwner) return;
     setOwnerPlans(loadOwnerCalendarPlans(selectedOwner.ownerType, selectedOwner.ownerId));
+    if (selectedOwner.ownerType === "character") {
+      setLifeState(loadCharacterLifeState(selectedOwner.ownerId));
+    } else {
+      setLifeState(null);
+      setShowLifeDrawer(false);
+    }
   }, [selectedOwner]);
 
-  // 聊天/工具调用改动日程后刷新
+  // 聊天/工具调用/生活引擎改动日程或状态后刷新
   useEffect(() => {
     const handler = () => {
       if (!selectedOwner) return;
       setOwnerPlans(loadOwnerCalendarPlans(selectedOwner.ownerType, selectedOwner.ownerId));
+      if (selectedOwner.ownerType === "character") {
+        setLifeState(loadCharacterLifeState(selectedOwner.ownerId));
+      }
     };
+    const onConfigUpdate = () => setConfig(loadCalendarConfig());
     window.addEventListener("calendar-updated", handler);
-    return () => window.removeEventListener("calendar-updated", handler);
+    window.addEventListener(LIFE_ENGINE_UPDATED_EVENT, handler);
+    window.addEventListener("calendar-config-updated", onConfigUpdate);
+    return () => {
+      window.removeEventListener("calendar-updated", handler);
+      window.removeEventListener(LIFE_ENGINE_UPDATED_EVENT, handler);
+      window.removeEventListener("calendar-config-updated", onConfigUpdate);
+    };
   }, [selectedOwner]);
+
+  // 角色生活引擎：打开角色日历时按需懒加载回顾补全（只补全到现在，不预告未来）
+  useEffect(() => {
+    if (!selectedOwner || selectedOwner.ownerType !== "character") return;
+    if (config.lifeEngineAutoSync === false) return;
+    const ownerId = selectedOwner.ownerId;
+    if (lifeAutoAttemptedRef.current.has(ownerId)) return;
+    lifeAutoAttemptedRef.current.add(ownerId);
+    void (async () => {
+      setIsLifeSyncing(true);
+      const res = await maybeAutoSyncCharacterLife(ownerId, { fromApp: "calendar", intervalMinutes: 60 });
+      setIsLifeSyncing(false);
+      if (res.success && !res.skipped) {
+        if (res.state) setLifeState(res.state);
+        setOwnerPlans(loadOwnerCalendarPlans("character", ownerId));
+        if (res.addedCount && res.addedCount > 0) {
+          onNotice?.(`已回顾补全 ${res.addedCount} 段角色生活轨迹`);
+        }
+      }
+    })();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedOwner, config.lifeEngineAutoSync]);
 
   // 每周自动生成（仅角色）
   useEffect(() => {
@@ -304,6 +351,11 @@ export function PhoneCalendarApp({
       title: item.title,
       emoji: item.emoji || "",
       colorKey: item.colorKey,
+      availability: item.availability,
+      kind: item.kind,
+      detail: item.detail,
+      moodNote: item.moodNote,
+      isSuddenEvent: item.isSuddenEvent,
     });
   };
 
@@ -348,6 +400,11 @@ export function PhoneCalendarApp({
         emoji: sanitizeScheduleEmoji(editingItem.emoji),
         source: "manual",
         colorKey: editingItem.colorKey ?? pickScheduleColorKey(editingItem.startTime),
+        ...(editingItem.availability ? { availability: editingItem.availability } : {}),
+        ...(editingItem.kind ? { kind: editingItem.kind } : {}),
+        ...(editingItem.detail ? { detail: editingItem.detail } : {}),
+        ...(editingItem.moodNote ? { moodNote: editingItem.moodNote } : {}),
+        ...(editingItem.isSuddenEvent ? { isSuddenEvent: true } : {}),
       });
     }
     setEditingItem(null);
@@ -376,6 +433,31 @@ export function PhoneCalendarApp({
     }
     refreshPlans();
     onNotice?.("本周日程已生成");
+  };
+
+  const handleToggleLinkCalendarToApps = () => {
+    const nextConfig = { ...config, linkCalendarToApps: !linkCalendarToApps };
+    setConfig(nextConfig);
+    saveCalendarConfig(nextConfig);
+    onNotice?.(nextConfig.linkCalendarToApps ? "已开启日历与其他 APP 联动" : "已关闭日历与其他 APP 联动");
+  };
+
+  const handleSyncLifeNow = async () => {
+    if (!selectedOwner || selectedOwner.ownerType !== "character" || isLifeSyncing) return;
+    setIsLifeSyncing(true);
+    const result = await simulateCharacterLifeToNow(selectedOwner.ownerId, { force: true });
+    setIsLifeSyncing(false);
+    if (!result.success) {
+      onNotice?.(result.error || "补全角色生活轨迹失败");
+      return;
+    }
+    if (result.state) setLifeState(result.state);
+    refreshPlans();
+    if (result.skipped) {
+      onNotice?.(result.reason || "已是最新状态");
+    } else {
+      onNotice?.(result.addedCount ? `已补全 ${result.addedCount} 段生活轨迹到此刻` : "已同步此刻状态与心情");
+    }
   };
 
   // ── 经期 ──
@@ -494,25 +576,40 @@ export function PhoneCalendarApp({
     </div>
   ) : null;
 
+  const characterLifeBar = selectedOwner?.ownerType === "character" && lifeState ? (
+    <CalendarLifeStatusBar
+      characterName={selectedOwner.name}
+      state={lifeState}
+      linkedToApps={linkCalendarToApps}
+      syncing={isLifeSyncing}
+      onSyncNow={() => { void handleSyncLifeNow(); }}
+      onOpenDrawer={() => setShowLifeDrawer(true)}
+      onToggleLink={handleToggleLinkCalendarToApps}
+    />
+  ) : null;
+
   const ownerStrip = (
-    <section className="calendar-owner-strip hide-scrollbar">
-      {owners.map(owner => (
-        <button
-          key={owner.key}
-          type="button"
-          className="calendar-owner-chip"
-          data-active={owner.key === selectedKey ? "true" : undefined}
-          onClick={() => {
-            setFabMenuOpen(false);
-            setSelectedKey(owner.key);
-            setSelectedDate(todayIso);
-          }}
-        >
-          <Avatar src={owner.avatar || undefined} name={owner.name} size="md" />
-          <span>{owner.name}</span>
-        </button>
-      ))}
-    </section>
+    <>
+      <section className="calendar-owner-strip hide-scrollbar">
+        {owners.map(owner => (
+          <button
+            key={owner.key}
+            type="button"
+            className="calendar-owner-chip"
+            data-active={owner.key === selectedKey ? "true" : undefined}
+            onClick={() => {
+              setFabMenuOpen(false);
+              setSelectedKey(owner.key);
+              setSelectedDate(todayIso);
+            }}
+          >
+            <Avatar src={owner.avatar || undefined} name={owner.name} size="md" />
+            <span>{owner.name}</span>
+          </button>
+        ))}
+      </section>
+      {characterLifeBar}
+    </>
   );
 
   const openDetail = (date: string) => {
@@ -542,10 +639,14 @@ export function PhoneCalendarApp({
             todayIso={todayIso}
             itemsByDate={itemsByDate}
             cycleMap={cycleMap}
-            cyclePanel={cyclePanel}
+            cyclePanel={selectedOwner?.ownerType === "user" ? cyclePanel : characterLifeBar}
             daysPerPage={config.daysPerPage}
             onOpenDaysPicker={() => setShowDaysPanel(true)}
-            onOpenCycleSettings={selectedOwner?.ownerType === "user" ? openMenstrualSettings : null}
+            onOpenCycleSettings={
+              selectedOwner?.ownerType === "user"
+                ? openMenstrualSettings
+                : () => setShowLifeDrawer(true)
+            }
             onBack={() => setView("month")}
             onSelectedChange={setSelectedDate}
             onEditItem={openEditItem}
@@ -556,6 +657,42 @@ export function PhoneCalendarApp({
         <div className="calendar-fab-stack">
           {fabMenuOpen && selectedOwner?.ownerType === "character" ? (
             <div className="calendar-fab-menu" role="menu">
+              <button
+                type="button"
+                className="calendar-fab-menu-item"
+                disabled={isLifeSyncing}
+                onClick={() => {
+                  setFabMenuOpen(false);
+                  void handleSyncLifeNow();
+                }}
+              >
+                <RefreshCw size={15} className={isLifeSyncing ? "animate-spin" : undefined} />
+                {isLifeSyncing ? "补全中…" : "补全到现在（真实轨迹）"}
+              </button>
+              <button
+                type="button"
+                className="calendar-fab-menu-item"
+                onClick={() => {
+                  setFabMenuOpen(false);
+                  setShowLifeDrawer(true);
+                }}
+              >
+                <SlidersHorizontal size={15} />
+                生活档案与设定
+              </button>
+              <button
+                type="button"
+                className="calendar-fab-menu-item"
+                data-on={linkCalendarToApps ? "true" : undefined}
+                onClick={() => {
+                  setFabMenuOpen(false);
+                  handleToggleLinkCalendarToApps();
+                }}
+              >
+                <Link2 size={15} />
+                联动到其他 APP
+                <i className="calendar-fab-menu-state">{linkCalendarToApps ? "已开" : "已关"}</i>
+              </button>
               <button
                 type="button"
                 className="calendar-fab-menu-item"
@@ -577,7 +714,7 @@ export function PhoneCalendarApp({
                 }}
               >
                 <Wand2 size={15} />
-                {isGenerating ? "生成中…" : "AI 生成本周"}
+                {isGenerating ? "生成中…" : "旧版：AI 生成本周"}
               </button>
               <button
                 type="button"
@@ -589,7 +726,7 @@ export function PhoneCalendarApp({
                 }}
               >
                 <Bot size={15} />
-                每周自动生成
+                旧版：每周自动生成
                 <i className="calendar-fab-menu-state">{autoGenerateEnabled ? "已开" : "已关"}</i>
               </button>
             </div>
@@ -711,6 +848,23 @@ export function PhoneCalendarApp({
             </div>
           </div>
         </div>
+      )}
+
+      {showLifeDrawer && selectedOwner?.ownerType === "character" && lifeState && (
+        <CalendarLifeDrawer
+          characterName={selectedOwner.name}
+          state={lifeState}
+          config={config}
+          syncing={isLifeSyncing}
+          onChangeState={next => setLifeState(next)}
+          onChangeConfig={next => {
+            setConfig(next);
+            saveCalendarConfig(next);
+          }}
+          onSyncNow={() => { void handleSyncLifeNow(); }}
+          onClose={() => setShowLifeDrawer(false)}
+          onNotice={onNotice}
+        />
       )}
 
       {editingItem && (

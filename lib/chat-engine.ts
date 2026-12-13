@@ -77,7 +77,8 @@ import { formatCustomAppChatDirectivesForPrompt } from "./custom-app-chat-direct
 import { loadAllTracks } from "./music-storage";
 import { getActiveAppTags } from "./content-tag-utils";
 import { isNeteaseConfigured, getUserPlaylists, getPlaylistTracks, checkLoginStatus, loadMusicApiConfig } from "./music-service";
-import { buildCalendarScheduleMarker, getCurrentCalendarScheduleForPrompt } from "./calendar-storage";
+import { buildCalendarScheduleMarker, getCurrentCalendarScheduleForPrompt, isCalendarLinkedToApps } from "./calendar-storage";
+import { buildCharacterLifeContextForPrompt, buildEffectiveCurrentScheduleText, loadCharacterLifeState } from "./life-engine-storage";
 import { getWeekStartIso } from "./calendar-utils";
 import { buildCharacterTimeContext } from "./character-time";
 import { getPromptTimestampOptionsForTimeContext } from "./prompt-time";
@@ -1988,8 +1989,13 @@ export async function buildChatPromptMessages(
 
     const longTermMemories = memResults ? formatLongTermMemories(memResults) : "";
     const coreMemories = coreResults ? formatCoreMemories(coreResults) : "";
-    const scheduleSummary = buildCalendarScheduleMarker("character", character.id, getWeekStartIso(now));
-    const currentSchedule = getCurrentCalendarScheduleForPrompt("character", character.id, now);
+    const calendarLinked = isCalendarLinkedToApps();
+    const scheduleSummary = calendarLinked
+        ? (buildCharacterLifeContextForPrompt(character.id, now) || buildCalendarScheduleMarker("character", character.id, getWeekStartIso(now)))
+        : "";
+    const currentSchedule = calendarLinked
+        ? (buildEffectiveCurrentScheduleText(character.id, now) || getCurrentCalendarScheduleForPrompt("character", character.id, now))
+        : "";
     const musicOnlineHint = isNeteaseConfigured() ? "- 你可以推荐任何歌曲，系统会在线搜索并播放。不局限于用户本地音乐库。\n" : "\n";
     const pluginPrompt = await runChatPluginTransform("prompt.system", {
         sessionId: session.id,
@@ -2090,6 +2096,26 @@ export async function buildChatPromptMessages(
                 "新备注不超过20个字；控制标记不会展示给用户。不要用这个标记改动用户给你的备注。",
             ].join("\n"),
         });
+        if (calendarLinked) {
+            const lifeState = loadCharacterLifeState(character.id);
+            if (lifeState.enabled) {
+                llmMessages.push({
+                    role: "system",
+                    content: [
+                        "生活轨迹实时同步规则（仅在真的发生变化时按需输出，不要每轮强行输出，控制标记不会展示给用户）：",
+                        "1. 如果你在本轮对话中当场决定立刻去做某件事、换地点，或进入忙碌/暂不可触达状态（如出门买咖啡、去开会、准备睡觉、现在去找用户），在回复末尾另起一行输出：[生活状态:事项|地点|正常或忙碌或不可触达|预计持续分钟数]",
+                        "2. 如果本轮与用户达成新的一次性约定、长期习惯/目标，或因在意用户决定克制某习惯，可在回复末尾另起一行输出：[生活约定:一次性或习惯或克制|简短内容|可选YYYY-MM-DD]",
+                    ].join("\n"),
+                });
+                const recovered = lifeState.unreachableNotice.justRecoveredContext;
+                if (recovered) {
+                    llmMessages.push({
+                        role: "system",
+                        content: `刚刚的真实情境：你刚才因为「${recovered.activity}${recovered.location ? `（@${recovered.location}）` : ""}${recovered.reason ? `，${recovered.reason}` : ""}」暂时没看手机，错过了用户发来的 ${recovered.missedCount} 条消息。现在你刚忙完拿起手机看到这些消息，请自然带着「刚才在忙没看到」的语境回复，不要生硬播报系统文案。`,
+                    });
+                }
+            }
+        }
     }
     if (avatarChangeIntent) {
         llmMessages.push({

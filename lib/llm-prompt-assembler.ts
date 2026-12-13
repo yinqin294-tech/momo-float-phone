@@ -19,6 +19,8 @@ import { formatCharacterRelationsForPrompt } from "./character-world-storage";
 import { buildCharacterTimeContext, buildGroupTimeContext, type CharacterTimeContext } from "./character-time";
 import { formatShoppingPaymentRequestHistory } from "./shopping-payment-request";
 import { buildGroupAdminBracketText } from "./group-admin";
+import { isCalendarLinkedToApps } from "./calendar-storage";
+import { buildCharacterLifeContextForPrompt, buildEffectiveCurrentScheduleText } from "./life-engine-storage";
 
 export type LLMMessageRole = "system" | "user" | "assistant" | "tool";
 export type LLMToolCallPayload = { id: string; name: string; args: Record<string, unknown>; thoughtSignature?: string };
@@ -618,8 +620,22 @@ function isWBAtDepthPosition(entry: WorldBookEntry): boolean {
  */
 export function assemblePromptPayload(input: AssemblerInput): LLMMessage[] {
     const { character, history, preset, worldBooks, regexes, userIdentity, userName = "User",
-        longTermMemories, coreMemories, scheduleSummary } = input;
+        longTermMemories, coreMemories } = input;
     const appId = input.appId ?? "chat";
+    const calendarLinked = appId === "calendar" || isCalendarLinkedToApps();
+    const autoLifeContext = calendarLinked && appId !== "calendar" && character.id && !character.id.startsWith("__")
+        ? buildCharacterLifeContextForPrompt(character.id)
+        : "";
+    const autoCurrentSchedule = calendarLinked && appId !== "calendar" && character.id && !character.id.startsWith("__")
+        ? buildEffectiveCurrentScheduleText(character.id)
+        : "";
+    const scheduleSummary = !calendarLinked
+        ? ""
+        : (autoLifeContext || input.scheduleSummary || "");
+    const effectiveCurrentSchedule = !calendarLinked
+        ? ""
+        : (autoCurrentSchedule || input.currentSchedule || "");
+    let calendarMarkerInjected = false;
     const filterEnabled = input.featureFilterEnabled !== false;
     const followUpCount = input.followUpCount ?? 0;
     // Compute active tags: appTags if provided, else derive from appId + followUpCount
@@ -681,7 +697,7 @@ export function assemblePromptPayload(input: AssemblerInput): LLMMessage[] {
         engine.musicLocal = input.musicLocal ?? "";
         engine.musicCloud = input.musicCloud ?? "";
         engine.musicOnlineHint = input.musicOnlineHint ?? "";
-        engine.currentSchedule = input.currentSchedule ?? "";
+        engine.currentSchedule = effectiveCurrentSchedule;
         engine.vnScenes = input.vnScenes ?? "";
         engine.vnSprites = input.vnSprites ?? "";
         engine.vnBeats = input.vnBeats ?? "";
@@ -783,6 +799,7 @@ export function assemblePromptPayload(input: AssemblerInput): LLMMessage[] {
                     input.dwellingContext,
                 );
                 if (markerContent) {
+                    if (p.identifier === "calendarSchedule") calendarMarkerInjected = true;
                     // Expand macros in marker content ({{char}}/{{user}} in char descriptions etc.)
                     markerContent = engine.expand(markerContent);
                     markerContent = postProcessTrim(markerContent).trim();
@@ -1152,6 +1169,15 @@ export function assemblePromptPayload(input: AssemblerInput): LLMMessage[] {
     }
     if (appId === "chat" && together) {
         finalPayload.push({ role: "system", content: together, _debugMeta: { marker: "listen_together" } });
+    }
+    // 跨 APP 日历/生活轨迹联动：若开启了联动开关且当前预设未启用 calendarSchedule marker，
+    // 在其他 APP（朋友圈、日记、剧情、小红书、访谈、漫卷、地图、查手机、便签墙、共创等）自动补注角色此刻真实生活轨迹。
+    if (calendarLinked && appId !== "calendar" && !calendarMarkerInjected && scheduleSummary.trim()) {
+        finalPayload.push({
+            role: "system",
+            content: wrapXml("characterLifeContext", scheduleSummary.trim()),
+            _debugMeta: { marker: "calendar_life_link" },
+        });
     }
 
     return finalPayload;
@@ -1899,8 +1925,15 @@ export function assembleGroupPromptPayload(input: GroupAssemblerInput): LLMMessa
         engine.customStickerExample = input.customStickerExample ?? "";
         engine.musicLocal = input.musicLocal ?? "";
         engine.musicCloud = input.musicCloud ?? "";
+        const groupCalendarLinked = isCalendarLinkedToApps();
+        const memberLifeContext = groupCalendarLinked
+            ? buildCharacterLifeContextForPrompt(char.id, new Date(), { compact: true })
+            : "";
+        const memberCurrentSchedule = groupCalendarLinked
+            ? (buildEffectiveCurrentScheduleText(char.id) || m.currentSchedule || "")
+            : "";
         engine.musicOnlineHint = input.musicOnlineHint ?? "";
-        engine.currentSchedule = m.currentSchedule ?? "";
+        engine.currentSchedule = memberCurrentSchedule;
         engine.tools = input.tools ?? "";
         engine.cocreateWriteActions = input.cocreateWriteActions ?? "";
         engine.cocreateReadActions = input.cocreateReadActions ?? "";
@@ -1954,7 +1987,7 @@ export function assembleGroupPromptPayload(input: GroupAssemblerInput): LLMMessa
                 let markerContent = getMarkerContent(
                     p.identifier, char, "",
                     wbBeforeEntries, wbAfterEntries,
-                    m.scheduleSummary,
+                    groupCalendarLinked ? (memberLifeContext || m.scheduleSummary) : "",
                     m.coreMemories,
                     m.longTermMemories,
                     regexes, { macroEngine: engine, activeTags },
