@@ -13,8 +13,11 @@ import {
   CALENDAR_DAYS_PER_PAGE_OPTIONS,
   CALENDAR_THEME_IDS,
   deleteCalendarScheduleItem,
+  isCharacterLifeAutoSyncEnabled,
+  isCharacterWeeklyAutoGenerateEnabled,
   loadCalendarConfig,
   loadOwnerCalendarPlans,
+  resolveSelectedAutoCharacterIds,
   saveCalendarConfig,
   upsertCalendarScheduleItem,
   validateScheduleDraft,
@@ -155,12 +158,36 @@ export function PhoneCalendarApp({
   const [lifeState, setLifeState] = useState<CharacterLifeState | null>(null);
   const [showGenerateConfirm, setShowGenerateConfirm] = useState(false);
   const [showAutoConfirm, setShowAutoConfirm] = useState(false);
+  const [autoDraft, setAutoDraft] = useState<{
+    lifeEngineAutoSync: boolean;
+    lifeEngineAutoSyncCharacterIds: string[];
+    autoGenerateEnabled: boolean;
+    autoGenerateCharacterIds: string[];
+  }>({
+    lifeEngineAutoSync: true,
+    lifeEngineAutoSyncCharacterIds: [],
+    autoGenerateEnabled: false,
+    autoGenerateCharacterIds: [],
+  });
   const [fabMenuOpen, setFabMenuOpen] = useState(false);
   const autoAttemptedRef = useRef<Set<string>>(new Set());
   const lifeAutoAttemptedRef = useRef<Set<string>>(new Set());
   const [editingItem, setEditingItem] = useState<(CalendarEventDraft & { originalDate?: string }) | null>(null);
   const autoGenerateEnabled = config.autoGenerateEnabled;
   const linkCalendarToApps = config.linkCalendarToApps !== false;
+  const characterOwners = useMemo(() => owners.filter(owner => owner.ownerType === "character"), [owners]);
+  const openAutoSettingsModal = () => {
+    const allIds = characterOwners.map(item => item.ownerId);
+    setAutoDraft({
+      lifeEngineAutoSync: config.lifeEngineAutoSync !== false,
+      lifeEngineAutoSyncCharacterIds: resolveSelectedAutoCharacterIds(config.lifeEngineAutoSyncCharacterIds, allIds),
+      autoGenerateEnabled: config.autoGenerateEnabled,
+      autoGenerateCharacterIds: config.autoGenerateCharacterIds === undefined
+        ? (config.autoGenerateEnabled ? allIds : (selectedOwner?.ownerType === "character" ? [selectedOwner.ownerId] : allIds))
+        : resolveSelectedAutoCharacterIds(config.autoGenerateCharacterIds, allIds),
+    });
+    setShowAutoConfirm(true);
+  };
 
   const [menstrualDraft, setMenstrualDraft] = useState<{
     cycleLength: string;
@@ -287,11 +314,11 @@ export function PhoneCalendarApp({
     };
   }, [selectedOwner]);
 
-  // 角色生活引擎：打开角色日历时按需懒加载回顾补全（只补全到现在，不预告未来）
+  // 角色生活引擎：打开角色日历时按需懒加载回顾补全（仅对已选角色生效，只补全到现在，不预告未来）
   useEffect(() => {
     if (!selectedOwner || selectedOwner.ownerType !== "character") return;
-    if (config.lifeEngineAutoSync === false) return;
     const ownerId = selectedOwner.ownerId;
+    if (!isCharacterLifeAutoSyncEnabled(ownerId, config)) return;
     if (lifeAutoAttemptedRef.current.has(ownerId)) return;
     lifeAutoAttemptedRef.current.add(ownerId);
     void (async () => {
@@ -307,11 +334,12 @@ export function PhoneCalendarApp({
       }
     })();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedOwner, config.lifeEngineAutoSync]);
+  }, [selectedOwner, config.lifeEngineAutoSync, config.lifeEngineAutoSyncCharacterIds]);
 
-  // 每周自动生成（仅角色）
+  // 旧版每周自动生成（仅对用户勾选的角色生效）
   useEffect(() => {
-    if (!selectedOwner || !autoGenerateEnabled || selectedOwner.ownerType !== "character" || isGenerating) return;
+    if (!selectedOwner || selectedOwner.ownerType !== "character" || isGenerating) return;
+    if (!isCharacterWeeklyAutoGenerateEnabled(selectedOwner.ownerId, config)) return;
     const autoKey = `${selectedOwner.ownerType}:${selectedOwner.ownerId}:${weekStart}`;
     if (autoAttemptedRef.current.has(autoKey)) return;
     const existing = loadOwnerCalendarPlans(selectedOwner.ownerType, selectedOwner.ownerId)
@@ -330,7 +358,7 @@ export function PhoneCalendarApp({
       onNotice?.("已自动生成本周角色日程");
     })();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [autoGenerateEnabled, isGenerating, selectedOwner, weekStart]);
+  }, [autoGenerateEnabled, config.autoGenerateCharacterIds, isGenerating, selectedOwner, weekStart]);
 
   // ── 事件编辑 ──
   const openNewDraft = (date: string) => {
@@ -733,15 +761,36 @@ export function PhoneCalendarApp({
               <button
                 type="button"
                 className="calendar-fab-menu-item"
-                data-on={autoGenerateEnabled ? "true" : undefined}
+                data-on={isCharacterLifeAutoSyncEnabled(selectedOwner.ownerId, config) ? "true" : undefined}
                 onClick={() => {
                   setFabMenuOpen(false);
-                  setShowAutoConfirm(true);
+                  openAutoSettingsModal();
+                }}
+              >
+                <Bot size={15} />
+                自动生成日程角色设置
+                <i className="calendar-fab-menu-state">
+                  {config.lifeEngineAutoSync !== false
+                    ? (isCharacterLifeAutoSyncEnabled(selectedOwner.ownerId, config) ? "当前已开" : "已选角色")
+                    : "已关"}
+                </i>
+              </button>
+              <button
+                type="button"
+                className="calendar-fab-menu-item"
+                data-on={isCharacterWeeklyAutoGenerateEnabled(selectedOwner.ownerId, config) ? "true" : undefined}
+                onClick={() => {
+                  setFabMenuOpen(false);
+                  openAutoSettingsModal();
                 }}
               >
                 <Bot size={15} />
                 旧版：每周自动生成
-                <i className="calendar-fab-menu-state">{autoGenerateEnabled ? "已开" : "已关"}</i>
+                <i className="calendar-fab-menu-state">
+                  {autoGenerateEnabled
+                    ? (isCharacterWeeklyAutoGenerateEnabled(selectedOwner.ownerId, config) ? "当前已开" : "部分开启")
+                    : "已关"}
+                </i>
               </button>
             </div>
           ) : null}
@@ -1056,35 +1105,195 @@ export function PhoneCalendarApp({
         </div>
       )}
 
-      {showAutoConfirm && selectedOwner && (
+      {showAutoConfirm && (
         <div className="modal-overlay calendar-edit-modal-overlay" onClick={() => setShowAutoConfirm(false)}>
-          <div className="calendar-edit-modal calendar-confirm-dialog" onClick={e => e.stopPropagation()}>
-            <Bot size={26} className="calendar-confirm-icon" />
-            <div className="calendar-confirm-title">
-              {autoGenerateEnabled ? "关闭自动生成？" : "开启自动生成？"}
-            </div>
-            <div className="calendar-confirm-desc">
-              {autoGenerateEnabled
-                ? "关闭后将不再自动为角色生成每周日程"
-                : <>每周将自动为 <strong>{selectedOwner.name}</strong> 生成日程安排</>}
-            </div>
-            <div className="calendar-confirm-footer">
-              <button type="button" className="calendar-block-btn" data-variant="ghost" onClick={() => setShowAutoConfirm(false)}>取消</button>
+          <div className="calendar-edit-modal calendar-menstrual-modal" onClick={e => e.stopPropagation()}>
+            <div className="modal-header" data-ui="modal-header">
+              <button onClick={() => setShowAutoConfirm(false)} className="modal-header-btn modal-header-btn-muted" aria-label="返回">
+                <ChevronLeft size={18} />
+              </button>
+              <span className="modal-header-title">日程自动生成设置</span>
               <button
-                type="button"
-                className="calendar-block-btn"
-                data-variant="primary"
                 onClick={() => {
-                  const next = !autoGenerateEnabled;
-                  const nextConfig = { ...config, autoGenerateEnabled: next };
+                  const nextConfig = {
+                    ...config,
+                    lifeEngineAutoSync: autoDraft.lifeEngineAutoSync,
+                    lifeEngineAutoSyncCharacterIds: autoDraft.lifeEngineAutoSyncCharacterIds,
+                    autoGenerateEnabled: autoDraft.autoGenerateEnabled,
+                    autoGenerateCharacterIds: autoDraft.autoGenerateCharacterIds,
+                  };
                   setConfig(nextConfig);
                   saveCalendarConfig(nextConfig);
                   setShowAutoConfirm(false);
-                  onNotice?.(next ? "已开启每周自动生成" : "已关闭每周自动生成");
+                  onNotice?.(
+                    `已保存：新版自动补全 ${autoDraft.lifeEngineAutoSync ? `${autoDraft.lifeEngineAutoSyncCharacterIds.length}人` : "已关"} · 旧版每周自动 ${autoDraft.autoGenerateEnabled ? `${autoDraft.autoGenerateCharacterIds.length}人` : "已关"}`,
+                  );
                 }}
+                className="modal-header-btn modal-header-btn-action"
+                aria-label="保存"
               >
-                确认
+                <Check size={18} />
               </button>
+            </div>
+
+            <div className="modal-body hide-scrollbar flex flex-col gap-3 pb-8" data-ui="modal-body">
+              {/* 新版：生活轨迹自动补全 */}
+              <div className="calendar-menstrual-care-panel">
+                <button
+                  type="button"
+                  className="calendar-menstrual-care-toggle"
+                  data-active={autoDraft.lifeEngineAutoSync ? "true" : undefined}
+                  onClick={() => setAutoDraft(prev => ({ ...prev, lifeEngineAutoSync: !prev.lifeEngineAutoSync }))}
+                >
+                  <span className="calendar-menstrual-care-toggle-icon">
+                    <RefreshCw size={16} />
+                  </span>
+                  <span className="calendar-menstrual-care-toggle-copy">
+                    <strong>新版：日程自动补全（生活轨迹）</strong>
+                    <span>进入角色日历或私聊 ≥ 60 分钟时自动补全已发生日程</span>
+                  </span>
+                  <span className="calendar-menstrual-pill-switch" aria-hidden="true">
+                    <span className="calendar-menstrual-pill-switch-thumb" />
+                  </span>
+                </button>
+
+                {autoDraft.lifeEngineAutoSync ? (
+                  <div className="calendar-menstrual-care-body">
+                    <div className="flex items-center justify-between gap-2">
+                      <label className="menu-desc ml-1">
+                        选择角色（已选 {autoDraft.lifeEngineAutoSyncCharacterIds.length}/{characterOwners.length}）
+                      </label>
+                      <div className="flex gap-1.5">
+                        <button
+                          type="button"
+                          className="calendar-mini-btn"
+                          data-variant="ghost"
+                          onClick={() => setAutoDraft(prev => ({ ...prev, lifeEngineAutoSyncCharacterIds: characterOwners.map(o => o.ownerId) }))}
+                        >全选</button>
+                        {selectedOwner?.ownerType === "character" && (
+                          <button
+                            type="button"
+                            className="calendar-mini-btn"
+                            data-variant="ghost"
+                            onClick={() => setAutoDraft(prev => ({ ...prev, lifeEngineAutoSyncCharacterIds: [selectedOwner.ownerId] }))}
+                          >仅当前</button>
+                        )}
+                        <button
+                          type="button"
+                          className="calendar-mini-btn"
+                          data-variant="ghost"
+                          onClick={() => setAutoDraft(prev => ({ ...prev, lifeEngineAutoSyncCharacterIds: [] }))}
+                        >清空</button>
+                      </div>
+                    </div>
+                    {characterOwners.length > 0 ? (
+                      <div className="calendar-period-care-avatars">
+                        {characterOwners.map(option => {
+                          const selected = autoDraft.lifeEngineAutoSyncCharacterIds.includes(option.ownerId);
+                          return (
+                            <button
+                              key={option.ownerId}
+                              type="button"
+                              className="calendar-period-care-avatar"
+                              data-active={selected ? "true" : undefined}
+                              onClick={() => setAutoDraft(prev => {
+                                const set = new Set(prev.lifeEngineAutoSyncCharacterIds);
+                                if (set.has(option.ownerId)) set.delete(option.ownerId);
+                                else set.add(option.ownerId);
+                                return { ...prev, lifeEngineAutoSyncCharacterIds: Array.from(set) };
+                              })}
+                            >
+                              <Avatar src={option.avatar || undefined} name={option.name} size="md" />
+                              <span>{option.name}</span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    ) : (
+                      <div className="calendar-menstrual-empty">暂无角色</div>
+                    )}
+                  </div>
+                ) : null}
+              </div>
+
+              {/* 旧版：每周自动生成周日程 */}
+              <div className="calendar-menstrual-care-panel">
+                <button
+                  type="button"
+                  className="calendar-menstrual-care-toggle"
+                  data-active={autoDraft.autoGenerateEnabled ? "true" : undefined}
+                  onClick={() => setAutoDraft(prev => ({ ...prev, autoGenerateEnabled: !prev.autoGenerateEnabled }))}
+                >
+                  <span className="calendar-menstrual-care-toggle-icon">
+                    <Bot size={16} />
+                  </span>
+                  <span className="calendar-menstrual-care-toggle-copy">
+                    <strong>旧版：每周自动生成周日程</strong>
+                    <span>仅对所选角色在切到空白新周时自动生成整周安排</span>
+                  </span>
+                  <span className="calendar-menstrual-pill-switch" aria-hidden="true">
+                    <span className="calendar-menstrual-pill-switch-thumb" />
+                  </span>
+                </button>
+
+                {autoDraft.autoGenerateEnabled ? (
+                  <div className="calendar-menstrual-care-body">
+                    <div className="flex items-center justify-between gap-2">
+                      <label className="menu-desc ml-1">
+                        选择角色（已选 {autoDraft.autoGenerateCharacterIds.length}/{characterOwners.length}）
+                      </label>
+                      <div className="flex gap-1.5">
+                        <button
+                          type="button"
+                          className="calendar-mini-btn"
+                          data-variant="ghost"
+                          onClick={() => setAutoDraft(prev => ({ ...prev, autoGenerateCharacterIds: characterOwners.map(o => o.ownerId) }))}
+                        >全选</button>
+                        {selectedOwner?.ownerType === "character" && (
+                          <button
+                            type="button"
+                            className="calendar-mini-btn"
+                            data-variant="ghost"
+                            onClick={() => setAutoDraft(prev => ({ ...prev, autoGenerateCharacterIds: [selectedOwner.ownerId] }))}
+                          >仅当前</button>
+                        )}
+                        <button
+                          type="button"
+                          className="calendar-mini-btn"
+                          data-variant="ghost"
+                          onClick={() => setAutoDraft(prev => ({ ...prev, autoGenerateCharacterIds: [] }))}
+                        >清空</button>
+                      </div>
+                    </div>
+                    {characterOwners.length > 0 ? (
+                      <div className="calendar-period-care-avatars">
+                        {characterOwners.map(option => {
+                          const selected = autoDraft.autoGenerateCharacterIds.includes(option.ownerId);
+                          return (
+                            <button
+                              key={option.ownerId}
+                              type="button"
+                              className="calendar-period-care-avatar"
+                              data-active={selected ? "true" : undefined}
+                              onClick={() => setAutoDraft(prev => {
+                                const set = new Set(prev.autoGenerateCharacterIds);
+                                if (set.has(option.ownerId)) set.delete(option.ownerId);
+                                else set.add(option.ownerId);
+                                return { ...prev, autoGenerateCharacterIds: Array.from(set) };
+                              })}
+                            >
+                              <Avatar src={option.avatar || undefined} name={option.name} size="md" />
+                              <span>{option.name}</span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    ) : (
+                      <div className="calendar-menstrual-empty">暂无角色</div>
+                    )}
+                  </div>
+                ) : null}
+              </div>
             </div>
           </div>
         </div>

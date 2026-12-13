@@ -18,7 +18,12 @@ import {
   Zap,
 } from "lucide-react";
 import { Input } from "../ui/form";
-import type { CalendarConfig } from "@/lib/calendar-storage";
+import { Avatar } from "../ui/primitives";
+import { loadCharacters } from "@/lib/character-storage";
+import {
+  resolveSelectedAutoCharacterIds,
+  type CalendarConfig,
+} from "@/lib/calendar-storage";
 import { getRealCalendarDayContext } from "@/lib/calendar-china";
 import { formatIsoDate } from "@/lib/calendar-utils";
 import type {
@@ -575,23 +580,167 @@ export function CalendarLifeDrawer({
               </span>
             </button>
 
-            <button
-              type="button"
-              className="calendar-life-toggle-row"
-              data-active={config.lifeEngineAutoSync !== false ? "true" : undefined}
-              onClick={() => {
-                const next = { ...config, lifeEngineAutoSync: config.lifeEngineAutoSync === false };
-                onChangeConfig(next);
-              }}
-            >
-              <div>
-                <strong>懒加载自动回顾补全</strong>
-                <span>进入角色日历或私聊且距上次同步 ≥ 60 分钟时自动补全到现在</span>
-              </div>
-              <span className="calendar-menstrual-pill-switch" aria-hidden="true">
-                <span className="calendar-menstrual-pill-switch-thumb" />
-              </span>
-            </button>
+            {(() => {
+              const allChars = loadCharacters();
+              const allIds = allChars.map(c => c.id);
+              const selectedLifeIds = resolveSelectedAutoCharacterIds(config.lifeEngineAutoSyncCharacterIds, allIds);
+              const selectedWeeklyIds = resolveSelectedAutoCharacterIds(config.autoGenerateCharacterIds, allIds);
+              const toggleLifeChar = (cid: string) => {
+                const set = new Set(selectedLifeIds);
+                if (set.has(cid)) set.delete(cid);
+                else set.add(cid);
+                onChangeConfig({ ...config, lifeEngineAutoSyncCharacterIds: Array.from(set) });
+              };
+              const toggleWeeklyChar = (cid: string) => {
+                const set = new Set(selectedWeeklyIds);
+                if (set.has(cid)) set.delete(cid);
+                else set.add(cid);
+                onChangeConfig({ ...config, autoGenerateCharacterIds: Array.from(set) });
+              };
+              return (
+                <>
+                  <button
+                    type="button"
+                    className="calendar-life-toggle-row"
+                    data-active={config.lifeEngineAutoSync !== false ? "true" : undefined}
+                    onClick={() => {
+                      const next = { ...config, lifeEngineAutoSync: config.lifeEngineAutoSync === false };
+                      onChangeConfig(next);
+                    }}
+                  >
+                    <div>
+                      <strong>新版：日程自动生成 / 懒加载补全</strong>
+                      <span>
+                        {config.lifeEngineAutoSync !== false
+                          ? `已选 ${selectedLifeIds.length}/${allChars.length} 位角色（进入日历或私聊 ≥ 60 分钟自动补全）`
+                          : "已关闭自动回顾补全"}
+                      </span>
+                    </div>
+                    <span className="calendar-menstrual-pill-switch" aria-hidden="true">
+                      <span className="calendar-menstrual-pill-switch-thumb" />
+                    </span>
+                  </button>
+
+                  {config.lifeEngineAutoSync !== false && allChars.length > 0 && (
+                    <div className="calendar-menstrual-care-body" style={{ padding: "2px 4px 8px" }}>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="menu-desc">选择允许自动生成日程的角色</span>
+                        <div className="flex gap-1.5">
+                          <button
+                            type="button"
+                            className="calendar-mini-btn"
+                            data-variant="ghost"
+                            onClick={() => onChangeConfig({ ...config, lifeEngineAutoSyncCharacterIds: allIds })}
+                          >全选</button>
+                          <button
+                            type="button"
+                            className="calendar-mini-btn"
+                            data-variant="ghost"
+                            onClick={() => onChangeConfig({ ...config, lifeEngineAutoSyncCharacterIds: [state.characterId] })}
+                          >仅当前</button>
+                          <button
+                            type="button"
+                            className="calendar-mini-btn"
+                            data-variant="ghost"
+                            onClick={() => onChangeConfig({ ...config, lifeEngineAutoSyncCharacterIds: [] })}
+                          >清空</button>
+                        </div>
+                      </div>
+                      <div className="calendar-period-care-avatars">
+                        {allChars.map(char => {
+                          const active = selectedLifeIds.includes(char.id);
+                          return (
+                            <button
+                              key={char.id}
+                              type="button"
+                              className="calendar-period-care-avatar"
+                              data-active={active ? "true" : undefined}
+                              onClick={() => toggleLifeChar(char.id)}
+                            >
+                              <Avatar src={char.avatar || undefined} name={char.name} size="md" />
+                              <span>{char.name}</span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+
+                  <button
+                    type="button"
+                    className="calendar-life-toggle-row"
+                    data-active={config.autoGenerateEnabled ? "true" : undefined}
+                    onClick={() => {
+                      const nextEnabled = !config.autoGenerateEnabled;
+                      onChangeConfig({
+                        ...config,
+                        autoGenerateEnabled: nextEnabled,
+                        ...(nextEnabled && config.autoGenerateCharacterIds === undefined
+                          ? { autoGenerateCharacterIds: [state.characterId] }
+                          : {}),
+                      });
+                    }}
+                  >
+                    <div>
+                      <strong>旧版：每周自动生成周日程</strong>
+                      <span>
+                        {config.autoGenerateEnabled
+                          ? `已选 ${selectedWeeklyIds.length}/${allChars.length} 位角色（切到新一周空白时自动生成）`
+                          : "关闭后不会自动生成旧版整周日程"}
+                      </span>
+                    </div>
+                    <span className="calendar-menstrual-pill-switch" aria-hidden="true">
+                      <span className="calendar-menstrual-pill-switch-thumb" />
+                    </span>
+                  </button>
+
+                  {config.autoGenerateEnabled && allChars.length > 0 && (
+                    <div className="calendar-menstrual-care-body" style={{ padding: "2px 4px 8px" }}>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="menu-desc">选择旧版每周自动生成的角色</span>
+                        <div className="flex gap-1.5">
+                          <button
+                            type="button"
+                            className="calendar-mini-btn"
+                            data-variant="ghost"
+                            onClick={() => onChangeConfig({ ...config, autoGenerateCharacterIds: allIds })}
+                          >全选</button>
+                          <button
+                            type="button"
+                            className="calendar-mini-btn"
+                            data-variant="ghost"
+                            onClick={() => onChangeConfig({ ...config, autoGenerateCharacterIds: [state.characterId] })}
+                          >仅当前</button>
+                          <button
+                            type="button"
+                            className="calendar-mini-btn"
+                            data-variant="ghost"
+                            onClick={() => onChangeConfig({ ...config, autoGenerateCharacterIds: [] })}
+                          >清空</button>
+                        </div>
+                      </div>
+                      <div className="calendar-period-care-avatars">
+                        {allChars.map(char => {
+                          const active = selectedWeeklyIds.includes(char.id);
+                          return (
+                            <button
+                              key={char.id}
+                              type="button"
+                              className="calendar-period-care-avatar"
+                              data-active={active ? "true" : undefined}
+                              onClick={() => toggleWeeklyChar(char.id)}
+                            >
+                              <Avatar src={char.avatar || undefined} name={char.name} size="md" />
+                              <span>{char.name}</span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+                </>
+              );
+            })()}
 
             <button
               type="button"

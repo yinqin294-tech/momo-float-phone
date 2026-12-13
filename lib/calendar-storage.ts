@@ -26,6 +26,8 @@ type PersistedCalendarStore = {
 
 export type CalendarConfig = {
   autoGenerateEnabled: boolean;
+  /** 旧版「每周自动生成」启用的角色 ID 名单；未配置时（undefined）兼容旧版表示全部角色，配置数组后仅所选角色自动生成 */
+  autoGenerateCharacterIds?: string[];
   theme: string;
   /** 详情页时间轴一页显示的天数（1/2/3/5/7），默认 2 */
   daysPerPage: number;
@@ -33,6 +35,8 @@ export type CalendarConfig = {
   linkCalendarToApps: boolean;
   /** 是否在打开日历/聊天时自动懒加载回顾补全角色生活轨迹（距上次同步 ≥ 60 分钟），默认开启 */
   lifeEngineAutoSync: boolean;
+  /** 新版「生活轨迹自动生成/补全」启用的角色 ID 名单；未配置时（undefined）兼容旧版表示全部角色，配置数组后仅所选角色自动生成 */
+  lifeEngineAutoSyncCharacterIds?: string[];
 };
 
 const DEFAULT_CALENDAR_CONFIG: CalendarConfig = {
@@ -93,6 +97,16 @@ export function loadCalendarConfig(): CalendarConfig {
     const parsed = { ...DEFAULT_CALENDAR_CONFIG, ...JSON.parse(raw) } as CalendarConfig;
     parsed.theme = normalizeCalendarTheme(parsed.theme);
     parsed.daysPerPage = normalizeCalendarDaysPerPage(parsed.daysPerPage);
+    if (parsed.autoGenerateCharacterIds !== undefined) {
+      parsed.autoGenerateCharacterIds = Array.isArray(parsed.autoGenerateCharacterIds)
+        ? Array.from(new Set(parsed.autoGenerateCharacterIds.filter((id): id is string => typeof id === "string" && id.trim().length > 0)))
+        : undefined;
+    }
+    if (parsed.lifeEngineAutoSyncCharacterIds !== undefined) {
+      parsed.lifeEngineAutoSyncCharacterIds = Array.isArray(parsed.lifeEngineAutoSyncCharacterIds)
+        ? Array.from(new Set(parsed.lifeEngineAutoSyncCharacterIds.filter((id): id is string => typeof id === "string" && id.trim().length > 0)))
+        : undefined;
+    }
     return parsed;
   } catch {
     return { ...DEFAULT_CALENDAR_CONFIG };
@@ -107,6 +121,36 @@ export function saveCalendarConfig(config: CalendarConfig): void {
 
 export function isCalendarLinkedToApps(): boolean {
   return loadCalendarConfig().linkCalendarToApps !== false;
+}
+
+/** 将「未单独配置（undefined）」解析为默认全部角色，方便角色多选 UI 展示与编辑。 */
+export function resolveSelectedAutoCharacterIds(
+  savedIds: string[] | undefined,
+  allCharacterIds: string[],
+): string[] {
+  if (savedIds === undefined) return [...allCharacterIds];
+  const valid = new Set(allCharacterIds);
+  return savedIds.filter(id => valid.has(id));
+}
+
+/** 判断指定角色是否启用了「旧版：每周自动生成日程」。 */
+export function isCharacterWeeklyAutoGenerateEnabled(
+  characterId: string,
+  config: CalendarConfig = loadCalendarConfig(),
+): boolean {
+  if (!config.autoGenerateEnabled || !characterId) return false;
+  if (config.autoGenerateCharacterIds === undefined) return true;
+  return config.autoGenerateCharacterIds.includes(characterId);
+}
+
+/** 判断指定角色是否启用了「新版：生活轨迹自动补全/自动生成日程」。 */
+export function isCharacterLifeAutoSyncEnabled(
+  characterId: string,
+  config: CalendarConfig = loadCalendarConfig(),
+): boolean {
+  if (config.lifeEngineAutoSync === false || !characterId) return false;
+  if (config.lifeEngineAutoSyncCharacterIds === undefined) return true;
+  return config.lifeEngineAutoSyncCharacterIds.includes(characterId);
 }
 
 export function loadCalendarWeekPlan(

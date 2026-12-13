@@ -204,7 +204,8 @@ export async function planFacingMap(lead: Character, atlas: FacingAtlas, page: F
     "description 是完整地图布局与视觉描述；places 是可点击交互地点列表；vectorLayer 是现代地图App风格的纯文本矢量底图（包含 zones 区域/房间色块 和 roads 道路/河流/走廊折线）。",
     isInterior
       ? "这是一个地点的内部平面图，规划 4~9 个内部房间、设施或楼层区域，vectorLayer.style 填 \"interior\"，zones 的 kind 用 room/corridor/building，roads 用 corridor。"
-      : "这是一个城市/区域级活动地图，依据现实地理与人物设定组织 6~12 个地点，vectorLayer.style 填 \"city\"，zones 的 kind 用 district/park/water/commercial/residential/campus，roads 用 highway/avenue/street/metro/river。",
+      : "这是一个城市/区域级活动地图，依据现实地理与人物设定组织 8~16 个地点，vectorLayer.style 填 \"city\"，zones 的 kind 用 district/park/water/commercial/residential/campus，roads 用 highway/avenue/street/metro/river。",
+    "【地点清单强一致规则】凡是在 description 中写到的每一个具名地点、地标、建筑、医院、学校、宅邸、公寓、商业街、酒吧、咖啡馆、巷弄、码头、公园等，都必须 100% 全部列入 places 数组中，严禁在 description 里提了很多地点而 places 只列少数几个！同时 vectorLayer 必须完整画出 description 中提到的河流/江河（river）、主干道/步行街/地铁线（highway/avenue/street/metro）以及各大功能片区（zones）。",
     extension ? "只规划新增的区域与新地点，在指定边缘延续现有道路、河流和地图视觉风格。" : "",
     "坐标统一归一化到 0~1000（左上 0,0，右下 1000,1000），每个地点都必须有合理且彼此不重叠的 (x, y) 坐标，并给出 scaleMetersPer1000（全图 1000 单位对应的现实米数，例如城市片区 6000~20000，室内平面 18~60）用于自动计算地点间距离。",
     '严格返回 JSON：{"country":"国家名(可选)","city":"城市名(可选)","scaleMetersPer1000":8000,"description":"完整地图布局与绘图描述","places":[{"name":"地点名","description":"简短介绍","category":"home|work|food|shop|transit|park|culture|hotel|landmark|room|other","district":"所属街区或楼层","address":"现实方位或细节","x":300,"y":450}],"vectorLayer":{"style":"city或interior","regionLabel":"地区或场所标题","scaleHint":"如 约2km 或 室内约20m","zones":[{"name":"区/公园/河/房间名","kind":"district|park|water|commercial|residential|campus|building|room|corridor","x":80,"y":80,"width":280,"height":220}],"roads":[{"name":"道路/地铁/走廊名","kind":"highway|avenue|street|metro|river|corridor","points":[{"x":50,"y":500},{"x":950,"y":480}]}]}}',
@@ -241,6 +242,91 @@ export async function generatePlaceInteriorPlan(
     '{"scaleMetersPer1000":28,"description":"内部平面布局描述","places":[{"name":"区域/房间名","description":"氛围与细节","category":"room","district":"如 1F/2F/室外露台","address":"方位说明","x":300,"y":450}],"vectorLayer":{"style":"interior","regionLabel":"场所名 · 内部平面","scaleHint":"约 28 m","zones":[{"name":"房间名","kind":"room","x":120,"y":120,"width":260,"height":200}],"roads":[{"name":"主通道","kind":"corridor","points":[{"x":500,"y":880},{"x":500,"y":200}]}]}}',
   ].join("\n"), JSON.stringify(input), signal);
   return parseMapPlan(raw, { isInterior: true, fallbackRegion: `${parentPlace.name} · 内部平面` });
+}
+
+/** 从已有的「地图画面描述」中，一键提取/补全全部具名地点坐标清单，并生成对应的街道/河流/片区矢量底图（保留已有地点不丢失）。 */
+export async function extractPlacesAndVectorFromDescription(
+  lead: Character,
+  atlas: FacingAtlas,
+  page: FacingMapPage,
+  description: string,
+  existingPlaces: MapPlace[],
+  preferences: MapPreferences,
+  signal: AbortSignal,
+): Promise<MapPlan> {
+  const isInterior = Boolean(page.parentPlaceId);
+  const trimmedDesc = description.trim();
+  if (!trimmedDesc) throw new Error("请先填写地图画面描述，再提取地点与街道。");
+  const input = {
+    地图名称: page.name,
+    地图类型: isInterior ? "内部平面图" : "大地图/城市区域地图",
+    国家城市: [atlas.country, atlas.city].filter(Boolean).join(" · ") || undefined,
+    地图画面描述: trimmedDesc,
+    已有地点清单: existingPlaces.map(p => ({ id: p.id, name: p.name, description: p.description, district: p.district, address: p.address, category: p.category, x: p.x, y: p.y })),
+    已有矢量底图: page.vectorLayer,
+  };
+  const raw = await request(lead, [
+    "你要仔细通读「地图画面描述」，执行两项核心任务，只返回合法 JSON：",
+    "1. 【穷尽提取全部地点】把「地图画面描述」里提到的每一个具体地点、地标、建筑、医院、学校、宅邸、豪宅、巷弄、面摊、糖水铺、酒吧、步行街、码头、公园、商圈、房间等全部提取进 places 数组！同时必须保留「已有地点清单」里已有的地点及其合理位置，不要删掉原有地点，只需把描述中遗漏的所有地点全部补齐进来（通常 8~20 个）。",
+    "2. 【完整生成街道与片区矢量底图】严格根据描述中的方位（如西岸/东岸、北端/南端、S形穿城江河、半山区、老城、CBD、步行街、主干道、地铁线或室内走廊房间），生成完整的 vectorLayer（zones 覆盖各大片区/公园/水系/商圈/住宅/校园或房间，roads 画出河流 river、主干道 highway/avenue、街道 street、地铁 metro 或室内走廊 corridor）。",
+    "3. 【按描述方位合理分配坐标】所有坐标归一化到 80~920（北上南下、西左东右），严格对照描述里的相对方位放置（例如西岸在左 x≈180~440，东岸在右 x≈580~850，北端在上 y≈120~320，西南在左下 x≈180~400,y≈660~860），确保地点间分散不重叠。",
+    "4. 给出真实的 scaleMetersPer1000（城市通常 6000~20000，室内 15~60）。",
+    '严格返回 JSON：{"country":"可选","city":"可选","scaleMetersPer1000":10000,"description":"保留或微调后的完整地图描述","places":[{"name":"地点名","description":"结合描述写的地点介绍","category":"home|work|food|shop|transit|park|culture|hotel|landmark|room|other","district":"所属片区或楼层","address":"相对方位或细节","x":300,"y":450}],"vectorLayer":{"style":"city或interior","regionLabel":"地图标题","scaleHint":"约 3 km","zones":[{"name":"片区/公园/水系/房间名","kind":"district|park|water|commercial|residential|campus|building|room|corridor","x":80,"y":80,"width":280,"height":240}],"roads":[{"name":"江河/街道/主干道/地铁/走廊名","kind":"river|highway|avenue|street|metro|corridor","points":[{"x":50,"y":500},{"x":950,"y":480}]}]}}',
+  ].join("\n"), JSON.stringify(input), signal);
+  const parsed = parseMapPlan(raw, { isInterior, fallbackRegion: page.name });
+  // 合并：确保已有地点保留原 id，不丢失任何用户已编辑的地点
+  const merged: MapPlace[] = [];
+  const usedKeys = new Set<string>();
+  const keyOf = (s: string) => s.trim().toLowerCase().replace(/[\s·\-_・]/g, "");
+  for (const prev of existingPlaces) {
+    const k = keyOf(prev.name);
+    const updated = parsed.places.find(p => keyOf(p.name) === k);
+    merged.push(updated ? {
+      ...prev,
+      description: prev.description || updated.description,
+      category: prev.category ?? updated.category,
+      district: prev.district || updated.district,
+      address: prev.address || updated.address,
+      x: Number.isFinite(prev.x) ? prev.x : updated.x,
+      y: Number.isFinite(prev.y) ? prev.y : updated.y,
+    } : prev);
+    if (k) usedKeys.add(k);
+  }
+  for (const next of parsed.places) {
+    const k = keyOf(next.name);
+    if (!k || usedKeys.has(k)) continue;
+    usedKeys.add(k);
+    merged.push(next);
+  }
+  const finalPlaces = ensurePlacesHaveValidCoordinates(merged, parsed.vectorLayer ?? page.vectorLayer);
+  return {
+    description: trimmedDesc,
+    places: finalPlaces,
+    vectorLayer: parsed.vectorLayer ?? page.vectorLayer,
+    country: parsed.country ?? atlas.country,
+    city: parsed.city ?? atlas.city,
+    scaleMetersPer1000: parsed.scaleMetersPer1000,
+  };
+}
+
+/** 大地图一键生成方案（与 generatePlaceInteriorPlan 对称：免生图直接输出全部地点、坐标与街道/水系/片区矢量底图）。 */
+export async function generateBigMapOneClickPlan(
+  lead: Character,
+  atlas: FacingAtlas,
+  page: FacingMapPage,
+  characters: Character[],
+  preferences: MapPreferences,
+  signal: AbortSignal,
+  requirement = "",
+  sources?: MapGenerationSources,
+): Promise<MapPlan> {
+  // 若当前页已经有一段详实的地图描述，直接按描述穷尽提取地点与街道，保证描述与地点清单 100% 同步
+  if (page.description.trim().length >= 36 && !requirement.trim()) {
+    return extractPlacesAndVectorFromDescription(lead, atlas, page, page.description, page.places, preferences, signal);
+  }
+  const effectiveReq = requirement.trim()
+    || `请完整规划「${page.name}」的大地图：生成完整城市/区域布局描述、把描述中提到的每一个具名地点全部放进 places 清单（8~16个）并自动分配合理坐标，同时画出完整的片区、河流、主干道、街道与地铁线矢量底图。`;
+  return planFacingMap(lead, atlas, page, characters, effectiveReq, preferences, signal, undefined, sources);
 }
 
 /** 按现实地理方位，生成一整张指定城市/国外旅游目的地的纯文本现代矢量地图方案。 */
@@ -291,9 +377,10 @@ export function extensionPosition(tile: MapTile | undefined, direction: MapExten
 }
 export async function refineFacingMapPlan(lead: Character, plan: MapPlan, requirement: string, preferences: MapPreferences, signal: AbortSignal, sources?: MapGenerationSources): Promise<MapPlan> {
   const raw = await request(lead, [
-    "根据用户补充要求继续扩充、润色已有地图文字方案。以原方案为基础，保留未要求修改的地点名称、坐标与空间关系；可按要求增加地点、区域和矢量道路。返回完整更新后的方案。",
+    "根据用户补充要求继续扩充、润色已有地图文字方案。以原方案为基础，保留未要求修改的地点名称、坐标与空间关系；按要求增加地点、区域和矢量道路。返回完整更新后的方案。",
+    "【地点与街道强一致规则】凡是在更新后的 description 中提及的所有具名地点、建筑、地标、医院、学校、宅邸、商铺、街道、酒吧、码头、公园等，必须全部同步列出到 places 数组中（不得遗漏），同时必须输出完整的 vectorLayer（包含片区 zones 以及河流/主干道/街道/地铁 roads）和 scaleMetersPer1000。",
     preferences.realWorldGeography !== false ? "新增或调整的现实地点与街区应尽量符合现实地理方位。" : "",
-    '只返回JSON：{"country":"可选","city":"可选","description":"完整画面描述","places":[{"name":"地点名","description":"介绍","category":"other","district":"街区或楼层","address":"方位","x":300,"y":450}],"vectorLayer":原结构或更新后的zones/roads}。坐标归一化至0到1000。',
+    '只返回JSON：{"country":"可选","city":"可选","scaleMetersPer1000":10000,"description":"完整画面描述","places":[{"name":"地点名","description":"介绍","category":"home|work|food|shop|transit|park|culture|hotel|landmark|room|other","district":"街区或楼层","address":"方位","x":300,"y":450}],"vectorLayer":{"style":"city或interior","regionLabel":"标题","scaleHint":"约 3 km","zones":[{"name":"片区名","kind":"district|park|water|commercial|residential|campus|building|room|corridor","x":80,"y":80,"width":260,"height":200}],"roads":[{"name":"街道/河流名","kind":"river|highway|avenue|street|metro|corridor","points":[{"x":80,"y":500},{"x":920,"y":480}]}]}}。坐标归一化至0到1000。',
   ].filter(Boolean).join("\n"), JSON.stringify({ 原方案: plan, 参考资料: mapGenerationSources(sources), 补充要求: requirement, 额外提示词: preferences.descriptionPrompt, 宽高: [preferences.width, preferences.height] }), signal);
   const result = parseMapPlan(raw, { isInterior: plan.vectorLayer?.style === "interior", fallbackRegion: plan.vectorLayer?.regionLabel });
   return {

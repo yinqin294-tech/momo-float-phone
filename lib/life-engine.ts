@@ -18,6 +18,7 @@ import { sendLLMRequest } from "./chat-engine";
 import { getRealCalendarDayContext } from "./calendar-china";
 import {
   isCalendarLinkedToApps,
+  isCharacterLifeAutoSyncEnabled,
   loadCalendarConfig,
   loadCalendarWeekPlan,
   normalizeGeneratedScheduleItems,
@@ -1173,8 +1174,8 @@ export async function maybeAutoSyncCharacterLife(
   },
 ): Promise<LifeSimulationResult> {
   const config = loadCalendarConfig();
-  if (!config.lifeEngineAutoSync) {
-    return { success: true, skipped: true, reason: "已关闭自动同步" };
+  if (!isCharacterLifeAutoSyncEnabled(characterId, config)) {
+    return { success: true, skipped: true, reason: "该角色未开启自动生成日程" };
   }
   if (options?.fromApp === "chat" && !isCalendarLinkedToApps()) {
     return { success: true, skipped: true, reason: "已关闭日程联动" };

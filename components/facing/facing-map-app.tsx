@@ -12,7 +12,7 @@ import { deleteMapVisitAndMemories } from "@/lib/facing-memory-deletion";
 import { loadWorldBooks, resolveUserIdentity } from "@/lib/settings-storage";
 import { downloadFile } from "@/lib/download-utils";
 import { deleteThemeAsset, getThemeAssetDataUrl } from "@/lib/theme-storage";
-import { answerMapInvitation, enrichMapGenerationSources, calibrateFacingMap, extensionPosition, generatePlaceInteriorPlan, generateRealWorldRegionPlan, hasFacingImageApiConfigured, planFacingMap, refreshMapActivities, renderFacingMap, resolveFacingMapTextApi, polishMapTilePlan, refineFacingMapPlan,
+import { answerMapInvitation, enrichMapGenerationSources, extractPlacesAndVectorFromDescription, calibrateFacingMap, extensionPosition, generateBigMapOneClickPlan, generatePlaceInteriorPlan, generateRealWorldRegionPlan, hasFacingImageApiConfigured, planFacingMap, refreshMapActivities, renderFacingMap, resolveFacingMapTextApi, polishMapTilePlan, refineFacingMapPlan,
   type MapExtension, type MapPlan } from "@/lib/facing-map-engine";
 import { autoGeneratePlaceCoordinates, bindUserToAtlas, calculateMapLocationDistance, calculatePlacesDistance, commitMapTextPlan, commitMapTile, createFacingAtlas, createMapInterior, FACING_MAP_UPDATED_EVENT, formatDistanceMeters, getPageScaleMetersPer1000, getUserBoundAtlasId, loadFacingAtlases, loadFacingAtlas, loadMapPreferences,
   mapPlace, mapPlacePath, mapJourneyRoute, mapJourneyFrame, mapActivitySnapshot, mapBoundaryTile, placeOnMapPage, saveMapPage, saveMapPreferences, setUserCurrentMapLocation, storeMapTile, unbindUserAtlas, updateFacingAtlas, trimFacingMapSnapshots,
@@ -200,23 +200,90 @@ export function FacingMapApp({ character, characters, currentMeeting, initialPar
       setAtlas(saved); setPageId(saved.pages[0].id); setCreateRegion(""); setSheet(null);
     });
   }
+  async function syncPlacesFromPlanDescription(applyAfter = false) {
+    if (!atlas || !page) return;
+    if (!plan.description.trim()) { setError("请先填写或生成「地图画面描述」。"); return; }
+    await run("正在从地图描述提取全部地点与街道…", async signal => {
+      const extracted = await extractPlacesAndVectorFromDescription(
+        character,
+        atlas,
+        page,
+        plan.description,
+        plan.places,
+        settings,
+        signal,
+      );
+      setPlan(extracted);
+      setCandidate(undefined);
+      const zoneCount = extracted.vectorLayer?.zones.length ?? 0;
+      const roadCount = extracted.vectorLayer?.roads.length ?? 0;
+      if (applyAfter) {
+        const saved = await commitMapTextPlan(atlas.id, page.id, {
+          description: extracted.description,
+          places: extracted.places,
+          vectorLayer: extracted.vectorLayer,
+          country: extracted.country,
+          city: extracted.city,
+          scaleMetersPer1000: extracted.scaleMetersPer1000,
+        });
+        setAtlas(saved);
+        setSheet(null);
+        setSelectedId(undefined);
+        setBgNotice(`已提取并应用「${page.name}」：共 ${extracted.places.length} 个地点、${zoneCount} 个片区、${roadCount} 条街道/水系`);
+      } else {
+        setNotice(`已从地图描述同步 ${extracted.places.length} 个地点，并生成 ${zoneCount} 个片区与 ${roadCount} 条街道/水系。`);
+      }
+    });
+  }
   async function applyTextPlan() {
     if (!atlas || !page) return;
     if (!plan.places.length && !plan.description.trim()) { setError("请先生成或填写文字方案与地点。"); return; }
-    await run("正在应用纯文本矢量地图…", async () => {
+    const needsAutoExtract = plan.description.trim().length >= 40
+      && (plan.places.length <= 2 || !(plan.vectorLayer?.roads.length || plan.vectorLayer?.zones.length));
+    await run(needsAutoExtract ? "正在从地图描述自动补全地点与街道并应用…" : "正在应用纯文本矢量地图…", async signal => {
+      let targetPlan = plan;
+      if (needsAutoExtract && api) {
+        targetPlan = await extractPlacesAndVectorFromDescription(
+          character,
+          atlas,
+          page,
+          plan.description,
+          plan.places,
+          settings,
+          signal,
+        );
+        setPlan(targetPlan);
+      }
       const saved = await commitMapTextPlan(atlas.id, page.id, {
-        description: plan.description,
-        places: plan.places,
-        vectorLayer: plan.vectorLayer,
-        country: plan.country,
-        city: plan.city,
-        scaleMetersPer1000: plan.scaleMetersPer1000,
+        description: targetPlan.description,
+        places: targetPlan.places,
+        vectorLayer: targetPlan.vectorLayer,
+        country: targetPlan.country,
+        city: targetPlan.city,
+        scaleMetersPer1000: targetPlan.scaleMetersPer1000,
       });
       setAtlas(saved);
       setSheet(null);
       setCandidate(undefined);
       setSelectedId(undefined);
-      setBgNotice(`已更新「${page.name}」纯文本矢量地图（${plan.places.length} 个地点）`);
+      setBgNotice(`已更新「${page.name}」纯文本矢量地图（${targetPlan.places.length} 个地点、${targetPlan.vectorLayer?.roads.length ?? 0} 条街道/水系）`);
+    });
+  }
+  async function generateBigMapNow() {
+    if (!atlas || !page || page.parentPlaceId) return;
+    await run(`正在一键生成「${page.name}」大地图（地点与街道）…`, async signal => {
+      const sources = await enrichMapGenerationSources({ atlas, characters, worldBookIds: atlas.worldBookIds, referenceCharacterIds, includeUser }, signal);
+      const bigPlan = await generateBigMapOneClickPlan(character, atlas, page, characters, settings, signal, "", sources);
+      const saved = await commitMapTextPlan(atlas.id, page.id, {
+        description: bigPlan.description,
+        places: bigPlan.places,
+        vectorLayer: bigPlan.vectorLayer,
+        country: bigPlan.country,
+        city: bigPlan.city,
+        scaleMetersPer1000: bigPlan.scaleMetersPer1000,
+      });
+      setAtlas(saved);
+      setBgNotice(`已一键生成「${page.name}」大地图：${bigPlan.places.length} 个地点、${bigPlan.vectorLayer?.zones.length ?? 0} 个片区、${bigPlan.vectorLayer?.roads.length ?? 0} 条街道/水系`);
     });
   }
   async function generateInteriorNow() {
@@ -547,6 +614,18 @@ export function FacingMapApp({ character, characters, currentMeeting, initialPar
           <button type="button" className="facing-primary" onClick={() => void generateInteriorNow()}>一键生成内部地图（免生图）</button>
         </div>
       )}
+      {!page.parentPlaceId && !busy && !animation && (page.places.length === 0 || (!page.tiles.length && !(page.vectorLayer?.roads.length || page.vectorLayer?.zones.length) && page.places.length <= 2)) && (
+        <div className="fmap-interior-cta">
+          <p>
+            {page.description.trim().length >= 36
+              ? `检测到「${page.name}」已有地图描述但地点/街道不完整，可一键提取描述中的全部地点与街道矢量底图。`
+              : `「${page.name}」大地图尚未生成完整地点与街道，可像内部地图一样一键生成全部地点、坐标与街道/水系矢量地图（免生图，生成后可自由编辑）。`}
+          </p>
+          <button type="button" className="facing-primary" onClick={() => void generateBigMapNow()}>
+            {page.description.trim().length >= 36 ? "一键补全大地图地点与街道（免生图）" : "一键生成大地图（地点与街道 · 免生图）"}
+          </button>
+        </div>
+      )}
       {tileEditing && !animation && <div className="fmap-tile-tools"><span>拖动图块调整位置</span><button type="button" className="facing-small" onClick={() => setSheet("tiles")}>编辑所选图块</button><button type="button" className="facing-small" onClick={() => setTileEditing(false)}>完成移动</button></div>}
       {selected && !tileEditing && !animation && (() => {
         const userCurLoc = resolveUserCurrentMapLocation(identityId, character.id);
@@ -663,6 +742,11 @@ export function FacingMapApp({ character, characters, currentMeeting, initialPar
         {editing && <p className="fmap-note">轻点空白处添加地点；拖动标记调整位置。</p>}
         <div className="facing-choices">
           <button type="button" className="facing-small" disabled={!!busy} onClick={() => setSheet("templates")}>详细场所模板</button>
+          {!page.parentPlaceId && (
+            <button type="button" className="facing-small" disabled={!!busy} onClick={() => void generateBigMapNow()}>
+              {page.places.length > 0 ? "一键补全地点街道" : "一键生成大地图"}
+            </button>
+          )}
           <button type="button" className="facing-small" disabled={!!busy} onClick={() => openGenerate()}>生成地图</button>
           <button type="button" className="facing-small" disabled={!!busy} onClick={editSources}>生活角色 · {members.length}</button>
           <button type="button" className="facing-small" disabled={!!busy} onClick={()=>{setSceneMatchPlaceId(page.parentPlaceId);setSheet("scene-match");}}>匹配场景素材</button>
@@ -780,6 +864,29 @@ export function FacingMapApp({ character, characters, currentMeeting, initialPar
       <label>补充要求<textarea aria-label="补充要求" value={requirement} onChange={event => setRequirement(event.target.value)} placeholder="描述这个世界的范围或想增加的区域。" /></label>
       <button type="button" className="facing-soft" disabled={!!busy} onClick={() => void generatePlan()}>{replacement ? "润色现有描述" : plan.description.trim() ? "继续增加与润色方案" : "生成文字方案"} · {api?.defaultModel ?? "请配置文字API"}</button>
       <label>地图画面描述<textarea aria-label="地图画面描述" className="fmap-description" value={plan.description} onChange={event => { setPlan({ ...plan, description: event.target.value }); setCandidate(undefined); }} /></label>
+      <div className="facing-choices">
+        <button
+          type="button"
+          className="facing-primary"
+          disabled={!!busy || !plan.description.trim()}
+          onClick={() => void syncPlacesFromPlanDescription(false)}
+        >
+          一键从描述补全全部地点与街道
+        </button>
+        {!replacement && (
+          <button
+            type="button"
+            className="facing-soft"
+            disabled={!!busy || !plan.description.trim()}
+            onClick={() => void syncPlacesFromPlanDescription(true)}
+          >
+            补全并直接应用到大地图
+          </button>
+        )}
+      </div>
+      <p className="fmap-note">
+        当前方案：{plan.places.length} 个地点 · {plan.vectorLayer?.zones.length ?? 0} 个片区 · {plan.vectorLayer?.roads.length ?? 0} 条街道/河流。若「地图画面描述」里写了很多地点但下方清单不全，点上方按钮一键提取全部地点坐标并自动绘制街道水系。
+      </p>
       <details><summary>地点清单与坐标（{plan.places.length}）</summary>
         <p className="fmap-note">坐标从0到1000，以本次生成图片的左上角为起点。</p>
         {plan.places.map((place, index) => <div className="fmap-plan-place" key={place.id}>
