@@ -12,7 +12,7 @@ export async function makeContentImagePlan():Promise<ContentImagePlan> {
 /** Preserve references and record IDs; only image bytes move to the supplementary package. */
 export function prepareContentImageRecord(plan:ContentImagePlan,db:string,store:string,value:any):any {
   if(db==="AiPhoneMediaCacheDB"&&store==="entries"&&plan.media.has(value.id)&&value.mediaCategory==="image")return {...value,blob:new Blob([],{type:value.mimeType})};
-  if(db==="ai_phone_theme_db_v1"&&store==="assets"&&plan.theme.has(value.id))return {...value,dataUrl:""};
+  if(db==="ai_phone_theme_db_v1"&&store==="assets"&&plan.theme.has(value.id))return {...value,dataUrl:"",blob:undefined};
   patchInline(plan,{type:"idb",db,store,key:String(value.id??value.characterId)},value);
   return value;
 }

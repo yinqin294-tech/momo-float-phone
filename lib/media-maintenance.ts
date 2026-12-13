@@ -10,12 +10,14 @@ import { deleteMediaRef, isMediaStoreRef, loadMediaBlob, storeMediaBlob } from "
 import { getAudioBlob, deleteTrack, loadAllTracks } from "./music-storage";
 import { momentsDb } from "./moments-db";
 import { hydrateMomentsStorage, updateMomentPost } from "./moments-storage";
+import { compressRasterToWebp } from "./storage-compression";
 import {
   collectThemeAssetIds,
   deleteThemeAsset,
   readThemeAssetRecords,
   readThemeProfile,
   saveThemeAssetFromBlob,
+  themeAssetRecordToBlob,
   writeThemeAssetRecords,
   type ThemeAssetRecord,
 } from "./theme-storage";
@@ -58,7 +60,7 @@ const AUTO_INTERVAL_MS = 24 * 60 * 60 * 1000;
 const IMAGE_MAX_SIDE = 1280;
 const IMAGE_QUALITY = 0.82;
 const THEME_DB_NAME = "ai_phone_theme_db_v1";
-const THEME_DB_VERSION = 2;
+const THEME_DB_VERSION = 3;
 const THEME_ASSET_STORE = "assets";
 
 export const DEFAULT_MEDIA_MAINTENANCE_CONFIG: MediaMaintenanceConfig = {
@@ -128,69 +130,15 @@ async function dataUrlToBlob(dataUrl: string): Promise<Blob> {
   return response.blob();
 }
 
-function blobToDataUrl(blob: Blob): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onerror = () => reject(reader.error);
-    reader.onload = () => resolve(String(reader.result ?? ""));
-    reader.readAsDataURL(blob);
-  });
-}
 
-function loadImageFromBlob(blob: Blob): Promise<HTMLImageElement> {
-  return new Promise((resolve, reject) => {
-    const url = URL.createObjectURL(blob);
-    const image = new Image();
-    image.onload = () => {
-      URL.revokeObjectURL(url);
-      resolve(image);
-    };
-    image.onerror = () => {
-      URL.revokeObjectURL(url);
-      reject(new Error("Failed to decode image"));
-    };
-    image.src = url;
-  });
-}
-
-function canvasToBlob(canvas: HTMLCanvasElement, mimeType: string, quality?: number): Promise<Blob> {
-  return new Promise((resolve, reject) => {
-    canvas.toBlob((blob) => {
-      if (!blob) {
-        reject(new Error("Failed to encode image"));
-        return;
-      }
-      resolve(blob);
-    }, mimeType, quality);
-  });
-}
 
 async function compressImageBlob(blob: Blob): Promise<Blob | null> {
-  if (typeof document === "undefined") return null;
-  const sourceMime = (blob.type || "").toLowerCase();
-  if (!sourceMime.startsWith("image/")) return null;
-  if (sourceMime === "image/gif" || sourceMime === "image/svg+xml") return null;
-
-  const image = await loadImageFromBlob(blob);
-  const largestSide = Math.max(image.naturalWidth, image.naturalHeight);
-  const scale = largestSide > IMAGE_MAX_SIDE ? IMAGE_MAX_SIDE / largestSide : 1;
-  const width = Math.max(1, Math.round(image.naturalWidth * scale));
-  const height = Math.max(1, Math.round(image.naturalHeight * scale));
-  const canvas = document.createElement("canvas");
-  canvas.width = width;
-  canvas.height = height;
-  const context = canvas.getContext("2d");
-  if (!context) return null;
-  context.drawImage(image, 0, 0, width, height);
-
-  const outputMime = sourceMime === "image/png"
-    ? "image/png"
-    : sourceMime === "image/webp"
-      ? "image/webp"
-      : "image/jpeg";
-  const quality = outputMime === "image/png" ? undefined : IMAGE_QUALITY;
-  const encoded = await canvasToBlob(canvas, outputMime, quality);
-  return encoded.size < blob.size * 0.95 ? encoded : null;
+  const optimized = await compressRasterToWebp(blob, {
+    maxSide: IMAGE_MAX_SIDE,
+    quality: IMAGE_QUALITY,
+    minSavingsRatio: 0.05,
+  }).catch(() => null);
+  return optimized?.changed ? optimized.blob : null;
 }
 
 async function deleteMediaRefWithSize(ref: string | undefined, seen: Set<string>): Promise<number> {
@@ -368,20 +316,26 @@ function themeAssetIdFromUrl(value: string | undefined): string | null {
 
 async function compressThemeAssetById(assetId: string): Promise<{ changed: boolean; freedBytes: number }> {
   const [record] = await readThemeAssetRecords([assetId]);
-  if (!record || !isDataImageUrl(record.dataUrl)) return { changed: false, freedBytes: 0 };
-  const sourceBlob = await dataUrlToBlob(record.dataUrl);
+  if (!record) return { changed: false, freedBytes: 0 };
+  const sourceBlob = themeAssetRecordToBlob(record);
+  if (!sourceBlob || !(record.mimeType || sourceBlob.type || "").toLowerCase().startsWith("image/")) {
+    return { changed: false, freedBytes: 0 };
+  }
+  const beforeBytes = record.blob instanceof Blob && record.blob.size > 0
+    ? record.blob.size
+    : estimateValueBytes(record.dataUrl);
   const compressed = await compressImageBlob(sourceBlob).catch(() => null);
   if (!compressed) return { changed: false, freedBytes: 0 };
-  const nextDataUrl = await blobToDataUrl(compressed);
   await writeThemeAssetRecords([{
     ...record,
-    dataUrl: nextDataUrl,
+    dataUrl: "",
+    blob: compressed,
     mimeType: compressed.type || record.mimeType,
     updatedAt: new Date().toISOString(),
   }]);
   return {
     changed: true,
-    freedBytes: Math.max(0, estimateValueBytes(record.dataUrl) - estimateValueBytes(nextDataUrl)),
+    freedBytes: Math.max(0, beforeBytes - compressed.size),
   };
 }
 
@@ -557,7 +511,10 @@ export async function listThemeAssetSummaries(): Promise<ThemeAssetSummary[]> {
         }
         const record = cursor.value as Partial<ThemeAssetRecord> | undefined;
         if (record?.id) {
-          summaries.push({ id: record.id, bytes: estimateValueBytes(record.dataUrl) });
+          const bytes = record.blob instanceof Blob && record.blob.size > 0
+            ? record.blob.size
+            : estimateValueBytes(record.dataUrl);
+          summaries.push({ id: record.id, bytes });
         }
         cursor.continue();
       };

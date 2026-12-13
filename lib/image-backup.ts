@@ -1,7 +1,7 @@
 import JSZip from "jszip";
 import { kvGet, kvUpdatePersisted } from "./kv-db";
 import { loadMediaBlob } from "./media-cache-storage";
-import { getThemeAssetDataUrl } from "./theme-storage";
+import { getThemeAssetBlob, getThemeAssetDataUrl } from "./theme-storage";
 import { sha256BlobHex } from "./sha256-stream";
 import { collectStoryImageProducts } from "./generated-image-products";
 import { openImageRecordDb, readImageRecords, updateImageRecord } from "./image-backup-records";
@@ -25,7 +25,10 @@ export async function loadBackupImage(ref: string, storage: ImageBinding["storag
   if (ref.startsWith("image-backup://")) return null;
   if (ref.startsWith("media-store://")) return (await loadMediaBlob(ref))?.blob ?? null;
   if (!/^(?:https?:|data:|blob:|\/)/i.test(ref)) {
-    const data = await getThemeAssetDataUrl(ref.replace(/^(?:asset|theme-asset):\/\//,""));
+    const assetId = ref.replace(/^(?:asset|theme-asset):\/\//,"");
+    const directBlob = await getThemeAssetBlob(assetId);
+    if (directBlob?.size) return directBlob;
+    const data = await getThemeAssetDataUrl(assetId);
     if (data) return (await fetch(data)).blob();
     if (storage === "theme") return null;
     return (await loadMediaBlob(ref))?.blob ?? null;
@@ -106,9 +109,9 @@ async function saveImageAtRef(entry:ImageEntry,blob:Blob,binding:ImageBinding):P
   if(binding.storage==="inline")return dataUrl(blob);
   if(binding.storage==="theme") {
     const id=/^(?:https?:|data:|blob:|image-backup:)/.test(binding.ref)?`image_backup_${entry.hash}`:binding.ref.replace(/^(?:asset|theme-asset):\/\//,"");
-    await getThemeAssetDataUrl(id); // initialize the known asset store if this is a new device
-    const encoded=await dataUrl(blob);
-    await updateImageRecord("ai_phone_theme_db_v1","assets",id,current=>current?.dataUrl?.startsWith("data:image/")?current:{...current,id,type:current?.type||"facing_media",mimeType:entry.mimeType,dataUrl:encoded,updatedAt:binding.at||new Date().toISOString()});
+    await getThemeAssetBlob(id); // initialize the known asset store if this is a new device
+    const typedBlob = blob.type === entry.mimeType ? blob : blob.slice(0, blob.size, entry.mimeType);
+    await updateImageRecord("ai_phone_theme_db_v1","assets",id,current=>(current?.blob?.size||current?.dataUrl?.startsWith("data:image/"))?current:{...current,id,type:current?.type||"facing_media",mimeType:entry.mimeType,dataUrl:"",blob:typedBlob,contentHash:entry.hash,updatedAt:binding.at||new Date().toISOString()});
     return binding.ref.startsWith("asset://")?`asset://${id}`:binding.ref.startsWith("theme-asset://")?`theme-asset://${id}`:id;
   }
   const ref=entry.bindings.find(item=>item.storage==="media"&&item.ref.startsWith("media-store://"))?.ref||`media-store://image_backup_${entry.hash}`,id=ref.slice(14);

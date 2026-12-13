@@ -19,6 +19,7 @@ import {
   deleteThemeAsset,
   readThemeAssetRecords,
   readThemeProfile,
+  themeAssetRecordToBlob,
   writeThemeAssetRecords,
   writeThemeProfile,
   type ThemeAssetRecord
@@ -407,7 +408,12 @@ export async function createThemePackageBlob(input: CreateThemePackageInput): Pr
   }));
 
   assetRecords.forEach((record, index) => {
-    zip.file(assets[index].path, dataUrlBase64(record.dataUrl), { base64: true });
+    const blob = themeAssetRecordToBlob(record);
+    if (blob && blob.size > 0) {
+      zip.file(assets[index].path, blob);
+    } else if (record.dataUrl) {
+      zip.file(assets[index].path, dataUrlBase64(record.dataUrl), { base64: true });
+    }
   });
 
   // dock 与文件夹随包走：布局里的 folder tile 要靠文件夹表才放得行，
@@ -463,12 +469,14 @@ export async function installThemePackageFile(file: File): Promise<InstalledThem
     if (!assetFile) {
       throw new Error(`主题包缺少资源：${asset.path}`);
     }
-    const base64 = await assetFile.async("base64");
+    const rawBlob = await assetFile.async("blob");
+    const typedBlob = rawBlob.type === asset.mimeType ? rawBlob : rawBlob.slice(0, rawBlob.size, asset.mimeType);
     records.push({
       id: asset.id,
       type: asset.type,
       mimeType: asset.mimeType,
-      dataUrl: `data:${asset.mimeType};base64,${base64}`,
+      dataUrl: "",
+      blob: typedBlob,
       updatedAt: asset.updatedAt
     });
   }

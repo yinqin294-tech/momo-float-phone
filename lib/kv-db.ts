@@ -3,9 +3,17 @@
 // Replaces all localStorage usage to avoid the ~5-10MB quota limit.
 
 import Dexie from "dexie";
+import {
+    decodeKvRecordValue,
+    encodeKvEntry,
+    estimateKvEntryDiskBytes,
+    KV_GZIP_MIN_BYTES,
+    supportsNativeGzip,
+    type KvStoredEntry,
+} from "./storage-compression";
 
 class KvDatabase extends Dexie {
-    entries!: Dexie.Table<{ key: string; value: string }, string>;
+    entries!: Dexie.Table<KvStoredEntry, string>;
     constructor() {
         super("AiPhoneKvDB");
         this.version(1).stores({ entries: "key" });
@@ -16,9 +24,18 @@ const kvDb = new KvDatabase();
 
 // ── In-memory cache ──
 const _cache = new Map<string, string>();
+// 每个 key 的写操作版本号：防止异步 gzip 压缩完成后，旧写入反超新写入或复活已删除键。
+const _writeSeq = new Map<string, number>();
+const _persistedUpdateChains = new Map<string, Promise<void>>();
 let _hydrated = false;
 let _hydratePromise: Promise<void> | null = null;
 let _hydrateError: unknown = null;
+
+function bumpWriteSeq(key: string): number {
+    const next = (_writeSeq.get(key) ?? 0) + 1;
+    _writeSeq.set(key, next);
+    return next;
+}
 
 // ── Migration registry ──
 const _fixedKeys: string[] = [];
@@ -45,7 +62,11 @@ function migrateLegacyKey(lsKey: string): void {
     if (raw === null) return;
     if (_cache.get(lsKey) !== raw) {
         _cache.set(lsKey, raw);
-        kvDb.entries.put({ key: lsKey, value: raw }).catch(() => {});
+        const seq = bumpWriteSeq(lsKey);
+        encodeKvEntry(lsKey, raw).then((entry) => {
+            if (_writeSeq.get(lsKey) !== seq) return;
+            return kvDb.entries.put(entry);
+        }).catch(() => {});
     }
     localStorage.removeItem(lsKey);
 }
@@ -119,14 +140,20 @@ export function hydrateKvDb(): Promise<void> {
     if (_hydrated || typeof window === "undefined") return Promise.resolve();
     if (_hydratePromise) return _hydratePromise;
     _hydratePromise = (async () => {
-        // Load existing IDB data into cache
+        // Load existing IDB data into cache (transparently gunzip compressed entries)
         const all = await kvDb.entries.toArray();
-        for (const { key, value } of all) {
-            if (!_cache.has(key)) _cache.set(key, value);
+        for (const row of all) {
+            if (_cache.has(row.key)) continue;
+            try {
+                const decoded = await decodeKvRecordValue(row);
+                if (decoded !== null) _cache.set(row.key, decoded);
+            } catch (err) {
+                console.warn("[KvDB] failed to decode entry:", row.key, err);
+            }
         }
 
         // Migrate from localStorage
-        const batch: { key: string; value: string }[] = [];
+        const batch: KvStoredEntry[] = [];
         const removeKeys = new Set<string>();
 
         // Fixed keys
@@ -134,7 +161,7 @@ export function hydrateKvDb(): Promise<void> {
             const raw = localStorage.getItem(lsKey);
             if (raw === null) continue;
             if (_cache.get(lsKey) !== raw) {
-                batch.push({ key: lsKey, value: raw });
+                batch.push(await encodeKvEntry(lsKey, raw));
                 _cache.set(lsKey, raw);
             }
             removeKeys.add(lsKey);
@@ -147,7 +174,7 @@ export function hydrateKvDb(): Promise<void> {
             const raw = localStorage.getItem(k);
             if (raw !== null) {
                 if (_cache.get(k) !== raw) {
-                    batch.push({ key: k, value: raw });
+                    batch.push(await encodeKvEntry(k, raw));
                     _cache.set(k, raw);
                 }
                 removeKeys.add(k);
@@ -188,14 +215,20 @@ export function kvGet(key: string): string | null {
     return null;
 }
 
-// ── Write: update cache + fire-and-forget to IDB ──
+// ── Write: update cache + fire-and-forget to IDB (large values auto-gzipped) ──
 export function kvSet(key: string, value: string): void {
     _cache.set(key, value);
+    const seq = bumpWriteSeq(key);
     if (isManagedLegacyKey(key)) writeFallbackLocalStorage(key, value);
-    kvDb.entries.put({ key, value }).then(() => {
-        if (isManagedLegacyKey(key)) removeLegacyLocalStorageKeyIfValue(key, value);
+    encodeKvEntry(key, value).then((entry) => {
+        if (_writeSeq.get(key) !== seq) return;
+        return kvDb.entries.put(entry).then(() => {
+            if (_writeSeq.get(key) === seq && isManagedLegacyKey(key)) {
+                removeLegacyLocalStorageKeyIfValue(key, value);
+            }
+        });
     }).catch(err => {
-        writeFallbackLocalStorage(key, value);
+        if (_writeSeq.get(key) === seq) writeFallbackLocalStorage(key, value);
         if (!isAbortLikeError(err)) {
             console.warn("[KvDB] put failed:", key, err);
         }
@@ -204,12 +237,17 @@ export function kvSet(key: string, value: string): void {
 
 export async function kvSetAsync(key: string, value: string): Promise<void> {
     _cache.set(key, value);
+    const seq = bumpWriteSeq(key);
     if (isManagedLegacyKey(key)) writeFallbackLocalStorage(key, value);
     try {
-        await kvDb.entries.put({ key, value });
-        if (isManagedLegacyKey(key)) removeLegacyLocalStorageKeyIfValue(key, value);
+        const entry = await encodeKvEntry(key, value);
+        if (_writeSeq.get(key) !== seq) return;
+        await kvDb.entries.put(entry);
+        if (_writeSeq.get(key) === seq && isManagedLegacyKey(key)) {
+            removeLegacyLocalStorageKeyIfValue(key, value);
+        }
     } catch (err) {
-        writeFallbackLocalStorage(key, value);
+        if (_writeSeq.get(key) === seq) writeFallbackLocalStorage(key, value);
         if (!isAbortLikeError(err)) {
             console.warn("[KvDB] put failed:", key, err);
         }
@@ -220,9 +258,13 @@ export async function kvSetAsync(key: string, value: string): Promise<void> {
 // ── Delete ──
 export function kvRemove(key: string): void {
     _cache.delete(key);
+    const seq = bumpWriteSeq(key);
     if (isManagedLegacyKey(key)) removeLegacyLocalStorageKey(key);
-    kvDb.entries.delete(key).catch(err =>
-        console.warn("[KvDB] delete failed:", key, err));
+    kvDb.entries.delete(key).catch(err => {
+        if (_writeSeq.get(key) === seq) {
+            console.warn("[KvDB] delete failed:", key, err);
+        }
+    });
 }
 
 // ── Iterate keys with a prefix (for dynamic keys) ──
@@ -240,10 +282,12 @@ export function kvEntries(): Array<{ key: string; value: string }> {
 
 // 后台手记调度需跨标签页检查已保存的内容和抢占任务。
 export async function kvReadPersisted(key: string): Promise<string | null> {
-    return (await kvDb.entries.get(key))?.value ?? null;
+    const raw = await kvDb.entries.get(key);
+    return decodeKvRecordValue(raw);
 }
 
 export async function kvDeletePersisted(key: string): Promise<void> {
+    bumpWriteSeq(key);
     await kvDb.entries.delete(key);
     _cache.delete(key);
     if (isManagedLegacyKey(key)) removeLegacyLocalStorageKey(key);
@@ -261,24 +305,91 @@ export async function kvRemoveClaims(prefix: string): Promise<void> {
     await kvDb.entries.where("key").startsWith(prefix).delete();
 }
 
+function enqueuePersistedUpdate(key: string, task: () => Promise<void>): Promise<void> {
+    const prev = _persistedUpdateChains.get(key) ?? Promise.resolve();
+    const next = prev.catch(() => undefined).then(task);
+    const tracked = next.finally(() => {
+        if (_persistedUpdateChains.get(key) === tracked) {
+            _persistedUpdateChains.delete(key);
+        }
+    });
+    _persistedUpdateChains.set(key, tracked);
+    return next;
+}
+
 export async function kvUpdatePersisted(key: string, update: (value: string | null) => string): Promise<void> {
-    await kvDb.transaction("rw", kvDb.entries, async () => {
-        const current = await kvDb.entries.get(key);
-        const value = update(current?.value ?? _cache.get(key) ?? null);
-        await kvDb.entries.put({ key, value });
-        _cache.set(key, value);
+    return enqueuePersistedUpdate(key, async () => {
+        const raw = await kvDb.entries.get(key);
+        const currentValue = (await decodeKvRecordValue(raw)) ?? _cache.get(key) ?? null;
+        const nextValue = update(currentValue);
+        const encoded = await encodeKvEntry(key, nextValue);
+        const seq = bumpWriteSeq(key);
+        await kvDb.entries.put(encoded);
+        if (_writeSeq.get(key) === seq) {
+            _cache.set(key, nextValue);
+        }
     });
 }
 
 export async function kvUpdatePersistedEntries(updates: Record<string, (value: string | null) => string>): Promise<void> {
-    const entries = await kvDb.transaction("rw", kvDb.entries, async () => {
-        const pending: Array<{ key: string; value: string }> = [];
-        for (const [key, update] of Object.entries(updates)) {
-            const current = await kvDb.entries.get(key);
-            pending.push({ key, value: update(current?.value ?? _cache.get(key) ?? null) });
+    const keys = Object.keys(updates);
+    if (keys.length === 0) return;
+    const rawRows = await kvDb.entries.bulkGet(keys);
+    const decodedValues: Array<{ key: string; nextValue: string; encoded: KvStoredEntry; seq: number }> = [];
+    for (let i = 0; i < keys.length; i += 1) {
+        const key = keys[i];
+        const currentValue = (await decodeKvRecordValue(rawRows[i])) ?? _cache.get(key) ?? null;
+        const nextValue = updates[key](currentValue);
+        const encoded = await encodeKvEntry(key, nextValue);
+        const seq = bumpWriteSeq(key);
+        decodedValues.push({ key, nextValue, encoded, seq });
+    }
+    await kvDb.entries.bulkPut(decodedValues.map(item => item.encoded));
+    for (const item of decodedValues) {
+        if (_writeSeq.get(item.key) === item.seq) {
+            _cache.set(item.key, item.nextValue);
         }
-        await kvDb.entries.bulkPut(pending);
-        return pending;
-    });
-    for (const { key, value } of entries) _cache.set(key, value);
+    }
+}
+
+/**
+ * 存量 KV 记录无损压缩：把仍以明文 string 存盘且 >= 8KB 的记录转为 gzip 落盘。
+ * 内存缓存与明文语义保持 100% 不变，仅减小 IndexedDB 磁盘占用。
+ */
+export async function compressExistingKvEntries(
+    onProgress?: (done: number, total: number) => void,
+): Promise<{ compressedCount: number; freedBytes: number }> {
+    if (typeof window === "undefined" || !supportsNativeGzip()) {
+        return { compressedCount: 0, freedBytes: 0 };
+    }
+    const all = await kvDb.entries.toArray();
+    const candidates = all.filter(
+        (row): row is { key: string; value: string } =>
+            typeof row.value === "string" && row.value.length >= KV_GZIP_MIN_BYTES / 3,
+    );
+    let compressedCount = 0;
+    let freedBytes = 0;
+    let done = 0;
+
+    for (const row of candidates) {
+        done += 1;
+        onProgress?.(done, candidates.length);
+        // 如果压缩期间该键刚被业务代码改写过，则以最新内存值为准，绝不用旧值覆写！
+        const liveValue = _cache.get(row.key) ?? row.value;
+        const seqBefore = _writeSeq.get(row.key) ?? 0;
+        const beforeBytes = estimateKvEntryDiskBytes({ key: row.key, value: liveValue });
+        const encoded = await encodeKvEntry(row.key, liveValue);
+        if (encoded.encoding !== "gzip") continue;
+        const afterBytes = estimateKvEntryDiskBytes(encoded);
+        if (afterBytes >= beforeBytes) continue;
+        // 再次确认期间没有并发新写入
+        if ((_writeSeq.get(row.key) ?? 0) !== seqBefore) continue;
+        await kvDb.entries.put(encoded);
+        compressedCount += 1;
+        freedBytes += Math.max(0, beforeBytes - afterBytes);
+        if (done % 10 === 0) {
+            await new Promise((resolve) => setTimeout(resolve, 0));
+        }
+    }
+    return { compressedCount, freedBytes };
 }

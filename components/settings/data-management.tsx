@@ -10,6 +10,7 @@ import {
   HardDrive,
   Loader2,
   MessageCircle,
+  Minimize2,
   Palette,
   RotateCcw,
   Share2,
@@ -62,6 +63,13 @@ import {
   type MediaMaintenanceState,
 } from "@/lib/media-maintenance";
 import { clearStorageCategory, scanStorageSpace, type StorageCategoryId, type StorageCategoryStat } from "@/lib/storage-space";
+import {
+  formatStorageOptimizeResult,
+  loadStorageOptimizeState,
+  runLosslessStorageOptimization,
+  type StorageOptimizeProgress,
+  type StorageOptimizeState,
+} from "@/lib/storage-optimizer";
 import { isAndroidBrowser, isIOSBrowser } from "@/lib/download-utils";
 import type { BackupManifest, DataModuleId, DataSnapshot, ImportResult, ModuleStats } from "@/lib/data-management/types";
 
@@ -85,7 +93,8 @@ type ConfirmRequest =
   | { type: "import"; moduleIds: DataModuleId[]; labels: string; overwrite: boolean }
   | { type: "clear"; moduleIds: DataModuleId[]; labels: string }
   | { type: "media-maintenance" }
-  | { type: "orphan-theme" };
+  | { type: "orphan-theme" }
+  | { type: "lossless-optimize" };
 
 type DataManagementProps = {
   onNotice?: (message: string) => void;
@@ -310,6 +319,8 @@ export function DataManagement({ onNotice }: DataManagementProps) {
   const [restorePending, setRestorePending] = useState<PendingCloudRestore | null>(null);
   const [mediaConfig, setMediaConfig] = useState<MediaMaintenanceConfig>(DEFAULT_MEDIA_MAINTENANCE_CONFIG);
   const [mediaState, setMediaState] = useState<MediaMaintenanceState>({});
+  const [optimizeState, setOptimizeState] = useState<StorageOptimizeState>({});
+  const [optimizeProgress, setOptimizeProgress] = useState<StorageOptimizeProgress | null>(null);
   const [spaceStats, setSpaceStats] = useState<StorageCategoryStat[] | null>(null);
   const [spaceScanning, setSpaceScanning] = useState(false);
   const [spaceScanDetail, setSpaceScanDetail] = useState<string | null>(null);
@@ -325,6 +336,7 @@ export function DataManagement({ onNotice }: DataManagementProps) {
   useEffect(() => {
     setMediaConfig(loadMediaMaintenanceConfig());
     setMediaState(loadMediaMaintenanceState());
+    setOptimizeState(loadStorageOptimizeState());
     const handleUpdate = () => setMediaState(loadMediaMaintenanceState());
     window.addEventListener("media-maintenance-updated", handleUpdate);
     return () => window.removeEventListener("media-maintenance-updated", handleUpdate);
@@ -602,6 +614,18 @@ export function DataManagement({ onNotice }: DataManagementProps) {
     return `已删除 ${result.deletedAssets} 个未引用主题素材，预计释放 ${formatBytes(result.freedBytes)}。`;
   });
 
+  const executeLosslessOptimize = () => runAction("数据瘦身中", async () => {
+    try {
+      const result = await runLosslessStorageOptimization((progress) => setOptimizeProgress(progress));
+      setOptimizeState(loadStorageOptimizeState());
+      void inspectData().then(setSnapshot).catch(() => undefined);
+      if (spaceStats) void rescanStorageSpace(true);
+      return formatStorageOptimizeResult(result);
+    } finally {
+      setOptimizeProgress(null);
+    }
+  });
+
   const handleConfirmRequest = () => {
     if (!confirmRequest) return;
     const request = confirmRequest;
@@ -620,6 +644,10 @@ export function DataManagement({ onNotice }: DataManagementProps) {
     }
     if (request.type === "orphan-theme") {
       void executeOrphanThemeCleanup();
+      return;
+    }
+    if (request.type === "lossless-optimize") {
+      void executeLosslessOptimize();
       return;
     }
     void executeClearSelected(request.moduleIds);
@@ -658,6 +686,51 @@ export function DataManagement({ onNotice }: DataManagementProps) {
             <span className="menu-right">
               <Toggle checked={Boolean(persisted)} onChange={handlePersistToggle} disabled={!persistSupported || Boolean(busy && !persisted)} />
             </span>
+          </div>
+        </div>
+      </div>
+
+      <div className="data-section">
+        <DataSectionTitle>Storage Compression</DataSectionTitle>
+        <div className="menu-group">
+          <div className="menu-item data-readonly-item">
+            <DataSettingsIcon icon={Minimize2} color={BINDING_ACCENTS.embedding} />
+            <div className="menu-label-group">
+              <span className="menu-label">数据一键瘦身（不删内容）</span>
+              <span className="menu-desc">
+                保留全部聊天、图片、主题与设置，仅优化存储格式：静态图片转 WebP 并启用 SHA-256 去重、主题素材从 Base64 转为原生 Blob、内联大图外置、大体积配置与记录启用无损 gzip 落盘压缩（GIF/SVG/APNG 动图原样保留）。
+              </span>
+            </div>
+          </div>
+          <div className="menu-item data-readonly-item">
+            <div className="menu-label-group">
+              <span className="menu-label">优化状态</span>
+              <span className="menu-desc">
+                {optimizeState.lastRunAt ? `上次优化：${formatTime(optimizeState.lastRunAt)}。` : "尚未对存量数据执行一键瘦身（新增数据已自动启用压缩与去重）。"}
+                {optimizeState.lastResult ? formatStorageOptimizeResult(optimizeState.lastResult) : ""}
+                {optimizeState.lastError ? ` 最近错误：${optimizeState.lastError}` : ""}
+              </span>
+            </div>
+          </div>
+          {busy === "数据瘦身中" && optimizeProgress && (
+            <div className="data-cloud-form" style={{ paddingTop: 0 }}>
+              <div className="data-cloud-progress" role="status">
+                <div className="data-cloud-progress-track">
+                  <div className="data-cloud-progress-fill" style={{ width: `${Math.min(100, Math.round(optimizeProgress.percent))}%` }} />
+                </div>
+                <span className="data-cloud-progress-text">{optimizeProgress.detail} · {Math.round(optimizeProgress.percent)}%</span>
+              </div>
+            </div>
+          )}
+          <div className="data-menu-actions data-menu-actions-single">
+            <button
+              type="button"
+              className={`ui-btn ui-btn-primary ${busy === "数据瘦身中" ? "is-busy" : ""}`}
+              onClick={() => setConfirmRequest({ type: "lossless-optimize" })}
+              disabled={Boolean(busy)}
+            >
+              {busy === "数据瘦身中" ? <><Loader2 size={16} className="animate-spin" /> 瘦身优化中…</> : <><Minimize2 size={16} /> 存量数据一键瘦身</>}
+            </button>
           </div>
         </div>
       </div>
@@ -1186,11 +1259,13 @@ export function DataManagement({ onNotice }: DataManagementProps) {
               ? "确认导出备份？"
               : confirmRequest.type === "import"
                 ? confirmRequest.overwrite ? "确认覆盖导入？" : "确认合并导入？"
-                : confirmRequest.type === "media-maintenance"
-                  ? "确认立即清理媒体？"
-                  : confirmRequest.type === "orphan-theme"
-                    ? "确认清理未引用主题素材？"
-                    : "确认清理模块？"
+                : confirmRequest.type === "lossless-optimize"
+                  ? "开始存量数据一键瘦身？"
+                  : confirmRequest.type === "media-maintenance"
+                    ? "确认立即清理媒体？"
+                    : confirmRequest.type === "orphan-theme"
+                      ? "确认清理未引用主题素材？"
+                      : "确认清理模块？"
           }
           message={
             confirmRequest.type === "export"
@@ -1199,22 +1274,26 @@ export function DataManagement({ onNotice }: DataManagementProps) {
                 ? confirmRequest.overwrite
                   ? `覆盖导入会用备份中的数据覆盖已选模块：${confirmRequest.labels}。建议先导出当前数据。是否继续？`
                   : `将合并导入以下模块：${confirmRequest.labels}。列表型数据会按 ID 去重合并，同 ID 项以备份为准。是否继续？`
-                : confirmRequest.type === "media-maintenance"
-                  ? "将按规则压缩/清理过期动态媒体：4 天以上压缩图片，7 天以上清理聊天图片、朋友圈/小红书真实图和本地音乐，并清理确定无引用的旧主题素材。壁纸、图标、dock、字体等仍在引用的常驻资源不会删除。是否继续？"
-                  : confirmRequest.type === "orphan-theme"
-                    ? "将扫描当前仍被引用的主题素材，只删除确定无引用的旧图片、旧字体、旧 dock、旧图标皮肤等素材。是否继续？"
-                    : `清理 ${confirmRequest.labels} 会删除对应数据。建议先备份。是否继续？`
+                : confirmRequest.type === "lossless-optimize"
+                  ? "本次瘦身不会删除任何聊天记录、图片、主题素材或设置，仅执行：静态图转 WebP、主题素材 Base64 转原生 Blob、聊天/朋友圈内联大图外置、大体积 KV 配置无损 gzip 压缩（GIF/SVG/APNG 动图原样保留）。数据较多时可能需要数十秒，期间请勿关闭页面。是否开始？"
+                  : confirmRequest.type === "media-maintenance"
+                    ? "将按规则压缩/清理过期动态媒体：4 天以上压缩图片，7 天以上清理聊天图片、朋友圈/小红书真实图和本地音乐，并清理确定无引用的旧主题素材。壁纸、图标、dock、字体等仍在引用的常驻资源不会删除。是否继续？"
+                    : confirmRequest.type === "orphan-theme"
+                      ? "将扫描当前仍被引用的主题素材，只删除确定无引用的旧图片、旧字体、旧 dock、旧图标皮肤等素材。是否继续？"
+                      : `清理 ${confirmRequest.labels} 会删除对应数据。建议先备份。是否继续？`
           }
-          icon={confirmRequest.type === "export" ? Download : confirmRequest.type === "import" ? Upload : confirmRequest.type === "media-maintenance" ? Archive : AlertTriangle}
+          icon={confirmRequest.type === "export" ? Download : confirmRequest.type === "import" ? Upload : confirmRequest.type === "lossless-optimize" ? Minimize2 : confirmRequest.type === "media-maintenance" ? Archive : AlertTriangle}
           variant={confirmRequest.type === "clear" || confirmRequest.type === "media-maintenance" || confirmRequest.type === "orphan-theme" || (confirmRequest.type === "import" && confirmRequest.overwrite) ? "danger" : "action"}
           confirmLabel={
             confirmRequest.type === "export"
               ? "确认导出"
               : confirmRequest.type === "import"
                 ? confirmRequest.overwrite ? "确认覆盖" : "确认导入"
-                : confirmRequest.type === "media-maintenance"
-                  ? "立即执行"
-                  : "确认清理"
+                : confirmRequest.type === "lossless-optimize"
+                  ? "开始瘦身"
+                  : confirmRequest.type === "media-maintenance"
+                    ? "立即执行"
+                    : "确认清理"
           }
           onConfirm={handleConfirmRequest}
           onCancel={() => setConfirmRequest(null)}

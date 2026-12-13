@@ -21,6 +21,7 @@ import {
   type MediaResolver,
 } from "./serializers";
 import { kvEntries, kvGet, kvRemove, kvSetAsync } from "../kv-db";
+import { decodeKvRecordValue, estimateKvEntryDiskBytes } from "../storage-compression";
 import { isFavoriteBackupItem } from "../favorites-transfer";
 
 type SourceStats = {
@@ -373,7 +374,7 @@ async function readKvRecords(source: KvSource): Promise<{ key: string; value: st
   // 读不到真实存储时必须失败，绝不静默退回内存缓存：KV 水合失败时缓存可能是
   // 空的/不完整的，退回缓存会生成一份「导出成功」但缺数据的备份——用户换设备
   // 导入后才发现历史没了。宁可备份报错，也不产出表面正常的残缺 ZIP。
-  const byKey = new Map<string, { key: string; value: string }>();
+  const rawMatched: Array<{ key: string; value: unknown; encoding?: unknown }> = [];
   const db = await openDb("AiPhoneKvDB");
   if (!db) {
     throw new Error("本机数据库（AiPhoneKvDB）打不开，为避免生成不完整的备份已中止。请重启浏览器后重试。");
@@ -387,8 +388,8 @@ async function readKvRecords(source: KvSource): Promise<{ key: string; value: st
         request.onsuccess = () => {
           const cursor = request.result;
           if (!cursor) return resolve();
-          const record = cursor.value as { key: string; value: string };
-          if (matchesKey(record.key, source)) byKey.set(record.key, record);
+          const record = cursor.value as { key: string; value: unknown; encoding?: unknown };
+          if (matchesKey(record.key, source)) rawMatched.push(record);
           cursor.continue();
         };
         request.onerror = () => reject(request.error);
@@ -402,11 +403,71 @@ async function readKvRecords(source: KvSource): Promise<{ key: string; value: st
     db.close();
   }
 
+  const byKey = new Map<string, { key: string; value: string }>();
+  // 游标事务结束后再逐条解压，避免 IDB 事务内 await 触发超时；导出备份始终保持标准明文格式
+  for (let i = 0; i < rawMatched.length; i += 1) {
+    const raw = rawMatched[i];
+    rawMatched[i] = undefined as unknown as { key: string; value: unknown };
+    const decoded = await decodeKvRecordValue(raw);
+    if (decoded !== null) {
+      byKey.set(raw.key, { key: raw.key, value: decoded });
+    }
+  }
+
   // 内存缓存仍然要并进来：kvSet 是先写缓存再异步落盘，缓存可能比 IndexedDB 新
   for (const record of kvEntries()) {
     if (matchesKey(record.key, source)) byKey.set(record.key, record);
   }
   return Array.from(byKey.values()).sort((a, b) => a.key.localeCompare(b.key));
+}
+
+/** 统计 KV 源的真实磁盘占用（不解压 gzip 条目，直接累加落盘字节数）。 */
+async function inspectKvSourceDiskStats(source: KvSource): Promise<SourceStats> {
+  const seenKeys = new Set<string>();
+  let bytes = 0;
+  const db = await openDb("AiPhoneKvDB");
+  if (db) {
+    try {
+      if (Array.from(db.objectStoreNames).includes("entries")) {
+        const transaction = db.transaction("entries", "readonly");
+        const request = transaction.objectStore("entries").openCursor();
+        await new Promise<void>((resolve, reject) => {
+          request.onsuccess = () => {
+            const cursor = request.result;
+            if (!cursor) return resolve();
+            const record = cursor.value as { key?: string; value?: unknown };
+            if (typeof record?.key === "string" && matchesKey(record.key, source)) {
+              seenKeys.add(record.key);
+              bytes += estimateKvEntryDiskBytes(record);
+            }
+            cursor.continue();
+          };
+          request.onerror = () => reject(request.error);
+          transaction.onerror = () => reject(transaction.error);
+          transaction.onabort = () => reject(transaction.error);
+        });
+      }
+    } finally {
+      db.close();
+    }
+  }
+  // 内存缓存中尚未落盘的新键也计入统计
+  for (const record of kvEntries()) {
+    if (matchesKey(record.key, source) && !seenKeys.has(record.key)) {
+      seenKeys.add(record.key);
+      bytes += estimateKvEntryDiskBytes(record);
+    }
+  }
+  return {
+    records: seenKeys.size,
+    bytes,
+    details: [{
+      id: `kv/${source.label ?? "selected"}`,
+      label: source.label ?? "键值数据",
+      records: seenKeys.size,
+      bytes,
+    }],
+  };
 }
 
 async function exportKvSource(source: KvSource, collector?: MediaCollector): Promise<KvSourceBackup> {
@@ -493,7 +554,11 @@ export async function inspectSource(source: DataSource): Promise<SourceStats> {
     }
   }
 
-  const payload = await exportSource(source) as KvSourceBackup | LocalStorageSourceBackup;
+  if (source.type === "kv") {
+    return inspectKvSourceDiskStats(source);
+  }
+
+  const payload = await exportSource(source) as LocalStorageSourceBackup;
   let bytes = 0;
   for (const record of payload.records) {
     bytes += new Blob([record.key, record.value]).size;
@@ -502,8 +567,8 @@ export async function inspectSource(source: DataSource): Promise<SourceStats> {
     records: payload.records.length,
     bytes,
     details: [{
-      id: source.type === "kv" ? `kv/${source.label ?? "selected"}` : `localStorage/${source.label ?? "selected"}`,
-      label: source.label ?? (source.type === "kv" ? "键值数据" : "localStorage"),
+      id: `localStorage/${source.label ?? "selected"}`,
+      label: source.label ?? "localStorage",
       records: payload.records.length,
       bytes,
     }],

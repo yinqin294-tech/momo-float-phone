@@ -1,16 +1,22 @@
 import { DEFAULT_THEME_PROFILE, normalizeThemeProfile, type ThemeAssetType, type ThemeProfile } from "@/lib/theme-types";
 import { kvGet, kvSet, kvRemove, registerKvMigration } from "./kv-db";
 import { openIndexedDbAtLeast } from "./idb-open";
+import { sha256BlobHex } from "./sha256-stream";
+import {
+  blobToDataUrlSafe,
+  compressRasterToWebp,
+  dataUrlToBlobChunked,
+  type ImageCompressProfile,
+} from "./storage-compression";
 import { themePresetUsesAsset } from "./theme-preset-storage";
 
 export const THEME_PROFILE_STORAGE_KEY = "ai_phone_theme_profile_v1";
 registerKvMigration(THEME_PROFILE_STORAGE_KEY);
 
 const THEME_DB_NAME = "ai_phone_theme_db_v1";
-const THEME_DB_VERSION = 2;
+const THEME_DB_VERSION = 3;
 const THEME_ASSET_STORE = "assets";
-const IMAGE_MAX_DIMENSION = 2200;
-const IMAGE_TARGET_SIZE_BYTES = 2 * 1024 * 1024;
+const THEME_HASH_INDEX = "by_hash";
 /**
  * 动图（GIF）不经 canvas 重编码，会原样落库，因此单独限制体积。
  * dataUrl 存储比原文件再大约 1/3，超过这个阈值应让用户换图而不是静默拍平成静帧。
@@ -51,7 +57,14 @@ export type ThemeAssetRecord = {
   id: string;
   type: ThemeAssetType;
   mimeType: string;
+  /** 兼容旧记录与旧调用方；Blob 模式下落盘存空串，读取 API 透明转换 */
   dataUrl: string;
+  /** 原生二进制 Blob（相比 Base64 省约 25% 磁盘空间） */
+  blob?: Blob;
+  /** SHA-256 内容哈希，用于相同素材去重 */
+  contentHash?: string;
+  /** 去重复用计数：> 1 时单处删除仅递减计数 */
+  refCount?: number;
   updatedAt: string;
 };
 
@@ -85,9 +98,17 @@ async function openThemeDb(): Promise<IDBDatabase | null> {
 
   // Open at >= THEME_DB_VERSION: a backup restore may have bumped the stored
   // version higher, and opening at a fixed lower version would throw a VersionError.
-  return openIndexedDbAtLeast(THEME_DB_NAME, THEME_DB_VERSION, (database) => {
+  return openIndexedDbAtLeast(THEME_DB_NAME, THEME_DB_VERSION, (database, _oldVersion, tx) => {
+    let store: IDBObjectStore;
     if (!database.objectStoreNames.contains(THEME_ASSET_STORE)) {
-      database.createObjectStore(THEME_ASSET_STORE, { keyPath: "id" });
+      store = database.createObjectStore(THEME_ASSET_STORE, { keyPath: "id" });
+    } else if (tx) {
+      store = tx.objectStore(THEME_ASSET_STORE);
+    } else {
+      return;
+    }
+    if (!store.indexNames.contains(THEME_HASH_INDEX)) {
+      store.createIndex(THEME_HASH_INDEX, "contentHash", { unique: false });
     }
   }).then((database) => {
     database.onversionchange = () => database.close();
@@ -95,96 +116,28 @@ async function openThemeDb(): Promise<IDBDatabase | null> {
   }).catch(() => null);
 }
 
-function blobToDataUrl(blob: Blob): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onerror = () => reject(reader.error);
-    reader.onload = () => resolve(String(reader.result ?? ""));
-    reader.readAsDataURL(blob);
-  });
-}
-
 function dataUrlToMimeType(dataUrl: string): string {
-  const match = /^data:([^;]+);base64,/.exec(dataUrl);
+  const match = /^data:([^;,]+)[;,]/.exec(dataUrl);
   return match ? match[1] : "application/octet-stream";
 }
 
-function loadImageFromBlob(blob: Blob): Promise<HTMLImageElement> {
-  return new Promise((resolve, reject) => {
-    const url = URL.createObjectURL(blob);
-    const image = new Image();
-    image.onload = () => {
-      URL.revokeObjectURL(url);
-      resolve(image);
-    };
-    image.onerror = () => {
-      URL.revokeObjectURL(url);
-      reject(new Error("Failed to decode image"));
-    };
-    image.src = url;
-  });
+function profileForThemeAssetType(type: ThemeAssetType): ImageCompressProfile {
+  if (type === "icon_skin" || type === "sticker") return "icon";
+  if (
+    type === "wallpaper"
+    || type === "dock_skin"
+    || type === "bg"
+    || type === "chat_bg"
+    || type === "vn_scene"
+    || type === "vn_sprite"
+  ) {
+    return "wallpaper";
+  }
+  return "content";
 }
 
-function canvasToBlob(canvas: HTMLCanvasElement, mimeType: string, quality?: number): Promise<Blob> {
-  return new Promise((resolve, reject) => {
-    canvas.toBlob(
-      (blob) => {
-        if (!blob) {
-          reject(new Error("Failed to encode image"));
-          return;
-        }
-        resolve(blob);
-      },
-      mimeType,
-      quality
-    );
-  });
-}
-
-async function normalizeRasterBlob(blob: Blob): Promise<Blob> {
-  const image = await loadImageFromBlob(blob);
-  const largestSide = Math.max(image.naturalWidth, image.naturalHeight);
-  const scale = largestSide > IMAGE_MAX_DIMENSION ? IMAGE_MAX_DIMENSION / largestSide : 1;
-  const width = Math.max(1, Math.round(image.naturalWidth * scale));
-  const height = Math.max(1, Math.round(image.naturalHeight * scale));
-
-  const canvas = document.createElement("canvas");
-  canvas.width = width;
-  canvas.height = height;
-  const context = canvas.getContext("2d");
-
-  if (!context) {
-    return blob;
-  }
-
-  context.drawImage(image, 0, 0, width, height);
-
-  const sourceMime = blob.type.toLowerCase();
-  if (sourceMime === "image/jpeg" || sourceMime === "image/jpg") {
-    let quality = 0.9;
-    let encoded = await canvasToBlob(canvas, "image/jpeg", quality);
-    while (encoded.size > IMAGE_TARGET_SIZE_BYTES && quality > 0.5) {
-      quality = Number((quality - 0.1).toFixed(2));
-      encoded = await canvasToBlob(canvas, "image/jpeg", quality);
-    }
-    return encoded;
-  }
-
-  if (sourceMime === "image/webp") {
-    let quality = 0.9;
-    let encoded = await canvasToBlob(canvas, "image/webp", quality);
-    while (encoded.size > IMAGE_TARGET_SIZE_BYTES && quality > 0.5) {
-      quality = Number((quality - 0.1).toFixed(2));
-      encoded = await canvasToBlob(canvas, "image/webp", quality);
-    }
-    return encoded;
-  }
-
-  return canvasToBlob(canvas, "image/png");
-}
-
-async function normalizeIncomingBlob(blob: Blob): Promise<Blob> {
-  const mime = blob.type.toLowerCase();
+async function normalizeIncomingBlob(blob: Blob, type: ThemeAssetType): Promise<Blob> {
+  const mime = (blob.type || "").toLowerCase();
   if (mime === "image/svg+xml") {
     return blob;
   }
@@ -199,7 +152,54 @@ async function normalizeIncomingBlob(blob: Blob): Promise<Blob> {
   if (!mime.startsWith("image/")) {
     return blob;
   }
-  return normalizeRasterBlob(blob);
+  const optimized = await compressRasterToWebp(blob, { profile: profileForThemeAssetType(type) }).catch(() => null);
+  return optimized?.changed && optimized.blob.size > 0 ? optimized.blob : blob;
+}
+
+/** 从一条主题素材记录提取原生 Blob（兼容新版 blob 存储与旧版 dataUrl 存储）。 */
+export function themeAssetRecordToBlob(record: Pick<ThemeAssetRecord, "blob" | "dataUrl" | "mimeType"> | null | undefined): Blob | null {
+  if (!record) return null;
+  if (record.blob instanceof Blob && record.blob.size > 0) {
+    if (record.blob.type || !record.mimeType) return record.blob;
+    return record.blob.slice(0, record.blob.size, record.mimeType);
+  }
+  if (typeof record.dataUrl === "string" && record.dataUrl.startsWith("data:")) {
+    return dataUrlToBlobChunked(record.dataUrl, record.mimeType || dataUrlToMimeType(record.dataUrl));
+  }
+  return null;
+}
+
+/** 从一条主题素材记录获取标准 data: URL（旧记录直接返回，新 Blob 记录按需转换）。 */
+export async function themeAssetRecordToDataUrl(record: Pick<ThemeAssetRecord, "blob" | "dataUrl" | "mimeType"> | null | undefined): Promise<string | null> {
+  if (!record) return null;
+  if (typeof record.dataUrl === "string" && record.dataUrl.length > 0) {
+    return record.dataUrl;
+  }
+  if (record.blob instanceof Blob && record.blob.size > 0) {
+    const typed = record.blob.type || !record.mimeType
+      ? record.blob
+      : record.blob.slice(0, record.blob.size, record.mimeType);
+    return blobToDataUrlSafe(typed);
+  }
+  return null;
+}
+
+/** 将待落盘记录统一标准化为原生 Blob 存储（清除多余的 Base64 dataUrl 节省 25%+ 空间）。 */
+function normalizeRecordForDisk(record: ThemeAssetRecord): ThemeAssetRecord {
+  const blob = themeAssetRecordToBlob(record);
+  if (blob && blob.size > 0) {
+    return {
+      ...record,
+      mimeType: record.mimeType || blob.type || "application/octet-stream",
+      blob,
+      dataUrl: "",
+      updatedAt: record.updatedAt || new Date().toISOString(),
+    };
+  }
+  return {
+    ...record,
+    updatedAt: record.updatedAt || new Date().toISOString(),
+  };
 }
 
 function createThemeAssetId(type: ThemeAssetType): string {
@@ -240,9 +240,14 @@ async function readAssetRecord(id: string): Promise<ThemeAssetRecord | null> {
   }
 }
 
+export async function getThemeAssetBlob(id: string): Promise<Blob | null> {
+  const record = await readAssetRecord(id);
+  return themeAssetRecordToBlob(record);
+}
+
 export async function getThemeAssetDataUrl(id: string): Promise<string | null> {
   const record = await readAssetRecord(id);
-  return record?.dataUrl ?? null;
+  return themeAssetRecordToDataUrl(record);
 }
 
 export async function getThemeAssetMap(ids: string[]): Promise<Record<string, string>> {
@@ -253,11 +258,15 @@ export async function getThemeAssetMap(ids: string[]): Promise<Record<string, st
     if (/^(?:https?:|data:|blob:)/i.test(id)) map[id] = id;
   });
   const rows = await Promise.all(storedIds.map((id) => readAssetRecord(id)));
-  rows.forEach((row) => {
-    if (!row) {
-      return;
-    }
-    map[row.id] = row.dataUrl;
+  const resolved = await Promise.all(
+    rows.map(async (row) => {
+      if (!row) return null;
+      const url = await themeAssetRecordToDataUrl(row).catch(() => null);
+      return url ? { id: row.id, url } : null;
+    }),
+  );
+  resolved.forEach((item) => {
+    if (item) map[item.id] = item.url;
   });
   return map;
 }
@@ -271,13 +280,11 @@ export async function readThemeAssetRecords(ids: string[]): Promise<ThemeAssetRe
 export async function writeThemeAssetRecords(records: ThemeAssetRecord[]): Promise<void> {
   const uniqueRecords = new Map<string, ThemeAssetRecord>();
   records.forEach((record) => {
-    if (!record.id || !record.dataUrl) {
+    const hasContent = Boolean((record.blob instanceof Blob && record.blob.size > 0) || record.dataUrl);
+    if (!record.id || !hasContent) {
       return;
     }
-    uniqueRecords.set(record.id, {
-      ...record,
-      updatedAt: record.updatedAt || new Date().toISOString()
-    });
+    uniqueRecords.set(record.id, normalizeRecordForDisk(record));
   });
 
   await Promise.all(Array.from(uniqueRecords.values()).map((record) => saveAssetRecord(record)));
@@ -296,8 +303,57 @@ export async function deleteThemeAsset(id: string): Promise<void> {
   }
   try {
     const transaction = database.transaction(THEME_ASSET_STORE, "readwrite");
-    transaction.objectStore(THEME_ASSET_STORE).delete(id);
+    const store = transaction.objectStore(THEME_ASSET_STORE);
+    const existing = (await runRequest(store.get(id))) as ThemeAssetRecord | undefined;
+    if (existing && (existing.refCount ?? 1) > 1) {
+      store.put({ ...existing, refCount: (existing.refCount ?? 1) - 1 });
+    } else {
+      store.delete(id);
+    }
     await runTransactionDone(transaction);
+  } finally {
+    database.close();
+  }
+}
+
+async function findDuplicateThemeAsset(
+  contentHash: string,
+  type: ThemeAssetType,
+  expectedSize: number,
+): Promise<ThemeAssetRecord | null> {
+  const database = await openThemeDb();
+  if (!database) return null;
+  try {
+    const transaction = database.transaction(THEME_ASSET_STORE, "readonly");
+    const store = transaction.objectStore(THEME_ASSET_STORE);
+    if (store.indexNames.contains(THEME_HASH_INDEX)) {
+      const matches = (await runRequest(store.index(THEME_HASH_INDEX).getAll(contentHash))) as ThemeAssetRecord[];
+      await runTransactionDone(transaction);
+      return matches.find((row) => row.type === type && (row.blob?.size ?? 0) === expectedSize) ?? null;
+    }
+    // 兼容由备份恢复导致跳过了索引创建的旧结构：轻量游标按 contentHash 匹配
+    let matched: ThemeAssetRecord | null = null;
+    const req = store.openCursor();
+    await new Promise<void>((resolve, reject) => {
+      req.onsuccess = () => {
+        const cursor = req.result;
+        if (!cursor) {
+          resolve();
+          return;
+        }
+        const row = cursor.value as ThemeAssetRecord;
+        if (row.contentHash === contentHash && row.type === type && (row.blob?.size ?? 0) === expectedSize) {
+          matched = row;
+          resolve();
+          return;
+        }
+        cursor.continue();
+      };
+      req.onerror = () => reject(req.error);
+    });
+    return matched;
+  } catch {
+    return null;
   } finally {
     database.close();
   }
@@ -309,19 +365,125 @@ export async function saveThemeAssetFromBlob(
   providedId?: string
 ): Promise<string> {
   // Facing portraits may be APNG or animated WebP. Keep every frame and its alpha channel.
-  const normalized = type === "facing_media" ? blob : await normalizeIncomingBlob(blob);
-  const dataUrl = await blobToDataUrl(normalized);
-  const mimeType = normalized.type || dataUrlToMimeType(dataUrl);
+  const normalized = type === "facing_media" ? blob : await normalizeIncomingBlob(blob, type);
+  const mimeType = normalized.type || blob.type || "application/octet-stream";
+
+  let contentHash: string | undefined;
+  if (normalized.size > 0) {
+    contentHash = await sha256BlobHex(normalized).catch(() => undefined);
+  }
+
+  // 未指定覆盖 ID 时，对同类型同内容素材执行 SHA-256 去重复用
+  if (!providedId && contentHash) {
+    const existing = await findDuplicateThemeAsset(contentHash, type, normalized.size);
+    if (existing) {
+      await saveAssetRecord({
+        ...existing,
+        refCount: (existing.refCount ?? 1) + 1,
+      }).catch(() => undefined);
+      return existing.id;
+    }
+  }
+
   const id = providedId ?? createThemeAssetId(type);
   const record: ThemeAssetRecord = {
     id,
     type,
     mimeType,
-    dataUrl,
+    dataUrl: "",
+    blob: normalized,
+    ...(contentHash ? { contentHash, refCount: 1 } : {}),
     updatedAt: new Date().toISOString()
   };
   await saveAssetRecord(record);
   return id;
+}
+
+/**
+ * 存量主题素材原地无损/保图瘦身（不删任何素材、不改任何 ID）：
+ * 1. 旧 Base64 dataUrl → 原生 Blob 存储（省 ~25% 空间）
+ * 2. 静态图片（跳过 facing_media / GIF / SVG / APNG / 动图 WebP）→ WebP 瘦身
+ * 3. 补齐 contentHash 供后续新增素材自动去重
+ */
+export async function optimizeExistingThemeAssets(
+  onProgress?: (done: number, total: number) => void,
+): Promise<{ migratedToBlob: number; compressedImages: number; freedBytes: number }> {
+  if (!hasBrowserApi()) return { migratedToBlob: 0, compressedImages: 0, freedBytes: 0 };
+  const database = await openThemeDb();
+  if (!database || !database.objectStoreNames.contains(THEME_ASSET_STORE)) {
+    database?.close();
+    return { migratedToBlob: 0, compressedImages: 0, freedBytes: 0 };
+  }
+
+  // 先只拿所有 id，避免一次性把全部大壁纸载入内存 OOM
+  let allIds: string[] = [];
+  try {
+    const tx = database.transaction(THEME_ASSET_STORE, "readonly");
+    allIds = ((await runRequest(tx.objectStore(THEME_ASSET_STORE).getAllKeys())) as string[]) ?? [];
+    await runTransactionDone(tx);
+  } finally {
+    database.close();
+  }
+
+  let migratedToBlob = 0;
+  let compressedImages = 0;
+  let freedBytes = 0;
+  let done = 0;
+
+  for (const id of allIds) {
+    done += 1;
+    onProgress?.(done, allIds.length);
+    try {
+      const record = await readAssetRecord(id);
+      if (!record) continue;
+
+      const hadLegacyDataUrl = typeof record.dataUrl === "string" && record.dataUrl.length > 0;
+      const beforeBytes = hadLegacyDataUrl
+        ? record.dataUrl.length
+        : (record.blob instanceof Blob ? record.blob.size : 0);
+
+      const sourceBlob = themeAssetRecordToBlob(record);
+      if (!sourceBlob || sourceBlob.size === 0) continue;
+
+      let nextBlob = sourceBlob;
+      let imageChanged = false;
+      const mime = (record.mimeType || sourceBlob.type || "").toLowerCase();
+      if (record.type !== "facing_media" && mime.startsWith("image/")) {
+        const typedBlob = sourceBlob.type ? sourceBlob : sourceBlob.slice(0, sourceBlob.size, mime);
+        const optimized = await compressRasterToWebp(typedBlob, {
+          profile: profileForThemeAssetType(record.type),
+        }).catch(() => null);
+        if (optimized?.changed && optimized.blob.size > 0) {
+          nextBlob = optimized.blob;
+          imageChanged = true;
+        }
+      }
+
+      const needsHash = !record.contentHash || imageChanged || hadLegacyDataUrl;
+      if (!hadLegacyDataUrl && !imageChanged && !needsHash) continue;
+
+      const contentHash = needsHash ? await sha256BlobHex(nextBlob).catch(() => record.contentHash) : record.contentHash;
+      await saveAssetRecord({
+        ...record,
+        mimeType: nextBlob.type || record.mimeType || "application/octet-stream",
+        blob: nextBlob,
+        dataUrl: "",
+        ...(contentHash ? { contentHash } : {}),
+        updatedAt: record.updatedAt || new Date().toISOString(),
+      });
+
+      if (hadLegacyDataUrl) migratedToBlob += 1;
+      if (imageChanged) compressedImages += 1;
+      freedBytes += Math.max(0, beforeBytes - nextBlob.size);
+    } catch {
+      // 单条异常跳过，绝不中断整批
+    }
+    if (done % 4 === 0) {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    }
+  }
+
+  return { migratedToBlob, compressedImages, freedBytes };
 }
 
 export function readThemeProfile(): ThemeProfile {
