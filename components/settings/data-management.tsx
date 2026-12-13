@@ -315,6 +315,7 @@ export function DataManagement({ onNotice }: DataManagementProps) {
   const [spaceScanDetail, setSpaceScanDetail] = useState<string | null>(null);
   const [spaceClearPending, setSpaceClearPending] = useState<StorageCategoryStat | null>(null);
   const [spaceClearRange, setSpaceClearRange] = useState<number>(30);
+  const [showEmptySpaceItems, setShowEmptySpaceItems] = useState(false);
 
   useEffect(() => {
     setCloudConfig(loadCloudBackupConfig());
@@ -588,8 +589,9 @@ export function DataManagement({ onNotice }: DataManagementProps) {
 
   const executeStorageClear = (categoryId: StorageCategoryId, label: string, keepDays?: number) => runAction("空间清理中", async () => {
     const result = await clearStorageCategory(categoryId, { keepDays });
-    // 清理完成后自动重扫，让列表反映真实占用（不清空已展示的列表，避免闪烁）
+    // 清理完成后自动重扫并刷新顶部模块占比，让列表反映真实占用
     void rescanStorageSpace(true);
+    void inspectData().then(setSnapshot).catch(() => undefined);
     return `已清理「${label}」${result.cleared} 项，释放约 ${formatBytes(result.freedBytes)}。`;
   });
 
@@ -710,13 +712,13 @@ export function DataManagement({ onNotice }: DataManagementProps) {
           <div className="menu-item data-readonly-item">
             <DataSettingsIcon icon={HardDrive} color={BINDING_ACCENTS.api} />
             <div className="menu-label-group">
-              <span className="menu-label">存储空间占用</span>
+              <span className="menu-label">存储空间与各软件自主清理</span>
               <span className="menu-desc">
                 {spaceScanning
                   ? (spaceScanDetail ?? "扫描中…")
                   : spaceStats
-                    ? `共约 ${formatBytes(spaceStats.reduce((sum, item) => sum + item.bytes, 0))}，按内容类别列出，可单独清理`
-                    : "按图片、语音、音乐等内容类别统计占用，看得懂再清理"}
+                    ? `共约 ${formatBytes(spaceStats.reduce((sum, item) => sum + item.bytes, 0))}。各软件记录清理前会自动沉淀进独立短期记忆，删除本体不会丢失记忆。`
+                    : "扫描各软件记录（聊天、剧情、反查手机、漫卷、面对面等）与多媒体占用，按需自主清理"}
               </span>
             </div>
             <div className="menu-right data-inline-actions">
@@ -730,29 +732,79 @@ export function DataManagement({ onNotice }: DataManagementProps) {
               </button>
             </div>
           </div>
-          {spaceStats?.map((stat) => (
-            <div key={stat.id} className="menu-item data-readonly-item">
-              <div className="menu-label-group">
-                <span className="menu-label">
-                  {stat.label} · {formatBytes(stat.bytes)}{stat.count > 0 ? `（${stat.count} 项）` : ""}
-                </span>
-                <span className="menu-desc">{stat.description}</span>
+          {spaceStats && (() => {
+            const visibleStats = showEmptySpaceItems
+              ? spaceStats
+              : spaceStats.filter((item) => item.bytes > 0 || item.count > 0);
+            const hiddenEmptyCount = spaceStats.length - visibleStats.length;
+            const appStats = visibleStats.filter((item) => item.group === "app_records");
+            const mediaStats = visibleStats.filter((item) => item.group !== "app_records");
+            const renderStatRow = (stat: StorageCategoryStat) => (
+              <div key={stat.id} className="menu-item data-readonly-item">
+                <div className="menu-label-group">
+                  <span className="menu-label">
+                    {stat.label} · {formatBytes(stat.bytes)}{stat.count > 0 ? `（${stat.count} 项）` : ""}
+                  </span>
+                  <span className="menu-desc">{stat.description}</span>
+                </div>
+                <div className="menu-right data-inline-actions">
+                  <button
+                    type="button"
+                    className="ui-btn ui-btn-outline py-1 px-3 ts-12"
+                    onClick={() => {
+                      setSpaceClearRange(30);
+                      setSpaceClearPending(stat);
+                    }}
+                    disabled={Boolean(busy) || spaceScanning || (stat.bytes === 0 && stat.count === 0)}
+                  >
+                    清理
+                  </button>
+                </div>
               </div>
-              <div className="menu-right data-inline-actions">
-                <button
-                  type="button"
-                  className="ui-btn ui-btn-outline py-1 px-3 ts-12"
-                  onClick={() => {
-                    setSpaceClearRange(30);
-                    setSpaceClearPending(stat);
-                  }}
-                  disabled={Boolean(busy) || spaceScanning || (stat.bytes === 0 && stat.count === 0)}
-                >
-                  清理
-                </button>
-              </div>
-            </div>
-          ))}
+            );
+            return (
+              <>
+                {appStats.length > 0 && (
+                  <>
+                    <div className="menu-item data-readonly-item">
+                      <div className="menu-label-group">
+                        <span className="menu-label">各软件记录（删前自动存短期记忆）</span>
+                      </div>
+                    </div>
+                    {appStats.map(renderStatRow)}
+                  </>
+                )}
+                {mediaStats.length > 0 && (
+                  <>
+                    <div className="menu-item data-readonly-item">
+                      <div className="menu-label-group">
+                        <span className="menu-label">图片、音频与素材缓存</span>
+                      </div>
+                    </div>
+                    {mediaStats.map(renderStatRow)}
+                  </>
+                )}
+                {(hiddenEmptyCount > 0 || showEmptySpaceItems) && (
+                  <div className="menu-item data-readonly-item">
+                    <div className="menu-label-group">
+                      <span className="menu-desc">
+                        {showEmptySpaceItems ? "已展示全部项目（含暂无数据的软件）" : `已折叠 ${hiddenEmptyCount} 项暂无数据的项目`}
+                      </span>
+                    </div>
+                    <div className="menu-right data-inline-actions">
+                      <button
+                        type="button"
+                        className="ui-btn ui-btn-outline py-1 px-3 ts-12"
+                        onClick={() => setShowEmptySpaceItems((prev) => !prev)}
+                      >
+                        {showEmptySpaceItems ? "隐藏空项" : "展开全部"}
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </>
+            );
+          })()}
         </div>
       </div>
 

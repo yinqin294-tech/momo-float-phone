@@ -1,5 +1,5 @@
 import { loadChatScope, resolveChatScopeUserIdentity } from "./chat-scope-storage";
-import { kvGet, kvSet, kvKeysWithPrefix, kvUpdatePersisted, kvUpdatePersistedEntries, registerDynamicPrefix } from "./kv-db";
+import { kvGet, kvRemove, kvSet, kvKeysWithPrefix, kvUpdatePersisted, kvUpdatePersistedEntries, registerDynamicPrefix } from "./kv-db";
 import { importShortMemories, persistShortMemoryChanges } from "./short-term-memory-records";
 import { REVERSE_APPS, type BrowserEntry, type ReverseEvent, type ReverseOverride, type ReversePermissions, type ReverseScope, type ReverseSession, type ReverseSettings } from "./reverse-phone-types";
 
@@ -224,3 +224,44 @@ export function createReverseSession(character: { id: string; name: string; avat
     tasks: [{ id: reverseId(), kind: "desktop", state: "pending" }], events: [] };
 }
 export function allowedReverseApps(characterId: string, scope: ReverseScope) { const permissions = resolveReversePermissions(characterId, scope); return (Object.keys(REVERSE_APPS) as Array<keyof typeof REVERSE_APPS>).filter(app => permissions.modes[app] !== "hidden"); }
+
+export function listAllReverseSessionIds(): string[] {
+  const prefix = REVERSE_PREFIX + "session:";
+  return kvKeysWithPrefix(prefix).map(key => key.slice(prefix.length)).filter(Boolean);
+}
+
+export function estimateReverseSessionBytes(id: string): number {
+  let bytes = 0;
+  for (const key of [sessionKey(id), replayKey(id), summaryKey(id)]) {
+    const raw = kvGet(key);
+    if (raw) bytes += raw.length * 2;
+  }
+  const suffix = ":" + id;
+  for (const key of kvKeysWithPrefix(REVERSE_PREFIX + "receipt:")) {
+    if (!key.endsWith(suffix)) continue;
+    const raw = kvGet(key);
+    if (raw) bytes += raw.length * 2;
+  }
+  return bytes;
+}
+
+/**
+ * 删除单条反查手机（查岗）记录与回放帧；删除前先确保本次查岗内容已写入角色独立短期记忆，不丢失记忆。
+ */
+export async function deleteReverseSession(id: string): Promise<boolean> {
+  if (!id) return false;
+  const record = loadReverseSession(id, false);
+  if (record && record.events.length > 0) {
+    await rememberReverseSession(record).catch(() => undefined);
+  }
+  const existed = Boolean(kvGet(sessionKey(id)) || kvGet(replayKey(id)) || kvGet(summaryKey(id)));
+  kvRemove(sessionKey(id));
+  kvRemove(replayKey(id));
+  kvRemove(summaryKey(id));
+  const suffix = ":" + id;
+  for (const key of kvKeysWithPrefix(REVERSE_PREFIX + "receipt:")) {
+    if (key.endsWith(suffix)) kvRemove(key);
+  }
+  if (existed) announceRecords();
+  return existed;
+}

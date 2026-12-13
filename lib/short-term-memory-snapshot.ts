@@ -7,6 +7,7 @@ import { hydrateChatStorage } from "./chat-storage";
 import { hydrateMomentsStorage } from "./moments-storage";
 import { hydrateStoryStorage } from "./story-storage";
 import { hydrateVnStorage } from "./vn-storage";
+import { hydrateMapStorage } from "./map-storage";
 import { hydrateCheckPhoneStorage } from "./checkphone-storage";
 import { loadNativeTimelineAsync } from "./short-term-assembler";
 import { getLastSummarizedTimestamp, loadMemoryConfig } from "./memory-storage";
@@ -18,6 +19,7 @@ async function hydrateAllTimelineSources(): Promise<void> {
     hydrateMomentsStorage(),
     hydrateStoryStorage(),
     hydrateVnStorage(),
+    hydrateMapStorage(),
     hydrateCheckPhoneStorage(),
   ]);
 }

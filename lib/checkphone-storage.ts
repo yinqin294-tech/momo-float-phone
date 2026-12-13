@@ -253,6 +253,30 @@ export async function clearPhoneSnapshot(characterId: string, appId: CheckPhoneA
   }
 }
 
+export async function getCheckPhoneSnapshotStats(): Promise<{ count: number; bytes: number }> {
+  await hydrateCheckPhoneStorage();
+  const [manifests, snapshots] = await Promise.all([
+    db.manifests.toArray().catch(() => [] as CheckPhoneManifest[]),
+    db.snapshots.toArray().catch(() => [] as CheckPhoneSnapshot[]),
+  ]);
+  let bytes = 0;
+  for (const row of manifests) bytes += JSON.stringify(row).length * 2;
+  for (const row of snapshots) bytes += JSON.stringify(row).length * 2;
+  return { count: manifests.length + snapshots.length, bytes };
+}
+
+/** 清理全部查手机快照与桌面缓存（保留已写入的查手机短期记忆事件）。 */
+export async function clearAllCheckPhoneSnapshots(): Promise<{ cleared: number; freedBytes: number }> {
+  const stats = await getCheckPhoneSnapshotStats();
+  manifestCache.clear();
+  snapshotCache.clear();
+  await Promise.all([
+    db.manifests.clear().catch(() => undefined),
+    db.snapshots.clear().catch(() => undefined),
+  ]);
+  return { cleared: stats.count, freedBytes: stats.bytes };
+}
+
 /** 清除某角色查手机（查岗）写入短期记忆的全部记录。 */
 export function clearCheckPhoneProjectionEntries(characterId: string): void {
   if (typeof window === "undefined") return;

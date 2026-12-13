@@ -456,3 +456,28 @@ export function saveAdventureSummary(worldId: string, summary: AdventureSummary)
   if (typeof window === "undefined") return;
   kvSet(ADVENTURE_SUMMARY_KEY_PREFIX + worldId, JSON.stringify(summary));
 }
+
+export async function getMapStorageStats(): Promise<{ count: number; bytes: number }> {
+  await hydrateMapStorage();
+  let bytes = 0;
+  for (const w of _worldsCache) bytes += JSON.stringify(w).length * 2;
+  for (const s of _savesCache) bytes += JSON.stringify(s).length * 2;
+  try {
+    const blobs = await mapDb.table("themeBlobs").toArray();
+    for (const b of blobs) bytes += JSON.stringify(b).length * 2;
+  } catch { /* ignore */ }
+  return { count: _worldsCache.length + _savesCache.length, bytes };
+}
+
+export async function clearAllMapData(): Promise<{ cleared: number; freedBytes: number }> {
+  const stats = await getMapStorageStats();
+  _worldsCache = [];
+  _savesCache = [];
+  for (const key of Object.keys(_themeBlobCache)) delete _themeBlobCache[key];
+  await Promise.all([
+    mapDb.worlds.clear().catch(() => undefined),
+    mapDb.saves.clear().catch(() => undefined),
+    mapDb.table("themeBlobs").clear().catch(() => undefined),
+  ]);
+  return { cleared: stats.count, freedBytes: stats.bytes };
+}

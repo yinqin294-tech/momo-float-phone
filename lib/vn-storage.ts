@@ -172,6 +172,33 @@ export function deleteVnMessage(messageId: string): void {
   vnDb.messages.delete(messageId).catch(() => undefined);
 }
 
+export async function getVnMessagesStats(): Promise<{ count: number; bytes: number }> {
+  await hydrateVnStorage();
+  let bytes = 0;
+  for (const msg of _messagesCache) {
+    bytes += JSON.stringify(msg).length * 2;
+  }
+  return { count: _messagesCache.length, bytes };
+}
+
+export async function clearVnMessagesBefore(cutoffMs: number): Promise<{ cleared: number; freedBytes: number }> {
+  await hydrateVnStorage();
+  const removedIds: string[] = [];
+  let freedBytes = 0;
+  for (const msg of _messagesCache) {
+    const ts = Date.parse(msg.createdAt);
+    if (cutoffMs === Number.POSITIVE_INFINITY || !Number.isFinite(ts) || ts < cutoffMs) {
+      removedIds.push(msg.id);
+      freedBytes += JSON.stringify(msg).length * 2;
+    }
+  }
+  if (removedIds.length === 0) return { cleared: 0, freedBytes: 0 };
+  const removedSet = new Set(removedIds);
+  _messagesCache = _messagesCache.filter((m) => !removedSet.has(m.id));
+  await vnDb.messages.bulkDelete(removedIds).catch(() => undefined);
+  return { cleared: removedIds.length, freedBytes };
+}
+
 export function deleteVnMessagesFrom(sessionId: string, messageId: string): void {
   const msg = _messagesCache.find((m) => m.id === messageId);
   if (!msg) return;

@@ -98,3 +98,30 @@ export async function getUserCategories(): Promise<string[]> {
   const cats = new Set(models.map((m) => m.category));
   return [...cats];
 }
+
+export async function getUserModelsStats(): Promise<{ count: number; bytes: number }> {
+  const db = await openDB();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE_NAME, "readonly");
+    const req = tx.objectStore(STORE_NAME).getAll();
+    req.onsuccess = () => {
+      const models = req.result as UserModel[];
+      let bytes = 0;
+      for (const m of models) {
+        bytes += (m.blob?.size ?? 0) + (m.name?.length ?? 0) * 2 + 128;
+      }
+      resolve({ count: models.length, bytes });
+    };
+    req.onerror = () => reject(req.error);
+  });
+}
+
+export async function clearAllModels(): Promise<void> {
+  const db = await openDB();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE_NAME, "readwrite");
+    tx.objectStore(STORE_NAME).clear();
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
