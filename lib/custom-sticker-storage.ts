@@ -156,6 +156,7 @@ export async function addStickerToPack(packId: string, name: string, imageBlob: 
     };
     pack.stickers.push(item);
     writePacks(packs);
+    void import("./sticker-embedding").then(m => m.vectorizeStickerNamesInBackground([name])).catch(() => undefined);
     return item;
 }
 
@@ -174,6 +175,7 @@ export async function addStickersToPack(
     if (!pack) return { added: 0, failed: items.length };
     let added = 0;
     let failed = 0;
+    const addedNames: string[] = [];
     for (let i = 0; i < items.length; i++) {
         try {
             const src = items[i].blob;
@@ -184,6 +186,7 @@ export async function addStickersToPack(
                 name: items[i].name,
                 assetId,
             });
+            addedNames.push(items[i].name);
             added++;
         } catch {
             failed++;
@@ -191,6 +194,9 @@ export async function addStickersToPack(
         onProgress?.(i + 1, items.length);
     }
     writePacks(packs);
+    if (addedNames.length > 0) {
+        void import("./sticker-embedding").then(m => m.vectorizeStickerNamesInBackground(addedNames)).catch(() => undefined);
+    }
     return { added, failed };
 }
 
@@ -211,6 +217,7 @@ export function addStickerByUrlToPack(packId: string, name: string, url: string)
     };
     pack.stickers.push(item);
     writePacks(packs);
+    void import("./sticker-embedding").then(m => m.vectorizeStickerNamesInBackground([name])).catch(() => undefined);
     return item;
 }
 
@@ -222,6 +229,7 @@ export function renameStickerInPack(packId: string, stickerId: string, newName: 
     if (!sticker) return;
     sticker.name = newName;
     writePacks(packs);
+    void import("./sticker-embedding").then(m => m.vectorizeStickerNamesInBackground([newName])).catch(() => undefined);
 }
 
 export async function removeStickerFromPack(packId: string, stickerId: string): Promise<void> {

@@ -2,7 +2,17 @@
 
 import { memo, useCallback, useState, useEffect, useRef, useMemo } from "react";
 import { createPortal } from "react-dom";
-import { Trash2, Plus, Smile, ImagePlus, Check, ChevronDown, ChevronRight, Info, Pencil, Sticker, Layers } from "lucide-react";
+import { Trash2, Plus, Smile, ImagePlus, Check, ChevronDown, ChevronRight, Info, Pencil, Sticker, Layers, Sparkles, Loader2 } from "lucide-react";
+import { Toggle } from "@/components/ui/form";
+import {
+    clearStickerEmbeddings,
+    getStickerVectorCoverage,
+    loadStickerEmbeddingConfig,
+    saveStickerEmbeddingConfig,
+    STICKER_EMBEDDING_UPDATED_EVENT,
+    vectorizeStickers,
+    type StickerEmbeddingConfig,
+} from "@/lib/sticker-embedding";
 import { loadCharacters } from "@/lib/character-storage";
 import type { Character } from "@/lib/character-types";
 import {
@@ -36,9 +46,79 @@ export function StickerManager({ onBack }: { onBack: () => void }) {
     const [editingPack, setEditingPack] = useState<StickerPack | null>(null);
     const [showCreateDialog, setShowCreateDialog] = useState(false);
     const [deletingPackId, setDeletingPackId] = useState<string | null>(null);
+    const [vecConfig, setVecConfig] = useState<StickerEmbeddingConfig>(() => loadStickerEmbeddingConfig());
+    const [vecCoverage, setVecCoverage] = useState<{
+        configured: boolean;
+        model: string | null;
+        apiName?: string;
+        indexed: number;
+        total: number;
+    } | null>(null);
+    const [vectorizing, setVectorizing] = useState(false);
+    const [vecProgress, setVecProgress] = useState<{ done: number; total: number } | null>(null);
+    const [vecNotice, setVecNotice] = useState<string | null>(null);
 
-    const refresh = () => setPacks(loadStickerPacks());
-    useEffect(() => { refresh(); }, []);
+    const refreshCoverage = useCallback(() => {
+        void getStickerVectorCoverage().then((cov) => {
+            setVecCoverage({
+                configured: cov.configured,
+                model: cov.model,
+                apiName: cov.apiName,
+                indexed: cov.indexed,
+                total: cov.total,
+            });
+        }).catch(() => undefined);
+    }, []);
+
+    const refresh = useCallback(() => {
+        setPacks(loadStickerPacks());
+        refreshCoverage();
+    }, [refreshCoverage]);
+
+    useEffect(() => {
+        refresh();
+        const onVecUpdate = () => refreshCoverage();
+        window.addEventListener(STICKER_EMBEDDING_UPDATED_EVENT, onVecUpdate);
+        return () => window.removeEventListener(STICKER_EMBEDDING_UPDATED_EVENT, onVecUpdate);
+    }, [refresh, refreshCoverage]);
+
+    const handleToggleVectorEnabled = (enabled: boolean) => {
+        setVecConfig(saveStickerEmbeddingConfig({ enabled }));
+    };
+
+    const handleVectorizeAll = async () => {
+        if (vectorizing) return;
+        setVectorizing(true);
+        setVecNotice(null);
+        setVecProgress(null);
+        try {
+            const res = await vectorizeStickers(undefined, {
+                onProgress: (done, total) => setVecProgress({ done, total }),
+            });
+            if (res.error) {
+                setVecNotice(res.error);
+            } else if (res.vectorized === 0 && res.failed === 0) {
+                setVecNotice(`全部 ${res.total} 个表情已向量化，无需重复处理。`);
+            } else {
+                setVecNotice(
+                    `完成：新增 ${res.vectorized} 个${res.skipped > 0 ? `，跳过已有 ${res.skipped} 个` : ""}${res.failed > 0 ? `，失败 ${res.failed} 个` : ""}。`,
+                );
+            }
+            refreshCoverage();
+        } catch (err) {
+            setVecNotice(err instanceof Error ? err.message : "向量化失败，请检查向量 API 配置。");
+        } finally {
+            setVectorizing(false);
+            setVecProgress(null);
+        }
+    };
+
+    const handleClearVectors = async () => {
+        if (vectorizing) return;
+        await clearStickerEmbeddings();
+        setVecNotice("已清空表情包向量缓存。");
+        refreshCoverage();
+    };
 
     const handleConfirmDeletePack = async () => {
         if (!deletingPackId) return;
@@ -59,6 +139,78 @@ export function StickerManager({ onBack }: { onBack: () => void }) {
     return (
         <PageShell title="表情包管理" onBack={onBack} className="absolute inset-0 z-[100]">
             <div className="px-5 pt-4 pb-8 h-full overflow-y-auto">
+                <div
+                    className="mb-4 bg-[var(--c-card)] rounded-[20px] p-4 flex flex-col gap-3"
+                    style={{ boxShadow: "0 8px 24px rgba(0,0,0,0.025), inset 0 1px 0 rgba(255,255,255,0.4)" }}
+                >
+                    <div className="flex items-start justify-between gap-3">
+                        <div className="flex items-start gap-2.5 min-w-0">
+                            <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-violet-100 to-indigo-100 dark:from-violet-900/30 dark:to-indigo-900/30 text-indigo-600 flex items-center justify-center shrink-0">
+                                <Sparkles size={18} />
+                            </div>
+                            <div className="min-w-0">
+                                <div className="ts-14 font-bold text-[var(--c-text-title)] leading-snug">语义向量联想</div>
+                                <div className="ts-12 text-[var(--c-text)] opacity-65 leading-snug mt-0.5">
+                                    输「开心」也能联想出「高兴」，角色发近义名时也自动匹配
+                                </div>
+                            </div>
+                        </div>
+                        <Toggle
+                            checked={vecConfig.enabled}
+                            onChange={handleToggleVectorEnabled}
+                            disabled={vectorizing}
+                        />
+                    </div>
+                    <div className="ts-12 text-[var(--c-text)] opacity-75">
+                        {!vecCoverage ? (
+                            "正在读取向量状态…"
+                        ) : !vecCoverage.configured ? (
+                            "尚未绑定向量 API，请先到「设置 → 绑定管理 → 辅助 API」绑定向量检索 API。"
+                        ) : (
+                            <>
+                                模型：{vecCoverage.model} · 已向量化 {vecCoverage.indexed} / {vecCoverage.total} 个表情（含内置）
+                            </>
+                        )}
+                    </div>
+                    <div className="flex items-center gap-2 flex-wrap">
+                        <button
+                            type="button"
+                            onClick={() => void handleVectorizeAll()}
+                            disabled={vectorizing || !vecCoverage?.configured}
+                            className="ui-btn ui-btn-primary py-1.5 px-3 ts-12 flex items-center gap-1.5"
+                        >
+                            {vectorizing ? (
+                                <>
+                                    <Loader2 size={14} className="animate-spin" />
+                                    {vecProgress && vecProgress.total > 0
+                                        ? `向量化中 ${vecProgress.done}/${vecProgress.total}…`
+                                        : "向量化中…"}
+                                </>
+                            ) : (
+                                <>
+                                    <Sparkles size={14} />
+                                    {vecCoverage && vecCoverage.indexed > 0 && vecCoverage.indexed < vecCoverage.total
+                                        ? `补全剩余 ${vecCoverage.total - vecCoverage.indexed} 个`
+                                        : "一键向量化"}
+                                </>
+                            )}
+                        </button>
+                        {vecCoverage && vecCoverage.indexed > 0 && (
+                            <button
+                                type="button"
+                                onClick={() => void handleClearVectors()}
+                                disabled={vectorizing}
+                                className="ui-btn ui-btn-outline py-1.5 px-3 ts-12"
+                            >
+                                清空向量缓存
+                            </button>
+                        )}
+                    </div>
+                    {vecNotice && (
+                        <div className="ts-12 text-[var(--c-text)] opacity-80">{vecNotice}</div>
+                    )}
+                </div>
+
                 <div className="grid grid-cols-2 gap-4">
                     {packs.map((pack, i) => {
                         const assignedIds = getPackAssignments(pack.id);

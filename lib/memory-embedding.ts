@@ -84,6 +84,79 @@ export async function generateEmbedding(
     }
 }
 
+/**
+ * 批量向量化多条文本（一次请求最多 batchSize 条），显著减少请求次数。
+ * 若第三方中转不支持数组 input，则自动降级为逐条请求。
+ */
+export async function generateEmbeddingsBatch(
+    texts: string[],
+    apiConfig: ApiConfig,
+    options: { batchSize?: number; signal?: AbortSignal; onProgress?: (done: number, total: number) => void } = {},
+): Promise<Array<number[] | null>> {
+    if (texts.length === 0) return [];
+    const embeddingModel = resolveEmbeddingModel(apiConfig);
+    if (!embeddingModel || !apiConfig.apiKey) return texts.map(() => null);
+    const baseUrl = determineBaseUrl(apiConfig);
+    if (!baseUrl) return texts.map(() => null);
+
+    const url = baseUrl.endsWith("/embeddings")
+        ? baseUrl
+        : `${baseUrl.replace(/\/$/, "")}/embeddings`;
+    const headers = buildRequestHeaders(apiConfig, baseUrl);
+    const batchSize = Math.max(1, Math.min(64, options.batchSize ?? 32));
+    const results: Array<number[] | null> = new Array(texts.length).fill(null);
+
+    let done = 0;
+    for (let start = 0; start < texts.length; start += batchSize) {
+        if (options.signal?.aborted) break;
+        const slice = texts.slice(start, start + batchSize);
+        let batchOk = false;
+        try {
+            const res = await fetch(url, {
+                method: "POST",
+                headers,
+                signal: options.signal,
+                body: JSON.stringify({
+                    model: embeddingModel,
+                    input: slice,
+                }),
+            });
+            if (res.ok) {
+                const data = (await res.json()) as { data?: Array<{ index?: number; embedding?: number[] }> };
+                if (Array.isArray(data?.data) && data.data.length === slice.length) {
+                    const ordered = [...data.data].sort((a, b) => (a.index ?? 0) - (b.index ?? 0));
+                    let allValid = true;
+                    for (let i = 0; i < slice.length; i++) {
+                        const vec = ordered[i]?.embedding;
+                        if (Array.isArray(vec) && vec.length > 0) {
+                            results[start + i] = vec;
+                        } else {
+                            allValid = false;
+                        }
+                    }
+                    batchOk = allValid;
+                }
+            }
+        } catch (err) {
+            if (options.signal?.aborted) break;
+            console.warn("[MemoryEmbedding] batch request failed, falling back to single:", err);
+        }
+
+        if (!batchOk) {
+            for (let i = 0; i < slice.length; i++) {
+                if (options.signal?.aborted) break;
+                if (results[start + i]) continue;
+                results[start + i] = await generateEmbedding(slice[i], apiConfig);
+            }
+        }
+
+        done = Math.min(texts.length, start + slice.length);
+        options.onProgress?.(done, texts.length);
+    }
+
+    return results;
+}
+
 
 // ── Vector math ──
 

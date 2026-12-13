@@ -7,6 +7,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { STICKER_PACKS } from "@/lib/sticker-data";
 import { loadStickerPacksForCharacters, resolvePackStickerMap } from "@/lib/custom-sticker-storage";
+import { searchStickersByVector } from "@/lib/sticker-embedding";
 
 export type StickerSearchItem = {
   key: string;
@@ -29,6 +30,7 @@ type StickerSearchSuggestProps = {
 };
 
 const DEBOUNCE_MS = 300;
+const VECTOR_DEBOUNCE_MS = 180;
 const MAX_RESULTS = 12;
 
 export function StickerSearchSuggest({ query, characterIds, onSend, onClose }: StickerSearchSuggestProps) {
@@ -79,8 +81,8 @@ export function StickerSearchSuggest({ query, characterIds, onSend, onClose }: S
     [],
   );
 
-  // ── 模糊匹配 + 排序（前缀优先，再包含；同名去重，自定义优先） ──
-  const results = useMemo(() => {
+  // ── 字面模糊匹配（0ms 瞬时出词，自定义优先） ──
+  const literalResults = useMemo(() => {
     const q = debouncedQuery.toLowerCase();
     if (!q) return [];
     const rank = (name: string): number => {
@@ -104,6 +106,63 @@ export function StickerSearchSuggest({ query, characterIds, onSend, onClose }: S
     }
     return out;
   }, [debouncedQuery, builtinItems, customItems]);
+
+  // ── 语义向量联想（如输入「开心」命中「高兴」「乐开花」等） ──
+  const [semanticNames, setSemanticNames] = useState<string[]>([]);
+  const semanticSeqRef = useRef(0);
+  useEffect(() => {
+    const q = debouncedQuery.trim();
+    if (!q || q.length > 24) {
+      setSemanticNames([]);
+      return;
+    }
+    const seq = ++semanticSeqRef.current;
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      const candidateNames = [...customItems, ...builtinItems].map((item) => item.name);
+      void searchStickersByVector(q, candidateNames, { topK: MAX_RESULTS })
+        .then((hits) => {
+          if (cancelled || semanticSeqRef.current !== seq) return;
+          setSemanticNames(hits.map((h) => h.name));
+        })
+        .catch(() => {
+          if (!cancelled && semanticSeqRef.current === seq) setSemanticNames([]);
+        });
+    }, VECTOR_DEBOUNCE_MS);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [debouncedQuery, customItems, builtinItems]);
+
+  // ── 合并结果：字面匹配在前，语义向量联想在后（按名称去重，自定义优先） ──
+  const results = useMemo(() => {
+    if (!debouncedQuery) return [];
+    const seen = new Set<string>();
+    const out: StickerSearchItem[] = [];
+    for (const item of literalResults) {
+      if (seen.has(item.name)) continue;
+      seen.add(item.name);
+      out.push(item);
+      if (out.length >= MAX_RESULTS) return out;
+    }
+    if (semanticNames.length > 0) {
+      const itemByNormName = new Map<string, StickerSearchItem>();
+      // 自定义优先于内置
+      for (const item of [...customItems, ...builtinItems]) {
+        const norm = item.name.trim().toLowerCase();
+        if (!itemByNormName.has(norm)) itemByNormName.set(norm, item);
+      }
+      for (const name of semanticNames) {
+        const matched = itemByNormName.get(name.trim().toLowerCase());
+        if (!matched || seen.has(matched.name)) continue;
+        seen.add(matched.name);
+        out.push(matched);
+        if (out.length >= MAX_RESULTS) break;
+      }
+    }
+    return out;
+  }, [debouncedQuery, literalResults, semanticNames, customItems, builtinItems]);
 
   if (!debouncedQuery || results.length === 0) return null;
 

@@ -1638,6 +1638,8 @@ export async function prewarmStickerCache(characterId: string): Promise<void> {
     }
 }
 
+const _stickerSemanticEmojiCache = new Map<string, string>();
+
 function StickerBubble({ msg, characterId }: { msg: ChatMessage; characterId?: string }) {
     const d = msg.mediaData;
     const label = d?.label || "";
@@ -1646,30 +1648,57 @@ function StickerBubble({ msg, characterId }: { msg: ChatMessage; characterId?: s
     const cacheKey = `${characterId || ""}:${label}`;
     const cachedUrl = d?.stickerUrl || _stickerUrlCache.get(cacheKey);
     const [resolvedUrl, setResolvedUrl] = useState<string | null>(cachedUrl || null);
+    const [semanticEmoji, setSemanticEmoji] = useState<string | null>(() => _stickerSemanticEmojiCache.get(cacheKey) || null);
 
     useEffect(() => {
-        if (resolvedUrl || d?.stickerUrl || !label || !characterId) return;
-        const custom = findCustomStickerByName(characterId, label);
-        if (!custom) return;
-        if (custom.externalUrl) {
-            _stickerUrlCache.set(cacheKey, custom.externalUrl);
-            setResolvedUrl(custom.externalUrl);
-            return;
-        }
-        if (!custom.assetId) return;
-        // Check cache
-        const cached = _stickerUrlCache.get(cacheKey);
-        if (cached) { setResolvedUrl(cached); return; }
-        // Only hit IndexedDB once, then cache
+        if (resolvedUrl || d?.stickerUrl || !label) return;
         let cancelled = false;
-        resolveCustomStickerUrl(custom.assetId).then(url => {
-            if (!cancelled && url) {
-                _stickerUrlCache.set(cacheKey, url);
-                setResolvedUrl(url);
+
+        // 1. 精确匹配当前角色的自定义表情包
+        const custom = characterId ? findCustomStickerByName(characterId, label) : undefined;
+        if (custom) {
+            if (custom.externalUrl) {
+                _stickerUrlCache.set(cacheKey, custom.externalUrl);
+                setResolvedUrl(custom.externalUrl);
+                return;
             }
-        });
+            if (custom.assetId) {
+                const cached = _stickerUrlCache.get(cacheKey);
+                if (cached) { setResolvedUrl(cached); return; }
+                resolveCustomStickerUrl(custom.assetId).then(url => {
+                    if (!cancelled && url) {
+                        _stickerUrlCache.set(cacheKey, url);
+                        setResolvedUrl(url);
+                    }
+                });
+                return () => { cancelled = true; };
+            }
+        }
+
+        // 2. 精确匹配内置表情包时直接走同步渲染，无需语义兜底
+        if (findStickerByName(label)) return;
+
+        // 3. 精确匹配不到时，启用表情包语义向量兜底（如角色发「开心」匹配到图集里的「高兴」）
+        import("@/lib/sticker-embedding")
+            .then(({ findSemanticStickerForLabel }) => findSemanticStickerForLabel(label, characterId))
+            .then(async (match) => {
+                if (cancelled || !match) return;
+                if (match.type === "custom") {
+                    const url = match.sticker.externalUrl
+                        || (match.sticker.assetId ? await resolveCustomStickerUrl(match.sticker.assetId) : null);
+                    if (!cancelled && url) {
+                        _stickerUrlCache.set(cacheKey, url);
+                        setResolvedUrl(url);
+                    }
+                } else if (match.type === "builtin" && match.emoji) {
+                    _stickerSemanticEmojiCache.set(cacheKey, match.emoji);
+                    setSemanticEmoji(match.emoji);
+                }
+            })
+            .catch(() => undefined);
+
         return () => { cancelled = true; };
-    }, [label, characterId, d?.stickerUrl]);
+    }, [label, characterId, d?.stickerUrl, cacheKey, resolvedUrl]);
 
     const imgUrl = d?.stickerUrl || resolvedUrl;
     if (imgUrl) {
@@ -1684,12 +1713,13 @@ function StickerBubble({ msg, characterId }: { msg: ChatMessage; characterId?: s
             </div>
         );
     }
-    // 2. Fallback: look up emoji from built-in sticker data
+    // 2. Fallback: look up emoji from built-in sticker data (or semantic vector match)
     const matched = label ? findStickerByName(label) : undefined;
-    if (matched?.emoji) {
+    const emojiDisplay = matched?.emoji || semanticEmoji;
+    if (emojiDisplay) {
         return (
             <div className="chat-sticker chat-sticker-emoji sticker-bounce px-4 py-3 ts-48 text-center leading-none">
-                {matched.emoji}
+                {emojiDisplay}
             </div>
         );
     }
