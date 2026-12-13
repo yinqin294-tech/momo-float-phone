@@ -14,10 +14,11 @@ import { downloadFile } from "@/lib/download-utils";
 import { deleteThemeAsset, getThemeAssetDataUrl } from "@/lib/theme-storage";
 import { answerMapInvitation, enrichMapGenerationSources, calibrateFacingMap, extensionPosition, generatePlaceInteriorPlan, generateRealWorldRegionPlan, hasFacingImageApiConfigured, planFacingMap, refreshMapActivities, renderFacingMap, resolveFacingMapTextApi, polishMapTilePlan, refineFacingMapPlan,
   type MapExtension, type MapPlan } from "@/lib/facing-map-engine";
-import { commitMapTextPlan, commitMapTile, createFacingAtlas, createMapInterior, FACING_MAP_UPDATED_EVENT, loadFacingAtlases, loadFacingAtlas, loadMapPreferences,
-  mapPlace, mapPlacePath, mapJourneyRoute, mapJourneyFrame, mapActivitySnapshot, mapBoundaryTile, placeOnMapPage, saveMapPage, saveMapPreferences, storeMapTile, updateFacingAtlas, trimFacingMapSnapshots,
+import { autoGeneratePlaceCoordinates, bindUserToAtlas, calculateMapLocationDistance, calculatePlacesDistance, commitMapTextPlan, commitMapTile, createFacingAtlas, createMapInterior, FACING_MAP_UPDATED_EVENT, formatDistanceMeters, getPageScaleMetersPer1000, getUserBoundAtlasId, loadFacingAtlases, loadFacingAtlas, loadMapPreferences,
+  mapPlace, mapPlacePath, mapJourneyRoute, mapJourneyFrame, mapActivitySnapshot, mapBoundaryTile, placeOnMapPage, saveMapPage, saveMapPreferences, setUserCurrentMapLocation, storeMapTile, unbindUserAtlas, updateFacingAtlas, trimFacingMapSnapshots,
   type FacingAtlas, type MapTile, type MapPlace, type MapPlaceCategory, type MapPoint, type MapPreferences, type MapTrip } from "@/lib/facing-map-storage";
 import { detectForeignRegion, getActiveForeignMapJobs, type ForeignMapJobInfo } from "@/lib/facing-calendar-map-bridge";
+import { resolveUserCurrentMapLocation } from "@/lib/facing-map-location";
 import { MapSceneMatcher } from "./facing-map-scene-matcher";
 import { FacingPlaceSettings } from "./facing-place-settings";
 import { FacingMapCanvas } from "./facing-map-canvas";
@@ -100,7 +101,10 @@ export function FacingMapApp({ character, characters, currentMeeting, initialPar
   const identity = resolveUserIdentity(character.id, "facing");
   const identityId = identity?.id ?? null;
   const identityKey = identityId ?? "default";
+  const [boundAtlasId, setBoundAtlasId] = useState<string | undefined>(() => getUserBoundAtlasId(identityId));
+  const [pageScaleInput, setPageScaleInput] = useState("");
   const userPlaceId = atlas?.userPlaces[identityKey];
+  const isCurrentAtlasBound = Boolean(atlas && boundAtlasId === atlas.id);
   useEffect(()=>{onLocation?.(atlas&&(page?.parentPlaceId||userPlaceId)?{atlasId:atlas.id,placeId:page?.parentPlaceId||userPlaceId!}:undefined);},[atlas,page?.id,userPlaceId,onLocation]);
   const invitation = atlas?.invitations.find(item => item.id === invitationId);
   const selectedActivities = atlas && selected && page ? (snapshot?.entries ?? []).filter(entry => placeOnMapPage(atlas, entry.placeId, page.id)?.id === selected.id) : [];
@@ -114,6 +118,7 @@ export function FacingMapApp({ character, characters, currentMeeting, initialPar
     const onUpdated = (event: Event) => {
       const detail = (event as CustomEvent<{ worldId?: string; atlasId?: string; reason?: string; message?: string }>).detail;
       setBgJobs(getActiveForeignMapJobs(worldId));
+      setBoundAtlasId(getUserBoundAtlasId(identityId));
       setAtlasRevision(v => v + 1);
       if (detail?.message) setBgNotice(detail.message);
       setAtlas(current => {
@@ -205,6 +210,7 @@ export function FacingMapApp({ character, characters, currentMeeting, initialPar
         vectorLayer: plan.vectorLayer,
         country: plan.country,
         city: plan.city,
+        scaleMetersPer1000: plan.scaleMetersPer1000,
       });
       setAtlas(saved);
       setSheet(null);
@@ -490,8 +496,28 @@ export function FacingMapApp({ character, characters, currentMeeting, initialPar
             {settings.renderMode === "vector" ? "切底图" : "纯文本"}
           </button>
         )}
+        <button
+          type="button"
+          className="facing-small"
+          disabled={!!busy || !!animation}
+          aria-pressed={isCurrentAtlasBound}
+          title={isCurrentAtlasBound ? "已绑定为我的聊天定位地图（点击可解除）" : "绑定为我的地图，便于在聊天中发送此地图上的任意位置坐标"}
+          onClick={() => void run(isCurrentAtlasBound ? "解除绑定" : "绑定为我的地图", async () => {
+            if (isCurrentAtlasBound) {
+              await unbindUserAtlas(identityId);
+              setBoundAtlasId(undefined);
+              setBgNotice(`已解除「${atlas.name}」的个人地图绑定`);
+            } else {
+              await bindUserToAtlas(atlas.id, identityId);
+              setBoundAtlasId(atlas.id);
+              setBgNotice(`已将「${atlas.name}」绑定为你的地图，聊天发送位置时可直接选取全部坐标`);
+            }
+          })}
+        >
+          {isCurrentAtlasBound ? "✓ 我的地图" : "绑定地图"}
+        </button>
         <button type="button" className="facing-small" disabled={!!busy || !!animation} onClick={() => setSheet("create")}><Plus size={14} />新建</button>
-        <button type="button" className="facing-small" disabled={!!busy || !!animation} onClick={() => { setMapName(atlas.name); setDeleteConfirm(false); setSheet("manage"); }}>管理</button>
+        <button type="button" className="facing-small" disabled={!!busy || !!animation} onClick={() => { setMapName(atlas.name); setPageScaleInput(String(getPageScaleMetersPer1000(page))); setDeleteConfirm(false); setSheet("manage"); }}>管理</button>
         <button type="button" className="facing-small" disabled={!!busy || !!animation} onClick={() => { setEditing(!editing); setTileEditing(false); }} aria-pressed={editing}>{editing ? "完成" : "编辑"}</button>
       </div>
       {(bgJobs.length > 0 || bgNotice) && (
@@ -522,16 +548,66 @@ export function FacingMapApp({ character, characters, currentMeeting, initialPar
         </div>
       )}
       {tileEditing && !animation && <div className="fmap-tile-tools"><span>拖动图块调整位置</span><button type="button" className="facing-small" onClick={() => setSheet("tiles")}>编辑所选图块</button><button type="button" className="facing-small" onClick={() => setTileEditing(false)}>完成移动</button></div>}
-      {selected && !tileEditing && !animation && <div className="fmap-detail">
+      {selected && !tileEditing && !animation && (() => {
+        const userCurLoc = resolveUserCurrentMapLocation(identityId, character.id);
+        const distFromUser = userPlaceId
+          ? calculatePlacesDistance(atlas, userPlaceId, selected.id)
+          : (userCurLoc ? calculateMapLocationDistance(userCurLoc, {
+            atlasId: atlas.id,
+            atlasName: atlas.name,
+            pageId: page.id,
+            placeId: selected.id,
+            name: selected.name,
+            x: selected.x,
+            y: selected.y,
+            country: selected.country ?? atlas.country,
+            city: selected.city ?? atlas.city,
+            district: selected.district,
+            address: selected.address,
+            isInterior: Boolean(page.parentPlaceId),
+            scaleMetersPer1000: getPageScaleMetersPer1000(page),
+          }) : null);
+        const nearbyPlaces = page.places
+          .filter(other => other.id !== selected.id)
+          .map(other => ({
+            place: other,
+            dist: calculatePlacesDistance(atlas, selected.id, other.id),
+          }))
+          .filter((item): item is { place: MapPlace; dist: NonNullable<ReturnType<typeof calculatePlacesDistance>> } => Boolean(item.dist && item.dist.meters >= 0))
+          .sort((a, b) => a.dist.meters - b.dist.meters)
+          .slice(0, 6);
+        return <div className="fmap-detail">
         <div className="facing-row"><h2>{selected.name}</h2><button className="facing-icon" aria-label="关闭地点介绍" onClick={() => setSelectedId(undefined)}><X size={16} /></button></div>
-        {(selected.district || selected.address || selected.source === "calendar") && (
-          <div className="fmap-meta-chips">
-            {selected.source === "calendar" && <span className="fmap-meta-chip" data-source="calendar">📅 来自日程同步</span>}
-            {selected.district && <span className="fmap-meta-chip">{selected.district}</span>}
-            {selected.address && <span className="fmap-meta-chip">{selected.address}</span>}
-          </div>
-        )}
+        <div className="fmap-meta-chips">
+          <span className="fmap-meta-chip">坐标 ({Math.round(selected.x)}, {Math.round(selected.y)})</span>
+          {distFromUser && distFromUser.meters >= 0 && (
+            <span className="fmap-meta-chip" data-kind="distance">
+              📍 {distFromUser.samePlace ? "你就在这里" : `距你当前位置 ${distFromUser.text}`}
+            </span>
+          )}
+          {selected.source === "calendar" && <span className="fmap-meta-chip" data-source="calendar">📅 来自日程同步</span>}
+          {selected.district && <span className="fmap-meta-chip">{selected.district}</span>}
+          {selected.address && <span className="fmap-meta-chip">{selected.address}</span>}
+        </div>
         <p>{selected.description || "可以在编辑模式里补充地点介绍。"}</p>
+        {nearbyPlaces.length > 0 && (
+          <details className="fmap-nearby-distances">
+            <summary>查看与本页其他地点的距离（{nearbyPlaces.length}）</summary>
+            <div className="fmap-nearby-list">
+              {nearbyPlaces.map(({ place: other, dist }) => (
+                <button
+                  key={other.id}
+                  type="button"
+                  className="fmap-nearby-item"
+                  onClick={() => setSelectedId(other.id)}
+                >
+                  <span>{other.name}</span>
+                  <small>{dist.text}</small>
+                </button>
+              ))}
+            </div>
+          </details>
+        )}
         {selectedActivities.map(entry => {
           const member = characters.find(item => item.id === entry.characterId);
           return member && <button key={entry.characterId} className="fmap-character" onClick={() => {
@@ -556,7 +632,22 @@ export function FacingMapApp({ character, characters, currentMeeting, initialPar
           <button type="button" className="facing-primary" disabled={!!busy} onClick={() => prepareTrip()}>前往这里</button>
           <button type="button" className="facing-small" disabled={!!busy} onClick={() => void exportMap(true)}>导出此地点</button>
           <button type="button" className="facing-small" disabled={!!busy} aria-pressed={userPlaceId === selected.id} onClick={() => void run("设置当前位置", async () => {
-            setAtlas(await updateFacingAtlas(atlas.id, current => ({ ...current, userPlaces: { ...current.userPlaces, [identityKey]: selected.id } })));
+            const saved = await updateFacingAtlas(atlas.id, current => ({ ...current, userPlaces: { ...current.userPlaces, [identityKey]: selected.id } }));
+            await setUserCurrentMapLocation({
+              atlasId: atlas.id,
+              atlasName: atlas.name,
+              pageId: page.id,
+              placeId: selected.id,
+              name: selected.name,
+              x: selected.x,
+              y: selected.y,
+              country: selected.country ?? atlas.country,
+              city: selected.city ?? atlas.city,
+              district: selected.district,
+              address: selected.address,
+            }, identityId);
+            setAtlas(saved);
+            setBgNotice(`已将你的当前位置设为「${selected.name}」，聊天发位置时会自动按此计算距离`);
           })}>{userPlaceId === selected.id ? "我的当前位置" : "设为我的位置"}</button>
           {editing && <>
             {page.parentPlaceId && <button type="button" className="facing-small" disabled={!!busy}
@@ -566,7 +657,7 @@ export function FacingMapApp({ character, characters, currentMeeting, initialPar
             <button type="button" className="facing-small" onClick={() => { setPlaceDraft({ ...selected }); setSheet("edit"); }}>编辑地点</button>
           </>}
         </div>
-      </div>}
+      </div>; })()}
       </div>
       {!animation && <footer className="fmap-footer">
         {editing && <p className="fmap-note">轻点空白处添加地点；拖动标记调整位置。</p>}
@@ -600,11 +691,44 @@ export function FacingMapApp({ character, characters, currentMeeting, initialPar
     <input ref={uploading} type="file" hidden accept="image/*" onChange={event => {
       const file = event.currentTarget.files?.[0]; event.currentTarget.value = ""; if (file) void upload(file);
     }} />
-    {sheet === "manage" && atlas && <MapSheet title="管理世界地图" onClose={closeSheet}>
+    {sheet === "manage" && atlas && page && <MapSheet title="管理世界地图" onClose={closeSheet}>
       <label>地图名称<input aria-label="地图新名称" value={mapName} disabled={!!busy} onChange={event => setMapName(event.target.value)} /></label>
-      <button type="button" className="facing-primary" disabled={!!busy || !mapName.trim()} onClick={() => void run("保存地图名称", async () => {
-        setAtlas(await renameFacingAtlas(atlas.id, mapName)); setSheet(null);
-      })}>保存名称</button>
+      <label>当前页现实比例尺（全图 1000 单位对应的现实米数）
+        <input
+          type="number"
+          min={5}
+          max={200000}
+          value={pageScaleInput}
+          disabled={!!busy}
+          placeholder={String(getPageScaleMetersPer1000(page))}
+          onChange={event => setPageScaleInput(event.target.value)}
+        />
+      </label>
+      <p className="fmap-note">
+        当前比例尺换算：整张「{page.name}」对应现实约 {formatDistanceMeters(Math.max(5, Number(pageScaleInput) || getPageScaleMetersPer1000(page)))}（城市常见 4000~20000 米，室内常见 15~60 米）。用于自动计算所有地点及聊天位置卡片间的现实距离。
+      </p>
+      <button type="button" className="facing-primary" disabled={!!busy || !mapName.trim()} onClick={() => void run("保存地图信息", async () => {
+        let saved = await renameFacingAtlas(atlas.id, mapName);
+        const parsedScale = Math.round(Number(pageScaleInput));
+        if (Number.isFinite(parsedScale) && parsedScale >= 5) {
+          const curPage = saved.pages.find(p => p.id === page.id);
+          if (curPage) {
+            saved = await saveMapPage(saved.id, { ...curPage, scaleMetersPer1000: parsedScale });
+          }
+        }
+        setAtlas(saved); setSheet(null);
+      })}>保存名称与比例尺</button>
+      <button type="button" className="facing-soft" disabled={!!busy} onClick={() => void run(isCurrentAtlasBound ? "解除绑定" : "绑定地图", async () => {
+        if (isCurrentAtlasBound) {
+          await unbindUserAtlas(identityId);
+          setBoundAtlasId(undefined);
+        } else {
+          await bindUserToAtlas(atlas.id, identityId);
+          setBoundAtlasId(atlas.id);
+        }
+      })}>
+        {isCurrentAtlasBound ? "✓ 已绑定为我的聊天定位地图（点击解绑）" : "绑定为我的地图（在聊天中可选全部坐标）"}
+      </button>
       {!deleteConfirm ? <button type="button" className="facing-link facing-delete" disabled={!!busy} onClick={() => setDeleteConfirm(true)}>删除这张世界地图</button>
         : <div className="fmap-delete-confirm" role="alert">
           <p>删除「{atlas.name}」及其中全部图块、地点和内部地图？已保存的文字方案与见面记录会保留。</p>
@@ -669,7 +793,11 @@ export function FacingMapApp({ character, characters, currentMeeting, initialPar
             onChange={event => { setPlan({ ...plan, places: plan.places.map(item => item.id === place.id ? { ...item, [axis]: Math.max(0, Math.min(1000, +event.target.value)) } : item) }); setCandidate(undefined); }} /></label>)}</div>
           <button type="button" className="facing-link" onClick={() => { setPlan({ ...plan, places: plan.places.filter(item => item.id !== place.id) }); setCandidate(undefined); }}>移除此地点</button>
         </div>)}
-        <button type="button" className="facing-small" onClick={() => { setPlan({ ...plan, places: [...plan.places, { id: facingId(), name: "新地点", description: "", x: 500, y: 500 }] }); setCandidate(undefined); }}>添加地点</button>
+        <button type="button" className="facing-small" onClick={() => {
+          const pt = autoGeneratePlaceCoordinates({ places: plan.places, vectorLayer: plan.vectorLayer }, { name: "新地点" });
+          setPlan({ ...plan, places: [...plan.places, { id: facingId(), name: "新地点", description: "", x: pt.x, y: pt.y }] });
+          setCandidate(undefined);
+        }}>添加地点（自动生成坐标）</button>
       </details>
       <label>文字方案名称<input aria-label="文字方案名称" value={planName} onChange={event => setPlanName(event.target.value)} /></label>
       <div className="facing-choices">
@@ -743,6 +871,24 @@ export function FacingMapApp({ character, characters, currentMeeting, initialPar
       <label>地点介绍<textarea aria-label="地点介绍" value={placeDraft.description} onChange={event => setPlaceDraft({ ...placeDraft, description: event.target.value })} /></label>
       <div className="facing-pair">{(["x", "y"] as const).map(axis => <label key={axis}>{axis.toUpperCase()}<input type="number" value={Math.round(placeDraft[axis])}
         onChange={event => setPlaceDraft({ ...placeDraft, [axis]: +event.target.value })} /></label>)}</div>
+      {page && (
+        <button
+          type="button"
+          className="facing-soft"
+          disabled={!!busy}
+          onClick={() => {
+            const pt = autoGeneratePlaceCoordinates(page, {
+              name: placeDraft.name,
+              district: placeDraft.district,
+              category: placeDraft.category,
+              excludePlaceId: placeDraft.id,
+            });
+            setPlaceDraft({ ...placeDraft, x: pt.x, y: pt.y });
+          }}
+        >
+          自动生成合理坐标（按街区与空闲位置落点）
+        </button>
+      )}
       <button type="button" className="facing-primary" disabled={!!busy || !placeDraft.name.trim()} onClick={() => void savePlace()}>保存地点</button>
       {page?.places.some(place => place.id === placeDraft.id) && <button type="button" className="facing-link facing-delete" disabled={!!busy} onClick={() => void savePlace(true)}>删除地点及内部地图</button>}
     </MapSheet>}

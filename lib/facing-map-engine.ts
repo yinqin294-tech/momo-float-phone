@@ -16,7 +16,7 @@ import { cleanStreamText } from "./stream-preview";
 import { isNovelAiResolution } from "./novelai-image-config";
 import { getThemeAssetDataUrl } from "./theme-storage";
 import { facingId } from "./facing-storage";
-import { loadFacingAtlas, loadMapPreferences, mapPlace, mapPlacePath, updateFacingAtlas,
+import { ensurePlacesHaveValidCoordinates, loadFacingAtlas, loadMapPreferences, mapPlace, mapPlacePath, parseScaleHintMeters, updateFacingAtlas,
   type FacingAtlas, type FacingMapPage, type MapInvitation, type MapPlace, type MapPlaceCategory, type MapPoint, type MapPreferences, type MapSnapshot, type MapTile,
   type MapVectorLayer, type MapVectorRoad, type MapVectorRoadKind, type MapVectorZone, type MapVectorZoneKind } from "./facing-map-storage";
 import type { LLMMessage } from "./llm-prompt-assembler";
@@ -28,6 +28,7 @@ export type MapPlan = {
   vectorLayer?: MapVectorLayer;
   country?: string;
   city?: string;
+  scaleMetersPer1000?: number;
 };
 export type MapExtension = { tile?: MapTile; direction: "right" | "left" | "top" | "bottom" };
 
@@ -135,12 +136,13 @@ export function parseMapPlan(raw: string, options?: { isInterior?: boolean; fall
   const data = object(JSON.parse(jsonrepair(raw.trim().replace(/^```(?:json)?\s*|\s*```$/gi, ""))));
   const placesRaw = Array.isArray(data.places) ? data.places : [];
   const isInterior = Boolean(options?.isInterior);
-  const places: MapPlace[] = placesRaw.map(object).filter(place => text(place.name)).map(place => ({
+  const vectorLayer = parseVectorLayer(data.vectorLayer, isInterior, options?.fallbackRegion);
+  const parsedPlaces: MapPlace[] = placesRaw.map(object).filter(place => text(place.name)).map(place => ({
     id: facingId(),
     name: text(place.name).slice(0, 80),
     description: text(place.description),
-    x: coordinate(place.x),
-    y: coordinate(place.y),
+    x: typeof place.x === "number" && Number.isFinite(place.x) ? coordinate(place.x) : Number.NaN,
+    y: typeof place.y === "number" && Number.isFinite(place.y) ? coordinate(place.y) : Number.NaN,
     category: normalizePlaceCategory(place.category, isInterior),
     ...(text(place.address) ? { address: text(place.address).slice(0, 80) } : {}),
     ...(text(place.district) ? { district: text(place.district).slice(0, 40) } : {}),
@@ -148,12 +150,16 @@ export function parseMapPlan(raw: string, options?: { isInterior?: boolean; fall
     ...(text(place.city) ? { city: text(place.city).slice(0, 40) } : {}),
     source: "ai",
   }));
+  const places = ensurePlacesHaveValidCoordinates(parsedPlaces, vectorLayer);
   const description = text(data.description) || (places.length ? `包含 ${places.map(p => p.name).join("、")} 的地图布局。` : "");
   if (!description) throw new Error("地图方案缺少画面描述，请编辑后重试。");
-  const vectorLayer = parseVectorLayer(data.vectorLayer, isInterior, options?.fallbackRegion);
+  const rawScale = typeof data.scaleMetersPer1000 === "number" && Number.isFinite(data.scaleMetersPer1000) && data.scaleMetersPer1000 > 0
+    ? Math.round(data.scaleMetersPer1000)
+    : parseScaleHintMeters(vectorLayer?.scaleHint, isInterior);
   return {
     description,
     places,
+    scaleMetersPer1000: rawScale,
     ...(vectorLayer ? { vectorLayer } : {}),
     ...(text(data.country) ? { country: text(data.country).slice(0, 40) } : {}),
     ...(text(data.city) ? { city: text(data.city).slice(0, 40) } : {}),
@@ -200,8 +206,8 @@ export async function planFacingMap(lead: Character, atlas: FacingAtlas, page: F
       ? "这是一个地点的内部平面图，规划 4~9 个内部房间、设施或楼层区域，vectorLayer.style 填 \"interior\"，zones 的 kind 用 room/corridor/building，roads 用 corridor。"
       : "这是一个城市/区域级活动地图，依据现实地理与人物设定组织 6~12 个地点，vectorLayer.style 填 \"city\"，zones 的 kind 用 district/park/water/commercial/residential/campus，roads 用 highway/avenue/street/metro/river。",
     extension ? "只规划新增的区域与新地点，在指定边缘延续现有道路、河流和地图视觉风格。" : "",
-    "坐标统一归一化到 0~1000（左上 0,0，右下 1000,1000），地点间保留适当间距避免文字重叠。",
-    '严格返回 JSON：{"country":"国家名(可选)","city":"城市名(可选)","description":"完整地图布局与绘图描述","places":[{"name":"地点名","description":"简短介绍","category":"home|work|food|shop|transit|park|culture|hotel|landmark|room|other","district":"所属街区或楼层","address":"现实方位或细节","x":300,"y":450}],"vectorLayer":{"style":"city或interior","regionLabel":"地区或场所标题","scaleHint":"如 约2km 或 室内约20m","zones":[{"name":"区/公园/河/房间名","kind":"district|park|water|commercial|residential|campus|building|room|corridor","x":80,"y":80,"width":280,"height":220}],"roads":[{"name":"道路/地铁/走廊名","kind":"highway|avenue|street|metro|river|corridor","points":[{"x":50,"y":500},{"x":950,"y":480}]}]}}',
+    "坐标统一归一化到 0~1000（左上 0,0，右下 1000,1000），每个地点都必须有合理且彼此不重叠的 (x, y) 坐标，并给出 scaleMetersPer1000（全图 1000 单位对应的现实米数，例如城市片区 6000~20000，室内平面 18~60）用于自动计算地点间距离。",
+    '严格返回 JSON：{"country":"国家名(可选)","city":"城市名(可选)","scaleMetersPer1000":8000,"description":"完整地图布局与绘图描述","places":[{"name":"地点名","description":"简短介绍","category":"home|work|food|shop|transit|park|culture|hotel|landmark|room|other","district":"所属街区或楼层","address":"现实方位或细节","x":300,"y":450}],"vectorLayer":{"style":"city或interior","regionLabel":"地区或场所标题","scaleHint":"如 约2km 或 室内约20m","zones":[{"name":"区/公园/河/房间名","kind":"district|park|water|commercial|residential|campus|building|room|corridor","x":80,"y":80,"width":280,"height":220}],"roads":[{"name":"道路/地铁/走廊名","kind":"highway|avenue|street|metro|river|corridor","points":[{"x":50,"y":500},{"x":950,"y":480}]}]}}',
   ].filter(Boolean).join("\n"), JSON.stringify(input), signal);
   return parseMapPlan(raw, { isInterior, fallbackRegion: page.name });
 }
@@ -231,8 +237,8 @@ export async function generatePlaceInteriorPlan(
       ? "请依据现实世界中该地点（或同类真实场所）的真实建筑动线、楼层与功能分区来设计内部布局，使房间名称、相对位置和连接走廊贴近现实体验。"
       : "请结合地点介绍与角色设定设计合理的内部房间布局。",
     "规划 4~8 个可点击互动的内部节点（places），包含清晰的入口位置（放在底部或一侧）和内部核心区域；同时给出 vectorLayer（style 为 \"interior\"），用 zones 画出各房间/功能区矩形轮廓，用 roads（kind: \"corridor\"）画出主通道。",
-    "所有坐标在 0~1000 之间，各节点分散清晰不重叠。只返回合法 JSON：",
-    '{"description":"内部平面布局描述","places":[{"name":"区域/房间名","description":"氛围与细节","category":"room","district":"如 1F/2F/室外露台","address":"方位说明","x":300,"y":450}],"vectorLayer":{"style":"interior","regionLabel":"场所名 · 内部平面","scaleHint":"约 25 m","zones":[{"name":"房间名","kind":"room","x":120,"y":120,"width":260,"height":200}],"roads":[{"name":"主通道","kind":"corridor","points":[{"x":500,"y":880},{"x":500,"y":200}]}]}}',
+    "所有坐标在 0~1000 之间，各节点分散清晰不重叠，并给出 scaleMetersPer1000（室内全图跨度米数，通常 15~60）。只返回合法 JSON：",
+    '{"scaleMetersPer1000":28,"description":"内部平面布局描述","places":[{"name":"区域/房间名","description":"氛围与细节","category":"room","district":"如 1F/2F/室外露台","address":"方位说明","x":300,"y":450}],"vectorLayer":{"style":"interior","regionLabel":"场所名 · 内部平面","scaleHint":"约 28 m","zones":[{"name":"房间名","kind":"room","x":120,"y":120,"width":260,"height":200}],"roads":[{"name":"主通道","kind":"corridor","points":[{"x":500,"y":880},{"x":500,"y":200}]}]}}',
   ].join("\n"), JSON.stringify(input), signal);
   return parseMapPlan(raw, { isInterior: true, fallbackRegion: `${parentPlace.name} · 内部平面` });
 }
@@ -257,8 +263,8 @@ export async function generateRealWorldRegionPlan(
     "你要根据现实世界的真实地理信息，为面对面互动地图生成一整张城市/旅游目的地的现代地图 App 风格纯文本矢量地图。",
     "严格遵守现实世界地理方位（北上南下、西左东右）：标出该地真实的主要片区/行政区（district/commercial/residential）、真实公园绿地（park）、真实河流/海湾（water）、真实主干道/地铁环线（highway/avenue/metro/river）。",
     "生成 7~12 个真实存在的代表性地标、商圈、交通枢纽、住宿/餐饮与打卡点，并且必须把「必须纳入的日程地点」全部收录进 places 中，按真实相对位置落点（坐标 80~920 之间，避免重叠）。",
-    "只返回合法 JSON：",
-    '{"country":"所属国家","city":"城市/地区名","description":"该地区真实地理格局与风貌描述","places":[{"name":"真实地标或日程地点","description":"简短特色介绍","category":"landmark|food|shop|transit|park|culture|hotel|home|work|other","district":"所属区/街区","address":"真实方位或地段","x":420,"y":360}],"vectorLayer":{"style":"city","regionLabel":"国家 · 城市","scaleHint":"约 5 km","zones":[{"name":"真实街区/公园/水系名","kind":"district|park|water|commercial|residential|campus","x":100,"y":120,"width":260,"height":200}],"roads":[{"name":"真实主干道/河流/地铁线","kind":"highway|avenue|street|metro|river","points":[{"x":80,"y":500},{"x":920,"y":460}]}]}}',
+    "请给出真实的 scaleMetersPer1000（整张城市图 1000 单位对应的现实米数，通常 5000~25000）。只返回合法 JSON：",
+    '{"country":"所属国家","city":"城市/地区名","scaleMetersPer1000":12000,"description":"该地区真实地理格局与风貌描述","places":[{"name":"真实地标或日程地点","description":"简短特色介绍","category":"landmark|food|shop|transit|park|culture|hotel|home|work|other","district":"所属区/街区","address":"真实方位或地段","x":420,"y":360}],"vectorLayer":{"style":"city","regionLabel":"国家 · 城市","scaleHint":"约 4 km","zones":[{"name":"真实街区/公园/水系名","kind":"district|park|water|commercial|residential|campus","x":100,"y":120,"width":260,"height":200}],"roads":[{"name":"真实主干道/河流/地铁线","kind":"highway|avenue|street|metro|river","points":[{"x":80,"y":500},{"x":920,"y":460}]}]}}',
   ].join("\n"), JSON.stringify(input), signal);
   return parseMapPlan(raw, { isInterior: false, fallbackRegion: regionName });
 }

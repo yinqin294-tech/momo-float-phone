@@ -119,5 +119,12 @@
 .fmap-meta-chips { display: flex; flex-wrap: wrap; gap: 5px; margin: 4px 0 6px; }
 .fmap-meta-chip { display: inline-flex; align-items: center; gap: 3px; padding: 2px 8px; border-radius: 999px; background: #edf2eb; color: #4a6350; font-size: 11px; }
 .fmap-meta-chip[data-source=calendar] { background: #e8f0fa; color: #355f8f; }
+.fmap-meta-chip[data-kind=distance] { background: #e7f3ec; color: #2b6644; font-weight: 500; }
+.fmap-nearby-distances { margin: 4px 0 8px; padding: 6px 9px; border-radius: 11px; background: #f3f6f1; border: 1px solid #e0e7dc; font-size: 12px; }
+.fmap-nearby-distances summary { cursor: pointer; color: #465d4d; font-weight: 500; }
+.fmap-nearby-list { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 5px; margin-top: 7px; }
+.fmap-nearby-item { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 5px 8px; border: 1px solid #dce3d9; border-radius: 8px; background: #fff; color: #344439; font-size: 11px; text-align: left; cursor: pointer; }
+.fmap-nearby-item span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fmap-nearby-item small { flex: none; color: #4b7859; font-weight: 600; }
 .fmap-settings-section { display: grid; gap: 10px; padding: 12px; border-radius: 14px; background: #ffffffcc; border: 1px solid #e1e6dd; }
 .fmap-settings-section h3 { margin: 0; font-size: 13px; color: #34493b; }

@@ -8,9 +8,11 @@ export const FACING_MAP_PREFIX = "ai_phone_facing_map_v1:";
 const MAP_PREFIX = FACING_MAP_PREFIX;
 export const FACING_MAP_SETTINGS_KEY = "ai_phone_facing_map_settings_v1";
 export const FACING_RESIDENTS_KEY = "ai_phone_facing_residents_v1";
+export const FACING_USER_MAP_BINDING_KEY = "ai_phone_facing_user_map_binding_v1";
 registerKvMigration(FACING_RESIDENTS_KEY);
 registerDynamicPrefix(MAP_PREFIX);
 registerKvMigration(FACING_MAP_SETTINGS_KEY);
+registerKvMigration(FACING_USER_MAP_BINDING_KEY);
 
 export type MapPoint = { x: number; y: number };
 export type MapAmbience = { mediaRef: string; name: string; volume: number };
@@ -74,6 +76,8 @@ export type FacingMapPage = {
   roads: MapRoad[];
   /** 纯文本/矢量现代地图底图层（无生图 API 或纯文本模式时渲染） */
   vectorLayer?: MapVectorLayer;
+  /** 真实比例尺：地图 1000 逻辑单位对应的现实米数（如城市 12000 米、室内 30 米） */
+  scaleMetersPer1000?: number;
 };
 export type MapActivity = { characterId: string; placeId: string; activity: string; time: string };
 export type MapSnapshot = { id: string; createdAt: string; entries: MapActivity[] };
@@ -142,6 +146,14 @@ export function loadFacingAtlas(id: string) {
 export function loadFacingAtlases(worldId: string) {
   return kvKeysWithPrefix(MAP_PREFIX).map(key => parse<FacingAtlas | null>(kvGet(key), null))
     .filter((atlas): atlas is FacingAtlas => !!atlas && atlas.worldId === worldId)
+    .map(atlas => ({ ...atlas, snapshots: recentMapSnapshots(atlas.snapshots) }))
+    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+}
+
+/** 读取所有世界下的全部面对面地图（供用户自由选择并绑定地图）。 */
+export function loadAllFacingAtlases(): FacingAtlas[] {
+  return kvKeysWithPrefix(MAP_PREFIX).map(key => parse<FacingAtlas | null>(kvGet(key), null))
+    .filter((atlas): atlas is FacingAtlas => Boolean(atlas && atlas.id && Array.isArray(atlas.pages)))
     .map(atlas => ({ ...atlas, snapshots: recentMapSnapshots(atlas.snapshots) }))
     .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
 }
@@ -307,7 +319,7 @@ export async function commitMapTile(atlasId: string, pageId: string, tile: MapTi
 export async function commitMapTextPlan(
   atlasId: string,
   pageId: string,
-  input: { description: string; places: MapPlace[]; vectorLayer?: MapVectorLayer; country?: string; city?: string },
+  input: { description: string; places: MapPlace[]; vectorLayer?: MapVectorLayer; country?: string; city?: string; scaleMetersPer1000?: number },
   options?: { replaceExisting?: boolean },
 ) {
   const saved = await updateFacingAtlas(atlasId, atlas => {
@@ -318,13 +330,15 @@ export async function commitMapTextPlan(
       ...(input.city ? { city: input.city } : {}),
       pages: atlas.pages.map(page => {
         if (page.id !== pageId) return page;
-        const incoming = input.places.map(place => ({
-          ...place,
-          id: place.id || facingId(),
-          x: Math.max(40, Math.min(960, Number.isFinite(place.x) ? place.x : 500)),
-          y: Math.max(40, Math.min(960, Number.isFinite(place.y) ? place.y : 500)),
-          source: place.source ?? "ai",
-        }));
+        const incoming = ensurePlacesHaveValidCoordinates(
+          input.places.map(place => ({
+            ...place,
+            id: place.id || facingId(),
+            source: place.source ?? "ai",
+          })),
+          input.vectorLayer ?? page.vectorLayer,
+          options?.replaceExisting ? [] : page.places,
+        );
         let mergedPlaces: MapPlace[];
         if (options?.replaceExisting) {
           mergedPlaces = incoming;
@@ -358,6 +372,9 @@ export async function commitMapTextPlan(
           description: input.description || page.description,
           places: mergedPlaces,
           ...(input.vectorLayer ? { vectorLayer: input.vectorLayer } : {}),
+          ...(input.scaleMetersPer1000 && Number.isFinite(input.scaleMetersPer1000) && input.scaleMetersPer1000 > 0
+            ? { scaleMetersPer1000: Math.round(input.scaleMetersPer1000) }
+            : {}),
         };
       }),
     };
@@ -498,4 +515,565 @@ export async function saveMapArrival(atlasId: string, trip: MapTrip, visitId: st
   // Check the durable visit before updating the meeting so a delayed retry cannot rewind a later trip.
   await kvUpdatePersistedEntries({[MAP_PREFIX+atlasId]:updates[MAP_PREFIX+atlasId],...updates});
   return result;
+}
+
+// ── 用户绑定地图、坐标自动生成与现实距离计算 ─────────────────────────────
+
+export type UserMapLocationSnapshot = {
+  atlasId: string;
+  atlasName?: string;
+  pageId: string;
+  placeId?: string;
+  name: string;
+  x: number;
+  y: number;
+  country?: string;
+  city?: string;
+  district?: string;
+  address?: string;
+  updatedAt: string;
+};
+
+export type UserMapBinding = {
+  /** 按用户身份 ID（缺省为 "default"）绑定的面对面地图 ID */
+  atlasByIdentity: Record<string, string>;
+  /** 全局默认绑定地图 ID */
+  defaultAtlasId?: string;
+  /** 按用户身份记录的最近所在位置快照（支持跨聊天/面对面联动） */
+  currentPlaceByIdentity: Record<string, UserMapLocationSnapshot>;
+};
+
+const EMPTY_USER_BINDING: UserMapBinding = {
+  atlasByIdentity: {},
+  defaultAtlasId: undefined,
+  currentPlaceByIdentity: {},
+};
+
+export function loadUserMapBinding(): UserMapBinding {
+  const parsed = parse<Partial<UserMapBinding>>(kvGet(FACING_USER_MAP_BINDING_KEY), {});
+  return {
+    atlasByIdentity: parsed.atlasByIdentity && typeof parsed.atlasByIdentity === "object" ? parsed.atlasByIdentity : {},
+    defaultAtlasId: typeof parsed.defaultAtlasId === "string" ? parsed.defaultAtlasId : undefined,
+    currentPlaceByIdentity: parsed.currentPlaceByIdentity && typeof parsed.currentPlaceByIdentity === "object" ? parsed.currentPlaceByIdentity : {},
+  };
+}
+
+export async function saveUserMapBinding(updater: (current: UserMapBinding) => UserMapBinding): Promise<UserMapBinding> {
+  let saved: UserMapBinding = EMPTY_USER_BINDING;
+  await kvUpdatePersisted(FACING_USER_MAP_BINDING_KEY, raw => {
+    const parsed = parse<Partial<UserMapBinding>>(raw, {});
+    const current: UserMapBinding = {
+      atlasByIdentity: parsed.atlasByIdentity && typeof parsed.atlasByIdentity === "object" ? parsed.atlasByIdentity : {},
+      defaultAtlasId: typeof parsed.defaultAtlasId === "string" ? parsed.defaultAtlasId : undefined,
+      currentPlaceByIdentity: parsed.currentPlaceByIdentity && typeof parsed.currentPlaceByIdentity === "object" ? parsed.currentPlaceByIdentity : {},
+    };
+    saved = updater(current);
+    return JSON.stringify(saved);
+  });
+  notifyFacingMapUpdated({ reason: "user-binding-updated" });
+  return saved;
+}
+
+export function getUserBoundAtlasId(identityId?: string | null): string | undefined {
+  const binding = loadUserMapBinding();
+  const key = identityId || "default";
+  return binding.atlasByIdentity[key] || binding.defaultAtlasId;
+}
+
+export function getUserBoundAtlas(identityId?: string | null): FacingAtlas | undefined {
+  const boundId = getUserBoundAtlasId(identityId);
+  if (boundId) {
+    const found = loadFacingAtlas(boundId);
+    if (found) return found;
+  }
+  return undefined;
+}
+
+export async function bindUserToAtlas(atlasId: string, identityId?: string | null): Promise<UserMapBinding> {
+  const key = identityId || "default";
+  return saveUserMapBinding(current => ({
+    ...current,
+    atlasByIdentity: { ...current.atlasByIdentity, [key]: atlasId },
+    defaultAtlasId: atlasId,
+  }));
+}
+
+export async function unbindUserAtlas(identityId?: string | null): Promise<UserMapBinding> {
+  const key = identityId || "default";
+  return saveUserMapBinding(current => {
+    const nextMap = { ...current.atlasByIdentity };
+    const removed = nextMap[key];
+    delete nextMap[key];
+    return {
+      ...current,
+      atlasByIdentity: nextMap,
+      defaultAtlasId: current.defaultAtlasId === removed ? undefined : current.defaultAtlasId,
+    };
+  });
+}
+
+export async function setUserCurrentMapLocation(
+  snapshot: Omit<UserMapLocationSnapshot, "updatedAt">,
+  identityId?: string | null,
+): Promise<UserMapLocationSnapshot> {
+  const key = identityId || "default";
+  const full: UserMapLocationSnapshot = { ...snapshot, updatedAt: new Date().toISOString() };
+  await saveUserMapBinding(current => ({
+    ...current,
+    currentPlaceByIdentity: {
+      ...current.currentPlaceByIdentity,
+      [key]: full,
+    },
+  }));
+  if (snapshot.atlasId && snapshot.placeId) {
+    const atlas = loadFacingAtlas(snapshot.atlasId);
+    if (atlas && mapPlace(atlas, snapshot.placeId)) {
+      await updateFacingAtlas(snapshot.atlasId, cur => ({
+        ...cur,
+        userPlaces: { ...cur.userPlaces, [key]: snapshot.placeId! },
+      })).catch(() => {});
+    }
+  }
+  return full;
+}
+
+/** 将比例尺提示文案（如「约 2 km」「室内约 25 m」）解析为全图 1000 逻辑单位对应的现实米数。 */
+export function parseScaleHintMeters(scaleHint?: string, isInterior = false): number {
+  const fallback = isInterior ? 30 : 8000;
+  if (!scaleHint) return fallback;
+  const text = scaleHint.trim().toLowerCase();
+  const match = text.match(/(\d+(?:\.\d+)?)\s*(km|公里|千米|m|米)/i);
+  if (!match) return fallback;
+  const value = parseFloat(match[1]);
+  if (!Number.isFinite(value) || value <= 0) return fallback;
+  const unit = match[2].toLowerCase();
+  const rawMeters = unit === "km" || unit === "公里" || unit === "千米" ? value * 1000 : value;
+  if (isInterior) {
+    return Math.round(Math.max(8, Math.min(400, rawMeters)));
+  }
+  // 城市比例尺条通常标注 1/4~1/3 屏幕尺度，若数值明显较小（如 1~5km）按全图跨度放大到合理城市跨度
+  const fullSpan = rawMeters <= 6000 ? rawMeters * 3 : rawMeters;
+  return Math.round(Math.max(600, Math.min(120000, fullSpan)));
+}
+
+export function getPageScaleMetersPer1000(page: FacingMapPage): number {
+  if (page.scaleMetersPer1000 && Number.isFinite(page.scaleMetersPer1000) && page.scaleMetersPer1000 > 0) {
+    return Math.round(page.scaleMetersPer1000);
+  }
+  const isInterior = Boolean(page.parentPlaceId) || page.vectorLayer?.style === "interior";
+  return parseScaleHintMeters(page.vectorLayer?.scaleHint, isInterior);
+}
+
+export function formatDistanceMeters(meters: number): string {
+  if (!Number.isFinite(meters) || meters < 0) return "距离未知";
+  if (meters < 1) return "就在同一地点";
+  if (meters < 15) return `约 ${Math.round(meters)} m（近在咫尺）`;
+  if (meters < 1000) return `约 ${Math.round(meters)} m`;
+  if (meters < 100_000) {
+    const km = meters / 1000;
+    return `约 ${km >= 10 ? km.toFixed(1) : km.toFixed(km < 3 ? 2 : 1).replace(/\.00$/, "").replace(/(\.\d)0$/, "$1")} km`;
+  }
+  return `约 ${Math.round(meters / 1000)} km`;
+}
+
+export type ResolvedMapLocation = {
+  atlasId?: string;
+  atlasName?: string;
+  pageId?: string;
+  placeId?: string;
+  name: string;
+  x?: number;
+  y?: number;
+  country?: string;
+  city?: string;
+  district?: string;
+  address?: string;
+  isInterior?: boolean;
+  scaleMetersPer1000?: number;
+  source?: "facing_map" | "calendar" | "user_binding" | "custom";
+};
+
+export type MapDistanceResult = {
+  meters: number;
+  text: string;
+  samePlace: boolean;
+  sameAtlas: boolean;
+  samePage: boolean;
+  detail: string;
+};
+
+const CITY_GEO_COORDS: Array<{ keys: string[]; lat: number; lng: number }> = [
+  { keys: ["北京", "beijing"], lat: 39.9042, lng: 116.4074 },
+  { keys: ["上海", "shanghai"], lat: 31.2304, lng: 121.4737 },
+  { keys: ["广州", "guangzhou"], lat: 23.1291, lng: 113.2644 },
+  { keys: ["深圳", "shenzhen"], lat: 22.5431, lng: 114.0579 },
+  { keys: ["杭州", "hangzhou"], lat: 30.2741, lng: 120.1551 },
+  { keys: ["南京", "nanjing"], lat: 32.0603, lng: 118.7969 },
+  { keys: ["苏州", "suzhou"], lat: 31.2989, lng: 120.5853 },
+  { keys: ["成都", "chengdu"], lat: 30.5728, lng: 104.0668 },
+  { keys: ["重庆", "chongqing"], lat: 29.563, lng: 106.5516 },
+  { keys: ["武汉", "wuhan"], lat: 30.5928, lng: 114.3055 },
+  { keys: ["西安", "xian"], lat: 34.3416, lng: 108.9398 },
+  { keys: ["长沙", "changsha"], lat: 28.2282, lng: 112.9388 },
+  { keys: ["青岛", "qingdao"], lat: 36.0671, lng: 120.3826 },
+  { keys: ["厦门", "xiamen"], lat: 24.4798, lng: 118.0894 },
+  { keys: ["天津", "tianjin"], lat: 39.3434, lng: 117.3616 },
+  { keys: ["沈阳", "shenyang"], lat: 41.8057, lng: 123.4315 },
+  { keys: ["哈尔滨", "harbin"], lat: 45.8038, lng: 126.5349 },
+  { keys: ["昆明", "kunming"], lat: 25.0389, lng: 102.7183 },
+  { keys: ["三亚", "sanya"], lat: 18.2528, lng: 109.5119 },
+  { keys: ["拉萨", "lhasa"], lat: 29.6525, lng: 91.1721 },
+  { keys: ["香港", "hong kong"], lat: 22.3193, lng: 114.1694 },
+  { keys: ["澳门", "macau"], lat: 22.1987, lng: 113.5439 },
+  { keys: ["台北", "taipei"], lat: 25.033, lng: 121.5654 },
+  { keys: ["东京", "tokyo", "日本", "japan"], lat: 35.6762, lng: 139.6503 },
+  { keys: ["京都", "kyoto"], lat: 35.0116, lng: 135.7681 },
+  { keys: ["大阪", "osaka"], lat: 34.6937, lng: 135.5023 },
+  { keys: ["北海道", "札幌", "sapporo"], lat: 43.0618, lng: 141.3545 },
+  { keys: ["冲绳", "那霸", "okinawa"], lat: 26.2124, lng: 127.6809 },
+  { keys: ["首尔", "seoul", "韩国", "korea"], lat: 37.5665, lng: 126.978 },
+  { keys: ["釜山", "busan"], lat: 35.1796, lng: 129.0756 },
+  { keys: ["济州", "jeju"], lat: 33.4996, lng: 126.5312 },
+  { keys: ["巴黎", "paris", "法国", "france"], lat: 48.8566, lng: 2.3522 },
+  { keys: ["尼斯", "nice"], lat: 43.7102, lng: 7.262 },
+  { keys: ["伦敦", "london", "英国", "uk"], lat: 51.5074, lng: -0.1278 },
+  { keys: ["爱丁堡", "edinburgh"], lat: 55.9533, lng: -3.1883 },
+  { keys: ["罗马", "rome", "意大利", "italy"], lat: 41.9028, lng: 12.4964 },
+  { keys: ["米兰", "milan"], lat: 45.4642, lng: 9.19 },
+  { keys: ["威尼斯", "venice"], lat: 45.4408, lng: 12.3155 },
+  { keys: ["苏黎世", "zurich", "瑞士", "switzerland"], lat: 47.3769, lng: 8.5417 },
+  { keys: ["柏林", "berlin", "德国", "germany"], lat: 52.52, lng: 13.405 },
+  { keys: ["慕尼黑", "munich"], lat: 48.1351, lng: 11.582 },
+  { keys: ["巴塞罗那", "barcelona", "西班牙", "spain"], lat: 41.3874, lng: 2.1686 },
+  { keys: ["阿姆斯特丹", "amsterdam", "荷兰"], lat: 52.3676, lng: 4.9041 },
+  { keys: ["布拉格", "prague", "捷克"], lat: 50.0755, lng: 14.4378 },
+  { keys: ["维也纳", "vienna", "奥地利"], lat: 48.2082, lng: 16.3738 },
+  { keys: ["圣托里尼", "雅典", "希腊"], lat: 36.3932, lng: 25.4615 },
+  { keys: ["冰岛", "雷克雅未克", "iceland"], lat: 64.1466, lng: -21.9426 },
+  { keys: ["纽约", "new york", "nyc", "美国", "usa"], lat: 40.7128, lng: -74.006 },
+  { keys: ["洛杉矶", "los angeles"], lat: 34.0522, lng: -118.2437 },
+  { keys: ["旧金山", "san francisco"], lat: 37.7749, lng: -122.4194 },
+  { keys: ["西雅图", "seattle"], lat: 47.6062, lng: -122.3321 },
+  { keys: ["温哥华", "vancouver", "加拿大"], lat: 49.2827, lng: -123.1207 },
+  { keys: ["多伦多", "toronto"], lat: 43.6532, lng: -79.3832 },
+  { keys: ["新加坡", "singapore"], lat: 1.3521, lng: 103.8198 },
+  { keys: ["曼谷", "bangkok", "泰国"], lat: 13.7563, lng: 100.5018 },
+  { keys: ["清迈", "chiang mai"], lat: 18.7883, lng: 98.9853 },
+  { keys: ["巴厘岛", "bali", "印尼"], lat: -8.3405, lng: 115.092 },
+  { keys: ["吉隆坡", "kuala lumpur", "马来西亚"], lat: 3.139, lng: 101.6869 },
+  { keys: ["悉尼", "sydney", "澳大利亚", "澳洲"], lat: -33.8688, lng: 151.2093 },
+  { keys: ["墨尔本", "melbourne"], lat: -37.8136, lng: 144.9631 },
+  { keys: ["奥克兰", "auckland", "新西兰"], lat: -36.8509, lng: 174.7645 },
+  { keys: ["迪拜", "dubai", "阿联酋"], lat: 25.2048, lng: 55.2708 },
+  { keys: ["伊斯坦布尔", "istanbul", "土耳其"], lat: 41.0082, lng: 28.9784 },
+  { keys: ["开罗", "cairo", "埃及"], lat: 30.0444, lng: 31.2357 },
+  { keys: ["中国", "china"], lat: 31.2304, lng: 121.4737 },
+];
+
+function lookupGeoCoords(loc: ResolvedMapLocation): { lat: number; lng: number } | undefined {
+  const sample = [loc.city, loc.atlasName, loc.name, loc.address, loc.country]
+    .filter(Boolean)
+    .join(" ")
+    .toLowerCase();
+  if (!sample) return undefined;
+  for (const item of CITY_GEO_COORDS) {
+    if (item.keys.some(key => sample.includes(key))) {
+      return { lat: item.lat, lng: item.lng };
+    }
+  }
+  return undefined;
+}
+
+function haversineMeters(a: { lat: number; lng: number }, b: { lat: number; lng: number }): number {
+  const R = 6_371_000;
+  const toRad = (deg: number) => (deg * Math.PI) / 180;
+  const dLat = toRad(b.lat - a.lat);
+  const dLng = toRad(b.lng - a.lng);
+  const sin1 = Math.sin(dLat / 2);
+  const sin2 = Math.sin(dLng / 2);
+  const h = sin1 * sin1 + Math.cos(toRad(a.lat)) * Math.cos(toRad(b.lat)) * sin2 * sin2;
+  return Math.round(2 * R * Math.asin(Math.min(1, Math.sqrt(h))));
+}
+
+/** 计算两个地点之间的距离（支持同页按比例尺精确计算、同图跨内外页自动投影计算、跨图现实地理估算）。 */
+export function calculateMapLocationDistance(from: ResolvedMapLocation, to: ResolvedMapLocation): MapDistanceResult {
+  const sameAtlas = Boolean(from.atlasId && to.atlasId && from.atlasId === to.atlasId);
+  const samePage = sameAtlas && Boolean(from.pageId && to.pageId && from.pageId === to.pageId);
+
+  if (sameAtlas && from.placeId && to.placeId && from.placeId === to.placeId) {
+    return { meters: 0, text: "就在同一地点", samePlace: true, sameAtlas: true, samePage: true, detail: "同一坐标点" };
+  }
+
+  // 1. 同地图同页面：直接用逻辑坐标与页面比例尺换算
+  if (
+    samePage &&
+    typeof from.x === "number" && Number.isFinite(from.x) &&
+    typeof from.y === "number" && Number.isFinite(from.y) &&
+    typeof to.x === "number" && Number.isFinite(to.x) &&
+    typeof to.y === "number" && Number.isFinite(to.y)
+  ) {
+    const atlas = from.atlasId ? loadFacingAtlas(from.atlasId) : null;
+    const page = atlas?.pages.find(p => p.id === from.pageId);
+    const scale = from.scaleMetersPer1000 ?? to.scaleMetersPer1000 ?? (page ? getPageScaleMetersPer1000(page) : (from.isInterior ? 30 : 8000));
+    const logicalDist = Math.hypot(to.x - from.x, to.y - from.y);
+    if (logicalDist < 2) {
+      return { meters: 0, text: "就在同一地点", samePlace: true, sameAtlas: true, samePage: true, detail: "同页重合" };
+    }
+    const meters = Math.max(1, Math.round((logicalDist / 1000) * scale));
+    return {
+      meters,
+      text: formatDistanceMeters(meters),
+      samePlace: false,
+      sameAtlas: true,
+      samePage: true,
+      detail: page?.parentPlaceId ? "室内平面直线距离" : "同地图直线距离",
+    };
+  }
+
+  // 2. 同地图跨页（例如室内页面与外层大地图之间）：投影到根页面计算父地点间距离
+  if (sameAtlas && from.atlasId) {
+    const atlas = loadFacingAtlas(from.atlasId);
+    const rootPage = atlas?.pages[0];
+    if (atlas && rootPage) {
+      const fromRoot = from.placeId ? placeOnMapPage(atlas, from.placeId, rootPage.id) : undefined;
+      const toRoot = to.placeId ? placeOnMapPage(atlas, to.placeId, rootPage.id) : undefined;
+      if (fromRoot && toRoot) {
+        if (fromRoot.id === toRoot.id) {
+          return {
+            meters: 12,
+            text: "约 12 m（同场所内）",
+            samePlace: false,
+            sameAtlas: true,
+            samePage: false,
+            detail: `同在「${fromRoot.name}」不同区域`,
+          };
+        }
+        const scale = getPageScaleMetersPer1000(rootPage);
+        const meters = Math.max(10, Math.round((Math.hypot(toRoot.x - fromRoot.x, toRoot.y - fromRoot.y) / 1000) * scale));
+        return {
+          meters,
+          text: formatDistanceMeters(meters),
+          samePlace: false,
+          sameAtlas: true,
+          samePage: false,
+          detail: "跨层级映射直线距离",
+        };
+      }
+    }
+  }
+
+  // 3. 不同地图（跨城/跨国）：结合城市/国家地理经纬度估算
+  const geoA = lookupGeoCoords(from);
+  const geoB = lookupGeoCoords(to);
+  if (geoA && geoB) {
+    const meters = haversineMeters(geoA, geoB);
+    const sameCountry = Boolean(from.country && to.country && from.country === to.country);
+    if (meters < 10_000) {
+      // 同城不同地图时按两图坐标粗略换算
+      const fx = typeof from.x === "number" ? from.x : 500;
+      const fy = typeof from.y === "number" ? from.y : 500;
+      const tx = typeof to.x === "number" ? to.x : 500;
+      const ty = typeof to.y === "number" ? to.y : 500;
+      const est = Math.max(100, Math.round((Math.hypot(tx - fx, ty - fy) / 1000) * 8000));
+      return {
+        meters: est,
+        text: formatDistanceMeters(est),
+        samePlace: false,
+        sameAtlas: false,
+        samePage: false,
+        detail: "同城跨地图估算",
+      };
+    }
+    return {
+      meters,
+      text: `${formatDistanceMeters(meters)}${!sameCountry && from.country && to.country && from.country !== to.country ? " · 跨国" : " · 跨城"}`,
+      samePlace: false,
+      sameAtlas: false,
+      samePage: false,
+      detail: `${from.city || from.country || from.atlasName || "起点"} → ${to.city || to.country || to.atlasName || "终点"}`,
+    };
+  }
+
+  // 4. 兜底：若都带有效 0~1000 坐标，按默认 8km 比例估算；否则按名称相同判断
+  if (from.name.trim() && to.name.trim() && from.name.trim().toLowerCase() === to.name.trim().toLowerCase()) {
+    return { meters: 0, text: "就在同一地点", samePlace: true, sameAtlas, samePage, detail: "同名地点" };
+  }
+  if (
+    typeof from.x === "number" && Number.isFinite(from.x) &&
+    typeof from.y === "number" && Number.isFinite(from.y) &&
+    typeof to.x === "number" && Number.isFinite(to.x) &&
+    typeof to.y === "number" && Number.isFinite(to.y)
+  ) {
+    const meters = Math.max(50, Math.round((Math.hypot(to.x - from.x, to.y - from.y) / 1000) * 8000));
+    return {
+      meters,
+      text: formatDistanceMeters(meters),
+      samePlace: false,
+      sameAtlas,
+      samePage,
+      detail: "坐标估算距离",
+    };
+  }
+
+  return {
+    meters: -1,
+    text: sameAtlas ? "同地图" : "跨地区",
+    samePlace: false,
+    sameAtlas,
+    samePage,
+    detail: "暂无精确坐标",
+  };
+}
+
+/** 快捷计算同一张地图中两个地点 ID 的距离。 */
+export function calculatePlacesDistance(atlas: FacingAtlas, fromPlaceId: string, toPlaceId: string): MapDistanceResult | null {
+  const from = mapPlace(atlas, fromPlaceId);
+  const to = mapPlace(atlas, toPlaceId);
+  if (!from || !to) return null;
+  return calculateMapLocationDistance(
+    {
+      atlasId: atlas.id,
+      atlasName: atlas.name,
+      pageId: from.page.id,
+      placeId: from.place.id,
+      name: from.place.name,
+      x: from.place.x,
+      y: from.place.y,
+      country: from.place.country ?? atlas.country,
+      city: from.place.city ?? atlas.city,
+      district: from.place.district,
+      address: from.place.address,
+      isInterior: Boolean(from.page.parentPlaceId),
+      scaleMetersPer1000: getPageScaleMetersPer1000(from.page),
+    },
+    {
+      atlasId: atlas.id,
+      atlasName: atlas.name,
+      pageId: to.page.id,
+      placeId: to.place.id,
+      name: to.place.name,
+      x: to.place.x,
+      y: to.place.y,
+      country: to.place.country ?? atlas.country,
+      city: to.place.city ?? atlas.city,
+      district: to.place.district,
+      address: to.place.address,
+      isInterior: Boolean(to.page.parentPlaceId),
+      scaleMetersPer1000: getPageScaleMetersPer1000(to.page),
+    },
+  );
+}
+
+function matchPreferredZone(
+  zones: MapVectorZone[],
+  hint?: { name?: string; district?: string; category?: MapPlaceCategory },
+): MapVectorZone | undefined {
+  if (!zones.length || !hint) return undefined;
+  const district = hint.district?.trim().toLowerCase();
+  if (district) {
+    const byDistrict = zones.find(z => z.name.toLowerCase().includes(district) || district.includes(z.name.toLowerCase()));
+    if (byDistrict) return byDistrict;
+  }
+  const name = hint.name?.trim().toLowerCase();
+  if (name) {
+    const byName = zones.find(z => z.name.length >= 2 && (name.includes(z.name.toLowerCase()) || z.name.toLowerCase().includes(name)));
+    if (byName) return byName;
+  }
+  const kindMap: Partial<Record<MapPlaceCategory, MapVectorZoneKind[]>> = {
+    park: ["park", "water"],
+    shop: ["commercial"],
+    food: ["commercial", "district"],
+    home: ["residential", "room"],
+    hotel: ["commercial", "residential"],
+    culture: ["campus", "district"],
+    work: ["commercial", "building", "district"],
+    room: ["room", "corridor"],
+  };
+  const preferredKinds = hint.category ? kindMap[hint.category] : undefined;
+  if (preferredKinds?.length) {
+    const byKind = zones.find(z => preferredKinds.includes(z.kind));
+    if (byKind) return byKind;
+  }
+  return undefined;
+}
+
+/** 根据地图已有地点与矢量分区，为新增地点自动生成合理且不重叠的坐标。 */
+export function autoGeneratePlaceCoordinates(
+  page: Pick<FacingMapPage, "places" | "vectorLayer">,
+  hint?: { name?: string; district?: string; category?: MapPlaceCategory; excludePlaceId?: string },
+): MapPoint {
+  const existing = page.places.filter(p => p.id !== hint?.excludePlaceId);
+  const zones = page.vectorLayer?.zones ?? [];
+  const preferredZone = matchPreferredZone(zones, hint);
+
+  const pickInBox = (minX: number, maxX: number, minY: number, maxY: number, center: MapPoint): MapPoint => {
+    const spanX = Math.max(40, maxX - minX);
+    const spanY = Math.max(40, maxY - minY);
+    if (!existing.length) {
+      return { x: Math.round(center.x), y: Math.round(center.y) };
+    }
+    let best: MapPoint = { x: Math.round(center.x), y: Math.round(center.y) };
+    let bestMinDist = -1;
+    for (let i = 0; i < 42; i += 1) {
+      const angle = (i + existing.length * 3) * 2.399963229728653;
+      const ratio = i === 0 ? 0 : Math.sqrt(i / 42);
+      const rx = (spanX * 0.45) * ratio;
+      const ry = (spanY * 0.45) * ratio;
+      const x = Math.round(Math.max(minX, Math.min(maxX, center.x + Math.cos(angle) * rx)));
+      const y = Math.round(Math.max(minY, Math.min(maxY, center.y + Math.sin(angle) * ry)));
+      const minDist = existing.reduce((min, pt) => Math.min(min, Math.hypot(pt.x - x, pt.y - y)), Infinity);
+      if (minDist >= 135) return { x, y };
+      if (minDist > bestMinDist) {
+        bestMinDist = minDist;
+        best = { x, y };
+      }
+    }
+    return best;
+  };
+
+  if (preferredZone) {
+    const padX = Math.min(28, preferredZone.width * 0.16);
+    const padY = Math.min(28, preferredZone.height * 0.16);
+    const candidate = pickInBox(
+      Math.max(70, preferredZone.x + padX),
+      Math.min(930, preferredZone.x + preferredZone.width - padX),
+      Math.max(70, preferredZone.y + padY),
+      Math.min(930, preferredZone.y + preferredZone.height - padY),
+      { x: preferredZone.x + preferredZone.width / 2, y: preferredZone.y + preferredZone.height / 2 },
+    );
+    const distToNearest = existing.reduce((min, pt) => Math.min(min, Math.hypot(pt.x - candidate.x, pt.y - candidate.y)), Infinity);
+    if (distToNearest >= 65 || existing.length === 0) {
+      return candidate;
+    }
+  }
+
+  return pickInBox(100, 900, 100, 880, { x: 500, y: 480 });
+}
+
+/** 校验并自动修复地点列表中的缺失坐标或重叠扎堆坐标。 */
+export function ensurePlacesHaveValidCoordinates(
+  places: MapPlace[],
+  vectorLayer?: MapVectorLayer,
+  existingPlaces: MapPlace[] = [],
+): MapPlace[] {
+  const placed: MapPlace[] = [...existingPlaces];
+  return places.map(place => {
+    const hasCoords = typeof place.x === "number" && Number.isFinite(place.x) && typeof place.y === "number" && Number.isFinite(place.y);
+    let x = hasCoords ? Math.round(Math.max(50, Math.min(950, place.x))) : NaN;
+    let y = hasCoords ? Math.round(Math.max(50, Math.min(950, place.y))) : NaN;
+    const tooClose = Number.isFinite(x) && Number.isFinite(y)
+      ? placed.some(other => other.id !== place.id && Math.hypot(other.x - x, other.y - y) < 42)
+      : true;
+    if (!hasCoords || tooClose) {
+      const autoPt = autoGeneratePlaceCoordinates(
+        { places: placed, vectorLayer },
+        { name: place.name, district: place.district, category: place.category, excludePlaceId: place.id },
+      );
+      x = autoPt.x;
+      y = autoPt.y;
+    }
+    const next = { ...place, x, y };
+    placed.push(next);
+    return next;
+  });
 }

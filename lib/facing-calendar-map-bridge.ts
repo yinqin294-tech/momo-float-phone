@@ -4,6 +4,7 @@ import { loadCharacters } from "./character-storage";
 import { getCharacterWorldGroup } from "./character-world-storage";
 import { generateRealWorldRegionPlan, resolveFacingMapTextApi } from "./facing-map-engine";
 import {
+  autoGeneratePlaceCoordinates,
   commitMapTextPlan,
   createFacingAtlas,
   loadFacingAtlases,
@@ -12,12 +13,14 @@ import {
   notifyFacingMapUpdated,
   updateFacingAtlas,
   type FacingAtlas,
+  type FacingMapPage,
   type MapPlace,
   type MapPlaceCategory,
   type MapPoint,
 } from "./facing-map-storage";
 import { facingId } from "./facing-storage";
 import type { LifeTemporaryTrip } from "./life-engine-types";
+export * from "./facing-map-location";
 
 export type CalendarLocationInput = {
   name: string;
@@ -214,25 +217,12 @@ function hasSimilarPlace(places: MapPlace[], candidateName: string): boolean {
   });
 }
 
-/** 在 100~900 坐标空间内，按黄金角螺旋找一个尽量远离现有点位的新落点。 */
-function pickNonOverlappingPoint(existing: MapPoint[]): MapPoint {
-  if (existing.length === 0) return { x: 500, y: 480 };
-  let best: MapPoint = { x: 500, y: 500 };
-  let bestMinDist = -1;
-
-  for (let i = 0; i < 48; i += 1) {
-    const angle = (i + existing.length) * 2.399963229728653; // golden angle
-    const radius = 110 + Math.sqrt(i + 1) * 58;
-    const x = Math.round(Math.max(110, Math.min(890, 500 + Math.cos(angle) * radius)));
-    const y = Math.round(Math.max(110, Math.min(890, 500 + Math.sin(angle) * radius * 0.85)));
-    const minDist = existing.reduce((min, pt) => Math.min(min, Math.hypot(pt.x - x, pt.y - y)), Infinity);
-    if (minDist >= 150) return { x, y };
-    if (minDist > bestMinDist) {
-      bestMinDist = minDist;
-      best = { x, y };
-    }
-  }
-  return best;
+/** 根据当前页面矢量分区与已有地点，自动生成不重叠的合理坐标。 */
+function pickSmartPoint(
+  page: Pick<FacingMapPage, "places" | "vectorLayer">,
+  hint?: { name?: string; district?: string; category?: MapPlaceCategory },
+): MapPoint {
+  return autoGeneratePlaceCoordinates(page, hint);
 }
 
 function findMatchingForeignAtlas(atlases: FacingAtlas[], region: DetectedForeignRegion): FacingAtlas | undefined {
@@ -267,7 +257,7 @@ async function appendPlacesToAtlasRoot(
     const nextPlaces = [...rootPage.places];
     for (const item of items) {
       if (hasSimilarPlace(nextPlaces, item.name)) continue;
-      const point = pickNonOverlappingPoint(nextPlaces);
+      const point = pickSmartPoint({ places: nextPlaces, vectorLayer: rootPage.vectorLayer }, { name: item.name, category: item.category });
       nextPlaces.push({
         id: facingId(),
         name: item.name,
@@ -380,12 +370,13 @@ async function generateForeignAtlasInBackground(params: {
         // 确保所有日程种子地点都在地图中
         for (const seed of params.seedPlaces) {
           if (!hasSimilarPlace(enrichedPlaces, seed.name)) {
-            const pt = pickNonOverlappingPoint(enrichedPlaces);
+            const category = inferPlaceCategory(seed.name, seed.note);
+            const pt = pickSmartPoint({ places: enrichedPlaces, vectorLayer: plan.vectorLayer }, { name: seed.name, category });
             enrichedPlaces.push({
               id: facingId(),
               name: seed.name,
               description: seed.note || `在${params.region.regionLabel}行程中到访的地点。`,
-              category: inferPlaceCategory(seed.name, seed.note),
+              category,
               country: params.region.country,
               city: params.region.city,
               x: pt.x,
@@ -409,6 +400,7 @@ async function generateForeignAtlasInBackground(params: {
             },
             country: plan.country || params.region.country,
             city: plan.city || params.region.city,
+            scaleMetersPer1000: plan.scaleMetersPer1000,
           },
           { replaceExisting: true },
         );
@@ -428,12 +420,13 @@ async function generateForeignAtlasInBackground(params: {
     const fallbackPlaces: MapPlace[] = [];
     for (const seed of params.seedPlaces) {
       if (hasSimilarPlace(fallbackPlaces, seed.name)) continue;
-      const pt = pickNonOverlappingPoint(fallbackPlaces);
+      const category = inferPlaceCategory(seed.name, seed.note);
+      const pt = pickSmartPoint({ places: fallbackPlaces }, { name: seed.name, category });
       fallbackPlaces.push({
         id: facingId(),
         name: seed.name,
         description: seed.note || `在${params.region.regionLabel}行程中记录的地点。`,
-        category: inferPlaceCategory(seed.name, seed.note),
+        category,
         country: params.region.country,
         city: params.region.city,
         x: pt.x,
@@ -673,3 +666,5 @@ export function getFacingMapContextForLifeEngine(characterId: string): {
     foreignAtlases,
   };
 }
+
+// 聊天位置解析与距离计算逻辑已抽离至 ./facing-map-location（无循环依赖），顶部已统一 re-export。

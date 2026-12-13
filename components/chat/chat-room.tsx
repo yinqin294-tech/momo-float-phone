@@ -11,7 +11,8 @@ import { translateReasoningText } from "@/lib/reasoning-translate";
 import { resolveChineseThinkingPrompt, withChineseThinkingPrompt } from "@/lib/chinese-thinking-prompt";
 import { MessageBubble, MediaDetailModal, prewarmStickerCache, BilingualTextBlock, isStandaloneHtmlPreviewContent, normalizeTextBubbleContent } from "./message-bubble";
 import { GeneratedImageErrorDialog } from "./generated-image-error-dialog";
-import { PhotoInputModal, TextPhotoModal, VoiceRecordModal, RedPacketModal, LocationInputModal, SystemInstructionModal } from "./rich-input-modals";
+import { PhotoInputModal, TextPhotoModal, VoiceRecordModal, RedPacketModal, LocationInputModal, SystemInstructionModal, type LocationSendPayload } from "./rich-input-modals";
+import { resolveOrAutoPlaceLocationForChat } from "@/lib/facing-map-location";
 import dynamic from "next/dynamic";
 import { chatAutomationPrompt, extractChatAutomation, resolveStoryAutomation, confirmedArrival, claimStoryEpisode, releaseStoryEpisode, rearmStoryAfterDeparture, createDialogueReverse, inferReverseIntent } from "@/lib/chat-automation";
 import { reversePhoneBusy } from "@/lib/reverse-phone-automation";
@@ -3071,7 +3072,44 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
         draft: AssistantMessageDraft,
         guard?: GenerationRunGuard,
     ): AssistantMessageDraft => {
-        if (draft.mediaType === "tool_notice" || part.mediaType !== "image") return draft;
+        if (draft.mediaType === "tool_notice") return draft;
+
+        if (part.mediaType === "location") {
+            const rawLabel = part.mediaData?.label?.trim();
+            if (!rawLabel) return draft;
+            const resolved = resolveOrAutoPlaceLocationForChat({
+                label: rawLabel,
+                role: "assistant",
+                characterId: draft.senderCharacterId || session.contactId,
+                characterName: draft.senderName || character?.name || "对方",
+                identityId: userIdentity?.id ?? null,
+                userName: userIdentity?.name || "你",
+            });
+            return {
+                ...draft,
+                mediaType: "location",
+                mediaData: {
+                    ...draft.mediaData,
+                    label: resolved.location.name || rawLabel,
+                    ...(resolved.location.atlasId ? { locationAtlasId: resolved.location.atlasId } : {}),
+                    ...(resolved.location.atlasName ? { locationAtlasName: resolved.location.atlasName } : {}),
+                    ...(resolved.location.pageId ? { locationPageId: resolved.location.pageId } : {}),
+                    ...(resolved.location.placeId ? { locationPlaceId: resolved.location.placeId } : {}),
+                    ...(typeof resolved.location.x === "number" ? { locationX: Math.round(resolved.location.x) } : {}),
+                    ...(typeof resolved.location.y === "number" ? { locationY: Math.round(resolved.location.y) } : {}),
+                    ...(resolved.location.address ? { locationAddress: resolved.location.address } : {}),
+                    ...(resolved.location.district ? { locationDistrict: resolved.location.district } : {}),
+                    ...(resolved.distance && resolved.distance.meters >= 0 ? {
+                        locationDistanceMeters: resolved.distance.meters,
+                        locationDistanceText: resolved.distance.text,
+                        locationDistanceTargetName: resolved.distanceTargetName,
+                        locationDistanceDetail: resolved.distance.detail,
+                    } : {}),
+                },
+            };
+        }
+
+        if (part.mediaType !== "image") return draft;
 
         const description = part.mediaData?.label?.trim();
         if (!description) return draft;
@@ -5930,7 +5968,7 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                 // 语音条的 mediaData 里存着播放必需的状态（synthesizedFromText/voiceDuration），
                 // 直接用重解析结果整体替换会把它们丢掉，导致气泡永远判定"待重合成"而点不响。
                 // 双方都是语音条时按存储值打底、重解析字段覆盖。
-                const mediaData = part.mediaType === "audio" && base.mediaType === "audio" && base.mediaData
+                const mediaData = ((part.mediaType === "audio" && base.mediaType === "audio") || (part.mediaType === "location" && base.mediaType === "location")) && base.mediaData
                     ? { ...base.mediaData, ...part.mediaData }
                     : part.mediaData;
                 projected.push({
@@ -7533,7 +7571,39 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
             )}
             {richModal === "location" && (
                 <LocationInputModal
-                    onSend={(loc) => { setRichModal(null); sendRichMessage("location", { label: loc }); }}
+                    characterId={session.isGroup ? undefined : session.contactId}
+                    characterName={session.isGroup ? undefined : (character?.name || "对方")}
+                    identityId={userIdentity?.id ?? null}
+                    isGroup={session.isGroup}
+                    onSend={(payload: LocationSendPayload) => {
+                        setRichModal(null);
+                        const resolved = resolveOrAutoPlaceLocationForChat({
+                            label: payload.label,
+                            role: "user",
+                            characterId: session.isGroup ? undefined : session.contactId,
+                            characterName: session.isGroup ? undefined : (character?.name || "对方"),
+                            identityId: userIdentity?.id ?? null,
+                            userName: userIdentity?.name || "你",
+                            explicit: payload.explicit,
+                        });
+                        sendRichMessage("location", {
+                            label: resolved.location.name || payload.label,
+                            ...(resolved.location.atlasId ? { locationAtlasId: resolved.location.atlasId } : {}),
+                            ...(resolved.location.atlasName ? { locationAtlasName: resolved.location.atlasName } : {}),
+                            ...(resolved.location.pageId ? { locationPageId: resolved.location.pageId } : {}),
+                            ...(resolved.location.placeId ? { locationPlaceId: resolved.location.placeId } : {}),
+                            ...(typeof resolved.location.x === "number" ? { locationX: Math.round(resolved.location.x) } : {}),
+                            ...(typeof resolved.location.y === "number" ? { locationY: Math.round(resolved.location.y) } : {}),
+                            ...(resolved.location.address ? { locationAddress: resolved.location.address } : {}),
+                            ...(resolved.location.district ? { locationDistrict: resolved.location.district } : {}),
+                            ...(resolved.distance && resolved.distance.meters >= 0 ? {
+                                locationDistanceMeters: resolved.distance.meters,
+                                locationDistanceText: resolved.distance.text,
+                                locationDistanceTargetName: resolved.distanceTargetName,
+                                locationDistanceDetail: resolved.distance.detail,
+                            } : {}),
+                        });
+                    }}
                     onClose={() => setRichModal(null)}
                 />
             )}

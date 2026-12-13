@@ -1243,8 +1243,18 @@ export function formatRichMediaForHistory(msg: ChatMessage, userName: string, ch
             return msg.content;
         case "audio":
             return `[语音条:${d?.label ?? "语音消息"}]`;
-        case "location":
-            return `[位置:${d?.label ?? "位置"}]`;
+        case "location": {
+            const label = d?.label ?? "位置";
+            const extraParts = [
+                d?.locationDistrict || d?.locationAddress ? [d?.locationDistrict, d?.locationAddress].filter(Boolean).join(" ") : "",
+                d?.locationDistanceText
+                    ? (d.locationDistanceText === "就在同一地点"
+                        ? "就在同一地点"
+                        : `距${d.locationDistanceTargetName || (msg.role === "user" ? charName : userName)}${d.locationDistanceText}`)
+                    : "",
+            ].filter(Boolean);
+            return extraParts.length ? `[位置:${label}（${extraParts.join(" · ")}）]` : `[位置:${label}]`;
+        }
         case "group_admin_notice":
             return d?.adminAction
                 ? buildGroupAdminBracketText(d.adminAction, d.adminActorName || charName, d.adminTargetName || "", d.adminMuteMinutes)

@@ -7,6 +7,9 @@ import { mapImageBounds, coverMapView } from "@/lib/facing-map-viewport";
 import { transformMapTile } from "@/lib/facing-map-editing";
 import { loadMapViewMode, saveMapViewMode } from "@/lib/facing-map-plans";
 import {
+  calculatePlacesDistance,
+  formatDistanceMeters,
+  getPageScaleMetersPer1000,
   mapBounds,
   placeOnMapPage,
   routePoint,
@@ -229,6 +232,12 @@ export function FacingMapCanvas({ atlas, page, characters, snapshot, selectedId,
     if (place && character) occupants.set(place.id, [...(occupants.get(place.id) ?? []), character]);
   }
   const userPlace = userPlaceId ? placeOnMapPage(atlas, userPlaceId, page.id) : undefined;
+  const selectedPlace = selectedId ? display.places.find(item => item.id === selectedId) : undefined;
+  const distanceToUser = !travel && userPlaceId && selectedPlace && userPlace && userPlace.id !== selectedPlace.id
+    ? calculatePlacesDistance(atlas, userPlaceId, selectedPlace.id)
+    : null;
+  const pageScaleMeters = getPageScaleMetersPer1000(page);
+  const scaleBadgeText = page.vectorLayer?.scaleHint || `全图 ${formatDistanceMeters(pageScaleMeters)}`;
   const useVectorMode = renderMode === "vector" || page.tiles.length === 0;
   const isInteriorPage = Boolean(page.parentPlaceId) || page.vectorLayer?.style === "interior";
   const interiorParentIds = new Set(atlas.pages.map(item => item.parentPlaceId).filter((id): id is string => Boolean(id)));
@@ -364,6 +373,51 @@ export function FacingMapCanvas({ atlas, page, characters, snapshot, selectedId,
         </g>)}
         {travel?.paths.map((path, index) => <polyline data-travel-path key={index} points={path.points.map(point => `${point.x},${point.y}`).join(" ")}
           fill="none" stroke="#3d7850" strokeWidth={4 / view.scale} strokeDasharray={travel.dashed ? `${8 / view.scale} ${6 / view.scale}` : undefined} />)}
+        {distanceToUser && userPlace && selectedPlace && (
+          <g className="fmap-measure-line" pointerEvents="none">
+            <line
+              x1={userPlace.x}
+              y1={userPlace.y}
+              x2={selectedPlace.x}
+              y2={selectedPlace.y}
+              stroke="#3b82c4"
+              strokeWidth={2.2 / view.scale}
+              strokeDasharray={`${6 / view.scale} ${5 / view.scale}`}
+              opacity={0.85}
+            />
+            {(() => {
+              const midX = (userPlace.x + selectedPlace.x) / 2;
+              const midY = (userPlace.y + selectedPlace.y) / 2;
+              const textStr = `距你 ${distanceToUser.text}`;
+              const pillW = Math.max(76, textStr.length * 9.5 + 16) / view.scale;
+              const pillH = 22 / view.scale;
+              return (
+                <g>
+                  <rect
+                    x={midX - pillW / 2}
+                    y={midY - pillH / 2}
+                    width={pillW}
+                    height={pillH}
+                    rx={11 / view.scale}
+                    fill="#2b5f8ff0"
+                    stroke="#ffffff"
+                    strokeWidth={1.2 / view.scale}
+                  />
+                  <text
+                    x={midX}
+                    y={midY + 4 / view.scale}
+                    fontSize={10.5 / view.scale}
+                    fontWeight={600}
+                    fill="#ffffff"
+                    textAnchor="middle"
+                  >
+                    {textStr}
+                  </text>
+                </g>
+              );
+            })()}
+          </g>
+        )}
         {!tileEditing && display.places.map(original => {
           const place = movedPlace?.id === original.id ? { ...original, ...movedPlace.point } : original;
           const members = occupants.get(place.id) ?? [];
@@ -401,10 +455,10 @@ export function FacingMapCanvas({ atlas, page, characters, snapshot, selectedId,
           path.character?.name ?? userName, `travel-${index}`, index))}
       </g>
     </svg>
-    {useVectorMode && hasAnyContent && (
+    {hasAnyContent && (
       <div className="fmap-vector-badge" aria-label="地图模式信息">
         <span>{atlas.isForeign ? "✈️ " : isInteriorPage ? "🏠 " : "🗺️ "}{regionBadge}</span>
-        {page.vectorLayer?.scaleHint && <small>{page.vectorLayer.scaleHint}</small>}
+        <small>{scaleBadgeText}</small>
       </div>
     )}
     {!hasAnyContent && <div className="fmap-empty">{isInteriorPage ? "点击上方按钮一键按现实结构生成内部地图，或在编辑模式手动添加房间" : "点下方「生成地图」生成纯文本矢量地图（无需生图 API）或图片底图"}</div>}

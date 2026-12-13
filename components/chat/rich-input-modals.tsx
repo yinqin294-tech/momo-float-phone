@@ -1,8 +1,23 @@
 "use client";
 
-import { useState, useRef, useEffect, useCallback } from "react";
+import { useState, useRef, useEffect, useCallback, useMemo } from "react";
 import { CallSttWarningDialog, hideCallSttWarningPermanently, isCallSttWarningHidden } from "./call-stt-warning-dialog";
 import { isAndroidBrowser } from "./voice-input-platform";
+import {
+    bindUserToAtlas,
+    calculateMapLocationDistance,
+    getUserBoundAtlasId,
+    loadAllFacingAtlases,
+    mapCharacterResidence,
+    type FacingAtlas,
+    type ResolvedMapLocation,
+} from "@/lib/facing-map-storage";
+import {
+    listAtlasPlacesFlattened,
+    resolveCharacterCurrentMapLocation,
+    type FlattenedAtlasPlace,
+} from "@/lib/facing-map-location";
+import { getCharacterWorldGroup } from "@/lib/character-world-storage";
 
 // ── Photo Input Modal ─────────────────────────────
 
@@ -187,44 +202,318 @@ export function RedPacketModal({ mode, isGroup, onSend, onClose }: RedPacketModa
 
 // ── Location Input Modal ─────────────────────────────
 
+export interface LocationSendPayload {
+    label: string;
+    explicit?: Partial<ResolvedMapLocation>;
+}
+
 interface LocationInputModalProps {
-    onSend: (locationName: string) => void;
+    characterId?: string;
+    characterName?: string;
+    identityId?: string | null;
+    isGroup?: boolean;
+    onSend: (payload: LocationSendPayload) => void;
     onClose: () => void;
 }
 
-export function LocationInputModal({ onSend, onClose }: LocationInputModalProps) {
-    const [loc, setLoc] = useState("");
+export function LocationInputModal({ characterId, characterName, identityId, isGroup, onSend, onClose }: LocationInputModalProps) {
+    const [atlases] = useState<FacingAtlas[]>(() => loadAllFacingAtlases());
+    const [boundAtlasId, setBoundAtlasId] = useState<string | undefined>(() => getUserBoundAtlasId(identityId));
+    const [selectedAtlasId, setSelectedAtlasId] = useState<string>(() => {
+        const bound = getUserBoundAtlasId(identityId);
+        if (bound && atlases.some(a => a.id === bound)) return bound;
+        if (characterId) {
+            const worldId = mapCharacterResidence(characterId) ?? getCharacterWorldGroup(characterId)?.id ?? characterId;
+            const charAtlas = atlases.find(a => a.worldId === worldId && !a.isForeign) ?? atlases.find(a => a.worldId === worldId);
+            if (charAtlas) return charAtlas.id;
+        }
+        return atlases[0]?.id ?? "";
+    });
+    const [searchText, setSearchText] = useState("");
+    const [selectedItem, setSelectedItem] = useState<FlattenedAtlasPlace | null>(null);
+    const [customLoc, setCustomLoc] = useState("");
+    const [bindingBusy, setBindingBusy] = useState(false);
+
+    const activeAtlas = useMemo(
+        () => atlases.find(a => a.id === selectedAtlasId) ?? atlases[0],
+        [atlases, selectedAtlasId],
+    );
+
+    const counterpartLoc = useMemo(
+        () => (!isGroup && characterId ? resolveCharacterCurrentMapLocation(characterId) : null),
+        [characterId, isGroup],
+    );
+
+    const flattenedPlaces = useMemo(
+        () => (activeAtlas ? listAtlasPlacesFlattened(activeAtlas) : []),
+        [activeAtlas],
+    );
+
+    const filteredPlaces = useMemo(() => {
+        const q = searchText.trim().toLowerCase();
+        if (!q) return flattenedPlaces;
+        return flattenedPlaces.filter(item =>
+            item.place.name.toLowerCase().includes(q)
+            || item.fullPath.toLowerCase().includes(q)
+            || (item.place.district || "").toLowerCase().includes(q)
+            || (item.place.address || "").toLowerCase().includes(q),
+        );
+    }, [flattenedPlaces, searchText]);
+
+    const selectedResolved: ResolvedMapLocation | null = useMemo(() => {
+        if (!selectedItem) return null;
+        return {
+            atlasId: selectedItem.atlas.id,
+            atlasName: selectedItem.atlas.name,
+            pageId: selectedItem.page.id,
+            placeId: selectedItem.place.id,
+            name: selectedItem.place.name,
+            x: selectedItem.place.x,
+            y: selectedItem.place.y,
+            country: selectedItem.place.country ?? selectedItem.atlas.country,
+            city: selectedItem.place.city ?? selectedItem.atlas.city,
+            district: selectedItem.place.district,
+            address: selectedItem.place.address,
+            isInterior: selectedItem.isInterior,
+            scaleMetersPer1000: selectedItem.scaleMetersPer1000,
+        };
+    }, [selectedItem]);
+
+    const previewDistance = useMemo(() => {
+        if (!selectedResolved || !counterpartLoc) return null;
+        return calculateMapLocationDistance(selectedResolved, counterpartLoc);
+    }, [selectedResolved, counterpartLoc]);
+
+    const handleBindActiveAtlas = async () => {
+        if (!activeAtlas || bindingBusy) return;
+        setBindingBusy(true);
+        try {
+            await bindUserToAtlas(activeAtlas.id, identityId);
+            setBoundAtlasId(activeAtlas.id);
+        } finally {
+            setBindingBusy(false);
+        }
+    };
+
+    const effectiveLabel = (selectedItem ? selectedItem.place.name : customLoc.trim()) || searchText.trim();
+    const canSend = Boolean(effectiveLabel);
+
+    const handleSubmit = () => {
+        if (!canSend) return;
+        if (selectedItem && selectedResolved) {
+            onSend({ label: selectedItem.place.name, explicit: selectedResolved });
+        } else {
+            onSend({ label: effectiveLabel });
+        }
+    };
+
+    const previewPoints = activeAtlas?.pages[0]?.places ?? [];
+    const activePoint = selectedItem ? { x: selectedItem.place.x, y: selectedItem.place.y } : null;
+    const sameRootCounterpart = counterpartLoc && activeAtlas && counterpartLoc.atlasId === activeAtlas.id && typeof counterpartLoc.x === "number" && typeof counterpartLoc.y === "number"
+        ? { x: counterpartLoc.x, y: counterpartLoc.y }
+        : null;
 
     return (
         <div className="modal-overlay" onClick={onClose}>
             <div
                 onClick={e => e.stopPropagation()}
                 className="modal-dialog"
+                style={{ width: "min(360px, 92vw)", maxHeight: "82dvh", overflow: "hidden", display: "flex", flexDirection: "column" }}
             >
                 <div className="ts-16 font-semibold text-center text-[var(--c-text)]">分享位置</div>
+
+                {/* 微缩地图预览 + 实时距离提示 */}
                 <div
-                    className="w-full h-[100px] rounded-xl flex items-center justify-center relative ui-map-gradient"
+                    className="w-full h-[112px] rounded-xl flex items-center justify-center relative ui-map-gradient overflow-hidden shrink-0"
                 >
                     <div className="ui-map-grid" />
-                    <div className="text-4xl relative z-1">📍</div>
+                    {activeAtlas ? (
+                        <svg viewBox="0 0 1000 1000" preserveAspectRatio="xMidYMid slice" className="absolute inset-0 w-full h-full">
+                            {previewPoints.map(pt => (
+                                <circle
+                                    key={pt.id}
+                                    cx={Math.max(40, Math.min(960, pt.x))}
+                                    cy={Math.max(40, Math.min(960, pt.y))}
+                                    r={selectedItem?.place.id === pt.id ? 26 : 14}
+                                    fill={selectedItem?.place.id === pt.id ? "#e05246" : "#4b7b5d"}
+                                    opacity={selectedItem?.place.id === pt.id ? 0.95 : 0.45}
+                                    stroke="#ffffff"
+                                    strokeWidth={8}
+                                />
+                            ))}
+                            {sameRootCounterpart && activePoint && (
+                                <line
+                                    x1={sameRootCounterpart.x}
+                                    y1={sameRootCounterpart.y}
+                                    x2={activePoint.x}
+                                    y2={activePoint.y}
+                                    stroke="#2d74b8"
+                                    strokeWidth={10}
+                                    strokeDasharray="24 18"
+                                    opacity={0.8}
+                                />
+                            )}
+                            {sameRootCounterpart && (
+                                <circle
+                                    cx={Math.max(40, Math.min(960, sameRootCounterpart.x))}
+                                    cy={Math.max(40, Math.min(960, sameRootCounterpart.y))}
+                                    r={24}
+                                    fill="#2d74b8"
+                                    stroke="#ffffff"
+                                    strokeWidth={10}
+                                />
+                            )}
+                        </svg>
+                    ) : (
+                        <div className="text-4xl relative z-1">📍</div>
+                    )}
+                    <div
+                        className="absolute bottom-2 left-2 right-2 flex items-center justify-between gap-2 px-2.5 py-1 rounded-lg text-[11px]"
+                        style={{ background: "rgba(255,255,255,0.88)", color: "#2b3b30", backdropFilter: "blur(6px)" }}
+                    >
+                        <span className="truncate font-medium">
+                            {selectedItem
+                                ? `📍 ${selectedItem.place.name} (${Math.round(selectedItem.place.x)}, ${Math.round(selectedItem.place.y)})`
+                                : (counterpartLoc ? `${characterName || "对方"}当前在：${counterpartLoc.name}` : "选择地图坐标或输入地点")}
+                        </span>
+                        {previewDistance && previewDistance.meters >= 0 && (
+                            <span className="shrink-0 font-semibold" style={{ color: "#246642" }}>
+                                距{characterName || "对方"} {previewDistance.text}
+                            </span>
+                        )}
+                    </div>
                 </div>
+
+                {/* 面对面地图选择与用户绑定控制 */}
+                {atlases.length > 0 && (
+                    <div className="w-full flex flex-col gap-2 shrink-0">
+                        <div className="flex items-center gap-2 w-full">
+                            <select
+                                aria-label="选择面对面地图"
+                                value={activeAtlas?.id ?? ""}
+                                onChange={e => {
+                                    setSelectedAtlasId(e.target.value);
+                                    setSelectedItem(null);
+                                }}
+                                className="ui-input flex-1 text-[12px] py-1.5"
+                            >
+                                {atlases.map(item => (
+                                    <option key={item.id} value={item.id}>
+                                        {boundAtlasId === item.id ? "★ " : ""}{item.isForeign ? "✈️ " : ""}{item.name}（{item.pages.reduce((s, p) => s + p.places.length, 0)}点）
+                                    </option>
+                                ))}
+                            </select>
+                            <button
+                                type="button"
+                                disabled={!activeAtlas || bindingBusy || boundAtlasId === activeAtlas.id}
+                                onClick={() => void handleBindActiveAtlas()}
+                                className="px-2.5 py-1.5 rounded-lg text-[11px] font-medium shrink-0 border"
+                                style={{
+                                    borderColor: boundAtlasId === activeAtlas?.id ? "var(--c-success)" : "var(--c-border, rgba(128,128,128,0.25))",
+                                    background: boundAtlasId === activeAtlas?.id ? "rgba(7,193,96,0.12)" : "var(--c-input)",
+                                    color: boundAtlasId === activeAtlas?.id ? "var(--c-success)" : "var(--c-text)",
+                                    cursor: boundAtlasId === activeAtlas?.id ? "default" : "pointer",
+                                }}
+                            >
+                                {boundAtlasId === activeAtlas?.id ? "已绑定" : "绑定此地图"}
+                            </button>
+                        </div>
+
+                        <input
+                            value={searchText}
+                            onChange={e => {
+                                setSearchText(e.target.value);
+                                if (selectedItem && e.target.value.trim() && !selectedItem.place.name.includes(e.target.value.trim())) {
+                                    setSelectedItem(null);
+                                }
+                            }}
+                            placeholder={`搜索「${activeAtlas?.name || "地图"}」全部地点坐标...`}
+                            className="ui-input w-full text-[13px]"
+                        />
+
+                        {/* 地图全部地点与坐标点选列表 */}
+                        <div
+                            className="w-full overflow-y-auto rounded-xl border flex flex-col gap-1 p-1.5"
+                            style={{ maxHeight: "190px", borderColor: "var(--c-border, rgba(128,128,128,0.2))", background: "var(--c-bg, rgba(128,128,128,0.05))" }}
+                        >
+                            {filteredPlaces.length > 0 ? filteredPlaces.map(item => {
+                                const isActive = selectedItem?.place.id === item.place.id && selectedItem?.page.id === item.page.id;
+                                const dist = counterpartLoc ? calculateMapLocationDistance({
+                                    atlasId: item.atlas.id,
+                                    atlasName: item.atlas.name,
+                                    pageId: item.page.id,
+                                    placeId: item.place.id,
+                                    name: item.place.name,
+                                    x: item.place.x,
+                                    y: item.place.y,
+                                    country: item.place.country ?? item.atlas.country,
+                                    city: item.place.city ?? item.atlas.city,
+                                    district: item.place.district,
+                                    address: item.place.address,
+                                    isInterior: item.isInterior,
+                                    scaleMetersPer1000: item.scaleMetersPer1000,
+                                }, counterpartLoc) : null;
+                                return (
+                                    <button
+                                        key={`${item.page.id}:${item.place.id}`}
+                                        type="button"
+                                        onClick={() => {
+                                            setSelectedItem(item);
+                                            setCustomLoc("");
+                                        }}
+                                        className="w-full text-left px-2.5 py-2 rounded-lg flex items-center justify-between gap-2 transition-colors"
+                                        style={{
+                                            background: isActive ? "rgba(7,193,96,0.14)" : "var(--c-card)",
+                                            border: isActive ? "1px solid var(--c-success)" : "1px solid transparent",
+                                            cursor: "pointer",
+                                        }}
+                                    >
+                                        <div className="min-w-0 flex-1">
+                                            <div className="ts-13 font-medium text-[var(--c-text)] truncate">
+                                                {item.isInterior ? "↳ " : "📍 "}{item.place.name}
+                                            </div>
+                                            <div className="text-[11px] text-[var(--c-icon)] truncate">
+                                                {[item.isInterior ? item.fullPath : item.place.district, item.place.address, `(${Math.round(item.place.x)}, ${Math.round(item.place.y)})`].filter(Boolean).join(" · ")}
+                                            </div>
+                                        </div>
+                                        {dist && dist.meters >= 0 && (
+                                            <span className="text-[11px] font-medium shrink-0" style={{ color: dist.samePlace ? "var(--c-success)" : "var(--c-icon)" }}>
+                                                {dist.text}
+                                            </span>
+                                        )}
+                                    </button>
+                                );
+                            }) : (
+                                <div className="text-center py-4 text-[12px] text-[var(--c-icon)]">
+                                    暂无匹配地点，可在下方直接输入自定义位置发送
+                                </div>
+                            )}
+                        </div>
+                    </div>
+                )}
+
+                {/* 自定义地点输入兜底 */}
                 <input
-                    value={loc}
-                    onChange={e => setLoc(e.target.value)}
-                    placeholder="输入地点名称..."
-                    className="ui-input w-full"
-                    onKeyDown={e => { if (e.key === "Enter" && loc.trim()) onSend(loc.trim()); }}
+                    value={customLoc}
+                    onChange={e => {
+                        setCustomLoc(e.target.value);
+                        if (e.target.value.trim()) setSelectedItem(null);
+                    }}
+                    placeholder={atlases.length ? "或直接输入自定义地点名（自动匹配/落点算距离）..." : "输入地点名称..."}
+                    className="ui-input w-full shrink-0"
+                    onKeyDown={e => { if (e.key === "Enter" && canSend) handleSubmit(); }}
                 />
-                <div className="flex gap-3 w-full">
+
+                <div className="flex gap-3 w-full shrink-0">
                     <button
                         onClick={onClose}
                         className="ui-btn ui-btn-ghost ui-btn-bordered-ghost flex-1"
                     >取消</button>
                     <button
-                        onClick={() => { if (loc.trim()) onSend(loc.trim()); }}
-                        disabled={!loc.trim()}
+                        onClick={handleSubmit}
+                        disabled={!canSend}
                         className="ui-btn ui-btn-success flex-1"
-                    >发送</button>
+                    >{selectedItem ? "发送地图位置" : "发送"}</button>
                 </div>
             </div>
         </div>

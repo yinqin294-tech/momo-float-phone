@@ -176,6 +176,18 @@ export type ChatMessage = {
         amount?: number;          // 红包/转账金额
         count?: number;           // 红包个数
         label?: string;           // 红包留言/转账备注/照片描述/位置名/表情名
+        locationAtlasId?: string;        // 位置所属面对面地图 ID
+        locationAtlasName?: string;      // 位置所属面对面地图名
+        locationPageId?: string;         // 位置所属地图页 ID
+        locationPlaceId?: string;        // 位置对应面对面地点 ID
+        locationX?: number;              // 位置逻辑 X 坐标 (0~1000)
+        locationY?: number;              // 位置逻辑 Y 坐标 (0~1000)
+        locationAddress?: string;        // 位置现实地址/方位
+        locationDistrict?: string;       // 位置街区/楼层
+        locationDistanceMeters?: number; // 与对方当前位置的自动计算距离（米）
+        locationDistanceText?: string;   // 与对方当前位置的格式化距离文案
+        locationDistanceTargetName?: string; // 测距对象名称（对方角色名或用户名）
+        locationDistanceDetail?: string; // 测距说明（如「同地图直线距离」「跨国」）
         status?: "pending" | "opened" | "received" | "declined" | "paid" | "canceled";  // 红包/转账/代付状态
         quoteMessageId?: string;  // 引用消息 ID
         momentsCoverAttempted?: boolean;

@@ -5,6 +5,7 @@ import { maybeAppendShortcutCapability } from "./offline-shortcut-capability";
 import { loadCharacters } from "./character-storage";
 import { videoCallActionInstruction } from "./call-action-text";
 import { buildScreenEffectPromptHint } from "./chat-screen-effects";
+import { buildChatMapLocationContextForPrompt } from "./facing-map-location";
 import { emitChatPluginEvent, runChatPluginTransform } from "./chat-plugin-hooks";
 import { buildChatPluginPromptFragments } from "./chat-plugin-storage";
 import type { LlmRequestPayload } from "./chat-plugin-types";
@@ -2072,6 +2073,22 @@ export async function buildChatPromptMessages(
     const avatarChangeIntent = !session.isGroup
         ? findUserAvatarChangeIntent(historyForPrompt, session.id, character.id)
         : null;
+    // 面对面地图位置与双方实时距离上下文（支持角色知晓位置距离并主动发送 [位置:地点名]）
+    if (!session.isGroup && resolvedAppId === "chat") {
+        const mapLocCtx = buildChatMapLocationContextForPrompt(
+            character.id,
+            userIdentity?.id ?? null,
+            userIdentity?.name || "用户",
+            character.name,
+        );
+        if (mapLocCtx) {
+            llmMessages.push({
+                role: "system",
+                content: `<mapLocationContext>\n${mapLocCtx}\n</mapLocationContext>`,
+                _debugMeta: { marker: "facing_map_location" },
+            });
+        }
+    }
     // 当前状态用一条直白提示兜底；具体拉黑/解除事件已写入私聊短期记忆。
     if (!session.isGroup && session.isBlacklisted) {
         llmMessages.push({

@@ -1528,27 +1528,80 @@ function ImageBubble({
 
 function LocationBubble({ msg }: { msg: ChatMessage }) {
     const d = msg.mediaData;
+    const hasCoords = typeof d?.locationX === "number" && Number.isFinite(d.locationX)
+        && typeof d?.locationY === "number" && Number.isFinite(d.locationY);
+    const pinLeftPct = hasCoords ? Math.max(14, Math.min(86, (d!.locationX! / 1000) * 100)) : 50;
+    const pinTopPct = hasCoords ? Math.max(18, Math.min(80, (d!.locationY! / 1000) * 100)) : 50;
+    const subtitle = [d?.locationDistrict, d?.locationAddress].filter(Boolean).join(" · ");
+    const distanceLabel = d?.locationDistanceText
+        ? (d.locationDistanceText === "就在同一地点"
+            ? "就在同一地点"
+            : `距${d.locationDistanceTargetName || (msg.role === "user" ? "对方" : "你")} ${d.locationDistanceText}`)
+        : "";
+
     return (
         <div
-            className="chat-location-card w-[220px] rounded-xl overflow-hidden"
+            className="chat-location-card w-[238px] rounded-xl overflow-hidden"
         >
             <div
-                className="chat-location-map w-full h-[100px] flex items-center justify-center relative ui-map-gradient"
+                className="chat-location-map w-full h-[108px] relative ui-map-gradient overflow-hidden"
             >
                 {/* Grid pattern for map feel */}
                 <div
-                    className="absolute inset-0 opacity-15 ui-map-grid"
+                    className="absolute inset-0 opacity-20 ui-map-grid"
                 />
-                <div className="ts-36 relative z-[1]">📍</div>
+                {/* Subtle vector road decoration */}
+                <svg viewBox="0 0 240 108" className="absolute inset-0 w-full h-full opacity-35 pointer-events-none">
+                    <path d="M -10 72 Q 70 48, 130 66 T 250 40" fill="none" stroke="#ffffff" strokeWidth="5" strokeLinecap="round" />
+                    <path d="M 65 -10 Q 95 45, 82 118" fill="none" stroke="#ffffff" strokeWidth="3.5" strokeLinecap="round" />
+                    <path d="M 168 -10 Q 152 55, 184 118" fill="none" stroke="#ffffff" strokeWidth="2.5" strokeLinecap="round" />
+                </svg>
+                {d?.locationAtlasName && (
+                    <div
+                        className="absolute top-2 left-2 z-[2] px-2 py-0.5 rounded-full text-[10px] font-medium max-w-[155px] truncate"
+                        style={{ background: "rgba(255,255,255,0.88)", color: "#2d4234", backdropFilter: "blur(4px)" }}
+                    >
+                        🗺️ {d.locationAtlasName}
+                    </div>
+                )}
+                {hasCoords && (
+                    <div
+                        className="absolute top-2 right-2 z-[2] px-1.5 py-0.5 rounded-md text-[9.5px] font-mono"
+                        style={{ background: "rgba(38,53,43,0.72)", color: "#ffffff" }}
+                    >
+                        {Math.round(d!.locationX!)},{Math.round(d!.locationY!)}
+                    </div>
+                )}
+                <div
+                    className="absolute z-[2] -translate-x-1/2 -translate-y-1/2 flex flex-col items-center pointer-events-none"
+                    style={{ left: `${pinLeftPct}%`, top: `${pinTopPct}%` }}
+                >
+                    <div className="ts-28 leading-none drop-shadow-sm">📍</div>
+                </div>
+                {distanceLabel && (
+                    <div
+                        className="absolute bottom-2 right-2 z-[2] px-2 py-0.5 rounded-full text-[10.5px] font-semibold"
+                        style={{ background: "rgba(36, 102, 66, 0.9)", color: "#ffffff", boxShadow: "0 1px 4px rgba(0,0,0,0.16)" }}
+                    >
+                        {distanceLabel}
+                    </div>
+                )}
             </div>
-            <div className="chat-location-label px-3 py-2.5 bg-[var(--c-input)] flex items-center gap-2">
-                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="var(--c-success)" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+            <div className="chat-location-label px-3 py-2.5 bg-[var(--c-input)] flex items-start gap-2">
+                <svg className="shrink-0 mt-0.5" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="var(--c-success)" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
                     <path d="M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0 1 18 0z" />
                     <circle cx="12" cy="10" r="3" />
                 </svg>
-                <span className="ts-13 text-[var(--c-text)] font-medium">
-                    {d?.label || "位置"}
-                </span>
+                <div className="min-w-0 flex-1 flex flex-col gap-0.5">
+                    <span className="ts-13 text-[var(--c-text)] font-medium leading-snug break-words">
+                        {d?.label || "位置"}
+                    </span>
+                    {subtitle && (
+                        <span className="text-[11px] text-[var(--c-icon)] truncate">
+                            {subtitle}
+                        </span>
+                    )}
+                </div>
             </div>
         </div>
     );
