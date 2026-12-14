@@ -95,6 +95,16 @@ import { formatChatUiTime } from "@/lib/chat-time";
 import { parseActionTags } from "@/lib/action-parser";
 import { kvGet, kvSet, kvRemove } from "@/lib/kv-db";
 import { creditWalletBalance, payWithWalletBalance } from "@/lib/wallet-storage";
+import { ACCOUNT_NOTICE_EVENT, type AccountNoticeDetail } from "@/lib/account-storage";
+import { earn as earnRealAccount } from "@/lib/account-settlement";
+import {
+    acceptUnifiedTx,
+    declineUnifiedTx,
+    sendRedPacket as sendRealRedPacket,
+    sendTransfer as sendRealTransfer,
+    validateAndApplyAiProposal,
+} from "@/lib/account-transactions";
+import { getCharAccountId, USER_ACCOUNT_ID } from "@/lib/account-types";
 import { loadDeliveredShoppingGifts, type ShoppingGiftCandidate } from "@/lib/shopping-gift-utils";
 import { settleShoppingPaymentRequest } from "@/lib/shopping-payment-request";
 import type { RegexConfig } from "@/lib/settings-types";
@@ -1430,6 +1440,19 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
         return () => window.removeEventListener(CHAT_PLUGIN_TOAST_EVENT, handler);
     }, []);
 
+    // 真实账户系统站内轻量通知（副卡拒付/节日收入/意外开支/待确认请求，零轮询纯事件触发）
+    useEffect(() => {
+        const onAccountNotice = (e: Event) => {
+            const detail = (e as CustomEvent<AccountNoticeDetail>).detail;
+            if (!detail?.message) return;
+            clearTimeout(chatToastTimer.current);
+            setChatToast(`${detail.title ? `${detail.title}：` : ""}${detail.message}`);
+            chatToastTimer.current = setTimeout(() => setChatToast(null), 3200);
+        };
+        window.addEventListener(ACCOUNT_NOTICE_EVENT, onAccountNotice);
+        return () => window.removeEventListener(ACCOUNT_NOTICE_EVENT, onAccountNotice);
+    }, []);
+
     const effectiveBackgroundImage = useMemo(
         () => resolveChatBackgroundImage(session),
         [session.backgroundImage, session.isGroup, chatAppSettingsRevision],
@@ -2446,8 +2469,32 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
         }
 
         const refundReason = actionType === "decline_red_packet" ? "红包退回" : actionType === "decline_transfer" ? "转账退回" : null;
+        const charAccountId = !session.isGroup && session.contactId ? getCharAccountId(session.contactId) : null;
+        const accountTxId = targetMsg.mediaData?.accountTxId;
+        let nextBaseMediaData = targetMsg.mediaData;
+        if (charAccountId && accountTxId && (actionType === "accept_red_packet" || actionType === "accept_transfer")) {
+            acceptUnifiedTx(accountTxId, charAccountId);
+        } else if (charAccountId && accountTxId && (actionType === "decline_red_packet" || actionType === "decline_transfer")) {
+            const declined = declineUnifiedTx(accountTxId, charAccountId);
+            if (declined.ok) {
+                nextBaseMediaData = { ...targetMsg.mediaData, walletRefundTransactionId: `acct_refund_${accountTxId}` };
+            }
+        } else if (refundReason) {
+            nextBaseMediaData = refundOutgoingMoneyMessage(targetMsg, refundReason);
+        } else if (charAccountId && !accountTxId && (actionType === "accept_red_packet" || actionType === "accept_transfer")) {
+            // 兼容旧消息：补记角色入账
+            const amt = Math.round(Number(targetMsg.mediaData?.amount ?? 0));
+            if (amt > 0) {
+                earnRealAccount(charAccountId, {
+                    amount: amt,
+                    title: actionType === "accept_red_packet" ? `领取${userN}红包` : `收${userN}转账`,
+                    category: actionType === "accept_red_packet" ? "红包" : "转账",
+                    source: actionType === "accept_red_packet" ? "red_packet" : "transfer",
+                });
+            }
+        }
         const updatedMediaData = {
-            ...(refundReason ? refundOutgoingMoneyMessage(targetMsg, refundReason) : targetMsg.mediaData),
+            ...nextBaseMediaData,
             status: newStatus,
             ...(targetMediaType === "payment_request" ? {
                 paymentResolvedAt: new Date().toISOString(),
@@ -3262,7 +3309,45 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
             lifeStatusUpdate,
             lifeCommitmentUpdate,
             calendarReminders,
+            accountProposals,
         } = parseAIResponse(aiResponseText, previousState);
+        if (!session.isGroup && session.contactId && accountProposals && accountProposals.length > 0) {
+            const charAcctId = getCharAccountId(session.contactId);
+            for (const prop of accountProposals) {
+                if (prop.kind === "spend") {
+                    validateAndApplyAiProposal({
+                        kind: "spend",
+                        charAccountId: charAcctId,
+                        amount: prop.amount,
+                        title: prop.title,
+                        category: prop.category,
+                    });
+                } else if (prop.kind === "propose_subcard") {
+                    const res = validateAndApplyAiProposal({
+                        kind: "propose_subcard_to_user",
+                        charAccountId: charAcctId,
+                        monthlyLimit: prop.monthlyLimit,
+                        singleLimit: prop.singleLimit,
+                        note: prop.note,
+                    });
+                    if (res.applied) {
+                        showChatToast(`💳 ${character?.name || "对方"}提议为你开通副卡，请到钱包确认`);
+                    }
+                } else if (prop.kind === "request_payment") {
+                    const res = validateAndApplyAiProposal({
+                        kind: "request_user_payment",
+                        charAccountId: charAcctId,
+                        amount: prop.amount,
+                        requestKind: prop.requestKind,
+                        title: prop.title,
+                        note: prop.note,
+                    });
+                    if (res.applied) {
+                        showChatToast(`💰 ${character?.name || "对方"}发起收款请求，请到钱包确认`);
+                    }
+                }
+            }
+        }
         if (!session.isGroup && isCalendarLinkedToApps()) {
             consumeJustRecoveredContext(session.contactId);
             if (lifeStatusUpdate) {
@@ -3389,6 +3474,59 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                     mediaData: { pokeSender, pokeTarget },
                 });
                 continue;
+            }
+            // 真实账户系统：AI 发出的红包/转账/代付请求须经代码严格校验，不合理则纯剧情不动钱
+            if (!session.isGroup && session.contactId && (p.mediaType === "red_packet" || p.mediaType === "transfer" || p.mediaType === "payment_request")) {
+                const charAcctId = getCharAccountId(session.contactId);
+                const rawAmount = Math.round(Number(p.mediaData?.amount ?? 0));
+                if (p.mediaType === "red_packet") {
+                    const checked = validateAndApplyAiProposal({
+                        kind: "red_packet_to_user",
+                        charAccountId: charAcctId,
+                        amount: rawAmount,
+                        note: p.mediaData?.label,
+                    });
+                    pushFilteredPart({
+                        ...p,
+                        mediaData: {
+                            ...p.mediaData,
+                            ...(checked.applied && checked.tx
+                                ? { accountTxId: checked.tx.id }
+                                : { walletTransactionId: "story_only" }),
+                        },
+                    });
+                    continue;
+                }
+                if (p.mediaType === "transfer") {
+                    const checked = validateAndApplyAiProposal({
+                        kind: "transfer_to_user",
+                        charAccountId: charAcctId,
+                        amount: rawAmount,
+                        note: p.mediaData?.label,
+                    });
+                    pushFilteredPart({
+                        ...p,
+                        mediaData: {
+                            ...p.mediaData,
+                            ...(checked.applied && checked.tx
+                                ? { accountTxId: checked.tx.id }
+                                : { walletTransactionId: "story_only" }),
+                        },
+                    });
+                    continue;
+                }
+                if (p.mediaType === "payment_request") {
+                    validateAndApplyAiProposal({
+                        kind: "request_user_payment",
+                        charAccountId: charAcctId,
+                        amount: rawAmount,
+                        requestKind: "pay_for_me",
+                        title: p.mediaData?.paymentRequestItemsText?.slice(0, 24) || "代付请求",
+                        note: p.mediaData?.label,
+                    });
+                    pushFilteredPart(p);
+                    continue;
+                }
             }
             pushFilteredPart(p);
         }
@@ -3919,16 +4057,47 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
         mediaData: ChatMessage["mediaData"],
     ): { ok: boolean; mediaData?: ChatMessage["mediaData"] } => {
         if (mediaType !== "red_packet" && mediaType !== "transfer") return { ok: true, mediaData };
-        const amount = getMoneyMediaAmount(mediaData);
+        const amount = Math.round(getMoneyMediaAmount(mediaData));
         if (amount <= 0) {
-            showChatToast("金额无效");
+            showChatToast("金额需为正整数");
             return { ok: false };
         }
         const isRedPacket = mediaType === "red_packet";
+        // 私聊走真实账户统一交易账本（严格守恒：先入在途，对方领取入账/拒收或超24h自动退回）
+        if (!session.isGroup && session.contactId) {
+            const toAccountId = getCharAccountId(session.contactId);
+            const res = isRedPacket
+                ? sendRealRedPacket({
+                    fromAccountId: USER_ACCOUNT_ID,
+                    toAccountId,
+                    amount,
+                    note: mediaData?.label,
+                })
+                : sendRealTransfer({
+                    fromAccountId: USER_ACCOUNT_ID,
+                    toAccountId,
+                    amount,
+                    note: mediaData?.label,
+                    requireAcceptance: true,
+                });
+            if (!res.ok || !res.tx) {
+                showChatToast(res.error ?? "现金余额不足");
+                return { ok: false };
+            }
+            return {
+                ok: true,
+                mediaData: {
+                    ...mediaData,
+                    amount,
+                    accountTxId: res.tx.id,
+                    walletTransactionId: res.tx.id,
+                },
+            };
+        }
         const result = payWithWalletBalance({
             amount,
             title: isRedPacket ? "发红包" : "发转账",
-            detail: `${session.isGroup ? session.groupName || "群聊" : character?.name || "聊天"}：${isRedPacket ? "发红包" : "发转账"} ${amount.toFixed(2)} 元`,
+            detail: `${session.groupName || "群聊"}：${isRedPacket ? "发红包" : "发转账"} ¥${amount}`,
             category: isRedPacket ? "红包" : "转账",
         });
         if (!result.ok || !result.transaction) {
@@ -3939,6 +4108,7 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
             ok: true,
             mediaData: {
                 ...mediaData,
+                amount,
                 walletTransactionId: result.transaction.id,
             },
         };
@@ -3947,7 +4117,7 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
     const refundOutgoingMoneyMessage = (msg: ChatMessage, reason: "红包退回" | "转账退回"): ChatMessage["mediaData"] => {
         const data = msg.mediaData;
         if (!data?.walletTransactionId || data.walletRefundTransactionId) return data;
-        const amount = getMoneyMediaAmount(data);
+        const amount = Math.round(getMoneyMediaAmount(data));
         if (amount <= 0) return data;
         const result = creditWalletBalance(amount, reason, `${reason}：${data.label || msg.content || "聊天款项"}`, "聊天退款");
         if (!result.ok || !result.transaction) return data;
@@ -3957,15 +4127,42 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
         };
     };
 
-    const creditIncomingMoneyMessage = (msg: ChatMessage, actionType: string): ChatMessage => {
-        if (actionType !== "accept_red_packet" && actionType !== "accept_transfer") return msg;
+    const settleIncomingMoneyMessage = (msg: ChatMessage, actionType: string): ChatMessage => {
         const data = msg.mediaData;
+        if (actionType === "decline_red_packet" || actionType === "decline_transfer") {
+            if (data?.accountTxId) {
+                declineUnifiedTx(data.accountTxId, USER_ACCOUNT_ID);
+            }
+            return msg;
+        }
+        if (actionType !== "accept_red_packet" && actionType !== "accept_transfer") return msg;
         if (data?.walletDepositTransactionId) return msg;
+        // 校验未通过的 AI 提议：视为纯剧情，不动真实账户资金
+        if (data?.walletTransactionId === "story_only") {
+            showChatToast("该笔超出角色当前现金校验，仅作剧情互动");
+            return msg;
+        }
+        // 私聊统一账本交易：领取时从在途入 user 账，确保钱守恒
+        if (data?.accountTxId) {
+            const res = acceptUnifiedTx(data.accountTxId, USER_ACCOUNT_ID);
+            if (!res.ok) {
+                showChatToast(res.error || "该笔款项已处理或已超时退回");
+                return msg;
+            }
+            const updatedData = {
+                ...data,
+                walletDepositTransactionId: `acct_claim_${data.accountTxId}`,
+            };
+            updateMessageMediaData(msg.id, updatedData);
+            return { ...msg, mediaData: updatedData };
+        }
+        // 群聊或旧版兼容
+        if (!session.isGroup) return msg;
         const userName = userIdentity?.name || "你";
         const amount = actionType === "accept_red_packet"
             ? Number(data?.claimedAmounts?.[userName] ?? data?.amount ?? 0)
             : Number(data?.amount ?? 0);
-        const safeAmount = Number.isFinite(amount) ? Math.max(0, Math.round(amount * 100) / 100) : 0;
+        const safeAmount = Math.round(Number.isFinite(amount) ? Math.max(0, amount) : 0);
         if (safeAmount <= 0) return msg;
         const result = creditWalletBalance(
             safeAmount,
@@ -7747,7 +7944,7 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                     groupSize={session.isGroup ? (session.participantIds?.length || 0) + (session.isSpectator ? 0 : 1) : undefined}
                     onAccept={(updatedMsg, sysText, actionType) => {
                         const walletUpdatedMsg = updatedMsg.role === "assistant"
-                            ? creditIncomingMoneyMessage(updatedMsg, actionType)
+                            ? settleIncomingMoneyMessage(updatedMsg, actionType)
                             : updatedMsg;
                         setMessages(prev => prev.map(m => m.id === walletUpdatedMsg.id ? walletUpdatedMsg : m));
                         setMediaDetailMsg(null);

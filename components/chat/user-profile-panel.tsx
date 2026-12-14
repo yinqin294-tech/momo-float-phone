@@ -456,13 +456,13 @@ export function UserProfilePanel({ onClose, className }: UserProfilePanelProps) 
                     >
                         <div className="relative flex items-start justify-between gap-4">
                             <div>
-                                <div className="ts-11 font-semibold opacity-70 tracking-[0.18em] uppercase">Real Balance</div>
+                                <div className="ts-11 font-semibold opacity-70 tracking-[0.18em] uppercase">Real Account</div>
                                 <div className="ts-30 font-semibold mt-2" style={{ fontFamily: "Georgia, serif" }}>{walletSummary.totalLabel}</div>
                             </div>
-                            <span className="ts-11 font-semibold opacity-70 tracking-[0.18em] shrink-0" style={{ color: "#172033" }}>{walletSummary.cardCount}张银行卡</span>
+                            <span className="ts-11 font-semibold opacity-70 tracking-[0.18em] shrink-0" style={{ color: "#172033" }}>真实账户</span>
                         </div>
                         <div className="relative flex items-center justify-between gap-3">
-                            <span className="ts-12 opacity-75">余额管理 · 银行卡与流水</span>
+                            <span className="ts-12 opacity-75">现金与总资产 · 三餐账单 · 副卡与流水</span>
                             <span className="h-8 px-3 rounded-full bg-white/70 border border-white/80 ts-12 font-semibold flex items-center gap-1" style={{ color: "#246bfd" }}>
                                 查看
                                 <ChevronRight size={14} />

@@ -21,6 +21,7 @@ import { formatShoppingPaymentRequestHistory } from "./shopping-payment-request"
 import { buildGroupAdminBracketText } from "./group-admin";
 import { isCalendarLinkedToApps } from "./calendar-storage";
 import { buildCharacterLifeContextForPrompt, buildEffectiveCurrentScheduleText } from "./life-engine-storage";
+import { buildAccountPromptContext } from "./account-prompt";
 
 export type LLMMessageRole = "system" | "user" | "assistant" | "tool";
 export type LLMToolCallPayload = { id: string; name: string; args: Record<string, unknown>; thoughtSignature?: string };
@@ -441,6 +442,8 @@ function getMarkerContent(
         }
         case "calendarSchedule":
             return scheduleSummary?.trim() || null;
+        case "accountStatus":
+            return buildAccountPromptContext(character.id, character.name) || null;
         case "memoryCore":
             return coreMemories?.trim() || null;
         case "memoryLongTerm":

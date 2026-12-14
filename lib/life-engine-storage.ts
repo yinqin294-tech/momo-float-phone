@@ -21,6 +21,8 @@ import {
   loadUpcomingReminders,
   pruneForgottenRoutineSchedules,
 } from "./life-memory-bridge";
+import { getAccountLifeEffectSummary } from "./account-settlement";
+import { getCharAccountId } from "./account-types";
 
 const LIFE_ENGINE_STORAGE_KEY = "ai_phone_life_engine_v1";
 registerKvMigration(LIFE_ENGINE_STORAGE_KEY);
@@ -674,9 +676,17 @@ export function buildCharacterLifeContextForPrompt(
     }
 
     const decayedMood = applyMoodDecay(state.mood, now);
+    const accountEffect = getAccountLifeEffectSummary(getCharAccountId(characterId));
+    const energyPenalty = accountEffect.missedMealsStreak >= 2 ? Math.min(35, accountEffect.missedMealsStreak * 8) : 0;
+    const stabilityPenalty = accountEffect.hasWaterOrPowerCut ? 25 : accountEffect.hasOverdueBills ? 10 : 0;
+    const effectiveEnergy = clampMoodAxis(decayedMood.energy - energyPenalty);
+    const effectiveStability = clampMoodAxis(decayedMood.stability - stabilityPenalty);
     lines.push(
-      `此刻心情：愉悦 ${decayedMood.pleasure} / 活力 ${decayedMood.energy} / 安定 ${decayedMood.stability} / 连接感 ${decayedMood.connection}（范围 -100~100）。情绪底色：${state.mood.description || "平稳"}`,
+      `此刻心情：愉悦 ${decayedMood.pleasure} / 活力 ${effectiveEnergy} / 安定 ${effectiveStability} / 连接感 ${decayedMood.connection}（范围 -100~100）。情绪底色：${state.mood.description || "平稳"}`,
     );
+    if (accountEffect.summaryNote) {
+      lines.push(`现实财务与生活状态影响：${accountEffect.summaryNote}`);
+    }
 
     if (state.temporaryTrip) {
       lines.push(`当前正处于出行/出差中：目的地「${state.temporaryTrip.destination}」（${state.temporaryTrip.reason}）`);

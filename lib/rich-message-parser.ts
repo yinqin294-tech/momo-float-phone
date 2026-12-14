@@ -44,6 +44,27 @@ export interface ParsedLifeCommitmentUpdate {
     targetDate?: string;
 }
 
+export type ParsedAccountProposal =
+    | {
+        kind: "spend";
+        amount: number;
+        title: string;
+        category?: string;
+    }
+    | {
+        kind: "propose_subcard";
+        monthlyLimit: number;
+        singleLimit: number;
+        note?: string;
+    }
+    | {
+        kind: "request_payment";
+        requestKind: "collect" | "pay_for_me";
+        amount: number;
+        title: string;
+        note?: string;
+    };
+
 export interface ParsedAIResponse {
     parts: ParsedMessagePart[];
     /** 与历史合并后的完整状态快照（用于状态链传递与下一轮提示词） */
@@ -60,6 +81,8 @@ export interface ParsedAIResponse {
     lifeCommitmentUpdate?: ParsedLifeCommitmentUpdate;
     /** 角色在私聊/群聊中明确约定某天要做的事（立即写入日历备忘录，不展示标记） */
     calendarReminders?: ParsedCalendarReminder[];
+    /** 角色在聊天中发出的隐藏资金/副卡/收款提议（已从正文剥离，交代码校验后才生效） */
+    accountProposals?: ParsedAccountProposal[];
 }
 
 // ── Rich-media patterns (non-global, for single match with index) ──
@@ -729,6 +752,50 @@ function parseLifeCommitmentControl(rawText: string): ParsedLifeCommitmentUpdate
     return { kind, title, targetDate };
 }
 
+const ACCOUNT_PROPOSAL_SPEND_RE = /[\[【]\s*(?:账户花销|花销提议|记账支出)\s*[：:]\s*([^\]】\n]{1,120})\s*[\]】]/g;
+const ACCOUNT_PROPOSAL_SUBCARD_RE = /[\[【]\s*(?:副卡提议|开通副卡)\s*[：:]\s*([^\]】\n]{1,120})\s*[\]】]/g;
+const ACCOUNT_PROPOSAL_COLLECT_RE = /[\[【]\s*(?:收款请求|向用户收款)\s*[：:]\s*([^\]】\n]{1,120})\s*[\]】]/g;
+
+function parseAccountProposalControls(rawText: string): ParsedAccountProposal[] {
+    const proposals: ParsedAccountProposal[] = [];
+    const parseIntPositive = (raw?: string): number => {
+        const n = Math.round(Number(String(raw ?? "").replace(/[¥￥元,\s]/g, "")));
+        return Number.isFinite(n) && n > 0 ? n : 0;
+    };
+
+    for (const match of rawText.matchAll(ACCOUNT_PROPOSAL_SPEND_RE)) {
+        const segs = match[1].split(/[：:|｜]/).map(s => s.trim()).filter(Boolean);
+        const amount = parseIntPositive(segs[0]);
+        const title = segs[1] || "日常花销";
+        const category = segs[2];
+        if (amount > 0) {
+            proposals.push({ kind: "spend", amount, title, category });
+        }
+    }
+
+    for (const match of rawText.matchAll(ACCOUNT_PROPOSAL_SUBCARD_RE)) {
+        const segs = match[1].split(/[：:|｜]/).map(s => s.trim()).filter(Boolean);
+        const monthlyLimit = parseIntPositive(segs[0]);
+        if (monthlyLimit <= 0) continue;
+        const secondAsNum = parseIntPositive(segs[1]);
+        const singleLimit = secondAsNum > 0 ? Math.min(monthlyLimit, secondAsNum) : Math.max(1, Math.round(monthlyLimit * 0.4));
+        const note = secondAsNum > 0 ? segs[2] : segs[1];
+        proposals.push({ kind: "propose_subcard", monthlyLimit, singleLimit, note });
+    }
+
+    for (const match of rawText.matchAll(ACCOUNT_PROPOSAL_COLLECT_RE)) {
+        const segs = match[1].split(/[：:|｜]/).map(s => s.trim()).filter(Boolean);
+        const amount = parseIntPositive(segs[0]);
+        const title = segs[1] || "收款请求";
+        const note = segs[2];
+        if (amount > 0) {
+            proposals.push({ kind: "request_payment", requestKind: "collect", amount, title, note });
+        }
+    }
+
+    return proposals;
+}
+
 export function parseAIResponse(rawText: string, previousState: StateValue[]): ParsedAIResponse {
     const acceptedAvatarRecommendation = /[\[【]\s*接受头像推荐\s*[\]】]/.test(rawText);
     const declinedAvatarRecommendation = /[\[【]\s*拒绝头像推荐\s*[\]】]/.test(rawText);
@@ -737,6 +804,7 @@ export function parseAIResponse(rawText: string, previousState: StateValue[]): P
     const lifeStatusUpdate = parseLifeStatusControl(rawText);
     const lifeCommitmentUpdate = parseLifeCommitmentControl(rawText);
     const calendarReminders = parseCalendarReminderControls(rawText);
+    const accountProposals = parseAccountProposalControls(rawText);
     // 0. FIRST: extract ```html blocks and <style>+HTML before any processing
     const htmlBlockPlaceholders: { placeholder: string; original: string }[] = [];
     let protected_ = rawText;
@@ -779,6 +847,9 @@ export function parseAIResponse(rawText: string, previousState: StateValue[]): P
         .replace(/[\[【]\s*(?:给用户备注|给你备注|用户备注)\s*[：:]\s*[^\]】\n]{1,40}\s*[\]】]/g, "")
         .replace(/[\[【]\s*生活状态\s*[：:]\s*[^\]】\n]{1,120}\s*[\]】]/g, "")
         .replace(/[\[【]\s*生活约定\s*[：:]\s*[^\]】\n]{1,120}\s*[\]】]/g, "")
+        .replace(ACCOUNT_PROPOSAL_SPEND_RE, "")
+        .replace(ACCOUNT_PROPOSAL_SUBCARD_RE, "")
+        .replace(ACCOUNT_PROPOSAL_COLLECT_RE, "")
         .trim();
     actionCleaned = stripCalendarReminderControls(actionCleaned).trim();
     // 模型只返回控制标记时也保留一条自然可见的答复；否则没有消息落库，
@@ -848,5 +919,6 @@ export function parseAIResponse(rawText: string, previousState: StateValue[]): P
         lifeStatusUpdate,
         lifeCommitmentUpdate,
         calendarReminders: calendarReminders.length > 0 ? calendarReminders : undefined,
+        accountProposals: accountProposals.length > 0 ? accountProposals : undefined,
     };
 }
