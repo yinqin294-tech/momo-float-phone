@@ -181,12 +181,9 @@ function preserveCustomAppPresetPrompts(fresh: PresetConfig, previous: PresetCon
 
 // --- Presets ──────────────────────────────────────────
 
-const ACCOUNT_PRESET_PATCH_FLAG_KEY = "ai_phone_preset_account_patched_v1";
-
-/** 非破坏性补齐真实账户系统内置条目（不升 BUILTIN_PRESET_VERSION，绝不覆盖用户自定义预设内容） */
+/** 非破坏性补齐并自愈真实账户系统内置条目（不升 BUILTIN_PRESET_VERSION，绝不覆盖用户自定义的其他预设条目） */
 function patchMissingBuiltinAccountEntries(existing: PresetConfig): { preset: PresetConfig; changed: boolean } {
     if (typeof window === "undefined") return { preset: existing, changed: false };
-    if (kvGet(ACCOUNT_PRESET_PATCH_FLAG_KEY) === "1") return { preset: existing, changed: false };
 
     const fresh = createBuiltinPreset();
     const targetSpecs: Array<{ id: string; afterId: string }> = [
@@ -198,13 +195,26 @@ function patchMissingBuiltinAccountEntries(existing: PresetConfig): { preset: Pr
     let changed = false;
 
     for (const spec of targetSpecs) {
-        if (!nextPrompts.some(p => p.identifier === spec.id)) {
-            const template = fresh.prompts.find(p => p.identifier === spec.id);
-            if (template) {
-                nextPrompts.push(template);
+        const template = fresh.prompts.find(p => p.identifier === spec.id);
+        if (!template) continue;
+
+        const existingIdx = nextPrompts.findIndex(p => p.identifier === spec.id);
+        if (existingIdx < 0) {
+            nextPrompts.push(template);
+            changed = true;
+        } else {
+            const curr = nextPrompts[existingIdx];
+            const isBrokenName = !curr.name?.trim() || curr.name.trim() === "未命名提示词";
+            const isBrokenContent = !template.marker && !curr.content?.trim();
+            if (isBrokenName || isBrokenContent) {
+                nextPrompts[existingIdx] = {
+                    ...template,
+                    enabled: curr.enabled ?? template.enabled,
+                };
                 changed = true;
             }
         }
+
         if (!nextOrder.some(e => e.identifier === spec.id)) {
             const afterIdx = nextOrder.findIndex(e => e.identifier === spec.afterId);
             const entry: PromptOrderEntry = { identifier: spec.id, enabled: true };
@@ -217,7 +227,6 @@ function patchMissingBuiltinAccountEntries(existing: PresetConfig): { preset: Pr
         }
     }
 
-    kvSet(ACCOUNT_PRESET_PATCH_FLAG_KEY, "1");
     if (!changed) return { preset: existing, changed: false };
     return {
         preset: { ...existing, prompts: nextPrompts, prompt_order: nextOrder, updatedAt: getNow() },
