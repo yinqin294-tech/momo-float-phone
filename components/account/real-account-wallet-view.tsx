@@ -650,9 +650,9 @@ export function RealAccountWalletView({
         ) : null}
       </div>
 
-      {/* ── 下半部分流水区域（标题固定 + 流水列表超出自动在内部滑动） ── */}
-      <div className="px-4 pb-3 flex-1 min-h-0 flex flex-col">
-        <section className="flex-1 min-h-0 rounded-2xl bg-[var(--c-card)] flex flex-col border border-[var(--c-card-border)] overflow-hidden">
+      {/* ── 下半部分流水区域（直接铺到底部填满，标题固定 + 流水列表超出自动在内部滑动） ── */}
+      <div className="px-4 flex-1 min-h-0 flex flex-col">
+        <section className="flex-1 min-h-0 rounded-t-3xl bg-[var(--c-card)] flex flex-col border-t border-x border-[var(--c-card-border)] overflow-hidden">
           <div className="px-4 py-2.5 flex items-center justify-between gap-2 shrink-0 border-b border-[color-mix(in_srgb,var(--c-card-border)_45%,transparent)]">
             <h2 className="ts-14 font-bold text-[var(--c-text-title)]">账单流水</h2>
             <span className="ts-11 text-[var(--c-text)] opacity-55">
@@ -660,7 +660,12 @@ export function RealAccountWalletView({
             </span>
           </div>
 
-          <div className="px-4 flex-1 min-h-0 overflow-y-auto">
+          <div
+            className="px-4 flex-1 min-h-0 overflow-y-auto"
+            style={{
+              paddingBottom: totalPages > 1 ? "8px" : "calc(16px + env(safe-area-inset-bottom, 0px))",
+            }}
+          >
             {pageLedger.length === 0 ? (
               <div className="py-8 text-center ts-12 text-[var(--c-text)] opacity-60">暂无流水记录</div>
             ) : (
@@ -708,7 +713,12 @@ export function RealAccountWalletView({
           </div>
 
           {totalPages > 1 ? (
-            <div className="px-4 py-2.5 shrink-0 border-t border-[color-mix(in_srgb,var(--c-card-border)_45%,transparent)] flex items-center justify-between bg-[var(--c-card)]">
+            <div
+              className="px-4 pt-2.5 shrink-0 border-t border-[color-mix(in_srgb,var(--c-card-border)_45%,transparent)] flex items-center justify-between bg-[var(--c-card)]"
+              style={{
+                paddingBottom: "calc(12px + env(safe-area-inset-bottom, 0px))",
+              }}
+            >
               <button
                 type="button"
                 disabled={safePage <= 1}

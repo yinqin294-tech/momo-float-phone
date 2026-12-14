@@ -84,7 +84,7 @@ const PERIOD_LABELS: Record<RecurringPeriod, string> = {
   yearly: "每年",
 };
 
-// ── 通用悬浮弹窗壳（位置上提 + 外壳与标题栏固定 + 内部内容超出自动滑动） ─────────────────────────────
+// ── 通用悬浮弹窗壳（位置上提 + 全屏灰色遮罩到底部 + 外壳与标题栏固定 + 内部内容超出自动滑动） ─────────────────────────────
 
 function SheetShell({
   title,
@@ -99,13 +99,13 @@ function SheetShell({
 }) {
   return (
     <div
-      className="absolute inset-0 z-[90] flex items-center justify-center px-3 pt-2 pb-10"
+      className="fixed inset-0 z-[150] flex items-center justify-center px-3 pt-10 pb-8"
       style={{ background: "rgba(0,0,0,0.45)" }}
       role="presentation"
       onClick={onClose}
     >
       <div
-        className="w-full max-h-[82%] rounded-[26px] bg-[var(--c-card)] border border-[var(--c-card-border)] shadow-2xl flex flex-col overflow-hidden"
+        className="w-full max-h-[80%] rounded-[26px] bg-[var(--c-card)] border border-[var(--c-card-border)] shadow-2xl flex flex-col overflow-hidden"
         style={{
           marginBottom: "env(safe-area-inset-bottom, 8px)",
         }}

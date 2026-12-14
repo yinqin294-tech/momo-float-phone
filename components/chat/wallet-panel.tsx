@@ -53,7 +53,7 @@ export function WalletPanel({ onBack }: WalletPanelProps) {
   ) : null;
 
   return (
-    <PageShell title="钱包" onBack={onBack} className="wallet-page-root">
+    <PageShell title="钱包" onBack={onBack} className="wallet-page-root absolute inset-0 z-[100]">
       <style>{`
         .wallet-page-root {
           background: var(--c-page-body-bg) !important;
@@ -62,13 +62,20 @@ export function WalletPanel({ onBack }: WalletPanelProps) {
           height: 100%;
           overflow: hidden;
         }
-        .wallet-page-root .page-body {
-          flex: 1;
+        .wallet-page-root > .page-body {
+          flex: 1 1 auto;
           min-height: 0;
           overflow: hidden;
           position: relative;
           display: flex;
           flex-direction: column;
+          padding-bottom: 0 !important;
+          --chat-ios-bottom-scroll-spacer: 0px !important;
+        }
+        .wallet-page-root > .page-body::after {
+          display: none !important;
+          content: none !important;
+          flex: 0 0 0px !important;
         }
       `}</style>
       <RealAccountWalletView
