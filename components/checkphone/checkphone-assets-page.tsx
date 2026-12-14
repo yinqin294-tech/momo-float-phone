@@ -27,8 +27,17 @@ export function CheckPhoneAssetsPage({ character, onBack }: CheckPhoneAssetsPage
   }
 
   return (
-    <div className="cp-assets-module cp-assets-premium" style={{ position: "relative" }}>
-      <header className="cp-assets-appbar cp-appbar-minimal">
+    <div
+      className="cp-assets-module cp-assets-premium"
+      style={{
+        position: "relative",
+        display: "flex",
+        flexDirection: "column",
+        height: "100%",
+        overflow: "hidden",
+      }}
+    >
+      <header className="cp-assets-appbar cp-appbar-minimal shrink-0">
         <button type="button" className="cp-float-back" onClick={onBack} aria-label="Back">
           <ChevronLeft size={22} strokeWidth={2.5} />
         </button>
@@ -50,7 +59,17 @@ export function CheckPhoneAssetsPage({ character, onBack }: CheckPhoneAssetsPage
         </div>
       </header>
 
-      <div className="cp-assets-body" style={{ overflowY: "auto", position: "relative" }}>
+      <div
+        className="cp-assets-body"
+        style={{
+          flex: 1,
+          minHeight: 0,
+          overflow: "hidden",
+          position: "relative",
+          display: "flex",
+          flexDirection: "column",
+        }}
+      >
         <RealAccountWalletView
           key={`${accountId}:${refreshTick}`}
           accountId={accountId}

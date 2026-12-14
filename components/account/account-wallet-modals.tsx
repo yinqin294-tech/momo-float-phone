@@ -84,7 +84,7 @@ const PERIOD_LABELS: Record<RecurringPeriod, string> = {
   yearly: "每年",
 };
 
-// ── 通用底部弹窗壳 ─────────────────────────────
+// ── 通用悬浮弹窗壳（位置上提 + 外壳与标题栏固定 + 内部内容超出自动滑动） ─────────────────────────────
 
 function SheetShell({
   title,
@@ -99,20 +99,22 @@ function SheetShell({
 }) {
   return (
     <div
-      className="absolute inset-0 z-[90] flex items-end"
-      style={{ background: "rgba(0,0,0,0.42)" }}
+      className="absolute inset-0 z-[90] flex items-center justify-center px-3 pt-2 pb-10"
+      style={{ background: "rgba(0,0,0,0.45)" }}
       role="presentation"
       onClick={onClose}
     >
       <div
-        className="w-full max-h-[84%] rounded-t-[24px] bg-[var(--c-page-body-bg)] p-4 flex flex-col gap-3 overflow-y-auto"
-        style={{ paddingBottom: "calc(18px + env(safe-area-inset-bottom, 0px))" }}
+        className="w-full max-h-[82%] rounded-[26px] bg-[var(--c-card)] border border-[var(--c-card-border)] shadow-2xl flex flex-col overflow-hidden"
+        style={{
+          marginBottom: "env(safe-area-inset-bottom, 8px)",
+        }}
         role="dialog"
         aria-modal="true"
         aria-label={title}
         onClick={e => e.stopPropagation()}
       >
-        <div className="flex items-start justify-between gap-3">
+        <div className="px-4 pt-4 pb-3 border-b border-[color-mix(in_srgb,var(--c-card-border)_55%,transparent)] flex items-start justify-between gap-3 shrink-0 bg-[var(--c-card)]">
           <div className="min-w-0">
             <div className="ts-16 font-bold text-[var(--c-text-title)]">{title}</div>
             {subtitle ? <div className="ts-11 text-[var(--c-text)] opacity-60 mt-0.5">{subtitle}</div> : null}
@@ -120,13 +122,15 @@ function SheetShell({
           <button
             type="button"
             onClick={onClose}
-            className="w-8 h-8 rounded-full flex items-center justify-center bg-[var(--c-card)] text-[var(--c-text)]"
+            className="w-8 h-8 rounded-full flex items-center justify-center bg-[var(--c-input)] text-[var(--c-text)] shrink-0"
             aria-label="关闭"
           >
             <X size={16} />
           </button>
         </div>
-        {children}
+        <div className="p-4 flex-1 min-h-0 overflow-y-auto flex flex-col gap-3 bg-[var(--c-page-body-bg)]">
+          {children}
+        </div>
       </div>
     </div>
   );

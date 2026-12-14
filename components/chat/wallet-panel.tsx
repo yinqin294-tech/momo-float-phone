@@ -57,10 +57,18 @@ export function WalletPanel({ onBack }: WalletPanelProps) {
       <style>{`
         .wallet-page-root {
           background: var(--c-page-body-bg) !important;
+          display: flex;
+          flex-direction: column;
+          height: 100%;
+          overflow: hidden;
         }
         .wallet-page-root .page-body {
-          overflow-y: auto;
+          flex: 1;
+          min-height: 0;
+          overflow: hidden;
           position: relative;
+          display: flex;
+          flex-direction: column;
         }
       `}</style>
       <RealAccountWalletView
