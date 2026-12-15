@@ -19,6 +19,7 @@ import {
 } from "lucide-react";
 import { Input } from "../ui/form";
 import { Avatar } from "../ui/primitives";
+import { CalendarAutoScrollBox } from "./auto-scroll-box";
 import { loadCharacters } from "@/lib/character-storage";
 import {
   resolveSelectedAutoCharacterIds,
@@ -622,10 +623,10 @@ export function CalendarLifeDrawer({
                   </button>
 
                   {config.lifeEngineAutoSync !== false && allChars.length > 0 && (
-                    <div className="calendar-menstrual-care-body" style={{ padding: "2px 4px 8px" }}>
-                      <div className="flex items-center justify-between gap-2">
+                    <div className="calendar-menstrual-care-body calendar-auto-panel-body" style={{ padding: "6px 4px 8px" }}>
+                      <div className="calendar-auto-toolbar">
                         <span className="menu-desc">选择允许自动生成日程的角色</span>
-                        <div className="flex gap-1.5">
+                        <div className="calendar-auto-toolbar-actions">
                           <button
                             type="button"
                             className="calendar-mini-btn"
@@ -646,7 +647,12 @@ export function CalendarLifeDrawer({
                           >清空</button>
                         </div>
                       </div>
-                      <div className="calendar-period-care-avatars">
+                      <CalendarAutoScrollBox
+                        maxHeight={208}
+                        contentClassName="calendar-period-care-avatars"
+                        watchKey={allChars.length}
+                        hintText="下滑查看更多角色"
+                      >
                         {allChars.map(char => {
                           const active = selectedLifeIds.includes(char.id);
                           return (
@@ -662,7 +668,7 @@ export function CalendarLifeDrawer({
                             </button>
                           );
                         })}
-                      </div>
+                      </CalendarAutoScrollBox>
                     </div>
                   )}
 
@@ -695,10 +701,10 @@ export function CalendarLifeDrawer({
                   </button>
 
                   {config.autoGenerateEnabled && allChars.length > 0 && (
-                    <div className="calendar-menstrual-care-body" style={{ padding: "2px 4px 8px" }}>
-                      <div className="flex items-center justify-between gap-2">
+                    <div className="calendar-menstrual-care-body calendar-auto-panel-body" style={{ padding: "6px 4px 8px" }}>
+                      <div className="calendar-auto-toolbar">
                         <span className="menu-desc">选择旧版每周自动生成的角色</span>
-                        <div className="flex gap-1.5">
+                        <div className="calendar-auto-toolbar-actions">
                           <button
                             type="button"
                             className="calendar-mini-btn"
@@ -719,7 +725,12 @@ export function CalendarLifeDrawer({
                           >清空</button>
                         </div>
                       </div>
-                      <div className="calendar-period-care-avatars">
+                      <CalendarAutoScrollBox
+                        maxHeight={208}
+                        contentClassName="calendar-period-care-avatars"
+                        watchKey={allChars.length}
+                        hintText="下滑查看更多角色"
+                      >
                         {allChars.map(char => {
                           const active = selectedWeeklyIds.includes(char.id);
                           return (
@@ -735,7 +746,7 @@ export function CalendarLifeDrawer({
                             </button>
                           );
                         })}
-                      </div>
+                      </CalendarAutoScrollBox>
                     </div>
                   )}
                 </>

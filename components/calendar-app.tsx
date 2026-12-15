@@ -51,6 +51,7 @@ import { CalendarMonthPage } from "./calendar/month-page";
 import { CalendarDetailPage } from "./calendar/detail-page";
 import { CalendarEventEditModal, type CalendarEventDraft } from "./calendar/event-edit-modal";
 import { CalendarLifeDrawer, CalendarLifeStatusBar } from "./calendar/life-panel";
+import { CalendarAutoScrollBox } from "./calendar/auto-scroll-box";
 import { LIFE_ENGINE_UPDATED_EVENT, loadCharacterLifeState, runLifeRoutinePruneNow } from "@/lib/life-engine-storage";
 import { maybeAutoSyncCharacterLife, simulateCharacterLifeToNow } from "@/lib/life-engine";
 import type { CharacterLifeState } from "@/lib/life-engine-types";
@@ -1020,7 +1021,12 @@ export function PhoneCalendarApp({
                     <div className="calendar-menstrual-care-section">
                       <label className="menu-desc ml-1">选择角色</label>
                       {periodCareCharacterOptions.length > 0 ? (
-                        <div className="calendar-period-care-avatars">
+                        <CalendarAutoScrollBox
+                          maxHeight={208}
+                          contentClassName="calendar-period-care-avatars"
+                          watchKey={periodCareCharacterOptions.length}
+                          hintText="下滑查看更多角色"
+                        >
                           {periodCareCharacterOptions.map(option => {
                             const selected = menstrualDraft.periodCareCharacterIds.includes(option.characterId);
                             return (
@@ -1036,7 +1042,7 @@ export function PhoneCalendarApp({
                               </button>
                             );
                           })}
-                        </div>
+                        </CalendarAutoScrollBox>
                       ) : (
                         <div className="calendar-menstrual-empty">已有聊天会话的角色会显示在这里。</div>
                       )}
@@ -1107,7 +1113,7 @@ export function PhoneCalendarApp({
 
       {showAutoConfirm && (
         <div className="modal-overlay calendar-edit-modal-overlay" onClick={() => setShowAutoConfirm(false)}>
-          <div className="calendar-edit-modal calendar-menstrual-modal" onClick={e => e.stopPropagation()}>
+          <div className="calendar-edit-modal calendar-menstrual-modal calendar-auto-modal" onClick={e => e.stopPropagation()}>
             <div className="modal-header" data-ui="modal-header">
               <button onClick={() => setShowAutoConfirm(false)} className="modal-header-btn modal-header-btn-muted" aria-label="返回">
                 <ChevronLeft size={18} />
@@ -1136,9 +1142,9 @@ export function PhoneCalendarApp({
               </button>
             </div>
 
-            <div className="modal-body hide-scrollbar flex flex-col gap-3 pb-8" data-ui="modal-body">
+            <div className="modal-body calendar-auto-modal-body flex flex-col gap-3.5 pb-6" data-ui="modal-body">
               {/* 新版：生活轨迹自动补全 */}
-              <div className="calendar-menstrual-care-panel">
+              <div className="calendar-menstrual-care-panel calendar-auto-panel">
                 <button
                   type="button"
                   className="calendar-menstrual-care-toggle"
@@ -1158,12 +1164,12 @@ export function PhoneCalendarApp({
                 </button>
 
                 {autoDraft.lifeEngineAutoSync ? (
-                  <div className="calendar-menstrual-care-body">
-                    <div className="flex items-center justify-between gap-2">
-                      <label className="menu-desc ml-1">
+                  <div className="calendar-menstrual-care-body calendar-auto-panel-body">
+                    <div className="calendar-auto-toolbar">
+                      <label className="menu-desc">
                         选择角色（已选 {autoDraft.lifeEngineAutoSyncCharacterIds.length}/{characterOwners.length}）
                       </label>
-                      <div className="flex gap-1.5">
+                      <div className="calendar-auto-toolbar-actions">
                         <button
                           type="button"
                           className="calendar-mini-btn"
@@ -1187,7 +1193,12 @@ export function PhoneCalendarApp({
                       </div>
                     </div>
                     {characterOwners.length > 0 ? (
-                      <div className="calendar-period-care-avatars">
+                      <CalendarAutoScrollBox
+                        maxHeight={208}
+                        contentClassName="calendar-period-care-avatars"
+                        watchKey={characterOwners.length}
+                        hintText="下滑查看更多角色"
+                      >
                         {characterOwners.map(option => {
                           const selected = autoDraft.lifeEngineAutoSyncCharacterIds.includes(option.ownerId);
                           return (
@@ -1208,7 +1219,7 @@ export function PhoneCalendarApp({
                             </button>
                           );
                         })}
-                      </div>
+                      </CalendarAutoScrollBox>
                     ) : (
                       <div className="calendar-menstrual-empty">暂无角色</div>
                     )}
@@ -1217,7 +1228,7 @@ export function PhoneCalendarApp({
               </div>
 
               {/* 旧版：每周自动生成周日程 */}
-              <div className="calendar-menstrual-care-panel">
+              <div className="calendar-menstrual-care-panel calendar-auto-panel">
                 <button
                   type="button"
                   className="calendar-menstrual-care-toggle"
@@ -1237,12 +1248,12 @@ export function PhoneCalendarApp({
                 </button>
 
                 {autoDraft.autoGenerateEnabled ? (
-                  <div className="calendar-menstrual-care-body">
-                    <div className="flex items-center justify-between gap-2">
-                      <label className="menu-desc ml-1">
+                  <div className="calendar-menstrual-care-body calendar-auto-panel-body">
+                    <div className="calendar-auto-toolbar">
+                      <label className="menu-desc">
                         选择角色（已选 {autoDraft.autoGenerateCharacterIds.length}/{characterOwners.length}）
                       </label>
-                      <div className="flex gap-1.5">
+                      <div className="calendar-auto-toolbar-actions">
                         <button
                           type="button"
                           className="calendar-mini-btn"
@@ -1266,7 +1277,12 @@ export function PhoneCalendarApp({
                       </div>
                     </div>
                     {characterOwners.length > 0 ? (
-                      <div className="calendar-period-care-avatars">
+                      <CalendarAutoScrollBox
+                        maxHeight={208}
+                        contentClassName="calendar-period-care-avatars"
+                        watchKey={characterOwners.length}
+                        hintText="下滑查看更多角色"
+                      >
                         {characterOwners.map(option => {
                           const selected = autoDraft.autoGenerateCharacterIds.includes(option.ownerId);
                           return (
@@ -1287,7 +1303,7 @@ export function PhoneCalendarApp({
                             </button>
                           );
                         })}
-                      </div>
+                      </CalendarAutoScrollBox>
                     ) : (
                       <div className="calendar-menstrual-empty">暂无角色</div>
                     )}
