@@ -1,0 +1,955 @@
+"use client";
+
+import { useMemo, useState } from "react";
+import {
+  ArrowDownToLine,
+  ArrowUpFromLine,
+  Building2,
+  CreditCard,
+  KeyRound,
+  Landmark,
+  Lock,
+  MessageSquareText,
+  Plus,
+  ShieldCheck,
+  Sparkles,
+} from "lucide-react";
+
+import {
+  computeNonCashTotal,
+  formatCnyInt,
+  resolveNonCashAssetValue,
+  toPositiveInt,
+} from "@/lib/account-storage";
+import type { AccountHotState } from "@/lib/account-types";
+import {
+  addBankCardToAccount,
+  applyForBankLoan,
+  askBankManagerAdvice,
+  computeLoanQuotaSummary,
+  createTermDeposit,
+  depositToDemand,
+  previewLoanDetail,
+  redeemTermDeposit,
+  repayContract,
+  setDemandAutoCoverEnabled,
+  toggleTermAutoRollover,
+  updateBankCardPassword,
+  withdrawFromDemand,
+} from "@/lib/finance-bank-engine";
+import {
+  computeAccountDemandTotal,
+  computeAccountTermTotal,
+  loadBankProfile,
+} from "@/lib/finance-storage";
+import type { AccountFinanceHot, BankCardItem, RepaymentMode } from "@/lib/finance-types";
+
+type FinanceBankTabProps = {
+  accountId: string;
+  hot: AccountHotState;
+  fin: AccountFinanceHot;
+  readOnly: boolean;
+  onChanged: (msg?: string) => void;
+};
+
+const CREDIT_BADGE: Record<AccountFinanceHot["creditImpression"], { label: string; color: string }> = {
+  good: { label: "信用良好", color: "var(--c-success)" },
+  normal: { label: "信用一般", color: "#d97706" },
+  bad: { label: "信用较差", color: "var(--c-danger)" },
+};
+
+export function FinanceBankTab({
+  accountId,
+  hot,
+  fin,
+  readOnly,
+  onChanged,
+}: FinanceBankTabProps) {
+  const bank = useMemo(() => loadBankProfile(), [fin.updatedAt]);
+  const quota = useMemo(() => computeLoanQuotaSummary(accountId), [accountId, hot.updatedAt, fin.updatedAt]);
+  const demandTotal = computeAccountDemandTotal(fin);
+  const termTotal = computeAccountTermTotal(fin);
+  const creditInfo = CREDIT_BADGE[fin.creditImpression] || CREDIT_BADGE.good;
+
+  const activeTerms = useMemo(
+    () => fin.contracts.filter(c => c.kind === "term" && c.status === "active"),
+    [fin.contracts],
+  );
+  const activeLoans = useMemo(
+    () => fin.contracts.filter(c => c.kind === "loan" && (c.status === "active" || c.status === "overdue")),
+    [fin.contracts],
+  );
+  const unpledgedAssets = useMemo(
+    () =>
+      hot.nonCash
+        .filter(a => !a.pledgedByContractId)
+        .map(a => ({ asset: a, value: resolveNonCashAssetValue(a, accountId) }))
+        .filter(item => item.value >= 1000),
+    [hot.nonCash, accountId],
+  );
+
+  // 活期存取操作状态
+  const [activeCardAction, setActiveCardAction] = useState<{
+    card: BankCardItem;
+    mode: "deposit" | "withdraw" | "password";
+  } | null>(null);
+  const [cardAmountText, setCardAmountText] = useState("1000");
+  const [cardPwdInput, setCardPwdInput] = useState("");
+  const [newCardPwd, setNewCardPwd] = useState("");
+  const [newCardHint, setNewCardHint] = useState("");
+  const [actionError, setActionError] = useState<string | null>(null);
+
+  // 新增银行卡
+  const [showAddCard, setShowAddCard] = useState(false);
+  const [addCardLabel, setAddCardLabel] = useState("备用储蓄卡");
+  const [addCardPwd, setAddCardPwd] = useState("");
+  const [addCardHint, setAddCardHint] = useState("");
+
+  // 新开定期
+  const [showNewTerm, setShowNewTerm] = useState(false);
+  const [termTierId, setTermTierId] = useState(bank.termTiers[0]?.id || "term_3m");
+  const [termAmountText, setTermAmountText] = useState("5000");
+  const [termAutoRollover, setTermAutoRollover] = useState(false);
+  const [termFromSource, setTermFromSource] = useState<"demand" | "cash">("demand");
+
+  // 申请贷款
+  const [showNewLoan, setShowNewLoan] = useState(false);
+  const [loanKind, setLoanKind] = useState<"credit" | "mortgage">("credit");
+  const [loanAmountText, setLoanAmountText] = useState("5000");
+  const [loanTermDays, setLoanTermDays] = useState("180");
+  const [loanRepayMode, setLoanRepayMode] = useState<RepaymentMode>("monthly");
+  const [loanCollateralId, setLoanCollateralId] = useState("");
+  const [loanNote, setLoanNote] = useState("");
+
+  // 部分还款弹窗状态
+  const [repayLoanId, setRepayLoanId] = useState<string | null>(null);
+  const [repayPartText, setRepayPartText] = useState("");
+
+  // 客户经理咨询
+  const [managerQuestion, setManagerQuestion] = useState("");
+  const [askingManager, setAskingManager] = useState(false);
+  const [managerAnswer, setManagerAnswer] = useState<string | null>(
+    fin.managerAdviceCache?.answer || null,
+  );
+
+  const loanPreview = useMemo(() => {
+    const p = toPositiveInt(loanAmountText);
+    if (p <= 0) return null;
+    return previewLoanDetail({
+      accountId,
+      principal: p,
+      termDays: Number(loanTermDays) || 180,
+      repaymentMode: loanRepayMode,
+      collateralAssetId: loanKind === "mortgage" && loanCollateralId ? loanCollateralId : undefined,
+    });
+  }, [accountId, loanAmountText, loanTermDays, loanRepayMode, loanKind, loanCollateralId]);
+
+  function handleCardActionSubmit() {
+    if (!activeCardAction) return;
+    setActionError(null);
+    const { card, mode } = activeCardAction;
+    if (mode === "deposit") {
+      const amount = toPositiveInt(cardAmountText);
+      const res = depositToDemand({ accountId, cardId: card.id, amount });
+      if (!res.ok) {
+        setActionError(res.error || "存入失败");
+        return;
+      }
+      setActiveCardAction(null);
+      onChanged(`已存入活期 ${formatCnyInt(amount)}`);
+      return;
+    }
+    if (mode === "withdraw") {
+      const amount = toPositiveInt(cardAmountText);
+      const res = withdrawFromDemand({
+        accountId,
+        cardId: card.id,
+        amount,
+        cardPassword: cardPwdInput,
+      });
+      if (!res.ok) {
+        setActionError(res.error || "支取失败");
+        return;
+      }
+      setActiveCardAction(null);
+      setCardPwdInput("");
+      const intTip = res.settledInterest ? `（同步结息 ${formatCnyInt(res.settledInterest)}）` : "";
+      onChanged(`已取出活期 ${formatCnyInt(amount)}${intTip}`);
+      return;
+    }
+    if (mode === "password") {
+      const res = updateBankCardPassword({
+        accountId,
+        cardId: card.id,
+        newPassword: newCardPwd,
+        passwordHint: newCardHint,
+      });
+      if (!res.ok) {
+        setActionError(res.error || "修改失败");
+        return;
+      }
+      setActiveCardAction(null);
+      setNewCardPwd("");
+      onChanged("银行卡密码已更新");
+    }
+  }
+
+  function handleAddCard() {
+    const res = addBankCardToAccount({
+      accountId,
+      cardLabel: addCardLabel,
+      password: addCardPwd,
+      passwordHint: addCardHint,
+    });
+    if (!res.ok) {
+      onChanged(res.error || "开卡失败");
+      return;
+    }
+    setShowAddCard(false);
+    setAddCardPwd("");
+    setAddCardHint("");
+    onChanged("已新增储蓄卡");
+  }
+
+  function handleCreateTerm() {
+    const amount = toPositiveInt(termAmountText);
+    const res = createTermDeposit({
+      accountId,
+      amount,
+      tierId: termTierId,
+      autoRollover: termAutoRollover,
+      fromSource: termFromSource,
+    });
+    if (!res.ok) {
+      onChanged(res.error || "办理定期失败");
+      return;
+    }
+    setShowNewTerm(false);
+    onChanged(`已办理定期存单 ${formatCnyInt(amount)}`);
+  }
+
+  function handleApplyLoan() {
+    const principal = toPositiveInt(loanAmountText);
+    const res = applyForBankLoan({
+      accountId,
+      principal,
+      termDays: Number(loanTermDays) || 180,
+      repaymentMode: loanRepayMode,
+      collateralAssetId: loanKind === "mortgage" && loanCollateralId ? loanCollateralId : undefined,
+      note: loanNote,
+    });
+    if (!res.ok) {
+      onChanged(res.error || "贷款申请未通过");
+      return;
+    }
+    setShowNewLoan(false);
+    setLoanNote("");
+    onChanged(`贷款 ${formatCnyInt(principal)} 已获批放款`);
+  }
+
+  async function handleAskManager() {
+    if (!managerQuestion.trim()) return;
+    setAskingManager(true);
+    const res = await askBankManagerAdvice(accountId, managerQuestion.trim());
+    setAskingManager(false);
+    setManagerAnswer(res.answer);
+    if (!res.ok && res.error) {
+      onChanged(res.error);
+    } else {
+      onChanged();
+    }
+  }
+
+  return (
+    <div className="flex flex-col gap-3 pb-4">
+      {/* ── 银行总览卡 ── */}
+      <section className="rounded-3xl bg-[var(--c-card)] border border-[var(--c-card-border)] p-4 flex flex-col gap-3">
+        <div className="flex items-start justify-between gap-2">
+          <div className="min-w-0">
+            <div className="flex items-center gap-1.5 ts-15 font-bold text-[var(--c-text-title)]">
+              <Landmark size={16} className="text-[var(--c-icon-active)] shrink-0" />
+              <span className="truncate">{bank.bankName}</span>
+            </div>
+            <div className="ts-11 text-[var(--c-text)] opacity-60 mt-0.5">
+              活期年化 {(bank.demandAnnualRate * 100).toFixed(2)}% · 逾期日罚息 {(bank.dailyPenaltyRate * 100).toFixed(2)}%
+            </div>
+          </div>
+          <span
+            className="px-2.5 py-1 rounded-full ts-11 font-bold shrink-0"
+            style={{
+              color: creditInfo.color,
+              background: `color-mix(in srgb, ${creditInfo.color} 12%, var(--c-input))`,
+            }}
+          >
+            {creditInfo.label}
+          </span>
+        </div>
+
+        <div className="grid grid-cols-2 gap-2.5">
+          <div className="rounded-2xl bg-[var(--c-input)] px-3 py-2.5">
+            <div className="ts-11 opacity-65">银行活期存款</div>
+            <div className="ts-18 font-extrabold text-[var(--c-text-title)] mt-0.5">
+              {formatCnyInt(demandTotal)}
+            </div>
+          </div>
+          <div className="rounded-2xl bg-[var(--c-input)] px-3 py-2.5">
+            <div className="ts-11 opacity-65">在途定期存款</div>
+            <div className="ts-18 font-extrabold text-[var(--c-text-title)] mt-0.5">
+              {formatCnyInt(termTotal)}
+            </div>
+          </div>
+        </div>
+
+        {!readOnly ? (
+          <label className="flex items-center justify-between gap-2 pt-1 border-t border-[color-mix(in_srgb,var(--c-card-border)_50%,transparent)]">
+            <div className="min-w-0">
+              <div className="ts-12 font-semibold text-[var(--c-text-title)]">现金不足时活期自动补扣</div>
+              <div className="ts-10 opacity-60">吃饭或缴固定账单现金不够时自动从银行卡活期划转</div>
+            </div>
+            <input
+              type="checkbox"
+              checked={fin.settings.autoCoverFromDemand}
+              onChange={e => {
+                setDemandAutoCoverEnabled(accountId, e.target.checked);
+                onChanged(e.target.checked ? "已开启活期自动补扣" : "已关闭活期自动补扣");
+              }}
+              className="w-4 h-4 accent-[var(--c-icon-active)] shrink-0"
+            />
+          </label>
+        ) : null}
+      </section>
+
+      {/* ── 银行卡与活期存取 ── */}
+      <section className="rounded-3xl bg-[var(--c-card)] border border-[var(--c-card-border)] p-4 flex flex-col gap-2.5">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5 ts-14 font-bold text-[var(--c-text-title)]">
+            <CreditCard size={15} className="text-[var(--c-icon-active)]" />
+            名下银行卡（{fin.bankCards.length}/3）
+          </div>
+          {!readOnly && fin.bankCards.length < 3 ? (
+            <button
+              type="button"
+              onClick={() => setShowAddCard(v => !v)}
+              className="px-2.5 py-1 rounded-xl bg-[var(--c-input)] ts-11 font-semibold text-[var(--c-icon-active)] flex items-center gap-1"
+            >
+              <Plus size={12} /> 办新卡
+            </button>
+          ) : null}
+        </div>
+
+        {showAddCard && !readOnly ? (
+          <div className="rounded-2xl bg-[var(--c-input)] p-3 flex flex-col gap-2">
+            <input
+              type="text"
+              value={addCardLabel}
+              onChange={e => setAddCardLabel(e.target.value)}
+              maxLength={16}
+              placeholder="卡片标签（如：储蓄黑金卡）"
+              className="w-full rounded-xl px-3 py-2 ts-12 bg-[var(--c-card)] border border-[var(--c-card-border)]"
+            />
+            <div className="grid grid-cols-2 gap-2">
+              <input
+                type="password"
+                inputMode="numeric"
+                maxLength={6}
+                value={addCardPwd}
+                onChange={e => setAddCardPwd(e.target.value.replace(/\D/g, "").slice(0, 6))}
+                placeholder="6 位数字密码"
+                className="w-full rounded-xl px-3 py-2 ts-12 bg-[var(--c-card)] border border-[var(--c-card-border)]"
+              />
+              <input
+                type="text"
+                value={addCardHint}
+                onChange={e => setAddCardHint(e.target.value)}
+                maxLength={24}
+                placeholder="密码提示（可选）"
+                className="w-full rounded-xl px-3 py-2 ts-12 bg-[var(--c-card)] border border-[var(--c-card-border)]"
+              />
+            </div>
+            <button
+              type="button"
+              onClick={handleAddCard}
+              className="py-2 rounded-xl ts-12 font-bold text-white"
+              style={{ background: "var(--c-icon-active)" }}
+            >
+              确认办卡
+            </button>
+          </div>
+        ) : null}
+
+        {fin.bankCards.map(card => (
+          <div key={card.id} className="rounded-2xl bg-[var(--c-input)] p-3 flex flex-col gap-2">
+            <div className="flex items-start justify-between gap-2">
+              <div className="min-w-0">
+                <div className="flex items-center gap-1.5 ts-13 font-bold text-[var(--c-text-title)]">
+                  <span>{card.cardLabel}</span>
+                  {card.isPrimary ? (
+                    <span className="px-1.5 py-0.5 rounded-md ts-10 bg-[var(--c-card)] text-[var(--c-icon-active)]">
+                      主卡
+                    </span>
+                  ) : null}
+                </div>
+                <div className="ts-11 opacity-65 mt-0.5">
+                  {card.bankName} · {card.cardNumber}
+                </div>
+              </div>
+              <div className="text-right shrink-0">
+                <div className="ts-15 font-extrabold text-[var(--c-text-title)]">
+                  {formatCnyInt(card.demandBalance)}
+                </div>
+                {card.unsettledInterest >= 0.01 ? (
+                  <div className="ts-10 opacity-60">待结息 ¥{card.unsettledInterest.toFixed(2)}</div>
+                ) : null}
+              </div>
+            </div>
+
+            {!readOnly ? (
+              <div className="grid grid-cols-3 gap-1.5 pt-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActiveCardAction({ card, mode: "deposit" });
+                    setCardAmountText("1000");
+                    setActionError(null);
+                  }}
+                  className="py-1.5 rounded-xl bg-[var(--c-card)] ts-11 font-semibold text-[var(--c-text-title)] flex items-center justify-center gap-1 border border-[var(--c-card-border)]"
+                >
+                  <ArrowDownToLine size={12} /> 存入
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActiveCardAction({ card, mode: "withdraw" });
+                    setCardAmountText(String(Math.min(1000, card.demandBalance || 1000)));
+                    setCardPwdInput("");
+                    setActionError(null);
+                  }}
+                  className="py-1.5 rounded-xl bg-[var(--c-card)] ts-11 font-semibold text-[var(--c-text-title)] flex items-center justify-center gap-1 border border-[var(--c-card-border)]"
+                >
+                  <ArrowUpFromLine size={12} /> 取出
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActiveCardAction({ card, mode: "password" });
+                    setNewCardPwd("");
+                    setNewCardHint(card.passwordHint || "");
+                    setActionError(null);
+                  }}
+                  className="py-1.5 rounded-xl bg-[var(--c-card)] ts-11 font-semibold text-[var(--c-text)] flex items-center justify-center gap-1 border border-[var(--c-card-border)]"
+                >
+                  <KeyRound size={12} /> 改密
+                </button>
+              </div>
+            ) : null}
+
+            {activeCardAction && activeCardAction.card.id === card.id ? (
+              <div className="rounded-xl bg-[var(--c-card)] border border-[var(--c-card-border)] p-2.5 flex flex-col gap-2 mt-1">
+                <div className="ts-12 font-bold text-[var(--c-text-title)]">
+                  {activeCardAction.mode === "deposit"
+                    ? `存入活期（可用现金 ${formatCnyInt(hot.cash)}）`
+                    : activeCardAction.mode === "withdraw"
+                      ? `取出活期（卡内 ${formatCnyInt(card.demandBalance)}）`
+                      : "重置 6 位银行卡密码"}
+                </div>
+
+                {activeCardAction.mode !== "password" ? (
+                  <input
+                    type="number"
+                    min={1}
+                    step={1}
+                    value={cardAmountText}
+                    onChange={e => setCardAmountText(e.target.value)}
+                    placeholder="正整数金额"
+                    className="w-full rounded-xl px-3 py-2 ts-13 bg-[var(--c-input)] text-[var(--c-text-title)]"
+                  />
+                ) : null}
+
+                {activeCardAction.mode === "withdraw" ? (
+                  <div className="flex flex-col gap-1">
+                    <input
+                      type="password"
+                      inputMode="numeric"
+                      maxLength={6}
+                      value={cardPwdInput}
+                      onChange={e => setCardPwdInput(e.target.value.replace(/\D/g, "").slice(0, 6))}
+                      placeholder="输入 6 位银行卡密码"
+                      className="w-full rounded-xl px-3 py-2 ts-13 bg-[var(--c-input)] text-[var(--c-text-title)]"
+                    />
+                    {card.passwordHint ? (
+                      <div className="ts-10 opacity-60">密码线索：{card.passwordHint}</div>
+                    ) : null}
+                  </div>
+                ) : null}
+
+                {activeCardAction.mode === "password" ? (
+                  <div className="flex flex-col gap-1.5">
+                    <input
+                      type="password"
+                      inputMode="numeric"
+                      maxLength={6}
+                      value={newCardPwd}
+                      onChange={e => setNewCardPwd(e.target.value.replace(/\D/g, "").slice(0, 6))}
+                      placeholder="输入新的 6 位数字密码"
+                      className="w-full rounded-xl px-3 py-2 ts-13 bg-[var(--c-input)]"
+                    />
+                    <input
+                      type="text"
+                      value={newCardHint}
+                      onChange={e => setNewCardHint(e.target.value)}
+                      maxLength={32}
+                      placeholder="密码线索（可选，绝不透露明文）"
+                      className="w-full rounded-xl px-3 py-2 ts-12 bg-[var(--c-input)]"
+                    />
+                  </div>
+                ) : null}
+
+                {actionError ? <div className="ts-11 text-[var(--c-danger)]">{actionError}</div> : null}
+
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setActiveCardAction(null)}
+                    className="flex-1 py-1.5 rounded-xl bg-[var(--c-input)] ts-12 font-semibold"
+                  >
+                    取消
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleCardActionSubmit}
+                    className="flex-1 py-1.5 rounded-xl ts-12 font-bold text-white"
+                    style={{ background: "var(--c-icon-active)" }}
+                  >
+                    确认
+                  </button>
+                </div>
+              </div>
+            ) : null}
+          </div>
+        ))}
+      </section>
+
+      {/* ── 定期存单 ── */}
+      <section className="rounded-3xl bg-[var(--c-card)] border border-[var(--c-card-border)] p-4 flex flex-col gap-2.5">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5 ts-14 font-bold text-[var(--c-text-title)]">
+            <ShieldCheck size={15} className="text-[var(--c-icon-active)]" />
+            定期存单（{activeTerms.length}/5）
+          </div>
+          {!readOnly ? (
+            <button
+              type="button"
+              onClick={() => setShowNewTerm(v => !v)}
+              className="px-2.5 py-1 rounded-xl bg-[var(--c-input)] ts-11 font-semibold text-[var(--c-icon-active)] flex items-center gap-1"
+            >
+              <Plus size={12} /> 存一笔定期
+            </button>
+          ) : null}
+        </div>
+
+        {showNewTerm && !readOnly ? (
+          <div className="rounded-2xl bg-[var(--c-input)] p-3 flex flex-col gap-2.5">
+            <div className="grid grid-cols-3 gap-1.5">
+              {bank.termTiers.map(tier => (
+                <button
+                  key={tier.id}
+                  type="button"
+                  onClick={() => setTermTierId(tier.id)}
+                  className="rounded-xl p-2 text-left border"
+                  style={{
+                    background: termTierId === tier.id ? "var(--c-icon-active)" : "var(--c-card)",
+                    color: termTierId === tier.id ? "#fff" : "var(--c-text-title)",
+                    borderColor: termTierId === tier.id ? "transparent" : "var(--c-card-border)",
+                  }}
+                >
+                  <div className="ts-11 font-bold truncate">{tier.label}</div>
+                  <div className="ts-10 opacity-85">{(tier.annualRate * 100).toFixed(2)}%</div>
+                </button>
+              ))}
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              <input
+                type="number"
+                min={100}
+                step={100}
+                value={termAmountText}
+                onChange={e => setTermAmountText(e.target.value)}
+                placeholder="起存 ¥100"
+                className="rounded-xl px-3 py-2 ts-13 bg-[var(--c-card)] border border-[var(--c-card-border)]"
+              />
+              <select
+                value={termFromSource}
+                onChange={e => setTermFromSource(e.target.value as "demand" | "cash")}
+                className="rounded-xl px-2.5 py-2 ts-12 bg-[var(--c-card)] border border-[var(--c-card-border)]"
+              >
+                <option value="demand">优先扣活期 ({formatCnyInt(demandTotal)})</option>
+                <option value="cash">从钱包现金 ({formatCnyInt(hot.cash)})</option>
+              </select>
+            </div>
+            <label className="flex items-center gap-2 ts-12">
+              <input
+                type="checkbox"
+                checked={termAutoRollover}
+                onChange={e => setTermAutoRollover(e.target.checked)}
+                className="accent-[var(--c-icon-active)]"
+              />
+              到期自动续存（利息自动转活期）
+            </label>
+            <button
+              type="button"
+              onClick={handleCreateTerm}
+              className="py-2 rounded-xl ts-12 font-bold text-white"
+              style={{ background: "var(--c-icon-active)" }}
+            >
+              确认存入定期
+            </button>
+          </div>
+        ) : null}
+
+        {activeTerms.length === 0 ? (
+          <div className="ts-12 opacity-60 text-center py-2">暂无在途定期存单</div>
+        ) : (
+          activeTerms.map(ct => (
+            <div key={ct.id} className="rounded-2xl bg-[var(--c-input)] p-3 flex flex-col gap-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="ts-13 font-bold text-[var(--c-text-title)]">
+                  {ct.note || "定期存单"} · {(ct.annualRate * 100).toFixed(2)}%
+                </div>
+                <div className="ts-14 font-extrabold text-[var(--c-text-title)]">
+                  {formatCnyInt(ct.principal)}
+                </div>
+              </div>
+              <div className="ts-11 opacity-65">
+                {ct.startDate} 起息 · {ct.endDate} 到期
+              </div>
+              {!readOnly ? (
+                <div className="flex items-center justify-between gap-2 pt-1">
+                  <label className="flex items-center gap-1.5 ts-11">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(ct.autoRollover)}
+                      onChange={e => {
+                        toggleTermAutoRollover(accountId, ct.id, e.target.checked);
+                        onChanged(e.target.checked ? "已开启自动续存" : "已关闭自动续存");
+                      }}
+                      className="accent-[var(--c-icon-active)]"
+                    />
+                    自动续存
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const res = redeemTermDeposit({ accountId, contractId: ct.id });
+                      if (!res.ok) {
+                        onChanged(res.error || "支取失败");
+                        return;
+                      }
+                      onChanged(
+                        `${res.isEarly ? "提前支取(活期息)" : "到期兑付"}：本金 ${formatCnyInt(res.principal || 0)} + 息 ${formatCnyInt(res.interest || 0)}`,
+                      );
+                    }}
+                    className="px-2.5 py-1 rounded-xl bg-[var(--c-card)] ts-11 font-semibold text-[var(--c-text-title)] border border-[var(--c-card-border)]"
+                  >
+                    提前支取
+                  </button>
+                </div>
+              ) : null}
+            </div>
+          ))
+        )}
+      </section>
+
+      {/* ── 银行贷款（信用贷 / 抵押贷） ── */}
+      <section className="rounded-3xl bg-[var(--c-card)] border border-[var(--c-card-border)] p-4 flex flex-col gap-2.5">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5 ts-14 font-bold text-[var(--c-text-title)]">
+            <Building2 size={15} className="text-[var(--c-icon-active)]" />
+            银行贷款（{activeLoans.length}/3）
+          </div>
+          {!readOnly ? (
+            <button
+              type="button"
+              onClick={() => setShowNewLoan(v => !v)}
+              className="px-2.5 py-1 rounded-xl bg-[var(--c-input)] ts-11 font-semibold text-[var(--c-icon-active)] flex items-center gap-1"
+            >
+              <Plus size={12} /> 申请贷款
+            </button>
+          ) : null}
+        </div>
+
+        <div className="grid grid-cols-2 gap-2 ts-11">
+          <div className="rounded-xl bg-[var(--c-input)] px-3 py-2">
+            <div className="opacity-65">信用贷剩余额度</div>
+            <div className="ts-13 font-bold text-[var(--c-text-title)] mt-0.5">
+              {formatCnyInt(quota.remainingCreditQuota)}
+            </div>
+            <div className="ts-10 opacity-60">年化 {(quota.creditAnnualRate * 100).toFixed(2)}%</div>
+          </div>
+          <div className="rounded-xl bg-[var(--c-input)] px-3 py-2">
+            <div className="opacity-65">总授信剩余额度</div>
+            <div className="ts-13 font-bold text-[var(--c-text-title)] mt-0.5">
+              {formatCnyInt(quota.remainingTotalQuota)}
+            </div>
+            <div className="ts-10 opacity-60">抵押年化 {(quota.mortgageAnnualRate * 100).toFixed(2)}%</div>
+          </div>
+        </div>
+
+        {showNewLoan && !readOnly ? (
+          <div className="rounded-2xl bg-[var(--c-input)] p-3 flex flex-col gap-2.5">
+            <div className="grid grid-cols-2 gap-1.5">
+              {([
+                ["credit", "信用贷款"],
+                ["mortgage", "抵押贷款(70%)"],
+              ] as const).map(([k, label]) => (
+                <button
+                  key={k}
+                  type="button"
+                  onClick={() => {
+                    setLoanKind(k);
+                    if (k === "mortgage" && !loanCollateralId && unpledgedAssets[0]) {
+                      setLoanCollateralId(unpledgedAssets[0].asset.id);
+                    }
+                  }}
+                  className="py-1.5 rounded-xl ts-12 font-semibold"
+                  style={{
+                    background: loanKind === k ? "var(--c-icon-active)" : "var(--c-card)",
+                    color: loanKind === k ? "#fff" : "var(--c-text-title)",
+                  }}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+
+            {loanKind === "mortgage" ? (
+              unpledgedAssets.length === 0 ? (
+                <div className="ts-11 text-[var(--c-danger)]">暂无未抵押的非现金资产可用作抵押物。</div>
+              ) : (
+                <select
+                  value={loanCollateralId}
+                  onChange={e => setLoanCollateralId(e.target.value)}
+                  className="rounded-xl px-3 py-2 ts-12 bg-[var(--c-card)] border border-[var(--c-card-border)]"
+                >
+                  {unpledgedAssets.map(({ asset, value }) => (
+                    <option key={asset.id} value={asset.id}>
+                      {asset.name}（估值 {formatCnyInt(value)}，最高可贷 {formatCnyInt(Math.round(value * 0.7))}）
+                    </option>
+                  ))}
+                </select>
+              )
+            ) : null}
+
+            <div className="grid grid-cols-3 gap-2">
+              <input
+                type="number"
+                min={500}
+                step={500}
+                value={loanAmountText}
+                onChange={e => setLoanAmountText(e.target.value)}
+                placeholder="贷款本金"
+                className="rounded-xl px-2.5 py-2 ts-12 bg-[var(--c-card)] border border-[var(--c-card-border)]"
+              />
+              <select
+                value={loanTermDays}
+                onChange={e => setLoanTermDays(e.target.value)}
+                className="rounded-xl px-2 py-2 ts-12 bg-[var(--c-card)] border border-[var(--c-card-border)]"
+              >
+                <option value="90">90天(3月)</option>
+                <option value="180">180天(6月)</option>
+                <option value="365">365天(1年)</option>
+                <option value="730">730天(2年)</option>
+              </select>
+              <select
+                value={loanRepayMode}
+                onChange={e => setLoanRepayMode(e.target.value as RepaymentMode)}
+                className="rounded-xl px-2 py-2 ts-12 bg-[var(--c-card)] border border-[var(--c-card-border)]"
+              >
+                <option value="monthly">按月分期</option>
+                <option value="lump_sum">到期还清</option>
+              </select>
+            </div>
+
+            <input
+              type="text"
+              value={loanNote}
+              onChange={e => setLoanNote(e.target.value)}
+              maxLength={24}
+              placeholder="用途说明（可选）"
+              className="rounded-xl px-3 py-2 ts-12 bg-[var(--c-card)] border border-[var(--c-card-border)]"
+            />
+
+            {loanPreview ? (
+              <div className="rounded-xl bg-[var(--c-card)] px-3 py-2 ts-11 flex flex-col gap-0.5 border border-[var(--c-card-border)]">
+                <div className="font-semibold text-[var(--c-text-title)]">
+                  借款试算：年化 {(loanPreview.annualRate * 100).toFixed(2)}% · 预计总息 {formatCnyInt(loanPreview.totalInterest)}
+                </div>
+                <div className="opacity-75">
+                  到期应还合计 {formatCnyInt(loanPreview.totalRepayment)}
+                  {loanPreview.repaymentMode === "monthly"
+                    ? `（共 ${loanPreview.periods} 期，每期约 ${formatCnyInt(loanPreview.perPeriodPayment)}）`
+                    : "（到期一次性还本付息，支持提前还款按实计息）"}
+                </div>
+              </div>
+            ) : null}
+
+            <button
+              type="button"
+              onClick={handleApplyLoan}
+              className="py-2 rounded-xl ts-12 font-bold text-white"
+              style={{ background: "var(--c-icon-active)" }}
+            >
+              确认借款并放款
+            </button>
+          </div>
+        ) : null}
+
+        {activeLoans.length === 0 ? (
+          <div className="ts-12 opacity-60 text-center py-2">当前无在途贷款</div>
+        ) : (
+          activeLoans.map(ct => {
+            const totalDue = ct.remainingPrincipal + ct.accruedInterest + ct.penaltyInterest;
+            return (
+              <div key={ct.id} className="rounded-2xl bg-[var(--c-input)] p-3 flex flex-col gap-1.5">
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="ts-13 font-bold text-[var(--c-text-title)] flex items-center gap-1.5 flex-wrap">
+                      <span>{ct.note || "银行贷款"}</span>
+                      {ct.status === "overdue" ? (
+                        <span className="px-1.5 py-0.5 rounded-md ts-10 text-white bg-[var(--c-danger)]">
+                          逾期 {ct.overdueDays} 天
+                        </span>
+                      ) : null}
+                      {ct.collateralAssetName ? (
+                        <span className="px-1.5 py-0.5 rounded-md ts-10 bg-[var(--c-card)] text-[var(--c-icon-active)] inline-flex items-center gap-0.5">
+                          <Lock size={10} /> 抵押:{ct.collateralAssetName}
+                        </span>
+                      ) : null}
+                    </div>
+                    <div className="ts-11 opacity-65 mt-0.5">
+                      年化 {(ct.annualRate * 100).toFixed(2)}% · 到期 {ct.endDate} · {ct.repaymentMode === "monthly" ? "按月" : "到期一次"}
+                    </div>
+                  </div>
+                  <div className="text-right shrink-0">
+                    <div className="ts-14 font-extrabold text-[var(--c-danger)]">
+                      待还 {formatCnyInt(totalDue)}
+                    </div>
+                    <div className="ts-10 opacity-65">
+                      本金 {formatCnyInt(ct.remainingPrincipal)}
+                      {ct.accruedInterest + ct.penaltyInterest > 0
+                        ? ` + 息罚 ${formatCnyInt(ct.accruedInterest + ct.penaltyInterest)}`
+                        : ""}
+                    </div>
+                  </div>
+                </div>
+
+                {!readOnly ? (
+                  <div className="flex items-center gap-2 pt-1">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const res = repayContract({ accountId, contractId: ct.id });
+                        onChanged(
+                          res.ok
+                            ? `已结清贷款，共支付 ${formatCnyInt(res.paidTotal || 0)}`
+                            : res.error || "还款失败",
+                        );
+                      }}
+                      className="flex-1 py-1.5 rounded-xl ts-11 font-bold text-white"
+                      style={{ background: "var(--c-icon-active)" }}
+                    >
+                      全额结清
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setRepayLoanId(repayLoanId === ct.id ? null : ct.id);
+                        setRepayPartText(String(Math.min(1000, ct.remainingPrincipal)));
+                      }}
+                      className="px-3 py-1.5 rounded-xl bg-[var(--c-card)] ts-11 font-semibold border border-[var(--c-card-border)]"
+                    >
+                      部分还款
+                    </button>
+                  </div>
+                ) : null}
+
+                {repayLoanId === ct.id && !readOnly ? (
+                  <div className="flex items-center gap-2 pt-1">
+                    <input
+                      type="number"
+                      min={1}
+                      max={ct.remainingPrincipal}
+                      value={repayPartText}
+                      onChange={e => setRepayPartText(e.target.value)}
+                      placeholder="本次归还本金"
+                      className="flex-1 rounded-xl px-3 py-1.5 ts-12 bg-[var(--c-card)] border border-[var(--c-card-border)]"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const res = repayContract({
+                          accountId,
+                          contractId: ct.id,
+                          payPrincipal: toPositiveInt(repayPartText),
+                        });
+                        if (res.ok) setRepayLoanId(null);
+                        onChanged(
+                          res.ok
+                            ? `已还款 ${formatCnyInt(res.paidTotal || 0)}`
+                            : res.error || "还款失败",
+                        );
+                      }}
+                      className="px-3 py-1.5 rounded-xl ts-12 font-bold text-white"
+                      style={{ background: "var(--c-icon-active)" }}
+                    >
+                      确认还
+                    </button>
+                  </div>
+                ) : null}
+              </div>
+            );
+          })
+        )}
+      </section>
+
+      {/* ── 万事通客户经理 AI 咨询 ── */}
+      <section className="rounded-3xl bg-[var(--c-card)] border border-[var(--c-card-border)] p-4 flex flex-col gap-2.5">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5 ts-14 font-bold text-[var(--c-text-title)]">
+            <MessageSquareText size={15} className="text-[var(--c-icon-active)]" />
+            私人客户经理 · {bank.managerName}
+          </div>
+          <span className="ts-10 opacity-55">点选提问时才调用 AI</span>
+        </div>
+        <div className="ts-11 opacity-65">
+          {bank.managerTone}（总非现金估值 {formatCnyInt(computeNonCashTotal(hot.nonCash, accountId))}）
+        </div>
+
+        <div className="flex items-center gap-2">
+          <input
+            type="text"
+            value={managerQuestion}
+            onChange={e => setManagerQuestion(e.target.value)}
+            placeholder="例如：帮我评估一下当前负债和定期配置..."
+            className="flex-1 rounded-xl px-3 py-2 ts-12 bg-[var(--c-input)] text-[var(--c-text-title)]"
+          />
+          <button
+            type="button"
+            disabled={askingManager || !managerQuestion.trim()}
+            onClick={() => void handleAskManager()}
+            className="px-3.5 py-2 rounded-xl ts-12 font-bold text-white disabled:opacity-50 shrink-0 inline-flex items-center gap-1"
+            style={{ background: "var(--c-icon-active)" }}
+          >
+            <Sparkles size={13} />
+            {askingManager ? "咨询中" : "咨询"}
+          </button>
+        </div>
+
+        {managerAnswer ? (
+          <div className="rounded-2xl bg-[var(--c-input)] p-3 ts-12 text-[var(--c-text)] leading-relaxed whitespace-pre-wrap">
+            {managerAnswer}
+          </div>
+        ) : null}
+      </section>
+    </div>
+  );
+}

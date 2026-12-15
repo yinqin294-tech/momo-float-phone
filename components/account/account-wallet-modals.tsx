@@ -26,6 +26,7 @@ import {
   formatCnyInt,
   generateAccountRecordId,
   loadAccountProfileCold,
+  resolveNonCashAssetValue,
   saveAccountHot,
   toNonNegativeInt,
   toPositiveInt,
@@ -59,6 +60,8 @@ const ASSET_KIND_LABELS: Record<NonCashAssetKind, string> = {
   equity: "股权",
   vehicle: "车辆",
   collection: "收藏",
+  term_deposit: "定期存单",
+  stock: "股票持仓",
   other: "其他",
 };
 
@@ -145,11 +148,11 @@ export function NonCashAssetsModal({
   hot: AccountHotState;
   onClose: () => void;
 }) {
-  const nonCashTotal = computeNonCashTotal(hot.nonCash);
+  const nonCashTotal = computeNonCashTotal(hot.nonCash, hot.id);
   return (
     <SheetShell
-      title="非现金资产分项"
-      subtitle={`合计估值 ${formatCnyInt(nonCashTotal)} · 仅计入总资产，暂不可直接消费或变现`}
+      title="非现金与金融资产分项"
+      subtitle={`合计实时估值 ${formatCnyInt(nonCashTotal)} · 定期/股票/公司股权由金融中心实时引用估值`}
       onClose={onClose}
     >
       {hot.nonCash.length === 0 ? (
@@ -158,22 +161,33 @@ export function NonCashAssetsModal({
         </div>
       ) : (
         <div className="flex flex-col gap-2">
-          {hot.nonCash.map(asset => (
-            <div
-              key={asset.id}
-              className="rounded-2xl bg-[var(--c-card)] px-4 py-3 flex items-center justify-between gap-3"
-            >
-              <div className="min-w-0">
-                <div className="ts-14 font-semibold text-[var(--c-text-title)] truncate">{asset.name}</div>
-                <div className="ts-11 text-[var(--c-text)] opacity-60 mt-0.5">
-                  {ASSET_KIND_LABELS[asset.kind] || "其他"}
+          {hot.nonCash.map(asset => {
+            const liveVal = resolveNonCashAssetValue(asset, hot.id);
+            return (
+              <div
+                key={asset.id}
+                className="rounded-2xl bg-[var(--c-card)] px-4 py-3 flex items-center justify-between gap-3"
+              >
+                <div className="min-w-0">
+                  <div className="ts-14 font-semibold text-[var(--c-text-title)] flex items-center gap-1.5 flex-wrap">
+                    <span className="truncate">{asset.name}</span>
+                    {asset.pledgedByContractId ? (
+                      <span className="px-1.5 py-0.5 rounded-md ts-10 text-white bg-[var(--c-danger)] shrink-0">
+                        已抵押
+                      </span>
+                    ) : null}
+                  </div>
+                  <div className="ts-11 text-[var(--c-text)] opacity-60 mt-0.5">
+                    {ASSET_KIND_LABELS[asset.kind] || "其他"}
+                    {asset.refType ? " · 金融实时估值" : ""}
+                  </div>
+                </div>
+                <div className="ts-14 font-bold text-[var(--c-text-title)] shrink-0">
+                  {formatCnyInt(liveVal)}
                 </div>
               </div>
-              <div className="ts-14 font-bold text-[var(--c-text-title)] shrink-0">
-                {formatCnyInt(asset.value)}
-              </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
       )}
     </SheetShell>

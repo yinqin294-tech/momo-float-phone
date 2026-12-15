@@ -164,7 +164,7 @@ function isCallSysMsg(msg: ChatMessage): boolean {
     return CALL_SYS_RE.test(msg.content);
 }
 /** Returns the effective UI role: call messages render as "system" regardless of stored role */
-const ACTION_MEDIA_TYPES = new Set(["poke", "accept_red_packet", "decline_red_packet", "accept_transfer", "decline_transfer", "accept_payment_request", "decline_payment_request", "group_admin_notice"]);
+const ACTION_MEDIA_TYPES = new Set(["poke", "accept_red_packet", "decline_red_packet", "accept_transfer", "decline_transfer", "accept_payment_request", "decline_payment_request", "accept_iou", "decline_iou", "forgive_iou", "group_admin_notice"]);
 // 拍一拍/群管理通知/通话留痕渲染成灰色系统小字，没有 💭 面板入口——
 // 状态栏/内心独白/状态值挂上去会被显示层吞掉，挂载时必须跳过它们
 function canCarryFoldedPanel(part: { content?: string; mediaType?: ChatMessage["mediaType"] }): boolean {
@@ -244,6 +244,7 @@ const CHAT_VISUAL_MEDIA_TYPES = new Set([
     "red_packet",
     "transfer",
     "payment_request",
+    "iou",
     "gift",
     "contact_card",
     "image",
@@ -294,6 +295,7 @@ const CHAT_MEDIA_BUBBLE_TYPES = new Set([
     "red_packet",
     "transfer",
     "payment_request",
+    "iou",
     "gift",
     "contact_card",
     "image",
@@ -3345,6 +3347,39 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                     if (res.applied) {
                         showChatToast(`💰 ${character?.name || "对方"}发起收款请求，请到钱包确认`);
                     }
+                } else if (prop.kind === "bank_deposit") {
+                    validateAndApplyAiProposal({
+                        kind: "bank_deposit",
+                        charAccountId: charAcctId,
+                        amount: prop.amount,
+                    });
+                } else if (prop.kind === "bank_withdraw") {
+                    validateAndApplyAiProposal({
+                        kind: "bank_withdraw",
+                        charAccountId: charAcctId,
+                        amount: prop.amount,
+                    });
+                } else if (prop.kind === "stock_buy") {
+                    validateAndApplyAiProposal({
+                        kind: "stock_buy",
+                        charAccountId: charAcctId,
+                        code: prop.code,
+                        shares: prop.shares,
+                    });
+                } else if (prop.kind === "stock_sell") {
+                    validateAndApplyAiProposal({
+                        kind: "stock_sell",
+                        charAccountId: charAcctId,
+                        code: prop.code,
+                        shares: prop.shares,
+                    });
+                } else if (prop.kind === "company_reduce_stake") {
+                    validateAndApplyAiProposal({
+                        kind: "company_reduce_stake",
+                        charAccountId: charAcctId,
+                        companyNameOrId: prop.companyNameOrId,
+                        reduceRatio: prop.reduceRatio,
+                    });
                 }
             }
         }
@@ -3443,6 +3478,41 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                 });
                 continue;
             }
+            if (p.mediaType === "accept_iou" || p.mediaType === "decline_iou" || p.mediaType === "forgive_iou") {
+                if (!session.isGroup && session.contactId) {
+                    const charAcctId = getCharAccountId(session.contactId);
+                    if (p.mediaType === "forgive_iou") {
+                        const res = validateAndApplyAiProposal({
+                            kind: "forgive_iou",
+                            charAccountId: charAcctId,
+                        });
+                        if (res.applied) {
+                            const sys = pushChatMessage({
+                                sessionId: session.id,
+                                role: "system",
+                                content: `${charN}免除了借条，转为赠与记录`,
+                            });
+                            setMessages(prev => [...prev, sys]);
+                        }
+                    } else {
+                        const accept = p.mediaType === "accept_iou";
+                        const res = validateAndApplyAiProposal({
+                            kind: "respond_iou",
+                            charAccountId: charAcctId,
+                            accept,
+                        });
+                        if (res.applied) {
+                            const sys = pushChatMessage({
+                                sessionId: session.id,
+                                role: "system",
+                                content: accept ? `${charN}已确认借条，借条正式生效` : `${charN}拒绝了借条提议`,
+                            });
+                            setMessages(prev => [...prev, sys]);
+                        }
+                    }
+                }
+                continue;
+            }
             if (p.mediaType === "accept_red_packet" || p.mediaType === "decline_red_packet"
                 || p.mediaType === "accept_transfer" || p.mediaType === "decline_transfer"
                 || p.mediaType === "accept_payment_request" || p.mediaType === "decline_payment_request") {
@@ -3475,8 +3545,8 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                 });
                 continue;
             }
-            // 真实账户系统：AI 发出的红包/转账/代付请求须经代码严格校验，不合理则纯剧情不动钱
-            if (!session.isGroup && session.contactId && (p.mediaType === "red_packet" || p.mediaType === "transfer" || p.mediaType === "payment_request")) {
+            // 真实账户系统：AI 发出的红包/转账/代付请求/借条须经代码严格校验，不合理则纯剧情不动钱
+            if (!session.isGroup && session.contactId && (p.mediaType === "red_packet" || p.mediaType === "transfer" || p.mediaType === "payment_request" || p.mediaType === "iou")) {
                 const charAcctId = getCharAccountId(session.contactId);
                 const rawAmount = Math.round(Number(p.mediaData?.amount ?? 0));
                 if (p.mediaType === "red_packet") {
@@ -3525,6 +3595,38 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                         note: p.mediaData?.label,
                     });
                     pushFilteredPart(p);
+                    continue;
+                }
+                if (p.mediaType === "iou") {
+                    const isCharLending = p.mediaData?.iouDirection === "lend";
+                    const checked = validateAndApplyAiProposal({
+                        kind: "propose_iou",
+                        charAccountId: charAcctId,
+                        direction: isCharLending ? "char_lends" : "char_borrows",
+                        amount: rawAmount,
+                        annualRate: p.mediaData?.iouAnnualRate ?? 0,
+                        termDays: p.mediaData?.iouTermDays ?? 30,
+                        note: p.mediaData?.label,
+                    });
+                    pushFilteredPart({
+                        ...p,
+                        mediaData: {
+                            ...p.mediaData,
+                            status: checked.iouContract ? "accepted" : "pending",
+                            ...(checked.iouProposal ? {
+                                iouProposalId: checked.iouProposal.id,
+                                iouLenderId: checked.iouProposal.lenderAccountId,
+                                iouLenderName: checked.iouProposal.lenderName,
+                                iouBorrowerId: checked.iouProposal.borrowerAccountId,
+                                iouBorrowerName: checked.iouProposal.borrowerName,
+                            } : {}),
+                            ...(checked.iouContract ? {
+                                iouContractId: checked.iouContract.id,
+                                iouDueDate: checked.iouContract.endDate,
+                            } : {}),
+                            ...(!checked.applied ? { walletTransactionId: "story_only" } : {}),
+                        },
+                    });
                     continue;
                 }
             }
@@ -3595,6 +3697,7 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
             red_packet: "发了一个红包",
             transfer: "发了一笔转账",
             payment_request: "发起了代付请求",
+            iou: "发来一张借条",
             sticker: "发了一个表情",
             image: "发了一张照片",
             location: "分享了位置",

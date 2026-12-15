@@ -24,7 +24,9 @@ import remarkGfm from "remark-gfm";
 import remarkCjkFriendly from "remark-cjk-friendly";
 import remarkBreaks from "remark-breaks";
 import { createPortal } from "react-dom";
-import { Aperture, Blocks, MapPin, Maximize2, ReceiptText } from "lucide-react";
+import { Aperture, Blocks, FileSignature, MapPin, Maximize2, ReceiptText } from "lucide-react";
+import { USER_ACCOUNT_ID } from "@/lib/account-types";
+import { confirmIouProposal, forgiveIouContract } from "@/lib/finance-bank-engine";
 import { retryChatGeneratedImage } from "@/lib/generated-image-retry";
 import { hasCharacterReferenceImage, hasUserReferenceImage } from "@/lib/image-generation-service";
 import { GeneratedImageErrorDialog } from "./generated-image-error-dialog";
@@ -111,6 +113,8 @@ export const MessageBubble = memo(function MessageBubble({ msg, onUpdate, charNa
             return <ContactCardBubble msg={msg} characterId={characterId} />;
         case "payment_request":
             return <PaymentRequestBubble msg={msg} charName={charName} userName={userName} onShowDetail={onShowDetail} />;
+        case "iou":
+            return <IouBubble msg={msg} charName={charName} userName={userName} onUpdate={onUpdate} onSystemMessage={onSystemMessage} />;
         case "app_card":
             return <AppCardBubble msg={msg} characterId={characterId} characterName={msg.senderName || charName} />;
         case "image":
@@ -185,6 +189,198 @@ export const MessageBubble = memo(function MessageBubble({ msg, onUpdate, charNa
     if (prev.msg.mediaData?.listeningInvite !== next.msg.mediaData?.listeningInvite) return false;
     return true;
 });
+
+function IouBubble({
+    msg,
+    charName,
+    userName,
+    onUpdate,
+    onSystemMessage,
+}: {
+    msg: ChatMessage;
+    charName?: string;
+    userName?: string;
+    onUpdate?: (updated: ChatMessage) => void;
+    onSystemMessage?: (text: string) => void;
+}) {
+    const md = msg.mediaData || {};
+    const status = md.status || "pending";
+    const amount = Math.round(Number(md.amount || 0));
+    const ratePct = ((Number(md.iouAnnualRate || 0)) * 100);
+    const termDays = Number(md.iouTermDays || 30);
+    const isStoryOnly = md.walletTransactionId === "story_only";
+    const isFromAssistant = msg.role !== "user";
+    const directionText =
+        md.iouLenderName && md.iouBorrowerName
+            ? `${md.iouLenderName} 借给 ${md.iouBorrowerName}`
+            : isFromAssistant
+                ? md.iouDirection === "lend"
+                    ? `${charName || "对方"} 借给 ${userName || "你"}`
+                    : `${charName || "对方"} 向 ${userName || "你"} 借款`
+                : md.iouDirection === "lend"
+                    ? `${userName || "你"} 借给 ${charName || "对方"}`
+                    : `${userName || "你"} 向 ${charName || "对方"} 借款`;
+    const [errText, setErrText] = useState<string | null>(null);
+
+    const statusBadgeMap: Record<string, { label: string; color: string }> = {
+        pending: { label: "待确认", color: "#d97706" },
+        accepted: { label: "已生效", color: "#059669" },
+        declined: { label: "已拒绝", color: "#64748b" },
+        settled: { label: "已还清", color: "#059669" },
+        forgiven: { label: "已免除(赠与)", color: "#7c3aed" },
+    };
+    const badge = statusBadgeMap[status] || statusBadgeMap.pending;
+
+    const canUserRespond = status === "pending" && !isStoryOnly && Boolean(md.iouProposalId) && isFromAssistant;
+    const canUserForgive =
+        status === "accepted" &&
+        !isStoryOnly &&
+        Boolean(md.iouContractId) &&
+        md.iouLenderId === USER_ACCOUNT_ID;
+
+    function handleRespond(accept: boolean) {
+        if (!md.iouProposalId) return;
+        setErrText(null);
+        const res = confirmIouProposal({
+            proposalId: md.iouProposalId,
+            actorAccountId: USER_ACCOUNT_ID,
+            accept,
+        });
+        if (!res.ok) {
+            setErrText(res.error || "操作失败");
+            return;
+        }
+        const nextStatus: NonNullable<ChatMessage["mediaData"]>["status"] = accept ? "accepted" : "declined";
+        const nextMediaData: ChatMessage["mediaData"] = {
+            ...md,
+            status: nextStatus,
+            ...(res.contract ? { iouContractId: res.contract.id, iouDueDate: res.contract.endDate } : {}),
+        };
+        updateMessageMediaData(msg.id, nextMediaData);
+        onUpdate?.({ ...msg, mediaData: nextMediaData });
+        onSystemMessage?.(
+            accept
+                ? `你已同意借条（¥${amount.toLocaleString("zh-CN")}，${termDays}天），资金已划转并生效`
+                : `你拒绝了这份电子借条（¥${amount.toLocaleString("zh-CN")}）`,
+        );
+    }
+
+    function handleForgive() {
+        if (!md.iouContractId) return;
+        setErrText(null);
+        const res = forgiveIouContract({
+            lenderAccountId: USER_ACCOUNT_ID,
+            contractId: md.iouContractId,
+        });
+        if (!res.ok) {
+            setErrText(res.error || "免除失败");
+            return;
+        }
+        const nextMediaData: ChatMessage["mediaData"] = { ...md, status: "forgiven" };
+        updateMessageMediaData(msg.id, nextMediaData);
+        onUpdate?.({ ...msg, mediaData: nextMediaData });
+        onSystemMessage?.(`你免除了这份借条，已转为赠与记录`);
+    }
+
+    return (
+        <div
+            className="w-[244px] max-w-[72vw] rounded-2xl overflow-hidden border select-none"
+            style={{
+                background: "var(--c-card)",
+                borderColor: "var(--c-card-border)",
+                color: "var(--c-text-title)",
+            }}
+            onClick={e => e.stopPropagation()}
+        >
+            <div
+                className="px-3.5 py-2.5 flex items-center justify-between gap-2"
+                style={{
+                    background: "linear-gradient(135deg, color-mix(in srgb, var(--c-icon-active) 16%, var(--c-card)), var(--c-card))",
+                    borderBottom: "1px solid color-mix(in srgb, var(--c-card-border) 60%, transparent)",
+                }}
+            >
+                <div className="flex items-center gap-1.5 ts-12 font-bold">
+                    <FileSignature size={14} className="text-[var(--c-icon-active)]" />
+                    <span>电子借条</span>
+                </div>
+                <span
+                    className="px-2 py-0.5 rounded-full ts-10 font-bold"
+                    style={{
+                        color: badge.color,
+                        background: `color-mix(in srgb, ${badge.color} 14%, var(--c-input))`,
+                    }}
+                >
+                    {isStoryOnly ? "纯剧情" : badge.label}
+                </span>
+            </div>
+
+            <div className="px-3.5 py-3 flex flex-col gap-1.5">
+                <div className="ts-11 opacity-70">{directionText}</div>
+                <div className="ts-20 font-extrabold tracking-tight">
+                    ¥{amount.toLocaleString("zh-CN")}
+                </div>
+                <div className="ts-11 opacity-70 flex items-center gap-2 flex-wrap">
+                    <span>期限 {termDays} 天</span>
+                    <span>·</span>
+                    <span>{ratePct > 0 ? `年化 ${ratePct.toFixed(1)}%` : "0利率免息"}</span>
+                    {md.iouDueDate ? (
+                        <>
+                            <span>·</span>
+                            <span>到期 {md.iouDueDate}</span>
+                        </>
+                    ) : null}
+                </div>
+                {md.label ? (
+                    <div className="ts-11 opacity-80 rounded-lg bg-[var(--c-input)] px-2.5 py-1.5 mt-0.5">
+                        事由：{md.label}
+                    </div>
+                ) : null}
+
+                {errText ? <div className="ts-11 text-[var(--c-danger)]">{errText}</div> : null}
+
+                {canUserRespond ? (
+                    <div className="grid grid-cols-2 gap-2 pt-1">
+                        <button
+                            type="button"
+                            onClick={() => handleRespond(false)}
+                            className="py-1.5 rounded-xl ts-12 font-semibold bg-[var(--c-input)] text-[var(--c-text)]"
+                        >
+                            拒绝
+                        </button>
+                        <button
+                            type="button"
+                            onClick={() => handleRespond(true)}
+                            className="py-1.5 rounded-xl ts-12 font-bold text-white"
+                            style={{ background: "var(--c-icon-active)" }}
+                        >
+                            同意生效
+                        </button>
+                    </div>
+                ) : null}
+
+                {canUserForgive ? (
+                    <button
+                        type="button"
+                        onClick={handleForgive}
+                        className="mt-1 py-1.5 rounded-xl ts-11 font-semibold bg-[var(--c-input)] text-[var(--c-icon-active)]"
+                    >
+                        免除借条（转为赠与）
+                    </button>
+                ) : null}
+
+                <button
+                    type="button"
+                    onClick={() => {
+                        window.dispatchEvent(new CustomEvent("open-app", { detail: { appId: "finance" } }));
+                    }}
+                    className="mt-1 pt-1.5 border-t border-[color-mix(in_srgb,var(--c-card-border)_45%,transparent)] text-left ts-10 opacity-60 hover:opacity-100"
+                >
+                    在「金融中心」查看借条与还款 →
+                </button>
+            </div>
+        </div>
+    );
+}
 
 function MeetingInviteBubble({
     msg,

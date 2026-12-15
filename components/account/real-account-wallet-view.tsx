@@ -11,6 +11,7 @@ import {
   CreditCard,
   Gift,
   KeyRound,
+  Landmark,
   Lock,
   Send,
   Settings,
@@ -20,11 +21,14 @@ import {
 
 import {
   ACCOUNT_UPDATED_EVENT,
+  computeNetAssets,
   computeNonCashTotal,
   computeTotalAssets,
   formatCnyInt,
   loadAccountProfileCold,
 } from "@/lib/account-storage";
+import { FINANCE_UPDATED_EVENT } from "@/lib/finance-storage";
+import { settleFinanceLazily } from "@/lib/finance-bank-engine";
 import {
   getMealSlotLabel,
   payMealManually,
@@ -104,6 +108,7 @@ export function RealAccountWalletView({
   }, []);
 
   const refreshState = useCallback(() => {
+    settleFinanceLazily(accountId);
     setHot(settleAccountLazily(accountId));
     setAccess(getAccountAccessStatus(accountId));
   }, [accountId]);
@@ -123,12 +128,17 @@ export function RealAccountWalletView({
       }
     };
     window.addEventListener(ACCOUNT_UPDATED_EVENT, onUpdated);
-    return () => window.removeEventListener(ACCOUNT_UPDATED_EVENT, onUpdated);
+    window.addEventListener(FINANCE_UPDATED_EVENT, onUpdated);
+    return () => {
+      window.removeEventListener(ACCOUNT_UPDATED_EVENT, onUpdated);
+      window.removeEventListener(FINANCE_UPDATED_EVENT, onUpdated);
+    };
   }, [accountId, refreshState]);
 
   const coldProfile = useMemo(() => loadAccountProfileCold(accountId), [accountId, hot.updatedAt]);
   const totalAssets = useMemo(() => computeTotalAssets(hot), [hot]);
-  const nonCashTotal = useMemo(() => computeNonCashTotal(hot.nonCash), [hot.nonCash]);
+  const netAssetsInfo = useMemo(() => computeNetAssets(hot), [hot]);
+  const nonCashTotal = useMemo(() => computeNonCashTotal(hot.nonCash, hot.id), [hot.nonCash, hot.id]);
   const heldSubCards = useMemo(
     () => listSubCardsHeldBy(hot.ownerKind === "user" ? USER_ACCOUNT_ID : hot.id.replace(/^char:/, "")),
     [hot.id, hot.ownerKind, hot.updatedAt],
@@ -312,6 +322,17 @@ export function RealAccountWalletView({
               ) : null}
               <button
                 type="button"
+                onClick={() => {
+                  window.dispatchEvent(new CustomEvent("open-app", { detail: { appId: "finance" } }));
+                }}
+                className="w-8 h-8 rounded-full flex items-center justify-center bg-[var(--c-input)] text-[var(--c-icon-active)]"
+                title="打开金融中心（银行/借条/股市/公司）"
+                aria-label="打开金融中心"
+              >
+                <Landmark size={15} />
+              </button>
+              <button
+                type="button"
                 onClick={() => setShowMonthly(true)}
                 className="w-8 h-8 rounded-full flex items-center justify-center bg-[var(--c-input)] text-[var(--c-text-title)]"
                 title="月度小结"
@@ -337,9 +358,13 @@ export function RealAccountWalletView({
             className="w-full rounded-2xl px-3 py-2 bg-[var(--c-input)] flex items-center justify-between gap-2 text-left"
           >
             <div className="min-w-0">
-              <div className="ts-11 text-[var(--c-text)] opacity-65">总资产（现金 + 非现金估值）</div>
+              <div className="ts-11 text-[var(--c-text)] opacity-65">
+                净资产 {formatCnyInt(netAssetsInfo.netAssets)}
+                {netAssetsInfo.demandDeposit > 0 ? ` · 活期 ${formatCnyInt(netAssetsInfo.demandDeposit)}` : ""}
+                {netAssetsInfo.liabilities > 0 ? ` · 负债 ${formatCnyInt(netAssetsInfo.liabilities)}` : ""}
+              </div>
               <div className="ts-13 font-bold text-[var(--c-text-title)] mt-0.5 truncate">
-                {formatCnyInt(totalAssets)}
+                总资产 {formatCnyInt(totalAssets)}
                 {nonCashTotal > 0 ? (
                   <span className="ts-11 font-normal opacity-65 ml-1.5">
                     含非现金 {formatCnyInt(nonCashTotal)}（{hot.nonCash.length}项）

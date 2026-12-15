@@ -44,6 +44,7 @@ import { MixologyApp } from "@/components/mixology/mixology-app";
 import { getMixSession, MIX_SESSION_DELETED_EVENT } from "@/lib/mixology/storage";
 import InterviewMagazineApp from "@/components/interview/interview-magazine-app";
 import { CoCreateApp } from "@/components/cocreate/cocreate-app";
+import { FinanceApp } from "@/components/finance/finance-app";
 import { AppMarketApp } from "@/components/app-market/app-market-app";
 import { CustomAppRunner } from "@/components/app-market/custom-app-runner";
 import { CustomAppForegroundBoundary } from "@/components/app-market/custom-app-failure";
@@ -4236,6 +4237,10 @@ html,body{margin:0;padding:0;width:100%;height:100%;background:#121110;color:rgb
 
     if (activeApp === "cocreate") {
       return <CoCreateApp onClose={() => setActiveApp(null)} onNotice={setNotice} />;
+    }
+
+    if (activeApp === "finance") {
+      return <FinanceApp onClose={() => setActiveApp(null)} />;
     }
 
     return activeApp in ICONS
