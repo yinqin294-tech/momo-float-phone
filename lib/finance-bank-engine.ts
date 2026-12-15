@@ -181,22 +181,29 @@ export function addBankCardToAccount(params: {
   cardLabel: string;
   password: string;
   passwordHint?: string;
+  cardTier?: "standard" | "platinum" | "black";
 }): { ok: boolean; card?: BankCardItem; error?: string } {
   const fin = loadAccountFinanceHot(params.accountId);
-  if (fin.bankCards.length >= 3) {
-    return { ok: false, error: "每个账户最多持有 3 张银行卡。" };
-  }
   const cleanPwd = params.password.replace(/\D/g, "");
   if (cleanPwd.length !== 6) {
     return { ok: false, error: "银行卡密码需为 6 位数字。" };
   }
   const bank = loadBankProfile();
-  const tail = String(seededInt(`${params.accountId}:card:${Date.now()}`, 1001, 9998));
+  const label = (params.cardLabel || "储蓄借记卡").trim().slice(0, 16);
+  const inferredTier =
+    params.cardTier ??
+    (/黑卡|黑金|百夫长|私行|无限/.test(label)
+      ? "black"
+      : /白金|尊享|钻石|金卡/.test(label)
+        ? "platinum"
+        : "standard");
+  const tail = String(seededInt(`${params.accountId}:card:${Date.now()}:${fin.bankCards.length}`, 1001, 9998));
   const card: BankCardItem = {
     id: generateAccountRecordId("card"),
     bankName: bank.bankName,
-    cardNumber: `6228 **** ${tail}`,
-    cardLabel: (params.cardLabel || "储蓄借记卡").trim().slice(0, 16),
+    cardNumber: inferredTier === "black" ? `6228 88** **** ${tail}` : `6228 **** ${tail}`,
+    cardLabel: label || (inferredTier === "black" ? "私人银行无限黑卡" : inferredTier === "platinum" ? "尊享白金卡" : "标准储蓄借记卡"),
+    cardTier: inferredTier,
     demandBalance: 0,
     unsettledInterest: 0,
     password: cleanPwd,
@@ -1149,6 +1156,10 @@ export function confirmIouProposal(params: {
     { immediate: true },
   );
 
+  // 同步刷新双方非现金资产引用（债主资产增加「应收款项」，借款方同步更新负债与资产快照）
+  syncAccountNonCashReferences(proposal.borrowerAccountId);
+  syncAccountNonCashReferences(proposal.lenderAccountId);
+
   // 写入角色查手机短信
   for (const acctId of [proposal.borrowerAccountId, proposal.lenderAccountId]) {
     if (acctId.startsWith("char:")) {
@@ -1282,6 +1293,9 @@ export function forgiveIouContract(params: {
     saveAccountHot({ ...borrowerHot, ledger: [giftRecord, ...borrowerHot.ledger] }, { immediate: true });
   }
 
+  syncAccountNonCashReferences(params.lenderAccountId);
+  syncAccountNonCashReferences(borrowerAccountId);
+
   emitFinanceDomainEvent("contract", {
     accountId: borrowerAccountId,
     summary: `借条已免除并转为赠与记录（金额 ${formatCnyInt(forgivenAmount)}）`,
@@ -1298,9 +1312,10 @@ export function deriveCreditImpression(
   lastOverdueDate: string | undefined,
   todayIso: string,
 ): CreditImpression {
-  const hasCurrentOverdue = contracts.some(c => c.status === "overdue" && c.overdueDays > 0);
+  const borrowerContracts = contracts.filter(c => c.kind === "loan" || c.direction !== "lend");
+  const hasCurrentOverdue = borrowerContracts.some(c => c.status === "overdue" && c.overdueDays > 0);
   if (hasCurrentOverdue) {
-    const maxOverdue = Math.max(...contracts.map(c => c.overdueDays || 0));
+    const maxOverdue = Math.max(...borrowerContracts.map(c => c.overdueDays || 0));
     return maxOverdue >= 5 || overdueHistoryCount >= 2 ? "bad" : "normal";
   }
   if (!overdueHistoryCount || !lastOverdueDate) return "good";
@@ -1510,12 +1525,16 @@ export function settleFinanceLazily(accountId: string, now: Date = new Date()): 
       const monthPrincipal = Math.min(ct.remainingPrincipal, Math.ceil(ct.principal / totalMonths));
       const monthDue = monthPrincipal + toNonNegativeInt(ct.accruedInterest);
       if (monthDue > 0) {
+        // 先落盘当期已结息/定期转活期的卡余额，确保自动补扣读到最新活期且不被后续覆盖
+        fin = saveAccountFinanceHot({ ...fin, bankCards: nextCards, contracts: nextContracts });
         const payRes = pay(accountId, {
           amount: monthDue,
           title: `${ct.counterpartyName}${ct.kind === "loan" ? "贷款" : "借条"}月供扣款`,
           category: "月供还款",
           source: ct.kind === "loan" ? "bank" : "iou",
         });
+        fin = loadAccountFinanceHot(accountId);
+        nextCards = fin.bankCards.map(c => ({ ...c }));
         if (payRes.ok) {
           const nextRem = Math.max(0, ct.remainingPrincipal - monthPrincipal);
           ct = {
@@ -1525,6 +1544,29 @@ export function settleFinanceLazily(accountId: string, now: Date = new Date()): 
             lastMonthlyPaidYm: todayYm,
             status: nextRem === 0 ? "settled" : ct.status,
           };
+          if (ct.kind === "iou" && ct.counterpartyId) {
+            earn(ct.counterpartyId, {
+              amount: monthDue,
+              title: "收到借条月供回款",
+              category: "借条回款",
+              source: "iou",
+            });
+            const lenderFin = loadAccountFinanceHot(ct.counterpartyId);
+            const lenderContracts = lenderFin.contracts.map(lc => {
+              if (lc.id !== ct.id) return lc;
+              const lenderRem = Math.max(0, lc.remainingPrincipal - monthPrincipal);
+              return {
+                ...lc,
+                remainingPrincipal: lenderRem,
+                accruedInterest: 0,
+                lastMonthlyPaidYm: todayYm,
+                status: lenderRem === 0 ? ("settled" as const) : lc.status,
+                lastAccruedDate: todayIso,
+              };
+            });
+            saveAccountFinanceHot({ ...lenderFin, contracts: lenderContracts }, { immediate: true });
+            syncAccountNonCashReferences(ct.counterpartyId);
+          }
           changed = true;
         }
       }
@@ -1566,7 +1608,7 @@ export function settleFinanceLazily(accountId: string, now: Date = new Date()): 
         penaltyInterest: cappedPenalty,
       };
 
-      if (!wasOverdue) {
+      if (!wasOverdue && isBorrower) {
         overdueHistoryCount += 1;
         lastOverdueDate = addDaysIso(ct.endDate, 1);
         emitFinanceDomainEvent("overdue", {
@@ -1592,6 +1634,12 @@ export function settleFinanceLazily(accountId: string, now: Date = new Date()): 
             ? `【催收函】${bank.bankName}客户经理${bank.managerName}提醒您：您的${label}已逾期${totalOverdueDays}天，累计罚息${formatCnyInt(cappedPenalty)}${cappedPenalty >= penaltyCap ? "(已达封顶)" : ""}，请尽快处理以免影响信用评估。`
             : `【逾期提醒】您的${label}已逾期${totalOverdueDays}天，当前待还本金${formatCnyInt(ct.remainingPrincipal)}，罚息${formatCnyInt(cappedPenalty)}，请及时还款。`,
           dateIso: todayIso,
+        });
+      } else {
+        nextEvents = pushPromptEvent(nextEvents, {
+          kind: "overdue",
+          date: todayIso,
+          fact: `${ct.counterpartyName}借你的借条已逾期${totalOverdueDays}天`,
         });
       }
       changed = true;
@@ -1737,7 +1785,7 @@ registerFinanceProfileSeedHook((accountId, ownerName, rawJson, profile) => {
   );
   const rawCards = Array.isArray(finRaw.bankCards) ? finRaw.bankCards : [];
   const nextCards: BankCardItem[] = [];
-  for (let i = 0; i < rawCards.length && nextCards.length < 3; i += 1) {
+  for (let i = 0; i < rawCards.length; i += 1) {
     const item = rawCards[i];
     if (!item || typeof item !== "object") continue;
     const obj = item as Record<string, unknown>;
@@ -1749,12 +1797,28 @@ registerFinanceProfileSeedHook((accountId, ownerName, rawJson, profile) => {
           ? profile.password
           : String(seededInt(`${accountId}:card_pwd:${i}`, 100000, 999999));
     const tail = String(seededInt(`${accountId}:card_tail:${i}`, 1001, 9998));
+    const cardBal = i === 0 ? demandDeposit : toNonNegativeInt(obj.balance, 0);
+    const defaultLabel =
+      i === 0 && (profile.tierTag === "wealthy" || cardBal >= 500_000)
+        ? "私人银行无限黑卡"
+        : i === 0 && (profile.tierTag === "affluent" || cardBal >= 50_000)
+          ? "尊享白金储蓄卡"
+          : i === 0
+            ? "主储蓄借记卡"
+            : "备用储蓄卡";
+    const cardLabel = String(obj.cardLabel || defaultLabel).trim().slice(0, 16);
+    const cardTier = /黑卡|黑金|百夫长|私行|无限/.test(cardLabel)
+      ? ("black" as const)
+      : /白金|尊享|钻石|金卡/.test(cardLabel)
+        ? ("platinum" as const)
+        : ("standard" as const);
     nextCards.push({
       id: `card_${accountId.replace(/[^a-zA-Z0-9]/g, "_")}_${i + 1}`,
       bankName: bank.bankName,
-      cardNumber: `6228 **** ${tail}`,
-      cardLabel: String(obj.cardLabel || (i === 0 ? "主储蓄借记卡" : "备用储蓄卡")).trim().slice(0, 16),
-      demandBalance: i === 0 ? demandDeposit : toNonNegativeInt(obj.balance, 0),
+      cardNumber: cardTier === "black" ? `6228 88** **** ${tail}` : `6228 **** ${tail}`,
+      cardLabel,
+      cardTier,
+      demandBalance: cardBal,
       unsettledInterest: 0,
       password: pwd,
       passwordHint: String(obj.passwordHint || profile.passwordHint || "与重要纪念日或生日有关").trim().slice(0, 32),

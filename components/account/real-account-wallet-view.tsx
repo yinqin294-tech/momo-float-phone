@@ -96,6 +96,7 @@ export function RealAccountWalletView({
   const [access, setAccess] = useState(() =>
     getAccountAccessStatus(accountId, Date.now(), { isReverseInspection }),
   );
+  const [reverseSessionUnlocked, setReverseSessionUnlocked] = useState(false);
   const [pwdInput, setPwdInput] = useState("");
   const [pwdError, setPwdError] = useState<string | null>(null);
   const [ledgerPage, setLedgerPage] = useState(1);
@@ -150,8 +151,9 @@ export function RealAccountWalletView({
     setLedgerPage(1);
     setPwdInput("");
     setPwdError(null);
+    setReverseSessionUnlocked(false);
     refreshState();
-  }, [accountId, refreshState]);
+  }, [accountId, isReverseInspection, refreshState]);
 
   useEffect(() => {
     const onUpdated = (e: Event) => {
@@ -211,12 +213,15 @@ export function RealAccountWalletView({
 
   function handleUnlockSubmit(e: React.FormEvent) {
     e.preventDefault();
-    const res = verifyAccountPassword(accountId, pwdInput, "用户");
+    const res = verifyAccountPassword(accountId, pwdInput, isReverseInspection ? "查手机访客" : "用户");
     setAccess(res.status);
     if (!res.ok) {
       setPwdError(res.error || "密码错误");
       setPwdInput("");
       return;
+    }
+    if (isReverseInspection) {
+      setReverseSessionUnlocked(true);
     }
     setPwdError(null);
     setPwdInput("");
@@ -271,7 +276,10 @@ export function RealAccountWalletView({
   }
 
   // ── 密码锁定门禁视图（查角色钱包 / 开启密码的用户钱包均生效） ─────────────────────────────
-  if (access.requiresPassword && !access.isUnlocked) {
+  const effectiveUnlocked = isReverseInspection
+    ? (!access.requiresPassword || (reverseSessionUnlocked && !access.isLocked && Boolean(hot.unlockedUntil)))
+    : access.isUnlocked;
+  if (access.requiresPassword && !effectiveUnlocked) {
     const lockMins = Math.max(1, Math.ceil(access.lockRemainingSec / 60));
     return (
       <div className="h-full p-4 flex flex-col gap-4 overflow-hidden">
@@ -334,9 +342,12 @@ export function RealAccountWalletView({
   }
 
   return (
-    <div className="h-full flex flex-col overflow-hidden relative">
-      {/* ── 上半部分灰色固定区（不随流水滚走） ── */}
-      <div className="px-4 pt-3 pb-2.5 flex flex-col gap-2.5 shrink-0">
+    <div
+      className="h-full overflow-y-auto relative"
+      style={{ paddingBottom: "calc(20px + env(safe-area-inset-bottom, 0px))" }}
+    >
+      {/* ── 上半部分卡片区（随整体页面自然滑动，避免拥挤） ── */}
+      <div className="px-4 pt-3 pb-3 flex flex-col gap-2.5">
         {topHeaderExtra}
 
         {toast ? (
@@ -394,7 +405,11 @@ export function RealAccountWalletView({
               <button
                 type="button"
                 onClick={() => {
-                  window.dispatchEvent(new CustomEvent("open-app", { detail: { appId: "finance" } }));
+                  window.dispatchEvent(
+                    new CustomEvent("open-app", {
+                      detail: { appId: "finance", accountId: hot.id, tab: "bank" },
+                    }),
+                  );
                 }}
                 className="w-8 h-8 rounded-full flex items-center justify-center bg-[var(--c-input)] text-[var(--c-icon-active)]"
                 title="打开金融中心（银行/借条/股市/公司）"
@@ -446,12 +461,16 @@ export function RealAccountWalletView({
             <ChevronRight size={16} className="opacity-50 shrink-0" />
           </button>
 
-          {/* ── 名下银行卡资产条（联动金融中心，点击可直达银行页） ── */}
+          {/* ── 名下银行卡资产条（联动金融中心，点击可直达该账户银行详情页） ── */}
           {finHot.bankCards.length > 0 ? (
             <button
               type="button"
               onClick={() => {
-                window.dispatchEvent(new CustomEvent("open-app", { detail: { appId: "finance" } }));
+                window.dispatchEvent(
+                  new CustomEvent("open-app", {
+                    detail: { appId: "finance", accountId: hot.id, tab: "bank" },
+                  }),
+                );
               }}
               className="w-full rounded-2xl px-3 py-2 bg-[var(--c-input)] flex items-center justify-between gap-2 text-left"
             >
@@ -463,7 +482,7 @@ export function RealAccountWalletView({
                     {finHot.bankCards.length > 1 ? ` 等${finHot.bankCards.length}张卡` : ""}
                   </div>
                   <div className="ts-10 opacity-65">
-                    银行活期 {formatCnyInt(netAssetsInfo.demandDeposit)} · 轻触进入银行/存取/借条/股市
+                    银行活期 {formatCnyInt(netAssetsInfo.demandDeposit)} · 轻触进入{hot.ownerKind === "user" ? "银行/存取/借条/股市" : `${hot.ownerName}的银行详情页`}
                   </div>
                 </div>
               </div>
@@ -771,22 +790,17 @@ export function RealAccountWalletView({
         ) : null}
       </div>
 
-      {/* ── 下半部分流水区域（直接铺到底部填满，标题固定 + 流水列表超出自动在内部滑动） ── */}
-      <div className="px-4 flex-1 min-h-0 flex flex-col">
-        <section className="flex-1 min-h-0 rounded-t-3xl bg-[var(--c-card)] flex flex-col border-t border-x border-[var(--c-card-border)] overflow-hidden">
-          <div className="px-4 py-2.5 flex items-center justify-between gap-2 shrink-0 border-b border-[color-mix(in_srgb,var(--c-card-border)_45%,transparent)]">
+      {/* ── 下半部分流水卡片（与其他模块统一的圆润方形完整四边框，跟随页面自然滑动） ── */}
+      <div className="px-4 pb-2">
+        <section className="rounded-3xl bg-[var(--c-card)] flex flex-col border border-[var(--c-card-border)] overflow-hidden">
+          <div className="px-4 py-3 flex items-center justify-between gap-2 shrink-0 border-b border-[color-mix(in_srgb,var(--c-card-border)_45%,transparent)]">
             <h2 className="ts-14 font-bold text-[var(--c-text-title)]">账单流水</h2>
             <span className="ts-11 text-[var(--c-text)] opacity-55">
               共 {hot.ledger.length} 条 · 第 {safePage}/{totalPages} 页
             </span>
           </div>
 
-          <div
-            className="px-4 flex-1 min-h-0 overflow-y-auto"
-            style={{
-              paddingBottom: totalPages > 1 ? "8px" : "calc(16px + env(safe-area-inset-bottom, 0px))",
-            }}
-          >
+          <div className="px-4 py-1">
             {pageLedger.length === 0 ? (
               <div className="py-8 text-center ts-12 text-[var(--c-text)] opacity-60">暂无流水记录</div>
             ) : (
@@ -834,12 +848,7 @@ export function RealAccountWalletView({
           </div>
 
           {totalPages > 1 ? (
-            <div
-              className="px-4 pt-2.5 shrink-0 border-t border-[color-mix(in_srgb,var(--c-card-border)_45%,transparent)] flex items-center justify-between bg-[var(--c-card)]"
-              style={{
-                paddingBottom: "calc(12px + env(safe-area-inset-bottom, 0px))",
-              }}
-            >
+            <div className="px-4 py-3 shrink-0 border-t border-[color-mix(in_srgb,var(--c-card-border)_45%,transparent)] flex items-center justify-between bg-[var(--c-card)]">
               <button
                 type="button"
                 disabled={safePage <= 1}

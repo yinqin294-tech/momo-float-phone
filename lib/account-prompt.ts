@@ -15,9 +15,9 @@ import {
 } from "./finance-storage";
 import type { AccountFinanceHot } from "./finance-types";
 
-const MAX_TOTAL_PROMPT_CHARS = 240;
-const MAX_LINE_CHARS = 92;
-const MAX_FIN_EVENT_CHARS = 60;
+const MAX_TOTAL_PROMPT_CHARS = 360;
+const MAX_LINE_CHARS = 115;
+const MAX_FIN_EVENT_CHARS = 110;
 
 function truncateSmart(text: string, maxLen: number): string {
   if (text.length <= maxLen) return text;
@@ -55,6 +55,10 @@ function buildSubCardBrief(hot: AccountHotState): string | null {
   const activeIssued = hot.subCards.filter(c => c.status === "active");
   if (activeIssued.length > 0) {
     const used = activeIssued.reduce((s, c) => s + c.monthlyUsed, 0);
+    const latestSubEntry = hot.ledger.find(e => e.src === "subcard");
+    if (latestSubEntry) {
+      return `副卡近用${formatFuzzyAmount(latestSubEntry.a)}(${latestSubEntry.n.slice(0, 6)})`;
+    }
     return used > 0 ? `副卡本月用${formatFuzzyAmount(used)}` : `开有${activeIssued.length}张副卡`;
   }
   const held = listSubCardsHeldBy(hot.ownerKind === "user" ? USER_ACCOUNT_ID : hot.id.replace(/^char:/, ""));
@@ -121,18 +125,47 @@ function buildFinanceBriefParts(accountId: string, fin: AccountFinanceHot): stri
   return parts;
 }
 
-function buildRecentFinanceEventNote(charFin: AccountFinanceHot, userFin: AccountFinanceHot): string | null {
+function buildRecentFinanceEventNote(
+  charHot: AccountHotState,
+  charFin: AccountFinanceHot,
+  userFin: AccountFinanceHot,
+): string | null {
+  const facts: string[] = [];
+  // 用户若使用了角色签发的副卡，角色必定能看到这部分副卡消费流水（独立注入，避免被截断）
+  const sevenDaysAgo = Date.now() - 7 * 86_400_000;
+  const userSubCards = charHot.subCards.filter(c => c.holderType === "user" || c.holderId === USER_ACCOUNT_ID);
+  if (userSubCards.length > 0) {
+    const userTags = new Set(userSubCards.map(c => `副卡·${c.holderName}`.slice(0, 16)));
+    const recentSubEntries = charHot.ledger
+      .filter(e => {
+        if (e.src !== "subcard") return false;
+        if (e.card && !userTags.has(e.card)) return false;
+        const ts = Date.parse(e.t);
+        return !Number.isFinite(ts) || ts >= sevenDaysAgo;
+      })
+      .slice(0, 3);
+    if (recentSubEntries.length > 0) {
+      const items = recentSubEntries
+        .map(e => `「${e.n.slice(0, 10)}」${formatFuzzyAmount(e.a)}`)
+        .join("、");
+      facts.push(`对方近期刷了你的副卡：${items}`);
+    }
+  }
   const recent = [...charFin.recentEvents.slice(0, 2), ...userFin.recentEvents.slice(0, 1)];
-  if (recent.length === 0) return null;
-  const facts = recent.map(e => e.fact).join("；");
-  return truncateSmart(`金融动态(仅事实，勿无故报具体数字)：${facts}`, MAX_FIN_EVENT_CHARS);
+  for (const ev of recent) {
+    if (!facts.some(f => f.includes(ev.fact))) {
+      facts.push(ev.fact);
+    }
+  }
+  if (facts.length === 0) return null;
+  return truncateSmart(`金融与副卡动态(已知事实)：${facts.join("；")}`, MAX_FIN_EVENT_CHARS);
 }
 
 function buildOneAccountLine(
   accountId: string,
   rolePrefix: string,
   options?: { includeSecurityHint?: boolean },
-): { line: string; fin: AccountFinanceHot } {
+): { line: string; hot: AccountHotState; fin: AccountFinanceHot } {
   const hot = settleAccountLazily(accountId);
   const fin = settleFinanceLazily(accountId);
   const life = getAccountLifeEffectSummary(accountId);
@@ -176,12 +209,13 @@ function buildOneAccountLine(
 
   return {
     line: truncateSmart(`${rolePrefix}：${parts.join("，")}`, MAX_LINE_CHARS),
+    hot,
     fin,
   };
 }
 
 /**
- * 构建注入到系统提示词的真实账户与金融状态（平时一人一行，触发事件时追加 ≤60 字事件段）。
+ * 构建注入到系统提示词的真实账户与金融状态（平时一人一行，触发事件/副卡消费时追加事件段）。
  * 严禁包含任何账户或银行卡密码明文。
  */
 export function buildAccountPromptContext(characterId?: string, characterName?: string): string {
@@ -194,7 +228,7 @@ export function buildAccountPromptContext(characterId?: string, characterName?: 
     const charLabel = `${(characterName || "角色").slice(0, 4)}财务`;
     const charRes = buildOneAccountLine(charAccountId, charLabel, { includeSecurityHint: true });
 
-    const eventNote = buildRecentFinanceEventNote(charRes.fin, userRes.fin);
+    const eventNote = buildRecentFinanceEventNote(charRes.hot, charRes.fin, userRes.fin);
     const lines = [userRes.line, charRes.line, ...(eventNote ? [eventNote] : [])];
     return truncateSmart(lines.join("\n"), MAX_TOTAL_PROMPT_CHARS);
   } catch {

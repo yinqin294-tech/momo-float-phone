@@ -1,3 +1,7 @@
+import { pay } from "./account-settlement";
+import { emitAccountNotice, formatCnyInt } from "./account-storage";
+import { getCharAccountId } from "./account-types";
+import { loadCharacters } from "./character-storage";
 import { loadShoppingState, saveShoppingState } from "./shopping-storage";
 import type { ShoppingOrder, ShoppingShippingEvent, ShoppingState } from "./shopping-types";
 
@@ -170,13 +174,46 @@ export function settleShoppingPaymentRequest(input: {
     if (!matches) return order;
 
     if (input.accepted) {
+      const resolvedCharName = input.payerCharacterName || order.payerCharacterName;
+      const resolvedCharId =
+        input.payerCharacterId ||
+        order.payerCharacterId ||
+        (resolvedCharName ? loadCharacters().find(c => c.name === resolvedCharName)?.id : undefined);
+      if (resolvedCharId && order.paymentStatus !== "paid_by_character") {
+        const amountMatch = String(order.totalLabel ?? "").replace(/[¥￥元,\s]/g, "").match(/-?\d+(?:\.\d+)?/);
+        const rawAmt = amountMatch ? Math.round(Number(amountMatch[0])) : 0;
+        if (rawAmt > 0) {
+          const payRes = pay(getCharAccountId(resolvedCharId), {
+            amount: rawAmt,
+            title: `替用户代付·${(order.summary || order.items?.[0]?.title || "商城订单").slice(0, 20)}`,
+            category: "商城代付",
+            source: "pay",
+          });
+          if (!payRes.ok) {
+            emitAccountNotice({
+              accountId: getCharAccountId(resolvedCharId),
+              title: "代付扣款失败",
+              message: `${resolvedCharName || "对方"}余额不足，未能完成代付（需 ${formatCnyInt(rawAmt)}）`,
+              kind: "card_declined",
+            });
+            const failedOrder: ShoppingOrder = {
+              ...order,
+              statusLabel: "代付失败（余额不足）",
+              paymentStatus: "payment_declined",
+              paymentDeclinedAt: now.toISOString(),
+            };
+            updatedOrder = failedOrder;
+            return failedOrder;
+          }
+        }
+      }
       const paidOrder: ShoppingOrder = {
         ...order,
         statusLabel: "待发货",
         paymentStatus: "paid_by_character",
-        payerCharacterId: input.payerCharacterId || order.payerCharacterId,
-        payerCharacterName: input.payerCharacterName || order.payerCharacterName,
-        paymentCardLabel: input.payerCharacterName ? `${input.payerCharacterName}代付` : "TA代付",
+        payerCharacterId: resolvedCharId,
+        payerCharacterName: resolvedCharName,
+        paymentCardLabel: resolvedCharName ? `${resolvedCharName}代付` : "TA代付",
         paidAt: now.toISOString(),
         characterPaidAt: now.toISOString(),
         shippingTimeline: buildShoppingShippingTimeline(order.id, now, state.settings),

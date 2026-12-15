@@ -25,7 +25,7 @@ import {
   type ResolvedMapLocation,
 } from "./facing-map-storage";
 import { facingId } from "./facing-storage";
-import { resolveEffectiveCurrentStatus } from "./life-engine-storage";
+import { loadCharacterLifeState, resolveEffectiveCurrentStatus } from "./life-engine-storage";
 
 export type FlattenedAtlasPlace = {
   atlas: FacingAtlas;
@@ -139,22 +139,22 @@ function toResolvedLocation(item: FlattenedAtlasPlace, source: ResolvedMapLocati
   };
 }
 
-/** 在指定地图列表中按地点名精确/模糊匹配坐标点。 */
+/** 在指定地图列表中按地点名精确/受控模糊匹配坐标点（避免不同地名误撞同一地点）。 */
 export function findPlaceInAtlases(atlases: FacingAtlas[], query: string): FlattenedAtlasPlace | undefined {
   const key = normalizeMatchKey(query);
   if (!key) return undefined;
   const all = atlases.flatMap(listAtlasPlacesFlattened);
   const exact = all.find(item => normalizeMatchKey(item.place.name) === key || normalizeMatchKey(item.fullPath) === key);
   if (exact) return exact;
-  if (key.length >= 2) {
+  if (key.length >= 3) {
     const partial = all.find(item => {
       const pk = normalizeMatchKey(item.place.name);
-      return pk.length >= 2 && (pk.includes(key) || key.includes(pk));
+      return pk.length >= 3 && (pk.includes(key) || key.includes(pk));
     });
     if (partial) return partial;
     const byPath = all.find(item => {
       const fk = normalizeMatchKey(item.fullPath);
-      return fk.length >= 2 && (fk.includes(key) || key.includes(fk));
+      return fk.length >= 3 && (fk.includes(key) || key.includes(fk));
     });
     if (byPath) return byPath;
   }
@@ -166,14 +166,36 @@ export function resolveCharacterCurrentMapLocation(characterId?: string, now: Da
   if (typeof window === "undefined" || !characterId) return null;
   const atlases = getAtlasesForCharacter(characterId);
 
-  // 1. 优先参考生活引擎/日历当前活动地点
-  const liveStatus = resolveEffectiveCurrentStatus(characterId, now);
+  // 1. 优先参考生活引擎/日历当前活动地点（修复：先加载 CharacterLifeState 再解构 { status }）
+  const lifeState = loadCharacterLifeState(characterId);
+  const { status: liveStatus } = resolveEffectiveCurrentStatus(lifeState, now);
   const liveLocationName = liveStatus?.location?.trim();
   if (liveLocationName && isUsableLocationName(cleanLocationName(liveLocationName))) {
     const clean = cleanLocationName(liveLocationName);
     const matched = findPlaceInAtlases(atlases, clean);
     if (matched) return toResolvedLocation(matched, "calendar");
     const primary = findPrimaryLocalAtlas(atlases);
+    const rootPage = primary?.pages[0];
+    if (primary && rootPage) {
+      // 生活状态地点尚未在地图建点时，按地点名生成不与已有地点重叠的稳定坐标，避免退化为同地点
+      const pt = autoGeneratePlaceCoordinates(rootPage, {
+        name: clean,
+        category: inferPlaceCategoryLite(clean),
+      });
+      return {
+        atlasId: primary.id,
+        atlasName: primary.name,
+        pageId: rootPage.id,
+        name: clean,
+        x: pt.x,
+        y: pt.y,
+        country: primary.country,
+        city: primary.city,
+        isInterior: false,
+        scaleMetersPer1000: getPageScaleMetersPer1000(rootPage),
+        source: "calendar",
+      };
+    }
     return {
       atlasId: primary?.id,
       atlasName: primary?.name,

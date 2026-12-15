@@ -38,8 +38,8 @@ import {
   withdrawFromDemand,
 } from "./finance-bank-engine";
 import { reduceOwnerCompanyStake } from "./finance-company-engine";
-import { buyStock, sellStock } from "./finance-market-engine";
-import { loadAccountFinanceHot, loadCompanyRegistry } from "./finance-storage";
+import { buyStock, estimateStockTrade, sellStock } from "./finance-market-engine";
+import { loadAccountFinanceHot, loadCompanyRegistry, saveAccountFinanceHot } from "./finance-storage";
 import type { FinanceContract, IouProposal } from "./finance-types";
 
 const RED_PACKET_EXPIRE_MS = 24 * 60 * 60 * 1000;
@@ -239,7 +239,7 @@ export function sendRedPacket(params: {
     d: "out",
     a: amount,
     c: "红包",
-    n: `发红包给${toHot.ownerName}`,
+    n: `发红包给${toHot.ownerName}（待领）`,
     src: "red_packet",
     txId,
   };
@@ -402,10 +402,23 @@ export function sendGift(params: {
   return { ok: true, tx, senderCashAfter: savedFrom.cash, receiverCashAfter: savedTo.cash };
 }
 
+function locatePendingTx(txId: string, receiverAccountId: string): UnifiedTransaction | undefined {
+  const receiverHot = loadAccountHot(receiverAccountId);
+  const direct = receiverHot?.pendingTxs.find(item => item.id === txId);
+  if (direct) return direct;
+  // 若收款方热态 pendingTxs 因上限被裁掉，兜底在全部账户中按 txId 查找发起方记录，避免发起方24h误退回
+  for (const acctId of listAllAccountIds()) {
+    const h = loadAccountHot(acctId);
+    const hit = h?.pendingTxs.find(item => item.id === txId && item.toAccountId === receiverAccountId);
+    if (hit) return hit;
+  }
+  return undefined;
+}
+
 /** 领取待处理转账 / 红包 / 礼物 */
 export function acceptUnifiedTx(txId: string, receiverAccountId: string): SendTransactionResult {
   const receiverHot = settleAccountLazily(receiverAccountId);
-  const tx = receiverHot.pendingTxs.find(item => item.id === txId);
+  const tx = locatePendingTx(txId, receiverAccountId);
   if (!tx) return { ok: false, error: "未找到该笔待处理交易。" };
   if (tx.toAccountId !== receiverAccountId) return { ok: false, error: "你不是该笔交易的收款方。" };
   if (tx.status !== "pending") return { ok: false, error: "该交易已处理或已过期。" };
@@ -418,6 +431,10 @@ export function acceptUnifiedTx(txId: string, receiverAccountId: string): SendTr
   }
 
   const senderHot = settleAccountLazily(tx.fromAccountId);
+  const senderTx = senderHot.pendingTxs.find(item => item.id === tx.id);
+  if (senderTx && senderTx.status !== "pending") {
+    return { ok: false, error: "该交易已处理或已过期。" };
+  }
   const updatedTx: UnifiedTransaction = { ...tx, status: "completed", resolvedAt: nowIso };
 
   const cashGain = tx.type === "gift" ? 0 : tx.amount;
@@ -438,18 +455,33 @@ export function acceptUnifiedTx(txId: string, receiverAccountId: string): SendTr
     ...(tx.giftName ? { gift: tx.giftName } : {}),
   };
 
+  const hasReceiverPending = receiverHot.pendingTxs.some(item => item.id === tx.id);
   const savedReceiver = saveAccountHot(
     {
       ...receiverHot,
       cash: receiverHot.cash + cashGain,
       ledger: [inEntry, ...receiverHot.ledger],
-      pendingTxs: receiverHot.pendingTxs.map(item => (item.id === tx.id ? updatedTx : item)),
+      pendingTxs: hasReceiverPending
+        ? receiverHot.pendingTxs.map(item => (item.id === tx.id ? updatedTx : item))
+        : receiverHot.pendingTxs,
     },
     { immediate: true },
   );
+  const doneSuffix = tx.type === "red_packet" ? "（对方已领）" : "（对方已收）";
+  const updatedSenderLedger = senderHot.ledger.map(entry => {
+    if (entry.txId !== tx.id) return entry;
+    if (entry.n.includes("（待领）")) {
+      return { ...entry, n: entry.n.replace("（待领）", doneSuffix).slice(0, 28) };
+    }
+    if (!entry.n.includes("已领") && !entry.n.includes("已收")) {
+      return { ...entry, n: `${entry.n}${doneSuffix}`.slice(0, 28) };
+    }
+    return entry;
+  });
   const savedSender = saveAccountHot(
     {
       ...senderHot,
+      ledger: updatedSenderLedger,
       pendingTxs: senderHot.pendingTxs.map(item => (item.id === tx.id ? updatedTx : item)),
     },
     { immediate: true },
@@ -460,13 +492,17 @@ export function acceptUnifiedTx(txId: string, receiverAccountId: string): SendTr
 /** 拒收待处理转账 / 红包 / 礼物（原额退回发起方，资金守恒） */
 export function declineUnifiedTx(txId: string, receiverAccountId: string): SendTransactionResult {
   const receiverHot = settleAccountLazily(receiverAccountId);
-  const tx = receiverHot.pendingTxs.find(item => item.id === txId);
+  const tx = locatePendingTx(txId, receiverAccountId);
   if (!tx) return { ok: false, error: "未找到该笔待处理交易。" };
   if (tx.toAccountId !== receiverAccountId) return { ok: false, error: "你不是该笔交易的收款方。" };
   if (tx.status !== "pending") return { ok: false, error: "该交易已处理或已过期。" };
 
   const nowIso = new Date().toISOString();
   const senderHot = settleAccountLazily(tx.fromAccountId);
+  const senderTx = senderHot.pendingTxs.find(item => item.id === tx.id);
+  if (senderTx && senderTx.status !== "pending") {
+    return { ok: false, error: "该交易已处理或已过期。" };
+  }
   const updatedTx: UnifiedTransaction = { ...tx, status: "declined", resolvedAt: nowIso };
 
   const refundEntry: AccountLedgerEntry = {
@@ -481,11 +517,18 @@ export function declineUnifiedTx(txId: string, receiverAccountId: string): SendT
     ...(tx.giftName ? { gift: tx.giftName } : {}),
   };
 
+  const updatedSenderLedger = senderHot.ledger.map(entry => {
+    if (entry.txId !== tx.id) return entry;
+    if (entry.n.includes("（待领）")) {
+      return { ...entry, n: entry.n.replace("（待领）", "（对方拒收）").slice(0, 28) };
+    }
+    return entry;
+  });
   const savedSender = saveAccountHot(
     {
       ...senderHot,
       cash: senderHot.cash + tx.amount,
-      ledger: [refundEntry, ...senderHot.ledger],
+      ledger: [refundEntry, ...updatedSenderLedger],
       pendingTxs: senderHot.pendingTxs.map(item => (item.id === tx.id ? updatedTx : item)),
     },
     { immediate: true },
@@ -499,6 +542,32 @@ export function declineUnifiedTx(txId: string, receiverAccountId: string): SendT
   );
 
   return { ok: true, tx: updatedTx, senderCashAfter: savedSender.cash, receiverCashAfter: savedReceiver.cash };
+}
+
+/** 聊天兜底核销：当消息缺少 accountTxId 或传参偏差时，按发起方+收款方+类型+金额匹配最新一笔在途交易并核销，防止已领取仍被 24h 超时退回 */
+export function resolvePendingTxByFallback(params: {
+  fromAccountId: string;
+  toAccountId: string;
+  type: "red_packet" | "transfer" | "gift";
+  amount?: number;
+  accept: boolean;
+}): SendTransactionResult {
+  const fromHot = loadAccountHot(params.fromAccountId);
+  const toHot = loadAccountHot(params.toAccountId);
+  const targetAmt = params.amount ? toPositiveInt(params.amount) : 0;
+  const pool = [...(fromHot?.pendingTxs ?? []), ...(toHot?.pendingTxs ?? [])];
+  const matched = pool.find(
+    tx =>
+      tx.status === "pending" &&
+      tx.fromAccountId === params.fromAccountId &&
+      tx.toAccountId === params.toAccountId &&
+      tx.type === params.type &&
+      (targetAmt <= 0 || tx.amount === targetAmt),
+  );
+  if (!matched) return { ok: false, error: "未找到匹配的在途交易。" };
+  return params.accept
+    ? acceptUnifiedTx(matched.id, params.toAccountId)
+    : declineUnifiedTx(matched.id, params.toAccountId);
 }
 
 export function findUnifiedTxByMessageId(accountId: string, messageId: string): UnifiedTransaction | undefined {
@@ -805,6 +874,17 @@ export function payByCard(
     },
     { immediate: true },
   );
+  // 若使用的是角色签发的副卡，同步记录到角色的金融动态事件中，使角色知晓副卡消费流水
+  if (ownerHot.ownerKind === "character") {
+    const ownerFin = loadAccountFinanceHot(ownerHot.id);
+    const fact = `${card.holderName}刷副卡消费${formatCnyInt(amount)}（${title}）`.slice(0, 56);
+    const todayIso = nowIso.slice(0, 10);
+    const nextEvents = [
+      { kind: "contract" as const, date: todayIso, fact },
+      ...ownerFin.recentEvents.filter(e => e.fact !== fact),
+    ].slice(0, 4);
+    saveAccountFinanceHot({ ...ownerFin, recentEvents: nextEvents });
+  }
   return { ok: true, entry, cashAfter: saved.cash };
 }
 
@@ -1157,6 +1237,7 @@ export function validateAndApplyAiProposal(proposal: AiMoneyProposal): AiProposa
         autoConfirmIfCharLender: false,
       });
       if (!res.ok) return { applied: false, treatedAsStoryOnly: true, reason: res.error };
+      recordAiDailyProposalUsage(charHot.id, iouAmt, todayIso);
       return { applied: true, treatedAsStoryOnly: false, iouProposal: res.proposal, iouContract: res.contract };
     } else {
       const res = proposeIou({
@@ -1217,9 +1298,14 @@ export function validateAndApplyAiProposal(proposal: AiMoneyProposal): AiProposa
   if (proposal.kind === "stock_buy") {
     const shares = toPositiveInt(proposal.shares);
     if (shares <= 0) return { applied: false, treatedAsStoryOnly: true, reason: "买入股数非正整数" };
-    const res = buyStock(charHot.id, proposal.code.trim().toUpperCase(), shares);
+    const code = proposal.code.trim().toUpperCase();
+    const est = estimateStockTrade(code, "buy", shares);
+    if (!est.ok) return { applied: false, treatedAsStoryOnly: true, reason: est.error };
+    const lim = checkCharAiProposalLimits(charHot, est.netCashImpact, todayIso);
+    if (!lim.ok) return { applied: false, treatedAsStoryOnly: true, reason: lim.reason };
+    const res = buyStock(charHot.id, code, shares);
     if (!res.ok) return { applied: false, treatedAsStoryOnly: true, reason: res.error };
-    recordAiDailyProposalUsage(charHot.id, res.cost || 0, todayIso);
+    recordAiDailyProposalUsage(charHot.id, res.cost || est.netCashImpact, todayIso);
     return { applied: true, treatedAsStoryOnly: false };
   }
 

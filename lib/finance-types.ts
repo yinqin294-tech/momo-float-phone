@@ -41,14 +41,18 @@ export type BankProfileCold = {
   updatedAt: string;
 };
 
-/** 银行卡（每个账户可拥有 1~3 张银行卡，主卡承载活期存款，带独立 6 位数字密码） */
+export type BankCardTier = "standard" | "platinum" | "black";
+
+/** 银行卡（不限数量，支持普通储蓄卡/白金卡/无限黑卡，主卡承载活期存款，带独立 6 位数字密码） */
 export type BankCardItem = {
   id: string;
   bankName: string;
   /** 脱敏或展示卡号，如 "6228 **** 9012" */
   cardNumber: string;
-  /** 卡类别标签，如 "储蓄黑金卡" / "标准借记卡" */
+  /** 卡类别标签，如 "私人银行无限黑卡" / "尊享白金卡" / "标准储蓄借记卡" */
   cardLabel: string;
+  /** 卡面等级：standard=标准卡，platinum=白金卡，black=黑卡 */
+  cardTier?: BankCardTier;
   /** 该卡上的活期存款余额（整数元） */
   demandBalance: number;
   /** 累计待结息的日利息池（浮点数，满 1 元在月结或支取时入账） */
@@ -221,6 +225,22 @@ export type CompanyRegistryEntry = {
   stockCode?: string;
   /** 总股本（上市公司专用，用于市值 = 股价 × 总股本） */
   totalShares?: number;
+  /** 可选：该 NPC 公司关联的角色账户 ID（如 "char:xxx"） */
+  relatedCharacterId?: string;
+};
+
+/** 角色及附带 NPC 公司的永久详情档案（独立冷存储 fin:codetail:<id>，手动刷新后覆盖旧数据） */
+export type CompanyDetailArchive = {
+  companyId: string;
+  summary: string;
+  mainBusiness: string;
+  financialStatus: string;
+  leadershipStyle: string;
+  recentEvents: string[];
+  headquarters?: string;
+  foundedYear?: string;
+  employeeScale?: string;
+  generatedAt: string;
 };
 
 export type CompanyRegistryState = {

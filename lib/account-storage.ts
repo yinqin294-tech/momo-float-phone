@@ -242,9 +242,9 @@ function trimHotStateToBudget(state: AccountHotState): AccountHotState {
     return [...active, ...resolved].slice(0, limit);
   };
 
-  // 保护金融引用项不被实体资产 8 项上限挤掉（实体最多 8 项，引用项单独保留最多 6 项）
+  // 保护金融引用项不被实体资产 8 项上限挤掉（实体最多 8 项，引用项单独保留最多 8 项）
   const physicalNonCash = state.nonCash.filter(item => !item.refType).slice(0, ACCOUNT_MAX_NON_CASH);
-  const refNonCash = state.nonCash.filter(item => Boolean(item.refType)).slice(0, 6);
+  const refNonCash = state.nonCash.filter(item => Boolean(item.refType)).slice(0, 8);
   const preservedNonCash = [...physicalNonCash, ...refNonCash];
 
   let trimmed: AccountHotState = {

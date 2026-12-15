@@ -300,6 +300,7 @@ export function saveCompanyRegistry(state: CompanyRegistryState, options?: { imm
       isListed,
       ...(isListed && c.stockCode ? { stockCode: c.stockCode.slice(0, 8) } : {}),
       ...(isListed && c.totalShares ? { totalShares: Math.max(10_000, Math.round(c.totalShares)) } : {}),
+      ...(c.relatedCharacterId ? { relatedCharacterId: c.relatedCharacterId.slice(0, 28) } : {}),
     };
   });
 
@@ -488,11 +489,14 @@ export function buildInitialBankCard(accountId: string, initialDemandBalance = 0
   const pwd = password && /^\d{6}$/.test(password)
     ? password
     : String(seededInt(`${accountId}:card_pwd`, 100000, 999999));
+  const cardTier =
+    initialDemandBalance >= 500_000 ? ("black" as const) : initialDemandBalance >= 50_000 ? ("platinum" as const) : ("standard" as const);
   return {
     id: `card_${accountId.replace(/[^a-zA-Z0-9]/g, "_")}_1`,
     bankName: bank.bankName,
-    cardNumber: `6228 **** ${tail}`,
-    cardLabel: initialDemandBalance >= 500_000 ? "私人银行黑金卡" : initialDemandBalance >= 50_000 ? "尊享白金储蓄卡" : "标准储蓄借记卡",
+    cardNumber: cardTier === "black" ? `6228 88** **** ${tail}` : `6228 **** ${tail}`,
+    cardLabel: cardTier === "black" ? "私人银行无限黑卡" : cardTier === "platinum" ? "尊享白金储蓄卡" : "标准储蓄借记卡",
+    cardTier,
     demandBalance: toNonNegativeInt(initialDemandBalance),
     unsettledInterest: 0,
     password: pwd,
@@ -570,7 +574,7 @@ function trimFinanceHotToBudget(state: AccountFinanceHot): AccountFinanceHot {
 
   let trimmed: AccountFinanceHot = {
     ...state,
-    bankCards: state.bankCards.slice(0, 3),
+    bankCards: state.bankCards,
     contracts: [...demandList, ...termList, ...loanList, ...iouList],
     iouProposals: state.iouProposals.filter(p => p.status === "pending").slice(0, 6),
     holdings: state.holdings.filter(h => h.shares > 0).slice(0, 12),
@@ -704,6 +708,25 @@ export function computeAccountLiabilities(fin: AccountFinanceHot): number {
     );
 }
 
+/** 计算本账户作为债主（出借方）尚未收回的借条应收款项总额（剩余本金 + 应计利息 + 罚息） */
+export function computeAccountIouReceivables(fin: AccountFinanceHot): number {
+  return fin.contracts
+    .filter(
+      c =>
+        c.kind === "iou" &&
+        c.direction === "lend" &&
+        (c.status === "active" || c.status === "overdue"),
+    )
+    .reduce(
+      (sum, c) =>
+        sum +
+        toNonNegativeInt(c.remainingPrincipal) +
+        toNonNegativeInt(c.accruedInterest) +
+        toNonNegativeInt(c.penaltyInterest),
+      0,
+    );
+}
+
 export function computeCompanyEquityValue(companyId: string, accountId?: string): number {
   const registry = loadCompanyRegistry();
   const co = registry.companies.find(c => c.id === companyId);
@@ -789,8 +812,26 @@ export function syncAccountNonCashReferences(accountId: string): void {
     });
   }
 
-  // 实体资产最多保留 8 项，金融引用项独立追加（最多 6 项），避免互相截断
-  const combined = [...baseAssets.slice(0, 8), ...refAssets.slice(0, 6)];
+  // 5. 借条应收款项引用（债主出借给他人、尚未收回的债权，计入非现金资产，保证借出后资产守恒）
+  const activeLendIous = fin.contracts.filter(
+    c => c.kind === "iou" && c.direction === "lend" && (c.status === "active" || c.status === "overdue"),
+  );
+  if (activeLendIous.length > 0) {
+    const refIouId = "ref_iou_recv_all";
+    const names = Array.from(new Set(activeLendIous.map(c => c.counterpartyName))).slice(0, 2).join("、");
+    refAssets.push({
+      id: refIouId,
+      name: activeLendIous.length === 1 ? `应收款项·${names}` : `应收款项(${activeLendIous.length}笔)`,
+      kind: "receivable",
+      value: 0,
+      refType: "iou_receivable",
+      refId: accountId,
+      pledgedByContractId: activeMortgageMap.get(refIouId),
+    });
+  }
+
+  // 实体资产最多保留 8 项，金融引用项独立追加（最多 8 项），避免互相截断
+  const combined = [...baseAssets.slice(0, 8), ...refAssets.slice(0, 8)];
   saveAccountHot({ ...hot, nonCash: combined });
 }
 
@@ -809,6 +850,11 @@ registerFinanceValuators(
       const targetId = asset.refId || accountId;
       if (!targetId) return 0;
       return computeAccountStockMarketValue(loadAccountFinanceHot(targetId));
+    }
+    if (asset.refType === "iou_receivable") {
+      const targetId = asset.refId || accountId;
+      if (!targetId) return 0;
+      return computeAccountIouReceivables(loadAccountFinanceHot(targetId));
     }
     return null;
   },

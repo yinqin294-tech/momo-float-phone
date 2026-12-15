@@ -34,21 +34,34 @@ type FinanceTab = "bank" | "iou" | "market" | "company";
 
 type FinanceAppProps = {
   onClose: () => void;
+  initialAccountId?: string;
+  initialTab?: FinanceTab;
 };
 
-export function FinanceApp({ onClose }: FinanceAppProps) {
+export function FinanceApp({ onClose, initialAccountId, initialTab }: FinanceAppProps) {
   const characters = useMemo(() => loadCharacters(), []);
-  const [selectedAccountId, setSelectedAccountId] = useState<string>(USER_ACCOUNT_ID);
-  const [activeTab, setActiveTab] = useState<FinanceTab>("bank");
+  const [selectedAccountId, setSelectedAccountId] = useState<string>(initialAccountId || USER_ACCOUNT_ID);
+  const [activeTab, setActiveTab] = useState<FinanceTab>(initialTab || "bank");
+
+  useEffect(() => {
+    if (initialAccountId) {
+      setSelectedAccountId(initialAccountId);
+    }
+    if (initialTab) {
+      setActiveTab(initialTab);
+    }
+  }, [initialAccountId, initialTab]);
   const [focusStockCode, setFocusStockCode] = useState<string | null>(null);
   const [showSettings, setShowSettings] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
 
+  const initId = initialAccountId || USER_ACCOUNT_ID;
   const [hot, setHot] = useState<AccountHotState>(() => {
-    ensureAccountInitialized(USER_ACCOUNT_ID);
-    return settleAccountLazily(USER_ACCOUNT_ID);
+    const initChar = characters.find(c => getCharAccountId(c.id) === initId);
+    ensureAccountInitialized(initId, initChar?.name);
+    return settleAccountLazily(initId);
   });
-  const [fin, setFin] = useState<AccountFinanceHot>(() => settleFinanceLazily(USER_ACCOUNT_ID));
+  const [fin, setFin] = useState<AccountFinanceHot>(() => settleFinanceLazily(initId));
 
   const isUser = selectedAccountId === USER_ACCOUNT_ID;
 
@@ -112,7 +125,7 @@ export function FinanceApp({ onClose }: FinanceAppProps) {
 
   return (
     <PageShell
-      title="金融中心"
+      title={isUser ? "金融中心" : `${hot.ownerName} · 金融详情`}
       onBack={onClose}
       rightAction={headerActions}
       className="finance-app-root absolute inset-0 z-[100]"

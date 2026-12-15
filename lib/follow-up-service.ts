@@ -39,6 +39,9 @@ import { loadCharacters } from "./character-storage";
 import { bgSetInterval, bgSetTimeout } from "./bg-timer";
 import { dispatchChatMessageNotice } from "./chat-notification-events";
 import { settleShoppingPaymentRequest } from "./shopping-payment-request";
+import { acceptUnifiedTx, declineUnifiedTx, resolvePendingTxByFallback, validateAndApplyAiProposal } from "./account-transactions";
+import { earn as earnRealAccount } from "./account-settlement";
+import { getCharAccountId, USER_ACCOUNT_ID } from "./account-types";
 import {
     createPendingChatGeneratedImageData,
     generateAndApplyChatGeneratedImage,
@@ -878,6 +881,7 @@ export function handleFollowUpMediaAction(
     );
     if (!targetMsg) return;
 
+    const sess = loadChatSessions().find(s => s.id === sessionId);
     const charName = resolveFollowUpSenderName(sessionId);
     const userName = "你";
     const responseBatchId = createResponseBatchId();
@@ -898,15 +902,22 @@ export function handleFollowUpMediaAction(
         sysText = `${charName}已收款`;
         rawResponseText = `[${charName}领取了${userName}的转账]`;
     } else if (actionType === "accept_payment_request") {
-        newStatus = "paid";
-        sysText = `${charName}接受了${userName}的代付请求`;
-        rawResponseText = `[${charName}接受了${userName}的代付]`;
-        settleShoppingPaymentRequest({
+        const settled = settleShoppingPaymentRequest({
             orderId: targetMsg.mediaData?.shoppingOrderId,
             requestId: targetMsg.mediaData?.paymentRequestId,
             accepted: true,
+            payerCharacterId: sess && !sess.isGroup ? sess.contactId : undefined,
             payerCharacterName: charName,
         });
+        if (settled && settled.paymentStatus !== "paid_by_character") {
+            newStatus = "declined";
+            sysText = `${charName}尝试代付但余额不足，代付未完成`;
+            rawResponseText = `[${charName}代付失败：余额不足]`;
+        } else {
+            newStatus = "paid";
+            sysText = `${charName}接受了${userName}的代付请求`;
+            rawResponseText = `[${charName}接受了${userName}的代付]`;
+        }
     } else if (actionType === "decline_payment_request") {
         newStatus = "declined";
         sysText = `${charName}拒绝了${userName}的代付请求`;
@@ -915,12 +926,50 @@ export function handleFollowUpMediaAction(
             orderId: targetMsg.mediaData?.shoppingOrderId,
             requestId: targetMsg.mediaData?.paymentRequestId,
             accepted: false,
+            payerCharacterId: sess && !sess.isGroup ? sess.contactId : undefined,
             payerCharacterName: charName,
         });
     } else {
         newStatus = "declined";
         sysText = `${charName}退回了${userName}的转账`;
         rawResponseText = `[${charName}退回了${userName}的转账]`;
+    }
+
+    // 同步结算真实账户在途交易（支持 accountTxId + 兜底匹配，防止后台领取后仍显示未收并在 24h 后自动退回）
+    const charAccountId = sess && !sess.isGroup && sess.contactId ? getCharAccountId(sess.contactId) : null;
+    const accountTxId = targetMsg.mediaData?.accountTxId || targetMsg.mediaData?.walletTransactionId;
+    const txType: "red_packet" | "transfer" = targetMediaType === "red_packet" ? "red_packet" : "transfer";
+    const amt = Math.round(Number(targetMsg.mediaData?.amount ?? 0));
+    if (charAccountId && (actionType === "accept_red_packet" || actionType === "accept_transfer")) {
+        let settled = accountTxId ? acceptUnifiedTx(accountTxId, charAccountId) : { ok: false };
+        if (!settled.ok) {
+            settled = resolvePendingTxByFallback({
+                fromAccountId: USER_ACCOUNT_ID,
+                toAccountId: charAccountId,
+                type: txType,
+                amount: amt,
+                accept: true,
+            });
+        }
+        if (!settled.ok && !accountTxId && amt > 0) {
+            earnRealAccount(charAccountId, {
+                amount: amt,
+                title: actionType === "accept_red_packet" ? `领取${userName}红包` : `收${userName}转账`,
+                category: actionType === "accept_red_packet" ? "红包" : "转账",
+                source: actionType === "accept_red_packet" ? "red_packet" : "transfer",
+            });
+        }
+    } else if (charAccountId && (actionType === "decline_red_packet" || actionType === "decline_transfer")) {
+        let declined = accountTxId ? declineUnifiedTx(accountTxId, charAccountId) : { ok: false };
+        if (!declined.ok) {
+            resolvePendingTxByFallback({
+                fromAccountId: USER_ACCOUNT_ID,
+                toAccountId: charAccountId,
+                type: txType,
+                amount: amt,
+                accept: false,
+            });
+        }
     }
 
     if (targetMediaType === "payment_request") {
@@ -1002,7 +1051,72 @@ export async function parseAndSaveResponse(
     const sess = sessions.find(s => s.id === sessionId);
     const previousState = sess && !sess.isGroup ? getLatestCharacterStateValues(sess.contactId) : [];
 
-    const { parts, stateValues, freshStateValues, statusPanel, innerMonologue } = parseAIResponse(rawText, previousState);
+    const { parts, stateValues, freshStateValues, statusPanel, innerMonologue, accountProposals } = parseAIResponse(rawText, previousState);
+
+    if (sess && !sess.isGroup && sess.contactId && accountProposals && accountProposals.length > 0) {
+        const charAcctId = getCharAccountId(sess.contactId);
+        for (const prop of accountProposals) {
+            if (prop.kind === "spend") {
+                validateAndApplyAiProposal({
+                    kind: "spend",
+                    charAccountId: charAcctId,
+                    amount: prop.amount,
+                    title: prop.title,
+                    category: prop.category,
+                });
+            } else if (prop.kind === "propose_subcard") {
+                validateAndApplyAiProposal({
+                    kind: "propose_subcard_to_user",
+                    charAccountId: charAcctId,
+                    monthlyLimit: prop.monthlyLimit,
+                    singleLimit: prop.singleLimit,
+                    note: prop.note,
+                });
+            } else if (prop.kind === "request_payment") {
+                validateAndApplyAiProposal({
+                    kind: "request_user_payment",
+                    charAccountId: charAcctId,
+                    amount: prop.amount,
+                    requestKind: prop.requestKind,
+                    title: prop.title,
+                    note: prop.note,
+                });
+            } else if (prop.kind === "bank_deposit") {
+                validateAndApplyAiProposal({
+                    kind: "bank_deposit",
+                    charAccountId: charAcctId,
+                    amount: prop.amount,
+                });
+            } else if (prop.kind === "bank_withdraw") {
+                validateAndApplyAiProposal({
+                    kind: "bank_withdraw",
+                    charAccountId: charAcctId,
+                    amount: prop.amount,
+                });
+            } else if (prop.kind === "stock_buy") {
+                validateAndApplyAiProposal({
+                    kind: "stock_buy",
+                    charAccountId: charAcctId,
+                    code: prop.code,
+                    shares: prop.shares,
+                });
+            } else if (prop.kind === "stock_sell") {
+                validateAndApplyAiProposal({
+                    kind: "stock_sell",
+                    charAccountId: charAcctId,
+                    code: prop.code,
+                    shares: prop.shares,
+                });
+            } else if (prop.kind === "company_reduce_stake") {
+                validateAndApplyAiProposal({
+                    kind: "company_reduce_stake",
+                    charAccountId: charAcctId,
+                    companyNameOrId: prop.companyNameOrId,
+                    reduceRatio: prop.reduceRatio,
+                });
+            }
+        }
+    }
 
     // 自定义状态栏渲染戳：追发/屏幕速聊/离线回传落库的消息此前从不盖
     // statusRegionMode，custom 模式下 [状态栏] 原文被当 markdown 渲染成一坨
@@ -1042,6 +1156,41 @@ export async function parseAndSaveResponse(
             const senderIds = sess.isGroup ? (sess.participantIds ?? []) : [sess.contactId];
             if (!isKnownStickerLabel(p.mediaData?.label || "", senderIds)) continue;
         }
+        if (p.mediaType === "accept_iou" || p.mediaType === "decline_iou" || p.mediaType === "forgive_iou") {
+            if (sess && !sess.isGroup && sess.contactId) {
+                const charAcctId = getCharAccountId(sess.contactId);
+                if (p.mediaType === "forgive_iou") {
+                    const res = validateAndApplyAiProposal({
+                        kind: "forgive_iou",
+                        charAccountId: charAcctId,
+                    });
+                    if (res.applied) {
+                        pushChatMessage({
+                            sessionId,
+                            role: "system",
+                            content: `${charName}免除了借条，转为赠与记录`,
+                            responseBatchId,
+                        });
+                    }
+                } else {
+                    const accept = p.mediaType === "accept_iou";
+                    const res = validateAndApplyAiProposal({
+                        kind: "respond_iou",
+                        charAccountId: charAcctId,
+                        accept,
+                    });
+                    if (res.applied) {
+                        pushChatMessage({
+                            sessionId,
+                            role: "system",
+                            content: accept ? `${charName}已确认借条，借条正式生效` : `${charName}拒绝了借条提议`,
+                            responseBatchId,
+                        });
+                    }
+                }
+            }
+            continue;
+        }
         if (p.mediaType === "accept_red_packet" || p.mediaType === "decline_red_packet"
             || p.mediaType === "accept_transfer" || p.mediaType === "decline_transfer"
             || p.mediaType === "accept_payment_request" || p.mediaType === "decline_payment_request") {
@@ -1057,6 +1206,90 @@ export async function parseAndSaveResponse(
                 mediaData: { pokeSender, pokeTarget },
             });
             continue;
+        }
+        if (sess && !sess.isGroup && sess.contactId && (p.mediaType === "red_packet" || p.mediaType === "transfer" || p.mediaType === "payment_request" || p.mediaType === "iou")) {
+            const charAcctId = getCharAccountId(sess.contactId);
+            const rawAmount = Math.round(Number(p.mediaData?.amount ?? 0));
+            if (p.mediaType === "red_packet") {
+                const checked = validateAndApplyAiProposal({
+                    kind: "red_packet_to_user",
+                    charAccountId: charAcctId,
+                    amount: rawAmount,
+                    note: p.mediaData?.label,
+                });
+                filteredParts.push({
+                    ...p,
+                    mediaData: {
+                        ...p.mediaData,
+                        ...(checked.applied && checked.tx
+                            ? { accountTxId: checked.tx.id }
+                            : { walletTransactionId: "story_only" }),
+                    },
+                });
+                continue;
+            }
+            if (p.mediaType === "transfer") {
+                const checked = validateAndApplyAiProposal({
+                    kind: "transfer_to_user",
+                    charAccountId: charAcctId,
+                    amount: rawAmount,
+                    note: p.mediaData?.label,
+                });
+                filteredParts.push({
+                    ...p,
+                    mediaData: {
+                        ...p.mediaData,
+                        ...(checked.applied && checked.tx
+                            ? { accountTxId: checked.tx.id }
+                            : { walletTransactionId: "story_only" }),
+                    },
+                });
+                continue;
+            }
+            if (p.mediaType === "payment_request") {
+                validateAndApplyAiProposal({
+                    kind: "request_user_payment",
+                    charAccountId: charAcctId,
+                    amount: rawAmount,
+                    requestKind: "pay_for_me",
+                    title: p.mediaData?.paymentRequestItemsText?.slice(0, 24) || "代付请求",
+                    note: p.mediaData?.label,
+                });
+                filteredParts.push(p);
+                continue;
+            }
+            if (p.mediaType === "iou") {
+                const isCharLending = p.mediaData?.iouDirection === "lend";
+                const checked = validateAndApplyAiProposal({
+                    kind: "propose_iou",
+                    charAccountId: charAcctId,
+                    direction: isCharLending ? "char_lends" : "char_borrows",
+                    amount: rawAmount,
+                    annualRate: p.mediaData?.iouAnnualRate ?? 0,
+                    termDays: p.mediaData?.iouTermDays ?? 30,
+                    note: p.mediaData?.label,
+                });
+                filteredParts.push({
+                    ...p,
+                    mediaData: {
+                        ...p.mediaData,
+                        status: checked.iouContract ? "accepted" : "pending",
+                        ...(checked.iouProposal ? {
+                            iouProposalId: checked.iouProposal.id,
+                            iouLenderId: checked.iouProposal.lenderAccountId,
+                            iouLenderName: checked.iouProposal.lenderName,
+                            iouBorrowerId: checked.iouProposal.borrowerAccountId,
+                            iouBorrowerName: checked.iouProposal.borrowerName,
+                        } : {}),
+                        ...(checked.iouContract ? {
+                            iouContractId: checked.iouContract.id,
+                            iouDueDate: checked.iouContract.endDate,
+                        } : {}),
+                        ...(!checked.applied ? { walletTransactionId: "story_only" } : {}),
+                    },
+                });
+                continue;
+            }
         }
         filteredParts.push(p);
     }

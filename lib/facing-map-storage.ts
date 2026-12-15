@@ -796,11 +796,22 @@ function haversineMeters(a: { lat: number; lng: number }, b: { lat: number; lng:
 }
 
 /** 计算两个地点之间的距离（支持同页按比例尺精确计算、同图跨内外页自动投影计算、跨图现实地理估算）。 */
+function areClearlyDifferentPlaceNames(a?: string, b?: string): boolean {
+  const norm = (s?: string) => (s || "").trim().toLowerCase().replace(/[\s·\-_・,，.。()（）]/g, "");
+  const na = norm(a);
+  const nb = norm(b);
+  if (na.length < 2 || nb.length < 2) return false;
+  if (na === nb) return false;
+  if (na.includes(nb) || nb.includes(na)) return false;
+  return true;
+}
+
 export function calculateMapLocationDistance(from: ResolvedMapLocation, to: ResolvedMapLocation): MapDistanceResult {
   const sameAtlas = Boolean(from.atlasId && to.atlasId && from.atlasId === to.atlasId);
   const samePage = sameAtlas && Boolean(from.pageId && to.pageId && from.pageId === to.pageId);
+  const clearlyDifferentNames = areClearlyDifferentPlaceNames(from.name, to.name);
 
-  if (sameAtlas && from.placeId && to.placeId && from.placeId === to.placeId) {
+  if (sameAtlas && from.placeId && to.placeId && from.placeId === to.placeId && !clearlyDifferentNames) {
     return { meters: 0, text: "就在同一地点", samePlace: true, sameAtlas: true, samePage: true, detail: "同一坐标点" };
   }
 
@@ -816,10 +827,11 @@ export function calculateMapLocationDistance(from: ResolvedMapLocation, to: Reso
     const page = atlas?.pages.find(p => p.id === from.pageId);
     const scale = from.scaleMetersPer1000 ?? to.scaleMetersPer1000 ?? (page ? getPageScaleMetersPer1000(page) : (from.isInterior ? 30 : 8000));
     const logicalDist = Math.hypot(to.x - from.x, to.y - from.y);
-    if (logicalDist < 2) {
+    if (logicalDist < 2 && !clearlyDifferentNames) {
       return { meters: 0, text: "就在同一地点", samePlace: true, sameAtlas: true, samePage: true, detail: "同页重合" };
     }
-    const meters = Math.max(1, Math.round((logicalDist / 1000) * scale));
+    const effectiveLogical = logicalDist < 2 && clearlyDifferentNames ? 180 : logicalDist;
+    const meters = Math.max(clearlyDifferentNames ? 150 : 1, Math.round((effectiveLogical / 1000) * scale));
     return {
       meters,
       text: formatDistanceMeters(meters),

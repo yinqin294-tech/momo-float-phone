@@ -4,16 +4,22 @@ import { useMemo, useState } from "react";
 import {
   ArrowDownRight,
   Building2,
+  ChevronRight,
+  Loader2,
   Lock,
   Plus,
+  RefreshCw,
   Sparkles,
   TrendingUp,
+  X,
 } from "lucide-react";
 
 import { formatCnyInt, toPositiveInt } from "@/lib/account-storage";
 import { USER_ACCOUNT_ID, type AccountHotState } from "@/lib/account-types";
 import {
   getOrGenerateNpcCompany,
+  loadCompanyDetailArchive,
+  loadOrGenerateCompanyDetail,
   reduceOwnerCompanyStake,
   registerCompanyEntry,
 } from "@/lib/finance-company-engine";
@@ -24,7 +30,7 @@ import {
   loadCompanyRegistry,
   loadStockMarket,
 } from "@/lib/finance-storage";
-import type { CompanyRegistryEntry, CompanyScale } from "@/lib/finance-types";
+import type { CompanyDetailArchive, CompanyRegistryEntry, CompanyScale } from "@/lib/finance-types";
 
 type FinanceCompanyTabProps = {
   accountId: string;
@@ -64,6 +70,37 @@ export function FinanceCompanyTab({
   // 老板减持展开态
   const [reduceCompanyId, setReduceCompanyId] = useState<string | null>(null);
   const [reducePctText, setReducePctText] = useState("5");
+
+  // 公司永久详情页弹窗（点入立刻加载或调用 API 生成并永久保存，支持手动刷新删旧换新）
+  const [detailCompany, setDetailCompany] = useState<CompanyRegistryEntry | null>(null);
+  const [detailArchive, setDetailArchive] = useState<CompanyDetailArchive | null>(null);
+  const [detailLoading, setDetailLoading] = useState(false);
+  const [detailError, setDetailError] = useState<string | null>(null);
+
+  async function openCompanyDetail(co: CompanyRegistryEntry, forceRefresh = false) {
+    setDetailCompany(co);
+    setDetailError(null);
+    if (!forceRefresh) {
+      const existing = loadCompanyDetailArchive(co.id);
+      if (existing) {
+        setDetailArchive(existing);
+        setDetailLoading(false);
+        return;
+      }
+    } else {
+      setDetailArchive(null);
+    }
+    setDetailLoading(true);
+    const res = await loadOrGenerateCompanyDetail(co.id, forceRefresh);
+    setDetailLoading(false);
+    if (res.detail) {
+      setDetailArchive(res.detail);
+      if (forceRefresh) onChanged(`已删除旧档案并刷新「${co.name}」详情`);
+    }
+    if (!res.ok && res.error) {
+      setDetailError(res.error);
+    }
+  }
 
   const stockByCode = useMemo(() => new Map(market.stocks.map(s => [s.code, s])), [market.stocks]);
 
@@ -367,22 +404,31 @@ export function FinanceCompanyTab({
               </div>
 
               <div className="flex items-center justify-between gap-2 pt-1.5 border-t border-[color-mix(in_srgb,var(--c-card-border)_45%,transparent)] ts-11">
-                <span className="opacity-70">
+                <span className="opacity-70 truncate">
                   老板权益估值：{formatCnyInt(ownerVal)}
                 </span>
-                {isMine ? (
+                <div className="flex items-center gap-1.5 shrink-0">
                   <button
                     type="button"
-                    disabled={pledged || co.ownerStake <= 0.02}
-                    onClick={() => {
-                      setReduceCompanyId(reduceCompanyId === co.id ? null : co.id);
-                      setReducePctText("5");
-                    }}
-                    className="px-2.5 py-1 rounded-xl bg-[var(--c-input)] ts-11 font-semibold text-[var(--c-icon-active)] disabled:opacity-40 inline-flex items-center gap-1"
+                    onClick={() => void openCompanyDetail(co, false)}
+                    className="px-2.5 py-1 rounded-xl bg-[var(--c-input)] ts-11 font-semibold text-[var(--c-text-title)] inline-flex items-center gap-0.5"
                   >
-                    <ArrowDownRight size={12} /> {pledged ? "抵押中禁减持" : "减持套现"}
+                    详情档案 <ChevronRight size={12} />
                   </button>
-                ) : null}
+                  {isMine ? (
+                    <button
+                      type="button"
+                      disabled={pledged || co.ownerStake <= 0.02}
+                      onClick={() => {
+                        setReduceCompanyId(reduceCompanyId === co.id ? null : co.id);
+                        setReducePctText("5");
+                      }}
+                      className="px-2.5 py-1 rounded-xl bg-[var(--c-input)] ts-11 font-semibold text-[var(--c-icon-active)] disabled:opacity-40 inline-flex items-center gap-1"
+                    >
+                      <ArrowDownRight size={12} /> {pledged ? "抵押中禁减持" : "减持套现"}
+                    </button>
+                  ) : null}
+                </div>
               </div>
 
               {isMine && reduceCompanyId === co.id && !pledged ? (
@@ -430,6 +476,169 @@ export function FinanceCompanyTab({
           );
         })
       )}
+
+      {/* ── 公司永久详情页弹窗（点入立刻调 API 生成并永久保存，点击刷新删旧重生成） ── */}
+      {detailCompany ? (
+        <div
+          className="fixed inset-0 z-[165] flex items-center justify-center px-3 pt-10 pb-8"
+          style={{ background: "rgba(0,0,0,0.48)" }}
+          role="presentation"
+          onClick={() => setDetailCompany(null)}
+        >
+          <div
+            className="w-full max-h-[82%] rounded-[26px] bg-[var(--c-card)] border border-[var(--c-card-border)] shadow-2xl flex flex-col overflow-hidden"
+            onClick={e => e.stopPropagation()}
+          >
+            <div className="px-4 pt-4 pb-3 border-b border-[color-mix(in_srgb,var(--c-card-border)_55%,transparent)] flex items-start justify-between gap-2 shrink-0">
+              <div className="min-w-0">
+                <div className="ts-16 font-bold text-[var(--c-text-title)] flex items-center gap-1.5 flex-wrap">
+                  <span>{detailCompany.name}</span>
+                  <span className="ts-10 px-1.5 py-0.5 rounded bg-[var(--c-input)] opacity-80">
+                    {SCALE_LABELS[detailCompany.scale]}
+                  </span>
+                  {detailCompany.isListed && detailCompany.stockCode ? (
+                    <span
+                      className="ts-10 px-1.5 py-0.5 rounded font-bold text-white"
+                      style={{ background: "var(--c-icon-active)" }}
+                    >
+                      {detailCompany.stockCode}
+                    </span>
+                  ) : null}
+                </div>
+                <div className="ts-11 opacity-65 mt-0.5">
+                  {detailCompany.industry} · 实控人：{detailCompany.ownerName}（持股 {Math.round(detailCompany.ownerStake * 100)}%）
+                </div>
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  disabled={detailLoading}
+                  onClick={() => void openCompanyDetail(detailCompany, true)}
+                  className="px-2.5 py-1.5 rounded-xl bg-[var(--c-input)] ts-11 font-semibold text-[var(--c-icon-active)] inline-flex items-center gap-1 disabled:opacity-50"
+                  title="删除旧详情数据并重新调用 API 生成"
+                >
+                  <RefreshCw size={12} className={detailLoading ? "animate-spin" : ""} />
+                  刷新
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setDetailCompany(null)}
+                  className="w-8 h-8 rounded-full flex items-center justify-center bg-[var(--c-input)]"
+                  aria-label="关闭"
+                >
+                  <X size={16} />
+                </button>
+              </div>
+            </div>
+
+            <div className="p-4 flex-1 min-h-0 overflow-y-auto flex flex-col gap-3 bg-[var(--c-page-body-bg)]">
+              <div className="grid grid-cols-2 gap-2">
+                <div className="rounded-2xl bg-[var(--c-card)] border border-[var(--c-card-border)] p-3">
+                  <div className="ts-10 opacity-60">{detailCompany.isListed ? "实时总市值" : "当前估值"}</div>
+                  <div className="ts-15 font-extrabold text-[var(--c-text-title)] mt-0.5">
+                    {formatCnyInt(getLiveValuation(detailCompany))}
+                  </div>
+                </div>
+                <div className="rounded-2xl bg-[var(--c-card)] border border-[var(--c-card-border)] p-3">
+                  <div className="ts-10 opacity-60">实控人权益估值</div>
+                  <div className="ts-15 font-extrabold text-[var(--c-text-title)] mt-0.5">
+                    {formatCnyInt(Math.round(getLiveValuation(detailCompany) * detailCompany.ownerStake))}
+                  </div>
+                </div>
+              </div>
+
+              {detailLoading ? (
+                <div className="rounded-2xl bg-[var(--c-card)] border border-[var(--c-card-border)] p-6 flex flex-col items-center gap-2 text-center">
+                  <Loader2 size={24} className="animate-spin text-[var(--c-icon-active)]" />
+                  <div className="ts-13 font-semibold text-[var(--c-text-title)]">
+                    正在调用金融 AI 生成「{detailCompany.name}」详情档案…
+                  </div>
+                  <div className="ts-11 opacity-60">生成后将永久保存，后续点击无需重复调用，支持随时手动刷新</div>
+                </div>
+              ) : detailError && !detailArchive ? (
+                <div className="rounded-2xl bg-[var(--c-card)] border border-[var(--c-card-border)] p-5 flex flex-col items-center gap-2 text-center">
+                  <div className="ts-12 text-[var(--c-danger)]">{detailError}</div>
+                  <button
+                    type="button"
+                    onClick={() => void openCompanyDetail(detailCompany, true)}
+                    className="px-3.5 py-1.5 rounded-xl ts-12 font-bold text-white"
+                    style={{ background: "var(--c-icon-active)" }}
+                  >
+                    重试生成
+                  </button>
+                </div>
+              ) : detailArchive ? (
+                <>
+                  <div className="rounded-2xl bg-[var(--c-card)] border border-[var(--c-card-border)] p-3.5 flex flex-col gap-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="ts-12 font-bold text-[var(--c-text-title)]">公司概况</span>
+                      <span className="ts-10 opacity-55">
+                        永久存档 · {(detailArchive.generatedAt || "").slice(0, 10)}
+                      </span>
+                    </div>
+                    <p className="ts-12 leading-relaxed text-[var(--c-text)]">{detailArchive.summary}</p>
+                    <div className="grid grid-cols-3 gap-1.5 pt-1 border-t border-[color-mix(in_srgb,var(--c-card-border)_45%,transparent)] ts-10">
+                      <div>
+                        <div className="opacity-55">总部</div>
+                        <div className="font-semibold truncate">{detailArchive.headquarters || "本地"}</div>
+                      </div>
+                      <div>
+                        <div className="opacity-55">成立</div>
+                        <div className="font-semibold truncate">{detailArchive.foundedYear || "—"}</div>
+                      </div>
+                      <div>
+                        <div className="opacity-55">规模</div>
+                        <div className="font-semibold truncate">{detailArchive.employeeScale || "—"}</div>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="rounded-2xl bg-[var(--c-card)] border border-[var(--c-card-border)] p-3.5 flex flex-col gap-1.5">
+                    <div className="ts-12 font-bold text-[var(--c-text-title)]">主营业务与核心优势</div>
+                    <p className="ts-12 leading-relaxed text-[var(--c-text)]">{detailArchive.mainBusiness}</p>
+                  </div>
+
+                  <div className="rounded-2xl bg-[var(--c-card)] border border-[var(--c-card-border)] p-3.5 flex flex-col gap-1.5">
+                    <div className="ts-12 font-bold text-[var(--c-text-title)]">经营与财务现状</div>
+                    <p className="ts-12 leading-relaxed text-[var(--c-text)]">{detailArchive.financialStatus}</p>
+                  </div>
+
+                  <div className="rounded-2xl bg-[var(--c-card)] border border-[var(--c-card-border)] p-3.5 flex flex-col gap-1.5">
+                    <div className="ts-12 font-bold text-[var(--c-text-title)]">管理层与风格</div>
+                    <p className="ts-12 leading-relaxed text-[var(--c-text)]">{detailArchive.leadershipStyle}</p>
+                  </div>
+
+                  {detailArchive.recentEvents?.length ? (
+                    <div className="rounded-2xl bg-[var(--c-card)] border border-[var(--c-card-border)] p-3.5 flex flex-col gap-1.5">
+                      <div className="ts-12 font-bold text-[var(--c-text-title)]">近期动态与大事件</div>
+                      {detailArchive.recentEvents.map((ev, idx) => (
+                        <div key={idx} className="ts-12 leading-relaxed text-[var(--c-text)] opacity-85">
+                          • {ev}
+                        </div>
+                      ))}
+                    </div>
+                  ) : null}
+
+                  {detailCompany.isListed && detailCompany.stockCode ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const code = detailCompany.stockCode!;
+                        setDetailCompany(null);
+                        onJumpToStock(code);
+                      }}
+                      className="w-full py-2.5 rounded-2xl ts-13 font-bold text-white inline-flex items-center justify-center gap-1.5"
+                      style={{ background: "var(--c-icon-active)" }}
+                    >
+                      <TrendingUp size={15} /> 前往股市查看 {detailCompany.stockCode} 行情
+                    </button>
+                  ) : null}
+                </>
+              ) : null}
+            </div>
+          </div>
+        </div>
+      ) : null}
     </div>
   );
 }

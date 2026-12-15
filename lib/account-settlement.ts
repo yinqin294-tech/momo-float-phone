@@ -197,7 +197,12 @@ function settleOneMealOnState(
   }
   if (!affordable) {
     if (options?.allowMissed === false) {
-      return { ...hot, todayMeals: meals };
+      return {
+        ...hot,
+        cash: currentCash,
+        ledger: extraLedger.length ? [...extraLedger, ...hot.ledger] : hot.ledger,
+        todayMeals: meals,
+      };
     }
     const nextStreak = Math.min(9, (meals.missedStreak || 0) + 1);
     return {
@@ -312,6 +317,9 @@ export function pay(accountId: string, input: AccountPayInput): AccountMutationR
     }
   }
   if (hot.cash < amount) {
+    if (autoCoverEntries.length > 0) {
+      hot = saveAccountHot({ ...hot, ledger: [...autoCoverEntries, ...hot.ledger] });
+    }
     return { ok: false, code: "INSUFFICIENT_CASH", error: "现金余额不足。", cashAfter: hot.cash };
   }
   const nowIso = new Date().toISOString();
@@ -451,7 +459,7 @@ function buildMonthlySummary(month: string, hot: AccountHotState): MonthlySummar
     .slice(0, 3)
     .map(([c, a]) => ({ c, a }));
 
-  const curNonCash = computeNonCashTotal(hot.nonCash);
+  const curNonCash = computeNonCashTotal(hot.nonCash, hot.id);
   return {
     month,
     totalIn,
@@ -467,16 +475,27 @@ function buildMonthlySummary(month: string, hot: AccountHotState): MonthlySummar
 // ── 逾期账单手动补缴 ─────────────────────────────
 
 export function payOverdueBill(accountId: string, itemId: string): AccountMutationResult {
-  const hot = ensureAccountInitialized(accountId);
+  let hot = ensureAccountInitialized(accountId);
   const cold = loadAccountProfileCold(accountId);
   const st = hot.itemStates.find(s => s.id === itemId);
   if (!st || st.overdueAmount <= 0) {
     return { ok: true, cashAfter: hot.cash };
   }
+  const item = cold?.recurringItems.find(i => i.id === itemId);
+  const autoCoverEntries: AccountLedgerEntry[] = [];
   if (hot.cash < st.overdueAmount) {
+    const covered = tryAutoCoverCashFromDemand(accountId, st.overdueAmount - hot.cash, `补缴${item?.name || "逾期账单"}自动补扣`);
+    if (covered.covered > 0) {
+      hot = { ...hot, cash: hot.cash + covered.covered };
+      if (covered.ledgerEntry) autoCoverEntries.push(covered.ledgerEntry);
+    }
+  }
+  if (hot.cash < st.overdueAmount) {
+    if (autoCoverEntries.length > 0) {
+      hot = saveAccountHot({ ...hot, ledger: [...autoCoverEntries, ...hot.ledger] }, { immediate: true });
+    }
     return { ok: false, code: "INSUFFICIENT_CASH", error: `现金不足，需 ${formatCnyInt(st.overdueAmount)}。`, cashAfter: hot.cash };
   }
-  const item = cold?.recurringItems.find(i => i.id === itemId);
   const nowIso = new Date().toISOString();
   const entry: AccountLedgerEntry = {
     id: generateAccountRecordId("bl"),
@@ -494,7 +513,7 @@ export function payOverdueBill(accountId: string, itemId: string): AccountMutati
     ...hot,
     cash: hot.cash - st.overdueAmount,
     itemStates: nextStates,
-    ledger: [entry, ...hot.ledger],
+    ledger: [entry, ...autoCoverEntries, ...hot.ledger],
   }, { immediate: true });
   return { ok: true, entry, cashAfter: saved.cash };
 }
@@ -910,7 +929,7 @@ export function settleAccountLazily(accountId: string, now: Date = new Date()): 
       monthlySummaries: [summary, ...filtered].slice(0, ACCOUNT_MAX_MONTHLY_SUMMARIES),
       lastSummaryMonth: currentMonth,
       monthStartCash: hot.cash,
-      monthStartNonCash: computeNonCashTotal(hot.nonCash),
+      monthStartNonCash: computeNonCashTotal(hot.nonCash, hot.id),
     };
     changed = true;
   } else if (!hot.lastSummaryMonth) {

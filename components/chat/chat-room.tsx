@@ -101,6 +101,7 @@ import { earn as earnRealAccount } from "@/lib/account-settlement";
 import {
     acceptUnifiedTx,
     declineUnifiedTx,
+    resolvePendingTxByFallback,
     sendRedPacket as sendRealRedPacket,
     sendTransfer as sendRealTransfer,
     validateAndApplyAiProposal,
@@ -2435,11 +2436,13 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
     });
 
     const handleAIMediaAction = (actionType: string, charN: string, userN: string) => {
-        // Find the target message in current messages (most recent matching user message with pending status)
+        // 从持久存储读取最新消息，避免 React 闭包陈旧导致找不到刚发送的 accountTxId
         const targetMediaType = actionType.includes("payment_request")
             ? "payment_request"
             : actionType.includes("red_packet") ? "red_packet" : "transfer";
-        const targetMsg = [...messages].reverse().find(
+        const latestSessionMsgs = loadChatMessages(session.id);
+        const searchPool = latestSessionMsgs.length > 0 ? latestSessionMsgs : messages;
+        const targetMsg = [...searchPool].reverse().find(
             m => m.role === "user" && m.mediaType === targetMediaType && m.mediaData?.status === "pending"
         );
         if (!targetMsg) return;
@@ -2462,16 +2465,22 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
             sysText = `${charN}领取了${userN}的转账`;
             rawResponseText = `[${charN}领取了${userN}的转账]`;
         } else if (actionType === "accept_payment_request") {
-            newStatus = "paid";
-            sysText = `${charN}接受了${userN}的代付请求`;
-            rawResponseText = `[${charN}接受了${userN}的代付]`;
-            settleShoppingPaymentRequest({
+            const settled = settleShoppingPaymentRequest({
                 orderId: targetMsg.mediaData?.shoppingOrderId,
                 requestId: targetMsg.mediaData?.paymentRequestId,
                 accepted: true,
                 payerCharacterId: session.contactId,
                 payerCharacterName: charN,
             });
+            if (settled && settled.paymentStatus !== "paid_by_character") {
+                newStatus = "declined";
+                sysText = `${charN}尝试代付但余额不足，代付未完成`;
+                rawResponseText = `[${charN}代付失败：余额不足]`;
+            } else {
+                newStatus = "paid";
+                sysText = `${charN}接受了${userN}的代付请求`;
+                rawResponseText = `[${charN}接受了${userN}的代付]`;
+            }
         } else if (actionType === "decline_payment_request") {
             newStatus = "declined";
             sysText = `${charN}拒绝了${userN}的代付请求`;
@@ -2491,28 +2500,48 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
 
         const refundReason = actionType === "decline_red_packet" ? "红包退回" : actionType === "decline_transfer" ? "转账退回" : null;
         const charAccountId = !session.isGroup && session.contactId ? getCharAccountId(session.contactId) : null;
-        const accountTxId = targetMsg.mediaData?.accountTxId;
+        const accountTxId = targetMsg.mediaData?.accountTxId || targetMsg.mediaData?.walletTransactionId;
+        const txType: "red_packet" | "transfer" = targetMediaType === "red_packet" ? "red_packet" : "transfer";
+        const rawAmt = Math.round(Number(targetMsg.mediaData?.amount ?? 0));
         let nextBaseMediaData = targetMsg.mediaData;
-        if (charAccountId && accountTxId && (actionType === "accept_red_packet" || actionType === "accept_transfer")) {
-            acceptUnifiedTx(accountTxId, charAccountId);
-        } else if (charAccountId && accountTxId && (actionType === "decline_red_packet" || actionType === "decline_transfer")) {
-            const declined = declineUnifiedTx(accountTxId, charAccountId);
-            if (declined.ok) {
-                nextBaseMediaData = { ...targetMsg.mediaData, walletRefundTransactionId: `acct_refund_${accountTxId}` };
+        if (charAccountId && (actionType === "accept_red_packet" || actionType === "accept_transfer")) {
+            let settled = accountTxId ? acceptUnifiedTx(accountTxId, charAccountId) : { ok: false };
+            if (!settled.ok) {
+                settled = resolvePendingTxByFallback({
+                    fromAccountId: USER_ACCOUNT_ID,
+                    toAccountId: charAccountId,
+                    type: txType,
+                    amount: rawAmt,
+                    accept: true,
+                });
             }
-        } else if (refundReason) {
-            nextBaseMediaData = refundOutgoingMoneyMessage(targetMsg, refundReason);
-        } else if (charAccountId && !accountTxId && (actionType === "accept_red_packet" || actionType === "accept_transfer")) {
-            // 兼容旧消息：补记角色入账
-            const amt = Math.round(Number(targetMsg.mediaData?.amount ?? 0));
-            if (amt > 0) {
+            if (!settled.ok && !accountTxId && rawAmt > 0) {
+                // 兼容历史旧消息（账本里没有在途记录时补记角色入账）
                 earnRealAccount(charAccountId, {
-                    amount: amt,
+                    amount: rawAmt,
                     title: actionType === "accept_red_packet" ? `领取${userN}红包` : `收${userN}转账`,
                     category: actionType === "accept_red_packet" ? "红包" : "转账",
                     source: actionType === "accept_red_packet" ? "red_packet" : "transfer",
                 });
             }
+        } else if (charAccountId && (actionType === "decline_red_packet" || actionType === "decline_transfer")) {
+            let declined = accountTxId ? declineUnifiedTx(accountTxId, charAccountId) : { ok: false };
+            if (!declined.ok) {
+                declined = resolvePendingTxByFallback({
+                    fromAccountId: USER_ACCOUNT_ID,
+                    toAccountId: charAccountId,
+                    type: txType,
+                    amount: rawAmt,
+                    accept: false,
+                });
+            }
+            if (declined.ok) {
+                nextBaseMediaData = { ...targetMsg.mediaData, walletRefundTransactionId: `acct_refund_${accountTxId || "fallback"}` };
+            } else if (refundReason && !accountTxId) {
+                nextBaseMediaData = refundOutgoingMoneyMessage(targetMsg, refundReason);
+            }
+        } else if (refundReason) {
+            nextBaseMediaData = refundOutgoingMoneyMessage(targetMsg, refundReason);
         }
         const updatedMediaData = {
             ...nextBaseMediaData,
@@ -2528,11 +2557,15 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
             m.id === targetMsg.id ? { ...m, mediaData: updatedMediaData } : m
         ));
         // Insert action notification (correct role + mediaType for prompt formatting)
+        const effectiveMediaType =
+            actionType === "accept_payment_request" && newStatus === "declined"
+                ? "decline_payment_request"
+                : actionType;
         const sysMsg = pushChatMessage({
             sessionId: session.id,
             role: "assistant",
             content: sysText,
-            mediaType: actionType as ChatMessage["mediaType"],
+            mediaType: effectiveMediaType as ChatMessage["mediaType"],
             ...buildAssistantActionEditMeta(rawResponseText),
         });
         setMessages(prev => [...prev, sysMsg]);
@@ -2670,25 +2703,32 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
         const owner = ownerName || targetMsg.mediaData?.paymentRequesterName || targetMsg.mediaData?.senderName || getMsgSender(targetMsg);
         const ownerDisplay = owner === (userIdentity?.name) ? "你" : owner;
         const isAccept = action === "accept";
-        const updatedData = {
-            ...targetMsg.mediaData,
-            status: isAccept ? "paid" as const : "declined" as const,
-            paymentResolvedAt: new Date().toISOString(),
-            paymentPayerName: claimerName,
-        };
+        let paymentInsufficient = false;
         if (targetMsg.role === "user") {
-            settleShoppingPaymentRequest({
+            const settled = settleShoppingPaymentRequest({
                 orderId: targetMsg.mediaData?.shoppingOrderId,
                 requestId: targetMsg.mediaData?.paymentRequestId,
                 accepted: isAccept,
                 payerCharacterName: claimerName,
             });
+            if (isAccept && settled && settled.paymentStatus !== "paid_by_character") {
+                paymentInsufficient = true;
+            }
         }
+        const effectivePaid = isAccept && !paymentInsufficient;
+        const updatedData = {
+            ...targetMsg.mediaData,
+            status: effectivePaid ? "paid" as const : "declined" as const,
+            paymentResolvedAt: new Date().toISOString(),
+            paymentPayerName: claimerName,
+        };
         updateMessageMediaData(targetMsg.id, updatedData);
         setMessages(prev => prev.map(m => m.id === targetMsg.id ? { ...m, mediaData: updatedData } : m));
-        const sysText = isAccept
-            ? `${claimerName}接受了${ownerDisplay}的代付请求`
-            : `${claimerName}拒绝了${ownerDisplay}的代付请求`;
+        const sysText = paymentInsufficient
+            ? `${claimerName}尝试接受${ownerDisplay}的代付请求，但余额不足扣款失败`
+            : isAccept
+                ? `${claimerName}接受了${ownerDisplay}的代付请求`
+                : `${claimerName}拒绝了${ownerDisplay}的代付请求`;
         const sysMsg = pushChatMessage({
             sessionId: session.id,
             role: "assistant",
@@ -5560,7 +5600,10 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                     part.mediaType === "accept_transfer" ||
                     part.mediaType === "decline_transfer" ||
                     part.mediaType === "accept_payment_request" ||
-                    part.mediaType === "decline_payment_request"
+                    part.mediaType === "decline_payment_request" ||
+                    part.mediaType === "accept_iou" ||
+                    part.mediaType === "decline_iou" ||
+                    part.mediaType === "forgive_iou"
                 )
             ) {
                 return [];
@@ -5582,6 +5625,15 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
             }
             if (part.mediaType === "decline_payment_request") {
                 return [{ content: "[拒绝代付]" }];
+            }
+            if (part.mediaType === "accept_iou") {
+                return [{ content: "[同意借条]" }];
+            }
+            if (part.mediaType === "decline_iou") {
+                return [{ content: "[拒绝借条]" }];
+            }
+            if (part.mediaType === "forgive_iou") {
+                return [{ content: "[免除借条]" }];
             }
             if (part.mediaType === "poke") {
                 const sender = (part.mediaData?.pokeSender === "我" ? senderNameOverride : part.mediaData?.pokeSender)

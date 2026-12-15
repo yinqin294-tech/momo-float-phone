@@ -63,6 +63,7 @@ const ASSET_KIND_LABELS: Record<NonCashAssetKind, string> = {
   collection: "收藏",
   term_deposit: "定期存单",
   stock: "股票持仓",
+  receivable: "应收款项",
   other: "其他",
 };
 
@@ -153,7 +154,7 @@ export function NonCashAssetsModal({
   return (
     <SheetShell
       title="非现金与金融资产分项"
-      subtitle={`合计实时估值 ${formatCnyInt(nonCashTotal)} · 定期/股票/公司股权由金融中心实时引用估值`}
+      subtitle={`合计实时估值 ${formatCnyInt(nonCashTotal)} · 定期/股票/公司股权/应收款项由金融中心实时引用估值`}
       onClose={onClose}
     >
       {hot.nonCash.length === 0 ? (

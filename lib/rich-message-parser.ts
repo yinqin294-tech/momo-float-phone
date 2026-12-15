@@ -483,15 +483,15 @@ const RICH_PATTERNS: {
         build: () => ({ content: "", mediaType: "decline_payment_request" as const }),
     },
     {
-        regex: /\[(?:同意借条|接受借条|确认借条)\]/,
+        regex: /[\[【]\s*(?:同意借条|接受借条|确认借条)\s*[\]】]/,
         build: () => ({ content: "", mediaType: "accept_iou" as const }),
     },
     {
-        regex: /\[(?:拒绝借条|退回借条)\]/,
+        regex: /[\[【]\s*(?:拒绝借条|退回借条)\s*[\]】]/,
         build: () => ({ content: "", mediaType: "decline_iou" as const }),
     },
     {
-        regex: /\[(?:免除借条|借条转赠与)\]/,
+        regex: /[\[【]\s*(?:免除借条|借条转赠与)\s*[\]】]/,
         build: () => ({ content: "", mediaType: "forgive_iou" as const }),
     },
 ];
@@ -886,8 +886,11 @@ function parseAccountProposalControls(rawText: string): ParsedAccountProposal[] 
     for (const match of rawText.matchAll(FINANCE_PROPOSAL_REDUCE_STAKE_RE)) {
         const segs = match[1].split(/[：:|｜]/).map(s => s.trim()).filter(Boolean);
         const companyNameOrId = segs[0] || "";
-        const rawPct = parseFloat(String(segs[1] || "5").replace(/%/g, "")) || 5;
-        const reduceRatio = rawPct > 1 ? rawPct / 100 : rawPct;
+        const rawSeg = String(segs[1] || "5%").trim();
+        const hasPercent = rawSeg.includes("%");
+        const rawPct = parseFloat(rawSeg.replace(/%/g, ""));
+        const validPct = Number.isFinite(rawPct) && rawPct > 0 ? rawPct : 5;
+        const reduceRatio = hasPercent ? validPct / 100 : (validPct >= 1 ? validPct / 100 : validPct);
         if (companyNameOrId && reduceRatio > 0) {
             proposals.push({ kind: "company_reduce_stake", companyNameOrId, reduceRatio });
         }

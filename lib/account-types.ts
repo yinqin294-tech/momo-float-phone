@@ -37,9 +37,10 @@ export type NonCashAssetKind =
   | "collection"
   | "term_deposit"
   | "stock"
+  | "receivable"
   | "other";
 
-export type NonCashRefType = "term_deposit" | "company_equity" | "stock_holding";
+export type NonCashRefType = "term_deposit" | "company_equity" | "stock_holding" | "iou_receivable";
 
 export type NonCashAsset = {
   id: string;

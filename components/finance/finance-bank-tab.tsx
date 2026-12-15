@@ -6,6 +6,7 @@ import {
   ArrowUpFromLine,
   Building2,
   CreditCard,
+  Crown,
   KeyRound,
   Landmark,
   Lock,
@@ -13,6 +14,7 @@ import {
   Plus,
   ShieldCheck,
   Sparkles,
+  X,
 } from "lucide-react";
 
 import {
@@ -42,7 +44,7 @@ import {
   computeAccountTermTotal,
   loadBankProfile,
 } from "@/lib/finance-storage";
-import type { AccountFinanceHot, BankCardItem, RepaymentMode } from "@/lib/finance-types";
+import type { AccountFinanceHot, BankCardItem, BankCardTier, RepaymentMode } from "@/lib/finance-types";
 
 type FinanceBankTabProps = {
   accountId: string;
@@ -99,11 +101,13 @@ export function FinanceBankTab({
   const [newCardHint, setNewCardHint] = useState("");
   const [actionError, setActionError] = useState<string | null>(null);
 
-  // 新增银行卡
+  // 新增银行卡（不限数量，支持黑卡/白金/标准）
   const [showAddCard, setShowAddCard] = useState(false);
+  const [addCardTier, setAddCardTier] = useState<BankCardTier>("standard");
   const [addCardLabel, setAddCardLabel] = useState("备用储蓄卡");
   const [addCardPwd, setAddCardPwd] = useState("");
   const [addCardHint, setAddCardHint] = useState("");
+  const [detailCard, setDetailCard] = useState<BankCardItem | null>(null);
 
   // 新开定期
   const [showNewTerm, setShowNewTerm] = useState(false);
@@ -200,6 +204,7 @@ export function FinanceBankTab({
       cardLabel: addCardLabel,
       password: addCardPwd,
       passwordHint: addCardHint,
+      cardTier: addCardTier,
     });
     if (!res.ok) {
       onChanged(res.error || "开卡失败");
@@ -208,7 +213,7 @@ export function FinanceBankTab({
     setShowAddCard(false);
     setAddCardPwd("");
     setAddCardHint("");
-    onChanged("已新增储蓄卡");
+    onChanged(addCardTier === "black" ? "已办理私人银行无限黑卡" : addCardTier === "platinum" ? "已办理尊享白金卡" : "已新增储蓄卡");
   }
 
   function handleCreateTerm() {
@@ -250,7 +255,7 @@ export function FinanceBankTab({
   async function handleAskManager() {
     if (!managerQuestion.trim()) return;
     setAskingManager(true);
-    const res = await askBankManagerAdvice(accountId, managerQuestion.trim());
+    const res = await askBankManagerAdvice({ accountId, question: managerQuestion.trim() });
     setAskingManager(false);
     setManagerAnswer(res.answer);
     if (!res.ok && res.error) {
@@ -262,6 +267,62 @@ export function FinanceBankTab({
 
   return (
     <div className="flex flex-col gap-3 pb-4">
+      {/* ── 角色银行详情档案头（查看角色时展示完整银行客户详情页） ── */}
+      {readOnly ? (
+        <section
+          className="rounded-3xl border p-4 flex flex-col gap-2.5"
+          style={{
+            background: "linear-gradient(145deg, color-mix(in srgb, var(--c-icon-active) 12%, var(--c-card)), var(--c-card))",
+            borderColor: "var(--c-card-border)",
+          }}
+        >
+          <div className="flex items-center justify-between gap-2">
+            <div className="min-w-0">
+              <div className="flex items-center gap-1.5 flex-wrap">
+                <span className="ts-15 font-bold text-[var(--c-text-title)]">{hot.ownerName}的银行详情页</span>
+                <span className="ts-10 px-2 py-0.5 rounded-full bg-[var(--c-input)] font-semibold">
+                  {hot.tierLabel || "常规客户"}
+                </span>
+                {fin.bankCards.some(c => c.cardTier === "black" || /黑卡|黑金|私行|无限/.test(c.cardLabel)) ? (
+                  <span className="ts-10 px-2 py-0.5 rounded-full font-bold bg-[#18181b] text-[#f5d08a] inline-flex items-center gap-0.5">
+                    <Crown size={10} /> 黑卡贵宾
+                  </span>
+                ) : null}
+              </div>
+              <div className="ts-11 opacity-65 mt-0.5">
+                开户行：{bank.bankName} · 持有 {fin.bankCards.length} 张银行卡 · 定期 {activeTerms.length} 笔 · 贷款 {activeLoans.length} 笔
+              </div>
+            </div>
+          </div>
+          <div className="grid grid-cols-3 gap-2">
+            <div className="rounded-2xl bg-[var(--c-input)] px-2.5 py-2">
+              <div className="ts-10 opacity-60">银行总存款</div>
+              <div className="ts-13 font-bold text-[var(--c-text-title)] truncate">
+                {formatCnyInt(demandTotal + termTotal)}
+              </div>
+            </div>
+            <div className="rounded-2xl bg-[var(--c-input)] px-2.5 py-2">
+              <div className="ts-10 opacity-60">总授信额度</div>
+              <div className="ts-13 font-bold text-[var(--c-text-title)] truncate">
+                {formatCnyInt(quota.totalLoanQuota)}
+              </div>
+            </div>
+            <div className="rounded-2xl bg-[var(--c-input)] px-2.5 py-2">
+              <div className="ts-10 opacity-60">投资偏好</div>
+              <div className="ts-13 font-bold text-[var(--c-text-title)] truncate">
+                {fin.investmentStyle === "aggressive"
+                  ? "激进型"
+                  : fin.investmentStyle === "insider"
+                    ? "消息灵通"
+                    : fin.investmentStyle === "conservative"
+                      ? "稳健型"
+                      : "保守观望"}
+              </div>
+            </div>
+          </div>
+        </section>
+      ) : null}
+
       {/* ── 银行总览卡 ── */}
       <section className="rounded-3xl bg-[var(--c-card)] border border-[var(--c-card-border)] p-4 flex flex-col gap-3">
         <div className="flex items-start justify-between gap-2">
@@ -319,14 +380,14 @@ export function FinanceBankTab({
         ) : null}
       </section>
 
-      {/* ── 银行卡与活期存取 ── */}
+      {/* ── 银行卡与活期存取（不限卡数，支持黑卡/白金/标准，点击卡片可查详情） ── */}
       <section className="rounded-3xl bg-[var(--c-card)] border border-[var(--c-card-border)] p-4 flex flex-col gap-2.5">
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-1.5 ts-14 font-bold text-[var(--c-text-title)]">
             <CreditCard size={15} className="text-[var(--c-icon-active)]" />
-            名下银行卡（{fin.bankCards.length}/3）
+            名下银行卡（{fin.bankCards.length} 张）
           </div>
-          {!readOnly && fin.bankCards.length < 3 ? (
+          {!readOnly ? (
             <button
               type="button"
               onClick={() => setShowAddCard(v => !v)}
@@ -339,12 +400,38 @@ export function FinanceBankTab({
 
         {showAddCard && !readOnly ? (
           <div className="rounded-2xl bg-[var(--c-input)] p-3 flex flex-col gap-2">
+            <div className="grid grid-cols-3 gap-1.5">
+              {([
+                ["standard", "标准储蓄卡", "备用储蓄卡"],
+                ["platinum", "尊享白金卡", "尊享白金储蓄卡"],
+                ["black", "无限黑卡", "私人银行无限黑卡"],
+              ] as const).map(([tier, label, presetName]) => (
+                <button
+                  key={tier}
+                  type="button"
+                  onClick={() => {
+                    setAddCardTier(tier);
+                    setAddCardLabel(presetName);
+                  }}
+                  className="py-1.5 px-2 rounded-xl ts-11 font-bold border"
+                  style={
+                    addCardTier === tier
+                      ? tier === "black"
+                        ? { background: "linear-gradient(135deg,#18181b,#27272a)", color: "#f5d08a", borderColor: "#b48a3e" }
+                        : { background: "var(--c-icon-active)", color: "#fff", borderColor: "transparent" }
+                      : { background: "var(--c-card)", color: "var(--c-text-title)", borderColor: "var(--c-card-border)" }
+                  }
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
             <input
               type="text"
               value={addCardLabel}
               onChange={e => setAddCardLabel(e.target.value)}
               maxLength={16}
-              placeholder="卡片标签（如：储蓄黑金卡）"
+              placeholder="卡片标签（如：私人银行无限黑卡）"
               className="w-full rounded-xl px-3 py-2 ts-12 bg-[var(--c-card)] border border-[var(--c-card-border)]"
             />
             <div className="grid grid-cols-2 gap-2">
@@ -377,31 +464,79 @@ export function FinanceBankTab({
           </div>
         ) : null}
 
-        {fin.bankCards.map(card => (
-          <div key={card.id} className="rounded-2xl bg-[var(--c-input)] p-3 flex flex-col gap-2">
-            <div className="flex items-start justify-between gap-2">
+        {fin.bankCards.map(card => {
+          const isBlack = card.cardTier === "black" || /黑卡|黑金|百夫长|私行|无限/.test(card.cardLabel);
+          const isPlatinum = !isBlack && (card.cardTier === "platinum" || /白金|尊享|钻石/.test(card.cardLabel));
+          return (
+          <div
+            key={card.id}
+            className="rounded-2xl p-3 flex flex-col gap-2 border"
+            style={
+              isBlack
+                ? {
+                    background: "linear-gradient(135deg, #111114 0%, #23201b 55%, #16161a 100%)",
+                    borderColor: "rgba(217, 175, 97, 0.55)",
+                    color: "#f8ecd1",
+                  }
+                : isPlatinum
+                  ? {
+                      background: "linear-gradient(135deg, color-mix(in srgb, var(--c-input) 88%, #cbd5e1), var(--c-input))",
+                      borderColor: "color-mix(in srgb, var(--c-card-border) 85%, #94a3b8)",
+                    }
+                  : {
+                      background: "var(--c-input)",
+                      borderColor: "transparent",
+                    }
+            }
+          >
+            <button
+              type="button"
+              onClick={() => setDetailCard(card)}
+              className="w-full flex items-start justify-between gap-2 text-left"
+            >
               <div className="min-w-0">
-                <div className="flex items-center gap-1.5 ts-13 font-bold text-[var(--c-text-title)]">
+                <div
+                  className="flex items-center gap-1.5 ts-13 font-bold flex-wrap"
+                  style={{ color: isBlack ? "#f5d08a" : "var(--c-text-title)" }}
+                >
+                  {isBlack ? <Crown size={13} className="shrink-0" /> : null}
                   <span>{card.cardLabel}</span>
+                  {isBlack ? (
+                    <span className="px-1.5 py-0.5 rounded-md ts-10 font-extrabold tracking-wider bg-[#f5d08a]/15 text-[#f5d08a] border border-[#f5d08a]/40">
+                      BLACK
+                    </span>
+                  ) : null}
                   {card.isPrimary ? (
-                    <span className="px-1.5 py-0.5 rounded-md ts-10 bg-[var(--c-card)] text-[var(--c-icon-active)]">
+                    <span
+                      className="px-1.5 py-0.5 rounded-md ts-10"
+                      style={
+                        isBlack
+                          ? { background: "rgba(255,255,255,0.12)", color: "#fff" }
+                          : { background: "var(--c-card)", color: "var(--c-icon-active)" }
+                      }
+                    >
                       主卡
                     </span>
                   ) : null}
                 </div>
-                <div className="ts-11 opacity-65 mt-0.5">
+                <div className="ts-11 mt-0.5" style={{ opacity: isBlack ? 0.8 : 0.65 }}>
                   {card.bankName} · {card.cardNumber}
                 </div>
               </div>
               <div className="text-right shrink-0">
-                <div className="ts-15 font-extrabold text-[var(--c-text-title)]">
+                <div
+                  className="ts-15 font-extrabold"
+                  style={{ color: isBlack ? "#fff7e6" : "var(--c-text-title)" }}
+                >
                   {formatCnyInt(card.demandBalance)}
                 </div>
                 {card.unsettledInterest >= 0.01 ? (
-                  <div className="ts-10 opacity-60">待结息 ¥{card.unsettledInterest.toFixed(2)}</div>
+                  <div className="ts-10" style={{ opacity: isBlack ? 0.72 : 0.6 }}>
+                    待结息 ¥{card.unsettledInterest.toFixed(2)}
+                  </div>
                 ) : null}
               </div>
-            </div>
+            </button>
 
             {!readOnly ? (
               <div className="grid grid-cols-3 gap-1.5 pt-1">
@@ -526,8 +661,94 @@ export function FinanceBankTab({
               </div>
             ) : null}
           </div>
-        ))}
+          );
+        })}
       </section>
+
+      {/* ── 单张银行卡详情弹窗（用户/角色均支持点击卡片查看完整卡面详情） ── */}
+      {detailCard ? (
+        <div
+          className="fixed inset-0 z-[165] flex items-center justify-center px-4"
+          style={{ background: "rgba(0,0,0,0.48)" }}
+          onClick={() => setDetailCard(null)}
+        >
+          <div
+            className="w-full max-w-[360px] rounded-3xl bg-[var(--c-card)] border border-[var(--c-card-border)] p-4 flex flex-col gap-3 shadow-2xl"
+            onClick={e => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div className="ts-15 font-bold text-[var(--c-text-title)]">
+                {hot.ownerName} · 银行卡详情
+              </div>
+              <button
+                type="button"
+                onClick={() => setDetailCard(null)}
+                className="w-7 h-7 rounded-full flex items-center justify-center bg-[var(--c-input)]"
+                aria-label="关闭"
+              >
+                <X size={14} />
+              </button>
+            </div>
+            {(() => {
+              const isBlack = detailCard.cardTier === "black" || /黑卡|黑金|百夫长|私行|无限/.test(detailCard.cardLabel);
+              return (
+                <div
+                  className="rounded-2xl p-4 flex flex-col gap-3 border"
+                  style={
+                    isBlack
+                      ? {
+                          background: "linear-gradient(135deg, #0d0d10 0%, #262015 55%, #111115 100%)",
+                          borderColor: "rgba(217, 175, 97, 0.65)",
+                          color: "#f8ecd1",
+                        }
+                      : {
+                          background: "linear-gradient(135deg, color-mix(in srgb, var(--c-icon-active) 16%, var(--c-card)), var(--c-input))",
+                          borderColor: "var(--c-card-border)",
+                        }
+                  }
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="ts-13 font-bold flex items-center gap-1" style={{ color: isBlack ? "#f5d08a" : "var(--c-text-title)" }}>
+                      {isBlack ? <Crown size={14} /> : <CreditCard size={14} />}
+                      {detailCard.cardLabel}
+                    </span>
+                    <span className="ts-10 px-2 py-0.5 rounded-full" style={isBlack ? { background: "rgba(245,208,138,0.18)", color: "#f5d08a" } : { background: "var(--c-card)" }}>
+                      {isBlack ? "BLACK CARD" : detailCard.isPrimary ? "主结算卡" : "储蓄卡"}
+                    </span>
+                  </div>
+                  <div className="ts-16 font-mono font-bold tracking-widest">
+                    {detailCard.cardNumber}
+                  </div>
+                  <div className="flex items-end justify-between gap-2 pt-1">
+                    <div>
+                      <div className="ts-10 opacity-70">卡内活期余额</div>
+                      <div className="ts-20 font-extrabold">{formatCnyInt(detailCard.demandBalance)}</div>
+                    </div>
+                    <div className="text-right ts-10 opacity-75">
+                      <div>{detailCard.bankName}</div>
+                      <div>持卡人：{hot.ownerName}</div>
+                    </div>
+                  </div>
+                </div>
+              );
+            })()}
+            <div className="rounded-2xl bg-[var(--c-input)] p-3 flex flex-col gap-1.5 ts-12">
+              <div className="flex justify-between gap-2">
+                <span className="opacity-65">累计待结息</span>
+                <span className="font-semibold">¥{(detailCard.unsettledInterest || 0).toFixed(2)}</span>
+              </div>
+              <div className="flex justify-between gap-2">
+                <span className="opacity-65">开卡日期</span>
+                <span className="font-semibold">{(detailCard.createdAt || "").slice(0, 10) || "已开户"}</span>
+              </div>
+              <div className="flex justify-between gap-2">
+                <span className="opacity-65">密码线索</span>
+                <span className="font-semibold truncate max-w-[190px]">{detailCard.passwordHint || "未设置线索"}</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      ) : null}
 
       {/* ── 定期存单 ── */}
       <section className="rounded-3xl bg-[var(--c-card)] border border-[var(--c-card-border)] p-4 flex flex-col gap-2.5">

@@ -2352,6 +2352,7 @@ html,body{margin:0;padding:0;width:100%;height:100%;background:#121110;color:rgb
     }
     if (builtinIconId === "resources") setResourcesInitialPage("main");
     if (builtinIconId === "chat") setChatInitSessionId(null);
+    if (builtinIconId === "finance") setFinanceLaunchTarget(null);
     setActiveApp(builtinIconId);
   }
 
@@ -2451,6 +2452,7 @@ html,body{margin:0;padding:0;width:100%;height:100%;background:#121110;color:rgb
   const [activeChatSession, setActiveChatSession] = useState<ChatSession | null>(null);
   const [customAppLaunchContext, setCustomAppLaunchContext] = useState<CustomAppLaunchState | null>(null);
   const [appMarketLaunchContext, setAppMarketLaunchContext] = useState<Record<string, unknown> | null>(null);
+  const [financeLaunchTarget, setFinanceLaunchTarget] = useState<{ accountId?: string; tab?: "bank" | "iou" | "market" | "company" } | null>(null);
   useEffect(() => {
     const handler = (e: Event) => {
       const detail = (e as CustomEvent).detail;
@@ -2479,6 +2481,15 @@ html,body{margin:0;padding:0;width:100%;height:100%;background:#121110;color:rgb
           setResourcesInitialPage(detail.resourcePage === "vn_assets" || detail.resourcePage === "memory" ? detail.resourcePage : "main");
         }
         if(nextAppId==="facing")setFacingInitMeetingId(typeof detail.facingMeetingId==="string"?detail.facingMeetingId:null);
+        if (nextAppId === "finance") {
+          const tab = detail.tab === "bank" || detail.tab === "iou" || detail.tab === "market" || detail.tab === "company"
+            ? detail.tab
+            : undefined;
+          setFinanceLaunchTarget({
+            accountId: typeof detail.accountId === "string" && detail.accountId.trim() ? detail.accountId.trim() : undefined,
+            tab,
+          });
+        }
         setStoryReturnChatSessionId(nextAppId === "story" && activeAppRef.current === "chat"
           && typeof detail.returnChatSessionId === "string" ? detail.returnChatSessionId : null);
         setActiveApp(nextAppId as DesktopIconId);
@@ -4240,7 +4251,16 @@ html,body{margin:0;padding:0;width:100%;height:100%;background:#121110;color:rgb
     }
 
     if (activeApp === "finance") {
-      return <FinanceApp onClose={() => setActiveApp(null)} />;
+      return (
+        <FinanceApp
+          onClose={() => {
+            setFinanceLaunchTarget(null);
+            setActiveApp(null);
+          }}
+          initialAccountId={financeLaunchTarget?.accountId}
+          initialTab={financeLaunchTarget?.tab}
+        />
+      );
     }
 
     return activeApp in ICONS
