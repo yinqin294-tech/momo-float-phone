@@ -151,6 +151,7 @@ export type ChatMessage = {
         | "meeting_invite"
         | "accept_red_packet" | "decline_red_packet" | "accept_transfer" | "decline_transfer"
         | "payment_request" | "accept_payment_request" | "decline_payment_request"
+        | "iou" | "accept_iou" | "decline_iou" | "forgive_iou"
         | "listening_invite" | "music" | "music_share" | "music_notify" | "music_not_found"
         | "xiaohongshu_note_share"
         | "moment_share"
@@ -188,7 +189,18 @@ export type ChatMessage = {
         locationDistanceText?: string;   // 与对方当前位置的格式化距离文案
         locationDistanceTargetName?: string; // 测距对象名称（对方角色名或用户名）
         locationDistanceDetail?: string; // 测距说明（如「同地图直线距离」「跨国」）
-        status?: "pending" | "opened" | "received" | "declined" | "paid" | "canceled";  // 红包/转账/代付状态
+        status?: "pending" | "opened" | "received" | "declined" | "paid" | "canceled" | "accepted" | "forgiven" | "settled";  // 红包/转账/代付/借条状态
+        iouProposalId?: string;   // 借条提议 ID
+        iouContractId?: string;   // 借条生效后的合约 ID
+        iouDirection?: "borrow" | "lend"; // 发送方的借贷方向：borrow=向对方借，lend=借给对方
+        iouAnnualRate?: number;   // 借条年化利率（小数，0表示免息）
+        iouTermDays?: number;     // 借条期限天数
+        iouDueDate?: string;      // 借条到期日 YYYY-MM-DD
+        iouRepaymentMode?: "lump_sum" | "monthly";
+        iouLenderId?: string;
+        iouLenderName?: string;
+        iouBorrowerId?: string;
+        iouBorrowerName?: string;
         quoteMessageId?: string;  // 引用消息 ID
         momentsCoverAttempted?: boolean;
         quotePreview?: string;    // 引用消息预览文本
@@ -621,6 +633,7 @@ const MEDIA_PREVIEW_MAP: Record<string, string> = {
     gift: "[礼物]",
     contact_card: "[名片]",
     payment_request: "[代付请求]",
+    iou: "[借条]",
     music: "[音乐]",
     music_share: "[音乐分享]",
     listening_invite: "[一起听邀请]",
@@ -686,6 +699,7 @@ export function getChatMessagePreview(msg: ChatMessage): string {
     if (msg.mediaType === "accept_red_packet" || msg.mediaType === "decline_red_packet"
         || msg.mediaType === "accept_transfer" || msg.mediaType === "decline_transfer"
         || msg.mediaType === "accept_payment_request" || msg.mediaType === "decline_payment_request"
+        || msg.mediaType === "accept_iou" || msg.mediaType === "decline_iou" || msg.mediaType === "forgive_iou"
         || msg.mediaType === "group_admin_notice") {
         return toYou(msg.content);
     }

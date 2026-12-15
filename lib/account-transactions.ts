@@ -30,6 +30,17 @@ import {
   type UnifiedTransaction,
   type UserPaymentRequest,
 } from "./account-types";
+import {
+  confirmIouProposal,
+  depositToDemand,
+  forgiveIouContract,
+  proposeIou,
+  withdrawFromDemand,
+} from "./finance-bank-engine";
+import { reduceOwnerCompanyStake } from "./finance-company-engine";
+import { buyStock, sellStock } from "./finance-market-engine";
+import { loadAccountFinanceHot, loadCompanyRegistry } from "./finance-storage";
+import type { FinanceContract, IouProposal } from "./finance-types";
 
 const RED_PACKET_EXPIRE_MS = 24 * 60 * 60 * 1000;
 const PASSWORD_MAX_FAILS = 3;
@@ -956,6 +967,56 @@ export type AiMoneyProposal =
       requestKind: UserPaymentRequest["kind"];
       title: string;
       note?: string;
+    }
+  | {
+      kind: "bank_deposit";
+      charAccountId: string;
+      amount: number;
+    }
+  | {
+      kind: "bank_withdraw";
+      charAccountId: string;
+      amount: number;
+    }
+  | {
+      kind: "propose_iou";
+      charAccountId: string;
+      /** "char_lends" = 角色借钱给用户；"char_borrows" = 角色向用户借钱 */
+      direction: "char_lends" | "char_borrows";
+      amount: number;
+      termDays?: number;
+      annualRate?: number;
+      note?: string;
+      messageId?: string;
+    }
+  | {
+      kind: "respond_iou";
+      charAccountId: string;
+      accept: boolean;
+      proposalId?: string;
+    }
+  | {
+      kind: "forgive_iou";
+      charAccountId: string;
+      contractId?: string;
+    }
+  | {
+      kind: "stock_buy";
+      charAccountId: string;
+      code: string;
+      shares: number;
+    }
+  | {
+      kind: "stock_sell";
+      charAccountId: string;
+      code: string;
+      shares: number;
+    }
+  | {
+      kind: "company_reduce_stake";
+      charAccountId: string;
+      companyNameOrId: string;
+      reduceRatio: number;
     };
 
 export type AiProposalValidationResult = {
@@ -965,6 +1026,8 @@ export type AiProposalValidationResult = {
   tx?: UnifiedTransaction;
   proposal?: SubCardProposal;
   request?: UserPaymentRequest;
+  iouProposal?: IouProposal;
+  iouContract?: FinanceContract;
 };
 
 function checkCharAiProposalLimits(hot: AccountHotState, amount: number, todayIso: string): { ok: boolean; reason?: string } {
@@ -1052,6 +1115,138 @@ export function validateAndApplyAiProposal(proposal: AiMoneyProposal): AiProposa
       : { applied: false, treatedAsStoryOnly: true, reason: res.error };
   }
 
+  // ── 金融系统提议分支（存取、借条、买卖股票、减持股权） ──
+  if (proposal.kind === "bank_deposit") {
+    const depAmt = toPositiveInt(proposal.amount);
+    const lim = checkCharAiProposalLimits(charHot, depAmt, todayIso);
+    if (!lim.ok) return { applied: false, treatedAsStoryOnly: true, reason: lim.reason };
+    const res = depositToDemand({ accountId: charHot.id, amount: depAmt, note: "角色剧情存入活期" });
+    if (!res.ok) return { applied: false, treatedAsStoryOnly: true, reason: res.error };
+    recordAiDailyProposalUsage(charHot.id, depAmt, todayIso);
+    return { applied: true, treatedAsStoryOnly: false };
+  }
+
+  if (proposal.kind === "bank_withdraw") {
+    const wdAmt = toPositiveInt(proposal.amount);
+    if (wdAmt <= 0) return { applied: false, treatedAsStoryOnly: true, reason: "取款金额不合法" };
+    const res = withdrawFromDemand({
+      accountId: charHot.id,
+      amount: wdAmt,
+      skipPasswordCheck: true,
+      note: "角色剧情支取活期",
+    });
+    if (!res.ok) return { applied: false, treatedAsStoryOnly: true, reason: res.error };
+    return { applied: true, treatedAsStoryOnly: false };
+  }
+
+  if (proposal.kind === "propose_iou") {
+    const iouAmt = toPositiveInt(proposal.amount);
+    if (iouAmt <= 0) return { applied: false, treatedAsStoryOnly: true, reason: "借条金额不合法" };
+    if (proposal.direction === "char_lends") {
+      const lim = checkCharAiProposalLimits(charHot, iouAmt, todayIso);
+      if (!lim.ok) return { applied: false, treatedAsStoryOnly: true, reason: lim.reason };
+      const res = proposeIou({
+        proposerAccountId: charHot.id,
+        lenderAccountId: charHot.id,
+        borrowerAccountId: USER_ACCOUNT_ID,
+        principal: iouAmt,
+        annualRate: proposal.annualRate ?? 0,
+        termDays: proposal.termDays ?? 30,
+        note: proposal.note,
+        messageId: proposal.messageId,
+        autoConfirmIfCharLender: false,
+      });
+      if (!res.ok) return { applied: false, treatedAsStoryOnly: true, reason: res.error };
+      return { applied: true, treatedAsStoryOnly: false, iouProposal: res.proposal, iouContract: res.contract };
+    } else {
+      const res = proposeIou({
+        proposerAccountId: charHot.id,
+        lenderAccountId: USER_ACCOUNT_ID,
+        borrowerAccountId: charHot.id,
+        principal: iouAmt,
+        annualRate: proposal.annualRate ?? 0,
+        termDays: proposal.termDays ?? 30,
+        note: proposal.note,
+        messageId: proposal.messageId,
+      });
+      if (!res.ok) return { applied: false, treatedAsStoryOnly: true, reason: res.error };
+      return { applied: true, treatedAsStoryOnly: false, iouProposal: res.proposal };
+    }
+  }
+
+  if (proposal.kind === "respond_iou") {
+    const charFin = loadAccountFinanceHot(charHot.id);
+    const pending = proposal.proposalId
+      ? charFin.iouProposals.find(p => p.id === proposal.proposalId && p.status === "pending")
+      : charFin.iouProposals.find(p => p.status === "pending");
+    if (!pending) {
+      return { applied: false, treatedAsStoryOnly: true, reason: "没有待确认的借条提议" };
+    }
+    if (proposal.accept && pending.lenderAccountId === charHot.id) {
+      const lim = checkCharAiProposalLimits(charHot, pending.principal, todayIso);
+      if (!lim.ok) return { applied: false, treatedAsStoryOnly: true, reason: lim.reason };
+    }
+    if (proposal.accept && pending.lenderAccountId === USER_ACCOUNT_ID) {
+      return { applied: false, treatedAsStoryOnly: true, reason: "用户出借须由用户本人点击确认" };
+    }
+    const res = confirmIouProposal({
+      proposalId: pending.id,
+      actorAccountId: charHot.id,
+      accept: proposal.accept,
+    });
+    if (!res.ok) return { applied: false, treatedAsStoryOnly: true, reason: res.error };
+    if (proposal.accept && pending.lenderAccountId === charHot.id) {
+      recordAiDailyProposalUsage(charHot.id, pending.principal, todayIso);
+    }
+    return { applied: true, treatedAsStoryOnly: false, iouContract: res.contract, iouProposal: res.proposal };
+  }
+
+  if (proposal.kind === "forgive_iou") {
+    const charFin = loadAccountFinanceHot(charHot.id);
+    const targetCt = proposal.contractId
+      ? charFin.contracts.find(c => c.id === proposal.contractId)
+      : charFin.contracts.find(
+          c => c.kind === "iou" && c.direction === "lend" && (c.status === "active" || c.status === "overdue"),
+        );
+    if (!targetCt) return { applied: false, treatedAsStoryOnly: true, reason: "没有可免除的出借借条" };
+    const res = forgiveIouContract({ lenderAccountId: charHot.id, contractId: targetCt.id });
+    if (!res.ok) return { applied: false, treatedAsStoryOnly: true, reason: res.error };
+    return { applied: true, treatedAsStoryOnly: false };
+  }
+
+  if (proposal.kind === "stock_buy") {
+    const shares = toPositiveInt(proposal.shares);
+    if (shares <= 0) return { applied: false, treatedAsStoryOnly: true, reason: "买入股数非正整数" };
+    const res = buyStock(charHot.id, proposal.code.trim().toUpperCase(), shares);
+    if (!res.ok) return { applied: false, treatedAsStoryOnly: true, reason: res.error };
+    recordAiDailyProposalUsage(charHot.id, res.cost || 0, todayIso);
+    return { applied: true, treatedAsStoryOnly: false };
+  }
+
+  if (proposal.kind === "stock_sell") {
+    const shares = toPositiveInt(proposal.shares);
+    if (shares <= 0) return { applied: false, treatedAsStoryOnly: true, reason: "卖出股数非正整数" };
+    const res = sellStock(charHot.id, proposal.code.trim().toUpperCase(), shares);
+    if (!res.ok) return { applied: false, treatedAsStoryOnly: true, reason: res.error };
+    return { applied: true, treatedAsStoryOnly: false };
+  }
+
+  if (proposal.kind === "company_reduce_stake") {
+    const registry = loadCompanyRegistry();
+    const co = registry.companies.find(
+      c => c.ownerId === charHot.id && (c.id === proposal.companyNameOrId || c.name.includes(proposal.companyNameOrId)),
+    );
+    if (!co) return { applied: false, treatedAsStoryOnly: true, reason: "未找到角色名下该公司" };
+    const res = reduceOwnerCompanyStake({
+      accountId: charHot.id,
+      companyId: co.id,
+      reduceRatio: proposal.reduceRatio,
+    });
+    if (!res.ok) return { applied: false, treatedAsStoryOnly: true, reason: res.error };
+    return { applied: true, treatedAsStoryOnly: false };
+  }
+
+  // ── 常规现金花销与转账红包礼物提议 ──
   const amount = toPositiveInt(proposal.amount);
   const check = checkCharAiProposalLimits(charHot, amount, todayIso);
   if (!check.ok) {
@@ -1139,12 +1334,19 @@ export type AccountAccessStatus = {
   unlockedRemainingSec: number;
   failedAttempts: number;
   maxAttempts: number;
+  /** 用户本人是否开启了“免密码进入”（仅对用户本人打开自己钱包生效，角色反查手机时仍需密码） */
+  userSelfPasswordFree?: boolean;
 };
 
-export function getAccountAccessStatus(accountId: string, nowMs: number = Date.now()): AccountAccessStatus {
+export function getAccountAccessStatus(
+  accountId: string,
+  nowMs: number = Date.now(),
+  options?: { isReverseInspection?: boolean },
+): AccountAccessStatus {
   const hot = ensureAccountInitialized(accountId);
   const cold = loadAccountProfileCold(accountId);
   const hasPwd = Boolean(cold?.password && cold.password.trim());
+  const userSelfFree = accountId === USER_ACCOUNT_ID && Boolean(cold?.userSelfPasswordFree);
 
   if (!hasPwd) {
     return {
@@ -1155,6 +1357,7 @@ export function getAccountAccessStatus(accountId: string, nowMs: number = Date.n
       unlockedRemainingSec: 0,
       failedAttempts: 0,
       maxAttempts: PASSWORD_MAX_FAILS,
+      userSelfPasswordFree: userSelfFree,
     };
   }
 
@@ -1162,8 +1365,23 @@ export function getAccountAccessStatus(accountId: string, nowMs: number = Date.n
   const isLocked = Number.isFinite(lockUntilMs) && lockUntilMs > nowMs;
   const lockRemainingSec = isLocked ? Math.ceil((lockUntilMs - nowMs) / 1000) : 0;
 
+  // 若是用户自己的钱包、非角色反查手机模式，且开启了“免密码进入”，则用户自己进入直接免密放行
+  if (accountId === USER_ACCOUNT_ID && !options?.isReverseInspection && userSelfFree && !isLocked) {
+    return {
+      requiresPassword: true,
+      isLocked: false,
+      lockRemainingSec: 0,
+      isUnlocked: true,
+      unlockedRemainingSec: 9999,
+      failedAttempts: hot.failedAttempts || 0,
+      maxAttempts: PASSWORD_MAX_FAILS,
+      userSelfPasswordFree: true,
+    };
+  }
+
   const unlockedUntilMs = hot.unlockedUntil ? Date.parse(hot.unlockedUntil) : 0;
-  const isUnlocked = !isLocked && Number.isFinite(unlockedUntilMs) && unlockedUntilMs > nowMs;
+  const isUnlocked =
+    !options?.isReverseInspection && !isLocked && Number.isFinite(unlockedUntilMs) && unlockedUntilMs > nowMs;
   const unlockedRemainingSec = isUnlocked ? Math.ceil((unlockedUntilMs - nowMs) / 1000) : 0;
 
   return {
@@ -1174,7 +1392,19 @@ export function getAccountAccessStatus(accountId: string, nowMs: number = Date.n
     unlockedRemainingSec,
     failedAttempts: isLocked ? PASSWORD_MAX_FAILS : hot.failedAttempts || 0,
     maxAttempts: PASSWORD_MAX_FAILS,
+    userSelfPasswordFree: userSelfFree,
   };
+}
+
+export function setUserSelfPasswordFree(enabled: boolean): { ok: boolean } {
+  ensureAccountInitialized(USER_ACCOUNT_ID);
+  const cold = loadAccountProfileCold(USER_ACCOUNT_ID);
+  if (!cold) return { ok: false };
+  saveAccountProfileCold({
+    ...cold,
+    userSelfPasswordFree: enabled,
+  });
+  return { ok: true };
 }
 
 export function verifyAccountPassword(

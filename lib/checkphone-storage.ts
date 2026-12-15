@@ -218,14 +218,19 @@ export async function loadPhoneSnapshot<AppPayload = unknown>(
   return null;
 }
 
-export async function savePhoneSnapshot<AppPayload = unknown>(snapshot: CheckPhoneSnapshot<AppPayload>): Promise<void> {
+export async function savePhoneSnapshot<AppPayload = unknown>(
+  snapshot: CheckPhoneSnapshot<AppPayload>,
+  options?: { silent?: boolean },
+): Promise<void> {
   snapshotCache.set(snapshot.id, snapshot as CheckPhoneSnapshot);
   try {
     await db.snapshots.put(snapshot as CheckPhoneSnapshot);
   } catch (error) {
     console.warn("[CheckPhoneStorage] save snapshot error:", error);
   }
-  recordCheckPhoneSnapshotEvent(snapshot as CheckPhoneSnapshot);
+  if (!options?.silent) {
+    recordCheckPhoneSnapshotEvent(snapshot as CheckPhoneSnapshot);
+  }
 }
 
 /** Financial edits must fail visibly and update the cache only after the transaction commits. */

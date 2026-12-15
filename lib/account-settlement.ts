@@ -16,6 +16,8 @@ import {
   seededInt,
   seededRandom,
   toPositiveInt,
+  triggerFinanceLazySettlement,
+  tryAutoCoverCashFromDemand,
 } from "./account-storage";
 import type {
   AccountEarnInput,
@@ -179,7 +181,20 @@ function settleOneMealOnState(
   const meals = ensureTodayMealState(hot, todayIso);
   if (meals[slot]) return { ...hot, todayMeals: meals };
 
-  const affordable = resolveAffordableMealTier(hot.cash, hot.mealPrices, preferredTier);
+  let currentCash = hot.cash;
+  let extraLedger: AccountLedgerEntry[] = [];
+  let affordable = resolveAffordableMealTier(currentCash, hot.mealPrices, preferredTier);
+  if (!affordable) {
+    const need = getMealPrice(hot.mealPrices, preferredTier) - currentCash;
+    if (need > 0) {
+      const covered = tryAutoCoverCashFromDemand(hot.id, need, `${MEAL_WINDOWS[slot].label}餐饮补扣`);
+      if (covered.covered > 0) {
+        currentCash += covered.covered;
+        if (covered.ledgerEntry) extraLedger.push(covered.ledgerEntry);
+        affordable = resolveAffordableMealTier(currentCash, hot.mealPrices, preferredTier);
+      }
+    }
+  }
   if (!affordable) {
     if (options?.allowMissed === false) {
       return { ...hot, todayMeals: meals };
@@ -187,6 +202,8 @@ function settleOneMealOnState(
     const nextStreak = Math.min(9, (meals.missedStreak || 0) + 1);
     return {
       ...hot,
+      cash: currentCash,
+      ledger: extraLedger.length ? [...extraLedger, ...hot.ledger] : hot.ledger,
       todayMeals: {
         ...meals,
         [slot]: { status: "missed", at: nowIso },
@@ -208,13 +225,13 @@ function settleOneMealOnState(
   };
   return {
     ...hot,
-    cash: hot.cash - affordable.price,
+    cash: currentCash - affordable.price,
     todayMeals: {
       ...meals,
       [slot]: { status: "paid", tier: affordable.tier, amount: affordable.price, at: nowIso },
       missedStreak: 0,
     },
-    ledger: [entry, ...hot.ledger],
+    ledger: [entry, ...extraLedger, ...hot.ledger],
   };
 }
 
@@ -227,7 +244,21 @@ export function payMealManually(accountId: string, slot: MealSlot, tier: MealTie
   if (meals[slot]?.status === "paid" || meals[slot]?.status === "fed") {
     return { ok: true, cashAfter: hot.cash };
   }
-  const affordable = resolveAffordableMealTier(hot.cash, hot.mealPrices, tier);
+  let affordable = resolveAffordableMealTier(hot.cash, hot.mealPrices, tier);
+  if (!affordable) {
+    const need = getMealPrice(hot.mealPrices, tier) - hot.cash;
+    if (need > 0) {
+      const covered = tryAutoCoverCashFromDemand(hot.id, need, `${MEAL_WINDOWS[slot].label}补扣`);
+      if (covered.covered > 0) {
+        hot = {
+          ...hot,
+          cash: hot.cash + covered.covered,
+          ledger: covered.ledgerEntry ? [covered.ledgerEntry, ...hot.ledger] : hot.ledger,
+        };
+        affordable = resolveAffordableMealTier(hot.cash, hot.mealPrices, tier);
+      }
+    }
+  }
   if (!affordable) {
     const nextStreak = Math.min(9, (meals.missedStreak || 0) + 1);
     hot = saveAccountHot({
@@ -238,7 +269,7 @@ export function payMealManually(accountId: string, slot: MealSlot, tier: MealTie
         missedStreak: nextStreak,
       },
     });
-    return { ok: false, code: "INSUFFICIENT_CASH", error: "现金连最低档餐饮也付不起，已记录一次漏餐。", cashAfter: hot.cash };
+    return { ok: false, code: "INSUFFICIENT_CASH", error: "现金与活期存款均不足以支付最低档餐饮，已记录一次漏餐。", cashAfter: hot.cash };
   }
   const updated = settleOneMealOnState(hot, slot, tier, nowIso);
   const saved = saveAccountHot(updated);
@@ -272,6 +303,14 @@ export function pay(accountId: string, input: AccountPayInput): AccountMutationR
     return { ok: false, code: "INVALID_AMOUNT", error: "金额必须是正整数。" };
   }
   let hot = ensureAccountInitialized(accountId);
+  const autoCoverEntries: AccountLedgerEntry[] = [];
+  if (hot.cash < amount && input.source !== "bank") {
+    const covered = tryAutoCoverCashFromDemand(accountId, amount - hot.cash, input.title || "消费补扣");
+    if (covered.covered > 0) {
+      hot = { ...hot, cash: hot.cash + covered.covered };
+      if (covered.ledgerEntry) autoCoverEntries.push(covered.ledgerEntry);
+    }
+  }
   if (hot.cash < amount) {
     return { ok: false, code: "INSUFFICIENT_CASH", error: "现金余额不足。", cashAfter: hot.cash };
   }
@@ -290,7 +329,7 @@ export function pay(accountId: string, input: AccountPayInput): AccountMutationR
   hot = {
     ...hot,
     cash: hot.cash - amount,
-    ledger: [entry, ...hot.ledger],
+    ledger: [entry, ...autoCoverEntries, ...hot.ledger],
   };
   if (input.mealSlot) {
     const meals = ensureTodayMealState(hot, nowIso.slice(0, 10));
@@ -603,21 +642,30 @@ export function settleAccountLazily(accountId: string, now: Date = new Date()): 
                 st.overdueDays = Math.max(1, diffDaysIso(dueDate, todayIso));
                 st.alert = "overdue";
               }
-            } else if (cash >= amt) {
-              cash -= amt;
-              generatedEntries.push({
-                id: generateAccountRecordId("rc"),
-                t: txTime,
-                d: "out",
-                a: amt,
-                c: item.category,
-                n: item.name,
-                src: "recurring",
-              });
-            } else if (item.isEssentialBill) {
-              st.overdueAmount += amt;
-              st.overdueDays = Math.max(1, diffDaysIso(dueDate, todayIso));
-              st.alert = "overdue";
+            } else {
+              if (cash < amt) {
+                const covered = tryAutoCoverCashFromDemand(accountId, amt - cash, `${item.name}自动补扣`);
+                if (covered.covered > 0) {
+                  cash += covered.covered;
+                  if (covered.ledgerEntry) generatedEntries.push(covered.ledgerEntry);
+                }
+              }
+              if (cash >= amt) {
+                cash -= amt;
+                generatedEntries.push({
+                  id: generateAccountRecordId("rc"),
+                  t: txTime,
+                  d: "out",
+                  a: amt,
+                  c: item.category,
+                  n: item.name,
+                  src: "recurring",
+                });
+              } else if (item.isEssentialBill) {
+                st.overdueAmount += amt;
+                st.overdueDays = Math.max(1, diffDaysIso(dueDate, todayIso));
+                st.alert = "overdue";
+              }
             }
           }
         }
@@ -875,10 +923,9 @@ export function settleAccountLazily(accountId: string, now: Date = new Date()): 
     changed = true;
   }
 
-  if (changed) {
-    return saveAccountHot(hot);
-  }
-  return hot;
+  const finalHot = changed ? saveAccountHot(hot) : hot;
+  triggerFinanceLazySettlement(accountId, now);
+  return loadAccountHot(accountId) ?? finalHot;
 }
 
 /** 供日历/生活系统读取的只读财务影响状态（漏餐、欠缴账单、停水停电、现金吃紧） */

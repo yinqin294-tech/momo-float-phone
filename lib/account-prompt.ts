@@ -1,13 +1,23 @@
 // lib/account-prompt.ts
 // 财务状态极简提示词注入：user 与 char 各一行，合计严格 ≤ 150 字，金额模糊为量感，绝不泄露密码
 
-import { computeTotalAssets, formatFuzzyAmount, loadAccountProfileCold } from "./account-storage";
+import { computeNetAssets, formatFuzzyAmount, loadAccountProfileCold } from "./account-storage";
 import { getAccountLifeEffectSummary, settleAccountLazily } from "./account-settlement";
 import { listSubCardsHeldBy } from "./account-transactions";
 import { getCharAccountId, USER_ACCOUNT_ID, type AccountHotState } from "./account-types";
+import { settleFinanceLazily } from "./finance-bank-engine";
+import {
+  computeAccountDemandTotal,
+  computeAccountLiabilities,
+  computeAccountTermTotal,
+  loadCompanyRegistry,
+  loadStockMarket,
+} from "./finance-storage";
+import type { AccountFinanceHot } from "./finance-types";
 
-const MAX_TOTAL_PROMPT_CHARS = 150;
-const MAX_LINE_CHARS = 73;
+const MAX_TOTAL_PROMPT_CHARS = 240;
+const MAX_LINE_CHARS = 92;
+const MAX_FIN_EVENT_CHARS = 60;
 
 function truncateSmart(text: string, maxLen: number): string {
   if (text.length <= maxLen) return text;
@@ -54,23 +64,89 @@ function buildSubCardBrief(hot: AccountHotState): string | null {
   return null;
 }
 
+function buildFinanceBriefParts(accountId: string, fin: AccountFinanceHot): string[] {
+  const parts: string[] = [];
+  const demandTotal = computeAccountDemandTotal(fin);
+  const termTotal = computeAccountTermTotal(fin);
+  const totalDeposit = demandTotal + termTotal;
+  if (totalDeposit > 0) {
+    parts.push(`存款${formatFuzzyAmount(totalDeposit)}`);
+  }
+
+  const liabilities = computeAccountLiabilities(fin);
+  if (liabilities > 0) {
+    parts.push(`有负债(${formatFuzzyAmount(liabilities)})`);
+  } else {
+    parts.push("无负债");
+  }
+
+  const creditLabel =
+    fin.creditImpression === "good" ? "信用好" : fin.creditImpression === "normal" ? "信用一般" : "信用差";
+  parts.push(creditLabel);
+
+  // 阶段 C：重仓股涨跌感 & 自家公司股价异动
+  const market = loadStockMarket();
+  if (fin.holdings.length > 0) {
+    let topHolding = fin.holdings[0];
+    let topVal = 0;
+    for (const h of fin.holdings) {
+      const st = market.stocks.find(s => s.code === h.code);
+      const val = (st?.price ?? h.avgCost) * h.shares;
+      if (val > topVal) {
+        topVal = val;
+        topHolding = h;
+      }
+    }
+    const st = market.stocks.find(s => s.code === topHolding.code);
+    if (st && topHolding.avgCost > 0) {
+      const pnlPct = ((st.price - topHolding.avgCost) / topHolding.avgCost) * 100;
+      const feel =
+        pnlPct >= 10 ? "大赚" : pnlPct >= 2 ? "小涨" : pnlPct <= -10 ? "深套" : pnlPct <= -2 ? "浮亏" : "持平";
+      parts.push(`重仓${st.name.slice(0, 4)}${feel}`);
+    }
+  }
+
+  const registry = loadCompanyRegistry();
+  const ownListed = registry.companies.find(c => c.ownerId === accountId && c.isListed && c.stockCode);
+  if (ownListed?.stockCode) {
+    const st = market.stocks.find(s => s.code === ownListed.stockCode);
+    if (st && st.prevClose > 0) {
+      const dayPct = ((st.price - st.prevClose) / st.prevClose) * 100;
+      if (Math.abs(dayPct) >= 4) {
+        parts.push(`自家${ownListed.name.slice(0, 4)}股价${dayPct > 0 ? "大涨" : "大跌"}`);
+      }
+    }
+  }
+
+  return parts;
+}
+
+function buildRecentFinanceEventNote(charFin: AccountFinanceHot, userFin: AccountFinanceHot): string | null {
+  const recent = [...charFin.recentEvents.slice(0, 2), ...userFin.recentEvents.slice(0, 1)];
+  if (recent.length === 0) return null;
+  const facts = recent.map(e => e.fact).join("；");
+  return truncateSmart(`金融动态(仅事实，勿无故报具体数字)：${facts}`, MAX_FIN_EVENT_CHARS);
+}
+
 function buildOneAccountLine(
   accountId: string,
   rolePrefix: string,
   options?: { includeSecurityHint?: boolean },
-): string {
+): { line: string; fin: AccountFinanceHot } {
   const hot = settleAccountLazily(accountId);
+  const fin = settleFinanceLazily(accountId);
   const life = getAccountLifeEffectSummary(accountId);
-  const totalAssets = computeTotalAssets(hot);
+  const netInfo = computeNetAssets(hot);
   const tierShort = hot.tierLabel.slice(0, 8);
 
   const parts: string[] = [];
   parts.push(`${tierShort}`);
   parts.push(`现金${formatFuzzyAmount(hot.cash)}`);
-  if (totalAssets > hot.cash * 1.35) {
-    parts.push(`总资产${formatFuzzyAmount(totalAssets)}`);
+  if (netInfo.netAssets > hot.cash * 1.35) {
+    parts.push(`净资产${formatFuzzyAmount(netInfo.netAssets)}`);
   }
 
+  parts.push(...buildFinanceBriefParts(accountId, fin));
   parts.push(buildMealBrief(hot));
 
   if (life.hasWaterOrPowerCut) {
@@ -90,7 +166,7 @@ function buildOneAccountLine(
     if (recentFail) {
       parts.push("有人试错查账密码");
     }
-    // 严格规则：绝不读取或注入 cold.password，仅可注入 passwordHint 线索
+    // 严格规则：绝不读取或注入 cold.password 与银行卡 password，仅可注入 passwordHint 线索
     const cold = loadAccountProfileCold(accountId);
     const hint = cold?.passwordHint?.replace(/\d{4,6}/g, "****").trim();
     if (hint) {
@@ -98,29 +174,29 @@ function buildOneAccountLine(
     }
   }
 
-  return truncateSmart(`${rolePrefix}：${parts.join("，")}`, MAX_LINE_CHARS);
+  return {
+    line: truncateSmart(`${rolePrefix}：${parts.join("，")}`, MAX_LINE_CHARS),
+    fin,
+  };
 }
 
 /**
- * 构建注入到系统提示词的真实账户状态（user 与 char 各一行，合计严格 ≤ 150 字）。
- * 严禁包含任何账户密码明文。
+ * 构建注入到系统提示词的真实账户与金融状态（平时一人一行，触发事件时追加 ≤60 字事件段）。
+ * 严禁包含任何账户或银行卡密码明文。
  */
 export function buildAccountPromptContext(characterId?: string, characterName?: string): string {
   try {
-    const userLine = buildOneAccountLine(USER_ACCOUNT_ID, "用户财务");
+    const userRes = buildOneAccountLine(USER_ACCOUNT_ID, "用户财务");
     if (!characterId) {
-      return truncateSmart(userLine, MAX_TOTAL_PROMPT_CHARS);
+      return truncateSmart(userRes.line, MAX_TOTAL_PROMPT_CHARS);
     }
     const charAccountId = getCharAccountId(characterId);
     const charLabel = `${(characterName || "角色").slice(0, 4)}财务`;
-    const charLine = buildOneAccountLine(charAccountId, charLabel, { includeSecurityHint: true });
+    const charRes = buildOneAccountLine(charAccountId, charLabel, { includeSecurityHint: true });
 
-    const combined = `${userLine}\n${charLine}`;
-    if (combined.length <= MAX_TOTAL_PROMPT_CHARS) {
-      return combined;
-    }
-    const half = Math.floor((MAX_TOTAL_PROMPT_CHARS - 1) / 2);
-    return `${truncateSmart(userLine, half)}\n${truncateSmart(charLine, half)}`;
+    const eventNote = buildRecentFinanceEventNote(charRes.fin, userRes.fin);
+    const lines = [userRes.line, charRes.line, ...(eventNote ? [eventNote] : [])];
+    return truncateSmart(lines.join("\n"), MAX_TOTAL_PROMPT_CHARS);
   } catch {
     return "";
   }

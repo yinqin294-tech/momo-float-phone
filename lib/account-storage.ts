@@ -79,12 +79,108 @@ export function toNonNegativeInt(value: unknown, fallback = 0): number {
   return Math.round(n);
 }
 
-export function computeNonCashTotal(assets: NonCashAsset[]): number {
-  return assets.reduce((sum, item) => sum + toNonNegativeInt(item.value), 0);
+// ── 阶段 0：金融系统引用估值桥接器（引用而非复制，避免循环依赖） ─────────────────────────────
+
+export type FinanceRefValueResolver = (
+  asset: NonCashAsset,
+  accountId?: string,
+) => number | null;
+
+export type FinanceAccountExtraAssetsResolver = (
+  accountId: string,
+) => { demandDeposit: number; liabilities: number };
+
+export type FinanceDemandAutoCoverFn = (
+  accountId: string,
+  shortfall: number,
+  reason: string,
+) => { covered: number; ledgerEntry?: AccountLedgerEntry };
+
+export type FinanceLazySettlerFn = (accountId: string, now?: Date) => void;
+
+let financeRefResolver: FinanceRefValueResolver | null = null;
+let financeExtraResolver: FinanceAccountExtraAssetsResolver | null = null;
+let financeDemandAutoCover: FinanceDemandAutoCoverFn | null = null;
+let financeLazySettler: FinanceLazySettlerFn | null = null;
+const activeFinanceSettleIds = new Set<string>();
+
+export function registerFinanceValuators(
+  refResolver: FinanceRefValueResolver,
+  extraResolver?: FinanceAccountExtraAssetsResolver,
+): void {
+  financeRefResolver = refResolver;
+  if (extraResolver) financeExtraResolver = extraResolver;
 }
 
-export function computeTotalAssets(hot: Pick<AccountHotState, "cash" | "nonCash">): number {
-  return toNonNegativeInt(hot.cash) + computeNonCashTotal(hot.nonCash);
+export function registerDemandAutoCover(fn: FinanceDemandAutoCoverFn): void {
+  financeDemandAutoCover = fn;
+}
+
+export function tryAutoCoverCashFromDemand(
+  accountId: string,
+  shortfall: number,
+  reason: string,
+): { covered: number; ledgerEntry?: AccountLedgerEntry } {
+  if (!financeDemandAutoCover || shortfall <= 0) return { covered: 0 };
+  try {
+    return financeDemandAutoCover(accountId, Math.max(1, Math.round(shortfall)), reason);
+  } catch {
+    return { covered: 0 };
+  }
+}
+
+export function registerFinanceLazySettler(fn: FinanceLazySettlerFn): void {
+  financeLazySettler = fn;
+}
+
+export function triggerFinanceLazySettlement(accountId: string, now?: Date): void {
+  if (!financeLazySettler || activeFinanceSettleIds.has(accountId)) return;
+  activeFinanceSettleIds.add(accountId);
+  try {
+    financeLazySettler(accountId, now);
+  } catch {
+    // ignore finance settle failure to avoid breaking account path
+  } finally {
+    activeFinanceSettleIds.delete(accountId);
+  }
+}
+
+export function resolveNonCashAssetValue(asset: NonCashAsset, accountId?: string): number {
+  if (asset.refType && asset.refId && financeRefResolver) {
+    const resolved = financeRefResolver(asset, accountId);
+    if (typeof resolved === "number" && Number.isFinite(resolved) && resolved >= 0) {
+      return Math.round(resolved);
+    }
+  }
+  return toNonNegativeInt(asset.value);
+}
+
+export function computeNonCashTotal(assets: NonCashAsset[], accountId?: string): number {
+  return assets.reduce((sum, item) => sum + resolveNonCashAssetValue(item, accountId), 0);
+}
+
+export function computeTotalAssets(hot: Pick<AccountHotState, "cash" | "nonCash"> & { id?: string }): number {
+  const extra = hot.id && financeExtraResolver ? financeExtraResolver(hot.id).demandDeposit : 0;
+  return toNonNegativeInt(hot.cash) + toNonNegativeInt(extra) + computeNonCashTotal(hot.nonCash, hot.id);
+}
+
+export function computeNetAssets(hot: Pick<AccountHotState, "cash" | "nonCash"> & { id?: string }): {
+  totalAssets: number;
+  demandDeposit: number;
+  liabilities: number;
+  netAssets: number;
+} {
+  const extra = hot.id && financeExtraResolver
+    ? financeExtraResolver(hot.id)
+    : { demandDeposit: 0, liabilities: 0 };
+  const totalAssets = toNonNegativeInt(hot.cash) + toNonNegativeInt(extra.demandDeposit) + computeNonCashTotal(hot.nonCash, hot.id);
+  const liabilities = toNonNegativeInt(extra.liabilities);
+  return {
+    totalAssets,
+    demandDeposit: toNonNegativeInt(extra.demandDeposit),
+    liabilities,
+    netAssets: totalAssets - liabilities,
+  };
 }
 
 export function formatCnyInt(amount: number): string {
@@ -146,14 +242,23 @@ function trimHotStateToBudget(state: AccountHotState): AccountHotState {
     return [...active, ...resolved].slice(0, limit);
   };
 
+  // 保护金融引用项不被实体资产 8 项上限挤掉（实体最多 8 项，引用项单独保留最多 6 项）
+  const physicalNonCash = state.nonCash.filter(item => !item.refType).slice(0, ACCOUNT_MAX_NON_CASH);
+  const refNonCash = state.nonCash.filter(item => Boolean(item.refType)).slice(0, 6);
+  const preservedNonCash = [...physicalNonCash, ...refNonCash];
+
   let trimmed: AccountHotState = {
     ...state,
     cash: toNonNegativeInt(state.cash),
-    nonCash: state.nonCash.slice(0, ACCOUNT_MAX_NON_CASH).map(item => ({
-      id: item.id.slice(0, 18),
+    nonCash: preservedNonCash.map(item => ({
+      id: item.id.slice(0, 22),
       name: item.name.slice(0, 24),
       kind: item.kind,
-      value: toNonNegativeInt(item.value),
+      // 引用项不冗余存估值数字（存 0，读取时由金融系统实时计算）
+      value: item.refType && item.refId ? 0 : toNonNegativeInt(item.value),
+      ...(item.refType ? { refType: item.refType } : {}),
+      ...(item.refId ? { refId: item.refId.slice(0, 24) } : {}),
+      ...(item.pledgedByContractId ? { pledgedByContractId: item.pledgedByContractId.slice(0, 24) } : {}),
     })),
     ledger: state.ledger.slice(0, ACCOUNT_MAX_LEDGER).map(compactLedgerEntry),
     monthlySummaries: state.monthlySummaries.slice(0, ACCOUNT_MAX_MONTHLY_SUMMARIES).map(m => ({

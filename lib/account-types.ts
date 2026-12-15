@@ -30,14 +30,28 @@ export type MealSlot = "breakfast" | "lunch" | "dinner";
 
 export type MealTier = "low" | "mid" | "high";
 
-export type NonCashAssetKind = "property" | "equity" | "vehicle" | "collection" | "other";
+export type NonCashAssetKind =
+  | "property"
+  | "equity"
+  | "vehicle"
+  | "collection"
+  | "term_deposit"
+  | "stock"
+  | "other";
+
+export type NonCashRefType = "term_deposit" | "company_equity" | "stock_holding";
 
 export type NonCashAsset = {
   id: string;
   name: string;
   kind: NonCashAssetKind;
-  /** 估值（非负整数，单位元），不可直接消费 */
+  /** 估值（非负整数，单位元；当存在 refType+refId 时，估值由金融系统动态计算，此字段仅作回退快照） */
   value: number;
+  /** 阶段 0 引用而非复制：定期存款、公司股权、股票持仓均通过引用由金融系统实时计算估值 */
+  refType?: NonCashRefType;
+  refId?: string;
+  /** 抵押标记：被某笔抵押贷款合约锁定时记录合约 ID，抵押期间不可减持、不可二次抵押 */
+  pledgedByContractId?: string;
 };
 
 export type RecurringPeriod = "daily" | "weekly" | "monthly" | "yearly";
@@ -114,6 +128,10 @@ export type LedgerSource =
   | "ai_proposal"
   | "pay"
   | "earn"
+  | "bank"
+  | "iou"
+  | "stock"
+  | "dividend"
   | "manual"
   | "merged";
 
@@ -325,6 +343,8 @@ export type AccountProfileCold = {
   password?: string;
   /** 密码线索（可进入 char 提示词让角色暗示） */
   passwordHint?: string;
+  /** 仅用户钱包生效：用户本人进入是否免输密码（角色反查岗仍需校验该密码） */
+  userSelfPasswordFree?: boolean;
   generatedBy: "ai" | "default" | "manual";
   createdAt: string;
   updatedAt: string;

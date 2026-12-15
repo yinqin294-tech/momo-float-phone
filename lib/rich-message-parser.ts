@@ -63,6 +63,29 @@ export type ParsedAccountProposal =
         amount: number;
         title: string;
         note?: string;
+    }
+    | {
+        kind: "bank_deposit";
+        amount: number;
+    }
+    | {
+        kind: "bank_withdraw";
+        amount: number;
+    }
+    | {
+        kind: "stock_buy";
+        code: string;
+        shares: number;
+    }
+    | {
+        kind: "stock_sell";
+        code: string;
+        shares: number;
+    }
+    | {
+        kind: "company_reduce_stake";
+        companyNameOrId: string;
+        reduceRatio: number;
     };
 
 export interface ParsedAIResponse {
@@ -162,6 +185,32 @@ const RICH_PATTERNS: {
                 paymentRequestedAt: new Date().toISOString(),
             },
         }),
+    },
+    {
+        // [借条:借入|借出:金额:期限天数:年化利率%:事由] 或兼容 [借条:金额:期限天数:年化利率%:事由]
+        regex: /\[借条[：:](?:(借入|向你借|借出|借给你)[：:])?(\d+(?:\.\d+)?)(?:[：:](\d+)天?)?(?:[：:](\d+(?:\.\d+)?)%?)?(?:[：:]([^\]]*))?\]/,
+        build: (m) => {
+            const rawDir = (m[1] || "").trim();
+            const iouDirection: "borrow" | "lend" =
+                rawDir === "借出" || rawDir === "借给你" ? "lend" : "borrow";
+            const amount = Math.max(1, Math.round(parseFloat(m[2]) || 0));
+            const termDays = Math.max(1, Math.min(1095, parseInt(m[3] || "30", 10) || 30));
+            const rawRate = parseFloat(m[4] || "0") || 0;
+            const annualRate = rawRate > 1 ? Number((rawRate / 100).toFixed(4)) : Number(rawRate.toFixed(4));
+            const note = (m[5] || "日常资金周转").trim() || "日常资金周转";
+            return {
+                content: "",
+                mediaType: "iou" as const,
+                mediaData: {
+                    amount,
+                    label: note,
+                    status: "pending" as const,
+                    iouDirection,
+                    iouTermDays: termDays,
+                    iouAnnualRate: annualRate,
+                },
+            };
+        },
     },
     {
         // 群聊赠礼：[礼物:商品名:收礼人]，兼容旧格式：[礼物:商品名:送给收礼人]
@@ -432,6 +481,18 @@ const RICH_PATTERNS: {
     {
         regex: /\[拒绝代付\]/,
         build: () => ({ content: "", mediaType: "decline_payment_request" as const }),
+    },
+    {
+        regex: /\[(?:同意借条|接受借条|确认借条)\]/,
+        build: () => ({ content: "", mediaType: "accept_iou" as const }),
+    },
+    {
+        regex: /\[(?:拒绝借条|退回借条)\]/,
+        build: () => ({ content: "", mediaType: "decline_iou" as const }),
+    },
+    {
+        regex: /\[(?:免除借条|借条转赠与)\]/,
+        build: () => ({ content: "", mediaType: "forgive_iou" as const }),
     },
 ];
 
@@ -755,6 +816,11 @@ function parseLifeCommitmentControl(rawText: string): ParsedLifeCommitmentUpdate
 const ACCOUNT_PROPOSAL_SPEND_RE = /[\[【]\s*(?:账户花销|花销提议|记账支出)\s*[：:]\s*([^\]】\n]{1,120})\s*[\]】]/g;
 const ACCOUNT_PROPOSAL_SUBCARD_RE = /[\[【]\s*(?:副卡提议|开通副卡)\s*[：:]\s*([^\]】\n]{1,120})\s*[\]】]/g;
 const ACCOUNT_PROPOSAL_COLLECT_RE = /[\[【]\s*(?:收款请求|向用户收款)\s*[：:]\s*([^\]】\n]{1,120})\s*[\]】]/g;
+const FINANCE_PROPOSAL_DEPOSIT_RE = /[\[【]\s*(?:银行存款|存入活期)\s*[：:]\s*([^\]】\n]{1,60})\s*[\]】]/g;
+const FINANCE_PROPOSAL_WITHDRAW_RE = /[\[【]\s*(?:银行取款|支取活期)\s*[：:]\s*([^\]】\n]{1,60})\s*[\]】]/g;
+const FINANCE_PROPOSAL_STOCK_BUY_RE = /[\[【]\s*(?:股票买入|买入股票)\s*[：:]\s*([^\]】\n]{1,80})\s*[\]】]/g;
+const FINANCE_PROPOSAL_STOCK_SELL_RE = /[\[【]\s*(?:股票卖出|卖出股票)\s*[：:]\s*([^\]】\n]{1,80})\s*[\]】]/g;
+const FINANCE_PROPOSAL_REDUCE_STAKE_RE = /[\[【]\s*(?:股权减持|减持自家股票)\s*[：:]\s*([^\]】\n]{1,80})\s*[\]】]/g;
 
 function parseAccountProposalControls(rawText: string): ParsedAccountProposal[] {
     const proposals: ParsedAccountProposal[] = [];
@@ -790,6 +856,40 @@ function parseAccountProposalControls(rawText: string): ParsedAccountProposal[] 
         const note = segs[2];
         if (amount > 0) {
             proposals.push({ kind: "request_payment", requestKind: "collect", amount, title, note });
+        }
+    }
+
+    for (const match of rawText.matchAll(FINANCE_PROPOSAL_DEPOSIT_RE)) {
+        const amount = parseIntPositive(match[1]);
+        if (amount > 0) proposals.push({ kind: "bank_deposit", amount });
+    }
+
+    for (const match of rawText.matchAll(FINANCE_PROPOSAL_WITHDRAW_RE)) {
+        const amount = parseIntPositive(match[1]);
+        if (amount > 0) proposals.push({ kind: "bank_withdraw", amount });
+    }
+
+    for (const match of rawText.matchAll(FINANCE_PROPOSAL_STOCK_BUY_RE)) {
+        const segs = match[1].split(/[：:|｜]/).map(s => s.trim()).filter(Boolean);
+        const code = segs[0] || "";
+        const shares = parseIntPositive(segs[1]);
+        if (code && shares > 0) proposals.push({ kind: "stock_buy", code, shares });
+    }
+
+    for (const match of rawText.matchAll(FINANCE_PROPOSAL_STOCK_SELL_RE)) {
+        const segs = match[1].split(/[：:|｜]/).map(s => s.trim()).filter(Boolean);
+        const code = segs[0] || "";
+        const shares = parseIntPositive(segs[1]);
+        if (code && shares > 0) proposals.push({ kind: "stock_sell", code, shares });
+    }
+
+    for (const match of rawText.matchAll(FINANCE_PROPOSAL_REDUCE_STAKE_RE)) {
+        const segs = match[1].split(/[：:|｜]/).map(s => s.trim()).filter(Boolean);
+        const companyNameOrId = segs[0] || "";
+        const rawPct = parseFloat(String(segs[1] || "5").replace(/%/g, "")) || 5;
+        const reduceRatio = rawPct > 1 ? rawPct / 100 : rawPct;
+        if (companyNameOrId && reduceRatio > 0) {
+            proposals.push({ kind: "company_reduce_stake", companyNameOrId, reduceRatio });
         }
     }
 
@@ -850,6 +950,11 @@ export function parseAIResponse(rawText: string, previousState: StateValue[]): P
         .replace(ACCOUNT_PROPOSAL_SPEND_RE, "")
         .replace(ACCOUNT_PROPOSAL_SUBCARD_RE, "")
         .replace(ACCOUNT_PROPOSAL_COLLECT_RE, "")
+        .replace(FINANCE_PROPOSAL_DEPOSIT_RE, "")
+        .replace(FINANCE_PROPOSAL_WITHDRAW_RE, "")
+        .replace(FINANCE_PROPOSAL_STOCK_BUY_RE, "")
+        .replace(FINANCE_PROPOSAL_STOCK_SELL_RE, "")
+        .replace(FINANCE_PROPOSAL_REDUCE_STAKE_RE, "")
         .trim();
     actionCleaned = stripCalendarReminderControls(actionCleaned).trim();
     // 模型只返回控制标记时也保留一条自然可见的答复；否则没有消息落库，

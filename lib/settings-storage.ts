@@ -206,7 +206,9 @@ function patchMissingBuiltinAccountEntries(existing: PresetConfig): { preset: Pr
             const curr = nextPrompts[existingIdx];
             const isBrokenName = !curr.name?.trim() || curr.name.trim() === "未命名提示词";
             const isBrokenContent = !template.marker && !curr.content?.trim();
-            if (isBrokenName || isBrokenContent) {
+            const isOutdatedFinanceRule =
+                spec.id === "chat_account_proposal" && !curr.content?.includes("[借条:");
+            if (isBrokenName || isBrokenContent || isOutdatedFinanceRule) {
                 nextPrompts[existingIdx] = {
                     ...template,
                     enabled: curr.enabled ?? template.enabled,
