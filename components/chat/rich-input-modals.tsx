@@ -825,3 +825,137 @@ export function VoiceRecordModal({ characterId, onSend, onClose }: VoiceRecordMo
         </div>
     );
 }
+
+// ── 电子借条发送弹窗（聊天面板内：向对方借 / 借给对方，支持 0 利率免息） ──
+export function IouInputModal({
+    characterName,
+    onSend,
+    onClose,
+}: {
+    characterName: string;
+    onSend: (payload: {
+        direction: "borrow" | "lend";
+        amount: number;
+        termDays: number;
+        annualRate: number;
+        repaymentMode: "lump_sum" | "monthly";
+        note: string;
+    }) => void;
+    onClose: () => void;
+}) {
+    const [direction, setDirection] = useState<"borrow" | "lend">("lend");
+    const [amountText, setAmountText] = useState("1000");
+    const [termDaysText, setTermDaysText] = useState("30");
+    const [ratePctText, setRatePctText] = useState("0");
+    const [repaymentMode, setRepaymentMode] = useState<"lump_sum" | "monthly">("lump_sum");
+    const [note, setNote] = useState("");
+    const [error, setError] = useState<string | null>(null);
+
+    const handleSubmit = () => {
+        const amount = Math.round(Number(amountText));
+        if (!Number.isFinite(amount) || amount <= 0) {
+            setError("金额必须是正整数");
+            return;
+        }
+        const termDays = Math.max(1, Math.min(1095, Math.round(Number(termDaysText) || 30)));
+        const annualRate = Math.max(0, Math.min(0.24, (Number(ratePctText) || 0) / 100));
+        onSend({
+            direction,
+            amount,
+            termDays,
+            annualRate,
+            repaymentMode,
+            note: note.trim() || "日常周转借条",
+        });
+    };
+
+    return (
+        <div className="modal-overlay" data-ui="modal" onClick={onClose}>
+            <div className="modal-dialog !max-w-[336px] !gap-3" data-ui="modal-dialog" onClick={e => e.stopPropagation()}>
+                <div className="ts-16 font-semibold text-center text-[var(--c-text-title)]">发起电子借条</div>
+                <div className="grid grid-cols-2 gap-2 w-full">
+                    {([
+                        ["lend", `我借给${characterName}`],
+                        ["borrow", `我向${characterName}借`],
+                    ] as const).map(([dir, label]) => (
+                        <button
+                            key={dir}
+                            type="button"
+                            onClick={() => setDirection(dir)}
+                            className="py-2 px-2 rounded-xl ts-12 font-semibold truncate"
+                            style={{
+                                background: direction === dir ? "var(--c-icon-active)" : "var(--c-input)",
+                                color: direction === dir ? "#fff" : "var(--c-text-title)",
+                            }}
+                        >
+                            {label}
+                        </button>
+                    ))}
+                </div>
+
+                <div className="grid grid-cols-3 gap-2 w-full">
+                    <label className="flex flex-col gap-1">
+                        <span className="ts-11 text-[var(--c-icon)]">金额(元)</span>
+                        <input
+                            type="number"
+                            min={1}
+                            step={1}
+                            value={amountText}
+                            onChange={e => { setAmountText(e.target.value); setError(null); }}
+                            className="ui-input !px-2.5 !py-2 ts-13 font-semibold"
+                        />
+                    </label>
+                    <label className="flex flex-col gap-1">
+                        <span className="ts-11 text-[var(--c-icon)]">期限(天)</span>
+                        <input
+                            type="number"
+                            min={1}
+                            max={1095}
+                            value={termDaysText}
+                            onChange={e => setTermDaysText(e.target.value)}
+                            className="ui-input !px-2.5 !py-2 ts-13"
+                        />
+                    </label>
+                    <label className="flex flex-col gap-1">
+                        <span className="ts-11 text-[var(--c-icon)]">年化%(0免息)</span>
+                        <input
+                            type="number"
+                            min={0}
+                            max={24}
+                            step={0.5}
+                            value={ratePctText}
+                            onChange={e => setRatePctText(e.target.value)}
+                            className="ui-input !px-2.5 !py-2 ts-13"
+                        />
+                    </label>
+                </div>
+
+                <div className="grid grid-cols-2 gap-2 w-full">
+                    <select
+                        value={repaymentMode}
+                        onChange={e => setRepaymentMode(e.target.value as "lump_sum" | "monthly")}
+                        className="ui-input !px-2.5 !py-2 ts-12"
+                    >
+                        <option value="lump_sum">到期一次还清</option>
+                        <option value="monthly">按月分期还款</option>
+                    </select>
+                    <input
+                        type="text"
+                        value={note}
+                        onChange={e => setNote(e.target.value)}
+                        maxLength={32}
+                        placeholder="事由（如：周转）"
+                        className="ui-input !px-2.5 !py-2 ts-12"
+                    />
+                </div>
+
+                {error ? <div className="ts-12 text-[var(--c-danger)] w-full">{error}</div> : null}
+
+                <div className="flex gap-3 w-full pt-1">
+                    <button type="button" onClick={onClose} className="ui-btn ui-btn-ghost ui-btn-bordered-ghost flex-1">取消</button>
+                    <button type="button" onClick={handleSubmit} className="ui-btn ui-btn-primary flex-1">发送借条</button>
+                </div>
+            </div>
+        </div>
+    );
+}

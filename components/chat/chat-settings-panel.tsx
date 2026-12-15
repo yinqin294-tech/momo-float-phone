@@ -63,7 +63,9 @@ import { getSchemes, saveScheme, deleteScheme, type CSSScheme } from "@/lib/css-
 import { CustomStatusFrame } from "@/components/chat/custom-status-frame";
 import { KeyboardAutoSendDebounceItem } from "@/components/chat/keyboard-auto-send-debounce-item";
 import { SessionChatSoundsSection } from "@/components/chat/session-chat-sounds";
-import { ChevronRight, Image as ImageIcon, Video, Mic, UserMinus, UserPlus, Users, Pin, Ban, MessageSquare, Search, AlertCircle, Code, Laptop, Trash2, Smile, Sparkles, X, Play, Upload, Download, Save, FolderOpen, Camera, RefreshCw, type LucideIcon } from "lucide-react";
+import { ChevronRight, Image as ImageIcon, Video, Mic, UserMinus, UserPlus, Users, Pin, Ban, MessageSquare, Search, AlertCircle, Code, Laptop, Trash2, Smile, Sparkles, X, Play, Upload, Download, Save, FolderOpen, Camera, RefreshCw, Wallet, type LucideIcon } from "lucide-react";
+import { WalletPanel } from "./wallet-panel";
+import { getCharAccountId } from "@/lib/account-types";
 import { BINDING_ACCENTS, CONTENT_APP_ACCENTS } from "@/lib/ui-accent-colors";
 import CSSSchemeBar from "@/components/ui/css-scheme-picker";
 import { ConfirmDialog } from "@/components/ui/modal";
@@ -345,7 +347,7 @@ export function ChatSettingsPanel({
     const [videoBackground, setVideoBackground] = useState<string>(session.videoBackground || "");
     const [voiceBackground, setVoiceBackground] = useState<string>(session.voiceBackground || "");
     const [isPinned, setIsPinned] = useState(session.isPinned || false);
-    const [automationPanel,setAutomationPanel]=useState<"story"|"reverse"|"reverse-history">();
+    const [automationPanel,setAutomationPanel]=useState<"story"|"reverse"|"reverse-history"|"wallet">();
     const [,setAutomationRevision]=useState(0);
     // 仿真拉黑：拉黑期间用户发出的消息会被对方拒收（仿微信红色感叹号）
     const [isBlacklisted, setIsBlacklisted] = useState(session.isBlacklisted || false);
@@ -1159,6 +1161,7 @@ export function ChatSettingsPanel({
     const searchMode = submittedSearchQuery.trim().length > 0;
     const displayedSearchMessages = searchMode ? searchResults : searchHistoryMessages;
 
+    if(automationPanel==="wallet")return <WalletPanel initialAccountId={!session.isGroup ? getCharAccountId(session.contactId) : undefined} onBack={()=>setAutomationPanel(undefined)} />;
     if(automationPanel==="story")return <ReversePhoneLayer><StoryAutomationSettings session={session} onClose={()=>setAutomationPanel(undefined)} onChange={value=>{updateSession({storyAutomation:value,allowForcedOfflineStory:undefined});Object.assign(session,{storyAutomation:value,allowForcedOfflineStory:undefined});setAutomationRevision(v=>v+1);}}/></ReversePhoneLayer>;
     if(automationPanel==="reverse-history")return <ReversePhoneLayer><ReversePhoneApp initialPanel="history" initialCharacterId={session.contactId} onClose={()=>setAutomationPanel("reverse")}/></ReversePhoneLayer>;
     if(automationPanel==="reverse")return <ReversePhoneLayer><ReversePhoneSettings scope={reverseScope()} initialCharacterId={session.contactId} initialOwner={session.contactId} onHistory={()=>setAutomationPanel("reverse-history")} onClose={()=>setAutomationPanel(undefined)}/></ReversePhoneLayer>;
@@ -1234,6 +1237,16 @@ export function ChatSettingsPanel({
                         <div className="menu-label-group"><span className="menu-label">查找聊天记录</span></div>
                         <div className="menu-right"><ChevronRight size={16} /></div>
                     </button>
+                    {!session.isGroup && (
+                        <button className="menu-item" onClick={() => setAutomationPanel("wallet")}>
+                            <ChatInfoIcon icon={Wallet} color={CONTENT_APP_ACCENTS.chat} />
+                            <div className="menu-label-group">
+                                <span className="menu-label">TA 的钱包与资产</span>
+                                <span className="menu-desc">快捷查看对方钱包、银行卡与财务档案（首次点击自动生成并加密）</span>
+                            </div>
+                            <div className="menu-right"><ChevronRight size={16} /></div>
+                        </button>
+                    )}
                     {!session.isGroup && isAgentComputerConfigured() && (
                         <button className="menu-item" onClick={() => setShowComputer(true)}>
                             <ChatInfoIcon icon={Laptop} color={BINDING_ACCENTS.memory} />

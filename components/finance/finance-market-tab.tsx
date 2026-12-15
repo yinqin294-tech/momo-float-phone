@@ -17,6 +17,7 @@ import {
   buyStock,
   estimateStockTrade,
   loadOrGenerateStockBriefAndNews,
+  refreshPasserbyStocks,
   sellStock,
   settleStockMarketLazily,
 } from "@/lib/finance-market-engine";
@@ -88,6 +89,7 @@ export function FinanceMarketTab({
   const [tradeSide, setTradeSide] = useState<"buy" | "sell">("buy");
   const [sharesText, setSharesText] = useState("100");
   const [briefLoading, setBriefLoading] = useState(false);
+  const [refreshingPool, setRefreshingPool] = useState(false);
   const [briefStockOverride, setBriefStockOverride] = useState<StockItem | null>(null);
 
   useEffect(() => {
@@ -202,26 +204,49 @@ export function FinanceMarketTab({
           </span>
         </div>
 
-        <div className="flex items-center gap-1.5 overflow-x-auto pt-0.5">
-          {([
-            ["all", `全部 (${market.stocks.length})`],
-            ["holdings", `持仓 (${fin.holdings.length})`],
-            ["anchor", "锚点股"],
-            ["passerby", "路人股"],
-          ] as const).map(([key, label]) => (
+        <div className="flex items-center justify-between gap-2 pt-0.5">
+          <div className="flex items-center gap-1.5 overflow-x-auto">
+            {([
+              ["all", `全部 (${market.stocks.length})`],
+              ["holdings", `持仓 (${fin.holdings.length})`],
+              ["anchor", "锚点股"],
+              ["passerby", "路人股"],
+            ] as const).map(([key, label]) => (
+              <button
+                key={key}
+                type="button"
+                onClick={() => setFilter(key)}
+                className="px-3 py-1 rounded-full ts-11 font-semibold shrink-0"
+                style={{
+                  background: filter === key ? "var(--c-icon-active)" : "var(--c-input)",
+                  color: filter === key ? "#fff" : "var(--c-text-title)",
+                }}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+          {!readOnly ? (
             <button
-              key={key}
               type="button"
-              onClick={() => setFilter(key)}
-              className="px-3 py-1 rounded-full ts-11 font-semibold shrink-0"
-              style={{
-                background: filter === key ? "var(--c-icon-active)" : "var(--c-input)",
-                color: filter === key ? "#fff" : "var(--c-text-title)",
+              disabled={refreshingPool}
+              onClick={async () => {
+                setRefreshingPool(true);
+                const res = await refreshPasserbyStocks();
+                setRefreshingPool(false);
+                onChanged(
+                  res.replacedCount > 0
+                    ? `已换血 ${res.replacedCount} 只未持仓路人股（锚点股与持仓保留）`
+                    : "当前池中无可替换的未持仓路人股",
+                );
               }}
+              className="px-2.5 py-1 rounded-full bg-[var(--c-input)] ts-11 font-semibold text-[var(--c-icon-active)] shrink-0 inline-flex items-center gap-1 disabled:opacity-50"
+              title="更换未持仓的路人股（保留锚点股和已有持仓）"
             >
-              {label}
+              <RefreshCw size={11} className={refreshingPool ? "animate-spin" : ""} />
+              {refreshingPool ? "换血中" : "换一批"}
             </button>
-          ))}
+          ) : null}
         </div>
       </section>
 

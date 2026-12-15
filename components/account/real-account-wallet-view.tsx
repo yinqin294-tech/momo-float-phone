@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   ArrowDownLeft,
@@ -12,9 +12,11 @@ import {
   Gift,
   KeyRound,
   Landmark,
+  Loader2,
   Lock,
   Send,
   Settings,
+  Sparkles,
   Utensils,
   Wallet,
 } from "lucide-react";
@@ -27,7 +29,8 @@ import {
   formatCnyInt,
   loadAccountProfileCold,
 } from "@/lib/account-storage";
-import { FINANCE_UPDATED_EVENT } from "@/lib/finance-storage";
+import { generateAccountProfileWithAI } from "@/lib/account-profile-engine";
+import { FINANCE_UPDATED_EVENT, loadAccountFinanceHot } from "@/lib/finance-storage";
 import { settleFinanceLazily } from "@/lib/finance-bank-engine";
 import {
   getMealSlotLabel,
@@ -77,6 +80,8 @@ export type RealAccountWalletViewProps = {
   accountId: string;
   /** 角色账户（含查手机资产页）为只读模式：不可替角色发红包/转账/消费，但允许查账、看月结、设置画像/密码 */
   readOnly?: boolean;
+  /** 是否处于角色反查手机查看模式（反查模式下即使用户开启了本人免密也必须输密码） */
+  isReverseInspection?: boolean;
   /** 是否在顶部展示切换查看他人钱包的插槽 */
   topHeaderExtra?: React.ReactNode;
 };
@@ -84,14 +89,20 @@ export type RealAccountWalletViewProps = {
 export function RealAccountWalletView({
   accountId,
   readOnly = false,
+  isReverseInspection = false,
   topHeaderExtra,
 }: RealAccountWalletViewProps) {
   const [hot, setHot] = useState<AccountHotState>(() => settleAccountLazily(accountId));
-  const [access, setAccess] = useState(() => getAccountAccessStatus(accountId));
+  const [access, setAccess] = useState(() =>
+    getAccountAccessStatus(accountId, Date.now(), { isReverseInspection }),
+  );
   const [pwdInput, setPwdInput] = useState("");
   const [pwdError, setPwdError] = useState<string | null>(null);
   const [ledgerPage, setLedgerPage] = useState(1);
   const [toast, setToast] = useState<string | null>(null);
+  const [autoGenerating, setAutoGenerating] = useState(false);
+  const [autoGenError, setAutoGenError] = useState<string | null>(null);
+  const autoGenAttemptedRef = useRef<Set<string>>(new Set());
 
   const [showNonCash, setShowNonCash] = useState(false);
   const [quickModal, setQuickModal] = useState<"transfer" | "red_packet" | "gift" | null>(null);
@@ -110,8 +121,30 @@ export function RealAccountWalletView({
   const refreshState = useCallback(() => {
     settleFinanceLazily(accountId);
     setHot(settleAccountLazily(accountId));
-    setAccess(getAccountAccessStatus(accountId));
-  }, [accountId]);
+    setAccess(getAccountAccessStatus(accountId, Date.now(), { isReverseInspection }));
+  }, [accountId, isReverseInspection]);
+
+  const runInitialCharacterProfileGeneration = useCallback(async () => {
+    if (!accountId.startsWith("char:")) return;
+    setAutoGenerating(true);
+    setAutoGenError(null);
+    const res = await generateAccountProfileWithAI(accountId, { resetCashToProfile: true });
+    setAutoGenerating(false);
+    if (!res.ok && res.error) {
+      setAutoGenError(res.error);
+    }
+    refreshState();
+  }, [accountId, refreshState]);
+
+  // 角色账户首次点入（画像还是 default 未经 AI 生成）：先自动结合人设与记忆调 API 生成内容与密码，生成完后立即上锁
+  useEffect(() => {
+    if (!accountId.startsWith("char:")) return;
+    const cold = loadAccountProfileCold(accountId);
+    if (cold && cold.generatedBy !== "default") return;
+    if (autoGenAttemptedRef.current.has(accountId)) return;
+    autoGenAttemptedRef.current.add(accountId);
+    void runInitialCharacterProfileGeneration();
+  }, [accountId, runInitialCharacterProfileGeneration]);
 
   useEffect(() => {
     setLedgerPage(1);
@@ -136,6 +169,7 @@ export function RealAccountWalletView({
   }, [accountId, refreshState]);
 
   const coldProfile = useMemo(() => loadAccountProfileCold(accountId), [accountId, hot.updatedAt]);
+  const finHot = useMemo(() => loadAccountFinanceHot(accountId), [accountId, hot.updatedAt]);
   const totalAssets = useMemo(() => computeTotalAssets(hot), [hot]);
   const netAssetsInfo = useMemo(() => computeNetAssets(hot), [hot]);
   const nonCashTotal = useMemo(() => computeNonCashTotal(hot.nonCash, hot.id), [hot.nonCash, hot.id]);
@@ -197,6 +231,43 @@ export function RealAccountWalletView({
       return;
     }
     flashToast(`${getMealSlotLabel(slot)}已支付 ${formatCnyInt(res.entry?.a || 0)}`);
+  }
+
+  // ── 角色首次进入钱包：先自动调用独立 API 根据人设与记忆生成真实财务画像与密码，生成完毕后立即触发密码锁 ──
+  if (accountId.startsWith("char:") && (autoGenerating || (coldProfile?.generatedBy === "default" && autoGenError))) {
+    return (
+      <div className="h-full p-4 flex flex-col gap-4 overflow-hidden">
+        {topHeaderExtra}
+        <div className="rounded-3xl bg-[var(--c-card)] p-6 flex flex-col items-center text-center gap-4 border border-[var(--c-card-border)]">
+          <div
+            className="w-14 h-14 rounded-2xl flex items-center justify-center"
+            style={{ background: "color-mix(in srgb, var(--c-icon-active) 12%, var(--c-card))", color: "var(--c-icon-active)" }}
+          >
+            {autoGenerating ? <Loader2 size={26} className="animate-spin" /> : <Sparkles size={26} />}
+          </div>
+          <div>
+            <div className="ts-16 font-bold text-[var(--c-text-title)]">
+              {autoGenerating ? `正在生成${hot.ownerName}的真实财务档案…` : "财务档案自动生成未完成"}
+            </div>
+            <div className="ts-12 text-[var(--c-text)] opacity-65 mt-1 leading-relaxed">
+              {autoGenerating
+                ? "正在结合角色人设与历史记忆生成资产、银行卡与安全密码，生成完成后将立即加密上锁。"
+                : autoGenError || "请检查金融独立 API 或聊天 API 设置后重试。"}
+            </div>
+          </div>
+          {!autoGenerating ? (
+            <button
+              type="button"
+              onClick={() => void runInitialCharacterProfileGeneration()}
+              className="px-4 py-2 rounded-2xl ts-13 font-bold text-white"
+              style={{ background: "var(--c-icon-active)" }}
+            >
+              重新生成并加密
+            </button>
+          ) : null}
+        </div>
+      </div>
+    );
   }
 
   // ── 密码锁定门禁视图（查角色钱包 / 开启密码的用户钱包均生效） ─────────────────────────────
@@ -374,6 +445,31 @@ export function RealAccountWalletView({
             </div>
             <ChevronRight size={16} className="opacity-50 shrink-0" />
           </button>
+
+          {/* ── 名下银行卡资产条（联动金融中心，点击可直达银行页） ── */}
+          {finHot.bankCards.length > 0 ? (
+            <button
+              type="button"
+              onClick={() => {
+                window.dispatchEvent(new CustomEvent("open-app", { detail: { appId: "finance" } }));
+              }}
+              className="w-full rounded-2xl px-3 py-2 bg-[var(--c-input)] flex items-center justify-between gap-2 text-left"
+            >
+              <div className="flex items-center gap-2 min-w-0">
+                <CreditCard size={15} className="text-[var(--c-icon-active)] shrink-0" />
+                <div className="min-w-0">
+                  <div className="ts-12 font-semibold text-[var(--c-text-title)] truncate">
+                    {finHot.bankCards[0].bankName} · {finHot.bankCards[0].cardNumber}
+                    {finHot.bankCards.length > 1 ? ` 等${finHot.bankCards.length}张卡` : ""}
+                  </div>
+                  <div className="ts-10 opacity-65">
+                    银行活期 {formatCnyInt(netAssetsInfo.demandDeposit)} · 轻触进入银行/存取/借条/股市
+                  </div>
+                </div>
+              </div>
+              <ChevronRight size={15} className="opacity-50 shrink-0" />
+            </button>
+          ) : null}
         </section>
 
         {/* ── 快捷入口（仅 user 自己钱包可用） ── */}

@@ -8,15 +8,22 @@ import { getCharAccountId, USER_ACCOUNT_ID } from "@/lib/account-types";
 
 type WalletPanelProps = {
   onBack: () => void;
+  /** 可选默认展示的账户 ID（例如从某角色聊天设置一键打开该角色钱包） */
+  initialAccountId?: string;
+  /** 是否处于角色反查手机查看模式：强制仅展示用户本人钱包，隐藏角色切换栏，并强制校验密码 */
+  isReverseInspection?: boolean;
 };
 
-export function WalletPanel({ onBack }: WalletPanelProps) {
+export function WalletPanel({ onBack, initialAccountId, isReverseInspection = false }: WalletPanelProps) {
   const characters = useMemo(() => loadCharacters(), []);
-  const [selectedAccountId, setSelectedAccountId] = useState<string>(USER_ACCOUNT_ID);
+  const [selectedAccountId, setSelectedAccountId] = useState<string>(() =>
+    isReverseInspection ? USER_ACCOUNT_ID : initialAccountId || USER_ACCOUNT_ID,
+  );
 
-  const isUser = selectedAccountId === USER_ACCOUNT_ID;
+  const effectiveAccountId = isReverseInspection ? USER_ACCOUNT_ID : selectedAccountId;
+  const isUser = effectiveAccountId === USER_ACCOUNT_ID;
 
-  const accountSwitcher = characters.length > 0 ? (
+  const accountSwitcher = !isReverseInspection && characters.length > 0 ? (
     <div className="flex items-center gap-2 overflow-x-auto pb-1">
       <button
         type="button"
@@ -79,8 +86,9 @@ export function WalletPanel({ onBack }: WalletPanelProps) {
         }
       `}</style>
       <RealAccountWalletView
-        accountId={selectedAccountId}
-        readOnly={!isUser}
+        accountId={effectiveAccountId}
+        readOnly={!isUser || isReverseInspection}
+        isReverseInspection={isReverseInspection}
         topHeaderExtra={accountSwitcher}
       />
     </PageShell>

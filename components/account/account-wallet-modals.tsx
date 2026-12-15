@@ -40,6 +40,7 @@ import {
   sendRedPacket,
   sendTransfer,
   setAccountPassword,
+  setUserSelfPasswordFree,
   updateSubCard,
 } from "@/lib/account-transactions";
 import {
@@ -856,6 +857,7 @@ export function AccountSettingsAndProfileModal({
   // Security state
   const [newPwd, setNewPwd] = useState("");
   const [pwdHint, setPwdHint] = useState(coldInit?.passwordHint || "");
+  const [userSelfFree, setUserSelfFree] = useState(Boolean(coldInit?.userSelfPasswordFree));
   const [feedback, setFeedback] = useState<string | null>(null);
 
   function saveBasicSettings() {
@@ -1261,6 +1263,29 @@ export function AccountSettingsAndProfileModal({
             >
               保存密码与线索
             </button>
+
+            {hot.ownerKind === "user" ? (
+              <label className="flex items-center justify-between gap-3 pt-2 border-t border-[var(--c-card-border)]">
+                <div className="min-w-0">
+                  <div className="ts-12 font-semibold text-[var(--c-text-title)]">本人免密码进入</div>
+                  <div className="ts-10 opacity-65">
+                    开启后你自己打开钱包无需输入密码；但角色反查你的手机查看钱包时，仍必须输入密码。
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={userSelfFree}
+                  onChange={e => {
+                    const checked = e.target.checked;
+                    setUserSelfFree(checked);
+                    setUserSelfPasswordFree(checked);
+                    setFeedback(checked ? "已开启本人免密进入（反查手机仍需密码）" : "已关闭本人免密进入");
+                    onChanged("免密设置已更新");
+                  }}
+                  className="w-4 h-4 accent-[var(--c-icon-active)] shrink-0"
+                />
+              </label>
+            ) : null}
           </div>
 
           <div className="rounded-2xl bg-[var(--c-card)] p-4 flex flex-col gap-2">

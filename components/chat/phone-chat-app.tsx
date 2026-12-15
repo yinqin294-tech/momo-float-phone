@@ -437,7 +437,7 @@ export const PhoneChatApp = memo(function PhoneChatApp({ onClose, initialSession
                     />
                 )}
                 {activeTab === "feeds" && <MomentsFeed sceneVisible={sceneVisible} onCloseApp={onClose} onUserPublished={onMomentPublished} />}
-                {activeTab === "me" && (inspectionControl?.page === "wallet" ? <WalletPanel onBack={() => {}} /> : <UserProfilePanel onClose={() => setActiveTab("messages")} />)}
+                {activeTab === "me" && (inspectionControl?.page === "wallet" ? <WalletPanel onBack={() => {}} isReverseInspection={Boolean(inspectionControl)} /> : <UserProfilePanel onClose={() => setActiveTab("messages")} />)}
             </div>
 
             {/* Bottom Navigation Bar — hide when inside a chat room */}

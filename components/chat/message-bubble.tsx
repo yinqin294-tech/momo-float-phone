@@ -24,7 +24,7 @@ import remarkGfm from "remark-gfm";
 import remarkCjkFriendly from "remark-cjk-friendly";
 import remarkBreaks from "remark-breaks";
 import { createPortal } from "react-dom";
-import { Aperture, Blocks, FileSignature, MapPin, Maximize2, ReceiptText } from "lucide-react";
+import { Aperture, Blocks, FileSignature, MapPin, Maximize2, ReceiptText, Smartphone } from "lucide-react";
 import { USER_ACCOUNT_ID } from "@/lib/account-types";
 import { confirmIouProposal, forgiveIouContract } from "@/lib/finance-bank-engine";
 import { retryChatGeneratedImage } from "@/lib/generated-image-retry";
@@ -1160,10 +1160,17 @@ function AppCardBubble({ msg, characterId, characterName }: { msg: ChatMessage; 
         ...(layout.accentColor ? { "--chat-app-card-accent": layout.accentColor } : {}),
         ...(layout.background ? { "--chat-app-card-bg": layout.background } : {}),
     } as React.CSSProperties;
-    const openApp = () => {
+    const openApp = (event?: React.MouseEvent) => {
+        event?.stopPropagation();
         if (cardOpenDisabled) return;
         if (d?.appId === "reverse-phone") {
-            window.dispatchEvent(new CustomEvent("reverse-phone-open", { detail: { sessionId: msg.sessionId, resumeId: d.appSceneId, replay: d.appName === "查岗记录" } }));
+            window.dispatchEvent(new CustomEvent("reverse-phone-open", {
+                detail: {
+                    sessionId: msg.sessionId,
+                    resumeId: d.appSceneId,
+                    replay: d.appName === "查岗记录" || /回放|记录|偷/.test(String(title || body || "")),
+                },
+            }));
             return;
         }
         if (!d?.appId || typeof window === "undefined") return;
@@ -1192,6 +1199,57 @@ function AppCardBubble({ msg, characterId, characterName }: { msg: ChatMessage; 
             },
         }));
     };
+
+    if (d?.appId === "reverse-phone") {
+        const isReplayCard = d.appName === "查岗记录" || /回放|记录|偷/.test(String(title || body || ""));
+        return (
+            <div
+                role="button"
+                tabIndex={0}
+                onClick={openApp}
+                onKeyDown={e => {
+                    if (e.key === "Enter" || e.key === " ") {
+                        e.preventDefault();
+                        openApp();
+                    }
+                }}
+                className="w-[244px] max-w-[72vw] rounded-2xl overflow-hidden border select-none cursor-pointer active:scale-[0.99] transition-transform"
+                style={{
+                    background: "var(--c-card)",
+                    borderColor: "var(--c-card-border)",
+                    color: "var(--c-text-title)",
+                }}
+            >
+                <div
+                    className="px-3.5 py-2.5 flex items-center justify-between gap-2"
+                    style={{
+                        background: "linear-gradient(135deg, color-mix(in srgb, var(--c-icon-active) 16%, var(--c-card)), var(--c-card))",
+                        borderBottom: "1px solid color-mix(in srgb, var(--c-card-border) 55%, transparent)",
+                    }}
+                >
+                    <div className="flex items-center gap-1.5 ts-12 font-bold">
+                        <Smartphone size={14} className="text-[var(--c-icon-active)] shrink-0" />
+                        <span>{appName || "反查手机"}</span>
+                    </div>
+                    <span className="px-2 py-0.5 rounded-full ts-10 font-semibold bg-[var(--c-input)] text-[var(--c-icon-active)]">
+                        {isReplayCard ? "查岗记录" : "共享屏幕"}
+                    </span>
+                </div>
+                <div className="px-3.5 py-3 flex flex-col gap-1.5">
+                    <div className="ts-14 font-bold leading-snug text-[var(--c-text-title)]">
+                        {title || (isReplayCard ? "偷偷查岗记录" : "查看手机邀请")}
+                    </div>
+                    {body ? (
+                        <div className="ts-12 opacity-75 leading-relaxed">{body}</div>
+                    ) : null}
+                    <div className="mt-1 pt-2 border-t border-[color-mix(in_srgb,var(--c-card-border)_45%,transparent)] flex items-center justify-between ts-11 font-semibold text-[var(--c-icon-active)]">
+                        <span>{isReplayCard ? "点击查看查岗回放" : "点击进入反查手机"}</span>
+                        <span>→</span>
+                    </div>
+                </div>
+            </div>
+        );
+    }
 
     if (layout.html) {
         return (

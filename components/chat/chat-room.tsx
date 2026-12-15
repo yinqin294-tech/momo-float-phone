@@ -11,7 +11,8 @@ import { translateReasoningText } from "@/lib/reasoning-translate";
 import { resolveChineseThinkingPrompt, withChineseThinkingPrompt } from "@/lib/chinese-thinking-prompt";
 import { MessageBubble, MediaDetailModal, prewarmStickerCache, BilingualTextBlock, isStandaloneHtmlPreviewContent, normalizeTextBubbleContent } from "./message-bubble";
 import { GeneratedImageErrorDialog } from "./generated-image-error-dialog";
-import { PhotoInputModal, TextPhotoModal, VoiceRecordModal, RedPacketModal, LocationInputModal, SystemInstructionModal, type LocationSendPayload } from "./rich-input-modals";
+import { PhotoInputModal, TextPhotoModal, VoiceRecordModal, RedPacketModal, LocationInputModal, SystemInstructionModal, IouInputModal, type LocationSendPayload } from "./rich-input-modals";
+import { proposeIou } from "@/lib/finance-bank-engine";
 import { resolveOrAutoPlaceLocationForChat } from "@/lib/facing-map-location";
 import dynamic from "next/dynamic";
 import { chatAutomationPrompt, extractChatAutomation, resolveStoryAutomation, confirmedArrival, claimStoryEpisode, releaseStoryEpisode, rearmStoryAfterDeparture, createDialogueReverse, inferReverseIntent } from "@/lib/chat-automation";
@@ -83,7 +84,7 @@ import { useKeyboardDismissAutoSend } from "@/components/chat/use-keyboard-dismi
 import { cancelBailoutKey } from "@/lib/push-bailout-client";
 import { PENDING_REPLY_PREFIX } from "@/lib/friend-request-engine";
 import type { UserIdentity } from "@/components/settings/user-identity";
-import { AlertCircle, Blocks, Bookmark, Check, Trash2, User, ChevronLeft, ChevronRight, Clapperboard, Clock, Gift, Languages, Loader2, MessageCircle, MoreHorizontal, PhoneCall, X } from "lucide-react";
+import { AlertCircle, Blocks, Bookmark, Check, FileSignature, Trash2, User, ChevronLeft, ChevronRight, Clapperboard, Clock, Gift, Languages, Loader2, MessageCircle, MoreHorizontal, PhoneCall, X } from "lucide-react";
 import { setDebugChatState } from "@/lib/debug-store";
 import { SessionCustomCSS } from "@/components/ui/session-custom-css";
 import { setChatActive } from "@/lib/music-action-queue";
@@ -567,7 +568,7 @@ type PendingMessageJump = {
 };
 
 const TRANSIENT_MESSAGE_PREFIX = "ui-transient-";
-type RichModalKind = "photo" | "text_photo" | "red_packet" | "transfer" | "location" | "transfer_target" | "voice_msg" | "gift" | "system_instruction";
+type RichModalKind = "photo" | "text_photo" | "red_packet" | "transfer" | "iou" | "location" | "transfer_target" | "voice_msg" | "gift" | "system_instruction";
 type ChatTextInputHandle = {
     appendText: (text: string, options?: { focus?: boolean }) => void;
     clear: () => void;
@@ -816,6 +817,7 @@ const ChatTextInputBar = memo(forwardRef<ChatTextInputHandle, {
         { icon: <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="var(--c-text)" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z" /><path d="M19 10v2a7 7 0 0 1-14 0v-2" /><line x1="12" y1="19" x2="12" y2="22" /></svg>, label: "语音通话", onClick: onStartVoiceCall },
         { icon: <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="var(--c-text)" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><rect x="2" y="5" width="20" height="14" rx="2" /><line x1="2" y1="10" x2="22" y2="10" /></svg>, label: "红包", onClick: () => onOpenRichModal("red_packet") },
         { icon: <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="var(--c-text)" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="12" r="10" /><text x="12" y="16" textAnchor="middle" fontSize="12" fill="var(--c-text)" stroke="none">¥</text></svg>, label: "转账", onClick: () => onOpenRichModal(isGroup ? "transfer_target" : "transfer") },
+        ...(!isGroup ? [{ icon: <FileSignature size={22} strokeWidth={1.5} color="var(--c-text)" />, label: "借条", onClick: () => onOpenRichModal("iou") }] : []),
         { icon: <Gift size={22} strokeWidth={1.5} color="var(--c-text)" />, label: "礼物", onClick: () => onOpenRichModal("gift") },
         { icon: <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="var(--c-text)" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><path d="M3 18v-6a9 9 0 0 1 18 0v6" /><path d="M21 19a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3zM3 19a2 2 0 0 0 2 2h1a2 2 0 0 0 2-2v-3a2 2 0 0 0-2-2H3z" /></svg>, label: "一起听", onClick: () => onOpenRichModal("listening" as any) },
         { icon: <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="var(--c-text)" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><path d="M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0 1 18 0z" /><circle cx="12" cy="10" r="3" /></svg>, label: "位置", onClick: () => onOpenRichModal("location") },
@@ -1213,19 +1215,36 @@ const OfflineTextInputBar = memo(forwardRef<OfflineTextInputHandle, {
 }));
 
 export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contactCallRequest, onContactCallHandled, inspection }: ChatRoomProps) {
-    const [reversePhone, setReversePhone] = useState<{ resumeId?: string; autoContinue?: boolean; replayId?:string } | null>(null);
+    const [reversePhone, setReversePhone] = useState<{ resumeId?: string; autoContinue?: boolean; replayId?: string; openHistory?: boolean } | null>(null);
     const [reverseInvitation, setReverseInvitation] = useState<{ resumeId?: string } | null>(null);
     useEffect(() => {
         if (inspection) return;
-        const open = (event: Event) => { const detail = (event as CustomEvent<{ sessionId: string; resumeId?: string; replay?:boolean }>).detail;
-            if (detail?.sessionId !== session.id || !detail.resumeId) return;
-            const record = loadReverseSession(detail.resumeId, false);
-            if (!record || record.inviteSessionId !== session.id) return;
-            if (record.accepted === true) setReversePhone({ resumeId: record.id, replayId:detail.replay?record.id:undefined });
-            else if (record.status !== "stopped" && record.accepted !== false) setReverseInvitation({ resumeId: record.id }); };
+        const open = (event: Event) => {
+            const detail = (event as CustomEvent<{ sessionId?: string; resumeId?: string; replay?: boolean }>).detail;
+            if (detail?.sessionId && detail.sessionId !== session.id) return;
+            const record = detail?.resumeId ? loadReverseSession(detail.resumeId, false) : null;
+            if (!record) {
+                setReversePhone({ openHistory: true });
+                return;
+            }
+            const belongsToChat = record.inviteSessionId === session.id || (!session.isGroup && record.characterId === session.contactId);
+            if (!belongsToChat) {
+                setReversePhone({ openHistory: true });
+                return;
+            }
+            if (detail?.replay || record.origin === "stealth" || record.status === "completed") {
+                setReversePhone({ resumeId: record.id, replayId: record.id, openHistory: true });
+            } else if (record.accepted === true) {
+                setReversePhone({ resumeId: record.id });
+            } else if (record.status !== "stopped" && record.accepted !== false) {
+                setReverseInvitation({ resumeId: record.id });
+            } else {
+                setReversePhone({ resumeId: record.id, openHistory: true });
+            }
+        };
         window.addEventListener(REVERSE_OPEN_EVENT, open);
         return () => window.removeEventListener(REVERSE_OPEN_EVENT, open);
-    }, [session.id, !!inspection]);
+    }, [session.id, session.isGroup, session.contactId, !!inspection]);
     const [liveCSS, setLiveCSS] = useState(session.customCSS || "");
     const [messages, setMessages] = useState<ChatMessage[]>([]);
     const [transientMessages, setTransientMessages] = useState<ChatMessage[]>([]);
@@ -7722,7 +7741,7 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
             )}
 
             {!inspection && !session.isGroup && <ReversePhoneNotice key={session.id} characterId={session.contactId} blocked={!!reversePhone || !!reverseInvitation || showSettings || showVoiceCall || showVideoCall || forcedStoryTransition} onView={id=>setReversePhone({replayId:id})} />}
-            {reversePhone && !inspection && <ReversePhoneLayer><ReversePhoneApp initialCharacterId={session.contactId} resumeSessionId={reversePhone.resumeId} autoContinue={reversePhone.autoContinue} initialReplayId={reversePhone.replayId} initialPanel={reversePhone.replayId?"history":undefined} onClose={closeReversePhone} /></ReversePhoneLayer>}
+            {reversePhone && !inspection && <ReversePhoneLayer><ReversePhoneApp initialCharacterId={session.contactId} resumeSessionId={reversePhone.resumeId} autoContinue={reversePhone.autoContinue} initialReplayId={reversePhone.replayId} initialPanel={reversePhone.replayId || reversePhone.openHistory ? "history" : undefined} onClose={closeReversePhone} /></ReversePhoneLayer>}
             {activeCustomChatPlus && activeCustomChatPlus.presentation === "none" && (
                 <div className="chat-custom-app-headless" aria-hidden="true">
                     <CustomAppRunner
@@ -7903,6 +7922,49 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                                 locationDistanceDetail: resolved.distance.detail,
                             } : {}),
                         });
+                    }}
+                    onClose={() => setRichModal(null)}
+                />
+            )}
+            {richModal === "iou" && !session.isGroup && session.contactId && (
+                <IouInputModal
+                    characterName={character?.name || "对方"}
+                    onSend={({ direction, amount, termDays, annualRate, repaymentMode, note }) => {
+                        const charAcctId = getCharAccountId(session.contactId);
+                        const res = proposeIou({
+                            proposerAccountId: USER_ACCOUNT_ID,
+                            lenderAccountId: direction === "lend" ? USER_ACCOUNT_ID : charAcctId,
+                            borrowerAccountId: direction === "lend" ? charAcctId : USER_ACCOUNT_ID,
+                            principal: amount,
+                            annualRate,
+                            termDays,
+                            repaymentMode,
+                            note,
+                            autoConfirmIfCharLender: false,
+                        });
+                        if (!res.ok) {
+                            showChatToast(res.error || "发起借条失败");
+                            return;
+                        }
+                        const dirLabel = direction === "lend" ? "借出" : "借入";
+                        const rateLabel = `${Number((annualRate * 100).toFixed(1))}%`;
+                        const sent = sendRichMessage("iou", {
+                            amount,
+                            label: note,
+                            status: "pending",
+                            iouDirection: direction,
+                            iouAnnualRate: annualRate,
+                            iouTermDays: termDays,
+                            iouRepaymentMode: repaymentMode,
+                            ...(res.proposal ? {
+                                iouProposalId: res.proposal.id,
+                                iouLenderId: res.proposal.lenderAccountId,
+                                iouLenderName: res.proposal.lenderName,
+                                iouBorrowerId: res.proposal.borrowerAccountId,
+                                iouBorrowerName: res.proposal.borrowerName,
+                            } : {}),
+                        }, `[借条:${dirLabel}:${amount}:${termDays}:${rateLabel}:${note}]`);
+                        if (sent) setRichModal(null);
                     }}
                     onClose={() => setRichModal(null)}
                 />
