@@ -653,9 +653,9 @@ export async function placeShopOrder(
   } else {
     const payRes = pay(buyerAccountId, {
       amount: preview.paidAmount,
-      title: `购物·${itemSummaryTitle}`,
-      category: "shop",
-      source: "pay",
+      title: input.isGift ? `礼物·${itemSummaryTitle}` : `购物·${itemSummaryTitle}`,
+      category: input.isGift ? "礼物" : "shop",
+      source: input.isGift ? "gift" : "pay",
       ...(input.isGift ? { giftName: first.productName.slice(0, 16) } : {}),
     });
     if (!payRes.ok) {
@@ -916,16 +916,30 @@ function advanceSingleOrderLazily(order: ShopOrder, now: Date): { order: ShopOrd
             },
           ];
         }
-        pushShopRecentEvent(getCharAccountId(order.recipientCharacterId), {
-          kind: "parcel_arrived",
-          orderId: order.id,
-          fact: `刚签收了「${itemName}」（${formatFuzzyAmount(order.paidAmount)}）`,
-        });
-        pushShopRecentEvent(order.buyerAccountId, {
-          kind: "parcel_arrived",
-          orderId: order.id,
-          fact: `${order.address.recipientName}已签收「${itemName}」`,
-        });
+        if (order.isGift) {
+          const noteSuffix = order.giftNote ? `，附言「${order.giftNote.slice(0, 18)}」` : "";
+          pushShopRecentEvent(getCharAccountId(order.recipientCharacterId), {
+            kind: "gift_received",
+            orderId: order.id,
+            fact: `刚签收了对方送的礼物「${itemName}」（约${formatFuzzyAmount(order.paidAmount)}${noteSuffix}），请依人设自然反应`,
+          });
+          pushShopRecentEvent(order.buyerAccountId, {
+            kind: "gift_received",
+            orderId: order.id,
+            fact: `${order.address.recipientName}已签收你送的礼物「${itemName}」`,
+          });
+        } else {
+          pushShopRecentEvent(getCharAccountId(order.recipientCharacterId), {
+            kind: "parcel_arrived",
+            orderId: order.id,
+            fact: `刚签收了「${itemName}」（${formatFuzzyAmount(order.paidAmount)}）`,
+          });
+          pushShopRecentEvent(order.buyerAccountId, {
+            kind: "parcel_arrived",
+            orderId: order.id,
+            fact: `${order.address.recipientName}已签收「${itemName}」`,
+          });
+        }
       } else {
         // 代收状态：若已过 12 小时自动视为对方回家取回签收
         if (!next.notifiedStages.includes("pickup_delegate")) {
@@ -1034,10 +1048,13 @@ export function confirmOrderReceipt(orderId: string, accountId: string = USER_AC
     return { ok: false, error: `当前状态「${ORDER_STATUS_LABELS[target.status]}」不可确认收货。` };
   }
   const nowIso = new Date().toISOString();
+  const wasMysteryGift = Boolean(target.isGift && target.giftMystery);
+  const giftName = target.items[0]?.productName || "礼物";
   const nextOrder: ShopOrder = {
     ...target,
     status: "to_review",
     signedAt: nowIso,
+    ...(wasMysteryGift ? { giftMystery: false, giftRevealedAt: nowIso } : {}),
     timeline: [
       ...target.timeline.filter(n => n.stage !== "signed"),
       {
@@ -1045,14 +1062,48 @@ export function confirmOrderReceipt(orderId: string, accountId: string = USER_AC
         stage: "signed",
         at: nowIso,
         city: target.address.cityName,
-        title: "已手动确认收货",
-        detail: `收件人已确认签收「${target.items[0]?.productName || "包裹"}」`,
+        title: wasMysteryGift ? "已签收并拆开礼物" : "已手动确认收货",
+        detail: wasMysteryGift
+          ? `惊喜揭晓！收到 ${target.giftFromName || "对方"} 送的「${giftName}」${target.giftNote ? `（留言：${target.giftNote}）` : ""}`
+          : `收件人已确认签收「${giftName}」`,
       },
     ],
     updatedAt: nowIso,
   };
   syncMirroredOrderToCharAndBuyer(nextOrder);
-  emitShopDomainEvent("order", { accountId, summary: `已确认收货：${target.items[0]?.productName || "订单"}` });
+  if (wasMysteryGift) {
+    // 同步更新双方数据并清理“保密在途”标记，写入“惊喜已揭晓”事件
+    const userAcct = loadShopAccountData(USER_ACCOUNT_ID);
+    saveShopAccountData(
+      {
+        ...userAcct,
+        orders: userAcct.orders.map(o => (o.id === nextOrder.id ? nextOrder : o)),
+      },
+      { immediate: true },
+    );
+    const giverAcct = loadShopAccountData(target.buyerAccountId);
+    saveShopAccountData(
+      {
+        ...giverAcct,
+        orders: giverAcct.orders.map(o => (o.id === nextOrder.id ? nextOrder : o)),
+        recentEvents: [
+          {
+            id: generateAccountRecordId("sev"),
+            kind: "gift_revealed",
+            orderId: nextOrder.id,
+            fact: `用户刚刚签收并拆开了你送的礼物「${giftName.slice(0, 14)}」（约${formatFuzzyAmount(target.paidAmount)}）`,
+            createdAt: nowIso,
+          },
+          ...giverAcct.recentEvents.filter(e => !(e.orderId === nextOrder.id && e.kind === "gift_secret_in_transit")),
+        ].slice(0, 6),
+      },
+      { immediate: true },
+    );
+  }
+  emitShopDomainEvent("order", {
+    accountId,
+    summary: wasMysteryGift ? `惊喜揭晓：拆开礼物「${giftName}」` : `已确认收货：${giftName}`,
+  });
   return { ok: true, order: nextOrder };
 }
 
@@ -1643,7 +1694,10 @@ export function buildShopOneLineStatus(accountId: string): string | null {
 
   const parts: string[] = [];
   if (arrivingToday.length > 0) {
-    const firstTitle = arrivingToday[0].items[0]?.productName?.slice(0, 8) || "包裹";
+    const firstOrd = arrivingToday[0];
+    const firstTitle = firstOrd.isGift && firstOrd.giftMystery
+      ? "神秘惊喜包裹"
+      : firstOrd.items[0]?.productName?.slice(0, 8) || "包裹";
     parts.push(`${arrivingToday.length}件包裹今日到(${firstTitle})`);
   } else if (inTransit.length > 0) {
     parts.push(`在途${inTransit.length}件包裹`);
@@ -1674,11 +1728,18 @@ export function buildShopEventPromptNote(characterId?: string): string | null {
 
   if (characterId) {
     const charAcctId = getCharAccountId(characterId);
-    reconcileShopOrdersLazily(charAcctId);
+    const charOrders = reconcileShopOrdersLazily(charAcctId);
+    // 若角色有寄给用户的神秘礼物尚在途未签收，明确告知保密不剧透
+    const hasSecretGift = charOrders.some(
+      o => o.buyerAccountId === charAcctId && o.isGift && o.giftMystery && !["canceled", "refunded"].includes(o.status),
+    );
+    if (hasSecretGift) {
+      facts.push("你给对方寄了一份神秘礼物在途（签收前标注保密，可说有惊喜但严禁剧透商品名）");
+    }
     collectFrom(charAcctId, "");
   }
   collectFrom(USER_ACCOUNT_ID, "用户");
 
   if (facts.length === 0) return null;
-  return `包裹物流动态：${facts.slice(0, 2).join("；")}`;
+  return `包裹与礼物动态：${facts.slice(0, 2).join("；")}`;
 }

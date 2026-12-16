@@ -39,6 +39,11 @@ import { loadCharacters } from "./character-storage";
 import { bgSetInterval, bgSetTimeout } from "./bg-timer";
 import { dispatchChatMessageNotice } from "./chat-notification-events";
 import { settleShoppingPaymentRequest } from "./shopping-payment-request";
+import {
+    createCharPayForMeRequest,
+    executeCharGiftToUserProposal,
+    executeCharShopBuyProposal,
+} from "./shop-char-life-engine";
 import { acceptUnifiedTx, declineUnifiedTx, resolvePendingTxByFallback, validateAndApplyAiProposal } from "./account-transactions";
 import { earn as earnRealAccount } from "./account-settlement";
 import { getCharAccountId, USER_ACCOUNT_ID } from "./account-types";
@@ -1114,6 +1119,26 @@ export async function parseAndSaveResponse(
                     companyNameOrId: prop.companyNameOrId,
                     reduceRatio: prop.reduceRatio,
                 });
+            } else if (prop.kind === "shop_buy") {
+                void executeCharShopBuyProposal({
+                    characterId: sess.contactId,
+                    productName: prop.productName,
+                    amount: prop.amount,
+                });
+            } else if (prop.kind === "shop_gift") {
+                void executeCharGiftToUserProposal({
+                    characterId: sess.contactId,
+                    productName: prop.productName,
+                    amount: prop.amount,
+                    giftNote: prop.giftNote,
+                });
+            } else if (prop.kind === "shop_pay_for_me") {
+                createCharPayForMeRequest({
+                    characterId: sess.contactId,
+                    productName: prop.productName,
+                    amount: prop.amount,
+                    note: prop.note,
+                });
             }
         }
     }
@@ -1207,6 +1232,19 @@ export async function parseAndSaveResponse(
             });
             continue;
         }
+        if (sess && !sess.isGroup && sess.contactId && p.mediaType === "gift") {
+            // 兼容聊天原有送礼物卡片：同步校验角色余额/额度并在商城生成可追踪的保密礼物订单
+            const giftTitle = (p.mediaData?.giftName || p.mediaData?.label || "心意礼物").trim();
+            if (giftTitle) {
+                void executeCharGiftToUserProposal({
+                    characterId: sess.contactId,
+                    productName: giftTitle,
+                    giftNote: p.mediaData?.label,
+                });
+            }
+            filteredParts.push(p);
+            continue;
+        }
         if (sess && !sess.isGroup && sess.contactId && (p.mediaType === "red_packet" || p.mediaType === "transfer" || p.mediaType === "payment_request" || p.mediaType === "iou")) {
             const charAcctId = getCharAccountId(sess.contactId);
             const rawAmount = Math.round(Number(p.mediaData?.amount ?? 0));
@@ -1253,6 +1291,12 @@ export async function parseAndSaveResponse(
                     amount: rawAmount,
                     requestKind: "pay_for_me",
                     title: p.mediaData?.paymentRequestItemsText?.slice(0, 24) || "代付请求",
+                    note: p.mediaData?.label,
+                });
+                createCharPayForMeRequest({
+                    characterId: sess.contactId,
+                    productName: p.mediaData?.paymentRequestItemsText?.slice(0, 24) || "代付商品",
+                    amount: rawAmount,
                     note: p.mediaData?.label,
                 });
                 filteredParts.push(p);

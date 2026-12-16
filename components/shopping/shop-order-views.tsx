@@ -20,6 +20,7 @@ import {
 } from "lucide-react";
 
 import { USER_ACCOUNT_ID } from "@/lib/account-types";
+import { respondToCharPayForMeRequest } from "@/lib/shop-char-life-engine";
 import {
   AFTER_SALE_REASON_LABELS,
   ANOMALY_KIND_LABELS,
@@ -226,8 +227,32 @@ export function ShopOrderViews({
   }
 
   function handleConfirmReceipt(order: ShopOrder) {
+    const wasMystery = Boolean(order.isGift && order.giftMystery);
     const res = confirmOrderReceipt(order.id, accountId);
-    setFeedback({ ok: res.ok, text: res.ok ? "已确认收货，可对商品进行评价。" : res.error || "确认失败" });
+    const giftName = res.order?.items[0]?.productName || "礼物";
+    setFeedback({
+      ok: res.ok,
+      text: res.ok
+        ? wasMystery
+          ? `🎁 惊喜揭晓！这是 ${order.giftFromName || "TA"} 送你的「${giftName}」${order.giftNote ? `（${order.giftNote}）` : ""}`
+          : "已确认收货，可对商品进行评价。"
+        : res.error || "确认失败",
+    });
+    setVersion(v => v + 1);
+  }
+
+  async function handleRespondPayForMe(reqId: string, accept: boolean) {
+    if (busy) return;
+    setBusy(true);
+    setFeedback(null);
+    const res = await respondToCharPayForMeRequest(reqId, accept);
+    setBusy(false);
+    setFeedback({
+      ok: res.ok,
+      text: res.ok
+        ? accept ? "已完成代付并生成寄给 TA 的订单！" : "已拒绝该代付请求，未扣款。"
+        : res.error || "处理代付失败",
+    });
     setVersion(v => v + 1);
   }
 
@@ -468,33 +493,80 @@ export function ShopOrderViews({
                 </div>
               )}
 
-              {/* 商品清单 */}
-              {activeOrder.items.map((item, idx) => {
-                const sw = getProductSwatch(item.toneIdx, item.categoryId);
-                return (
-                  <div key={`${item.productId}_${idx}`} style={{ display: "flex", gap: "10px", alignItems: "center" }}>
-                    <div style={{ width: "48px", height: "48px", borderRadius: "12px", background: sw.bg, color: sw.fg, display: "flex", alignItems: "center", justifyContent: "center", fontSize: "22px", flexShrink: 0 }}>
-                      {item.icon}
-                    </div>
-                    <div style={{ flex: 1, minWidth: 0 }}>
-                      <strong style={{ fontSize: "12.5px", color: "#18181b", display: "block" }}>{item.productName}</strong>
-                      <span style={{ fontSize: "11px", color: "#71717a" }}>{item.skuName} × {item.quantity}</span>
-                    </div>
-                    <strong style={{ fontSize: "13px", color: "#18181b" }}>¥{item.unitPrice * item.quantity}</strong>
+              {/* 礼物/代买/日程标签 */}
+              {(activeOrder.isGift || activeOrder.purchasedByProxyName || activeOrder.orderSource === "schedule") && (
+                <div style={{ display: "flex", gap: "6px", flexWrap: "wrap" }}>
+                  {activeOrder.isGift && (
+                    <span style={{ fontSize: "11px", padding: "2px 8px", borderRadius: "999px", background: "#fdf2f8", color: "#be185d", fontWeight: 700 }}>
+                      🎁 {activeOrder.giftMystery && accountId === USER_ACCOUNT_ID ? "神秘惊喜礼物（签收揭晓）" : activeOrder.giftFromName ? `${activeOrder.giftFromName}赠送的礼物` : "赠送礼物"}
+                    </span>
+                  )}
+                  {activeOrder.purchasedByProxyName && (
+                    <span style={{ fontSize: "11px", padding: "2px 8px", borderRadius: "999px", background: "#eef2ff", color: "#4338ca", fontWeight: 600 }}>
+                      {activeOrder.purchasedByProxyName}代买
+                    </span>
+                  )}
+                  {activeOrder.orderSource === "schedule" && (
+                    <span style={{ fontSize: "11px", padding: "2px 8px", borderRadius: "999px", background: "#f0fdf4", color: "#15803d", fontWeight: 600 }}>
+                      📅 日程联动网购
+                    </span>
+                  )}
+                </div>
+              )}
+
+              {/* 商品清单（若为 char 送用户的未签收神秘礼物，签收前保密隐藏商品名与单价） */}
+              {activeOrder.isGift && activeOrder.giftMystery && accountId === USER_ACCOUNT_ID ? (
+                <div style={{ display: "flex", gap: "10px", alignItems: "center", background: "#fdf2f8", padding: "10px 12px", borderRadius: "14px" }}>
+                  <div style={{ width: "48px", height: "48px", borderRadius: "12px", background: "#fce7f3", color: "#be185d", display: "flex", alignItems: "center", justifyContent: "center", fontSize: "24px", flexShrink: 0 }}>
+                    🎁
                   </div>
-                );
-              })}
+                  <div style={{ flex: 1, minWidth: 0 }}>
+                    <strong style={{ fontSize: "13px", color: "#831843", display: "block" }}>
+                      来自 {activeOrder.giftFromName || "TA"} 的神秘惊喜包裹
+                    </strong>
+                    <span style={{ fontSize: "11px", color: "#9d174d" }}>
+                      签收前保持神秘不剧透 · 点击下方「确认收货并拆开礼物」即可揭晓
+                    </span>
+                  </div>
+                </div>
+              ) : (
+                activeOrder.items.map((item, idx) => {
+                  const sw = getProductSwatch(item.toneIdx, item.categoryId);
+                  return (
+                    <div key={`${item.productId}_${idx}`} style={{ display: "flex", gap: "10px", alignItems: "center" }}>
+                      <div style={{ width: "48px", height: "48px", borderRadius: "12px", background: sw.bg, color: sw.fg, display: "flex", alignItems: "center", justifyContent: "center", fontSize: "22px", flexShrink: 0 }}>
+                        {item.icon}
+                      </div>
+                      <div style={{ flex: 1, minWidth: 0 }}>
+                        <strong style={{ fontSize: "12.5px", color: "#18181b", display: "block" }}>{item.productName}</strong>
+                        <span style={{ fontSize: "11px", color: "#71717a" }}>{item.skuName} × {item.quantity}</span>
+                      </div>
+                      <strong style={{ fontSize: "13px", color: "#18181b" }}>¥{item.unitPrice * item.quantity}</strong>
+                    </div>
+                  );
+                })
+              )}
+
+              {activeOrder.isGift && activeOrder.giftNote && (!activeOrder.giftMystery || accountId !== USER_ACCOUNT_ID) && (
+                <div style={{ fontSize: "11.5px", color: "#9d174d", background: "#fdf2f8", padding: "7px 10px", borderRadius: "10px" }}>
+                  🎁 礼物留言：{activeOrder.giftNote}
+                </div>
+              )}
 
               {/* 金额与支付明细 */}
               <div style={{ borderTop: "1px solid #f4f4f5", paddingTop: "8px", display: "flex", flexDirection: "column", gap: "4px", fontSize: "12px", color: "#52525b" }}>
-                <div style={{ display: "flex", justifyContent: "space-between" }}>
-                  <span>商品总价 / 运费 / 优惠</span>
-                  <span>¥{activeOrder.goodsAmount} / ¥{activeOrder.shippingFee} / -¥{activeOrder.discountAmount}</span>
-                </div>
-                <div style={{ display: "flex", justifyContent: "space-between", color: "#18181b", fontWeight: 700 }}>
-                  <span>实付金额</span>
-                  <span style={{ color: "#ea580c" }}>¥{activeOrder.paidAmount}</span>
-                </div>
+                {!(activeOrder.isGift && activeOrder.giftMystery && accountId === USER_ACCOUNT_ID) && (
+                  <>
+                    <div style={{ display: "flex", justifyContent: "space-between" }}>
+                      <span>商品总价 / 运费 / 优惠</span>
+                      <span>¥{activeOrder.goodsAmount} / ¥{activeOrder.shippingFee} / -¥{activeOrder.discountAmount}</span>
+                    </div>
+                    <div style={{ display: "flex", justifyContent: "space-between", color: "#18181b", fontWeight: 700 }}>
+                      <span>实付金额</span>
+                      <span style={{ color: "#ea580c" }}>¥{activeOrder.paidAmount}</span>
+                    </div>
+                  </>
+                )}
                 <div style={{ display: "flex", alignItems: "center", gap: "5px", fontSize: "11.5px", color: "#71717a" }}>
                   <CreditCard size={12} />
                   <span>
@@ -525,9 +597,9 @@ export function ShopOrderViews({
                     <button
                       type="button"
                       onClick={() => handleConfirmReceipt(activeOrder)}
-                      style={{ border: "none", background: "#ff6b00", color: "#fff", borderRadius: "10px", padding: "7px 13px", fontSize: "12px", fontWeight: 700, cursor: "pointer" }}
+                      style={{ border: "none", background: activeOrder.isGift && activeOrder.giftMystery ? "#db2777" : "#ff6b00", color: "#fff", borderRadius: "10px", padding: "7px 13px", fontSize: "12px", fontWeight: 700, cursor: "pointer" }}
                     >
-                      确认收货
+                      {activeOrder.isGift && activeOrder.giftMystery ? "🎁 确认收货并拆开礼物" : "确认收货"}
                     </button>
                   )}
                   {canReview && (
@@ -729,10 +801,65 @@ export function ShopOrderViews({
     );
   }
 
-  // ── 订单列表视图（按状态筛选 + 分页 ≤20 条/页 + 月度汇总） ─────────────────────────────
+  // ── 订单列表视图（按状态筛选 + 分页 ≤20 条/页 + 待确认代付 + 月度汇总） ─────────────────────────────
+
+  const pendingPayForMe = useMemo(
+    () => (accountId === USER_ACCOUNT_ID && !readOnly ? accountData.payForMeRequests.filter(r => r.status === "pending") : []),
+    [accountId, readOnly, accountData.payForMeRequests],
+  );
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: "11px" }}>
+      {feedback && (
+        <div style={{ padding: "9px 12px", borderRadius: "12px", background: feedback.ok ? "#f0fdf4" : "#fef2f2", color: feedback.ok ? "#15803d" : "#b91c1c", fontSize: "12px", display: "flex", alignItems: "center", gap: "6px" }}>
+          {feedback.ok ? <CheckCircle2 size={14} /> : <AlertTriangle size={14} />}
+          <span>{feedback.text}</span>
+        </div>
+      )}
+
+      {/* 来自 char 的待确认代付请求（必须用户点了才付款） */}
+      {pendingPayForMe.map(req => (
+        <div
+          key={req.id}
+          style={{
+            background: "#fff7ed",
+            border: "1px solid #fed7aa",
+            borderRadius: "16px",
+            padding: "12px 13px",
+            display: "flex",
+            flexDirection: "column",
+            gap: "7px",
+          }}
+        >
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px" }}>
+            <strong style={{ fontSize: "12.5px", color: "#9a3412" }}>
+              💳 {req.requesterName} 请求你代付
+            </strong>
+            <strong style={{ fontSize: "14px", color: "#ea580c" }}>¥{req.totalAmount}</strong>
+          </div>
+          <div style={{ fontSize: "12px", color: "#431407" }}>
+            商品：{req.productName}{req.note ? `（留言：${req.note}）` : ""}
+          </div>
+          <div style={{ display: "flex", gap: "8px" }}>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void handleRespondPayForMe(req.id, false)}
+              style={{ flex: 1, border: "1px solid #fed7aa", background: "#fff", color: "#7c2d12", borderRadius: "10px", padding: "6px", fontSize: "12px", fontWeight: 600, cursor: "pointer" }}
+            >
+              拒绝
+            </button>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void handleRespondPayForMe(req.id, true)}
+              style={{ flex: 1.3, border: "none", background: "#ff6b00", color: "#fff", borderRadius: "10px", padding: "6px", fontSize: "12px", fontWeight: 700, cursor: "pointer" }}
+            >
+              确认代付并下单
+            </button>
+          </div>
+        </div>
+      ))}
       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px" }}>
         <div style={{ display: "flex", gap: "6px", overflowX: "auto", paddingBottom: "2px", flex: 1 }}>
           {FILTER_TABS.map(tab => (
@@ -779,6 +906,7 @@ export function ShopOrderViews({
             const badge = getStatusColor(order.status);
             const visible = getVisibleLogisticsNodes(order);
             const latestNode = visible[visible.length - 1];
+            const hideMystery = Boolean(order.isGift && order.giftMystery && accountId === USER_ACCOUNT_ID);
             return (
               <div
                 key={order.id}
@@ -804,26 +932,49 @@ export function ShopOrderViews({
                 }}
               >
                 <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px" }}>
-                  <strong style={{ fontSize: "13px", color: "#18181b" }}>{order.storeName}</strong>
-                  <span style={{ fontSize: "11px", fontWeight: 700, padding: "2px 8px", borderRadius: "999px", background: badge.bg, color: badge.fg }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: "5px", minWidth: 0 }}>
+                    <strong style={{ fontSize: "13px", color: "#18181b", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                      {hideMystery ? `${order.giftFromName || "TA"}的神秘礼物` : order.storeName}
+                    </strong>
+                    {order.isGift && (
+                      <span style={{ fontSize: "10px", padding: "1px 6px", borderRadius: "999px", background: "#fdf2f8", color: "#be185d", fontWeight: 700, flexShrink: 0 }}>
+                        🎁 礼物
+                      </span>
+                    )}
+                    {order.purchasedByProxyName && (
+                      <span style={{ fontSize: "10px", padding: "1px 6px", borderRadius: "999px", background: "#eef2ff", color: "#4338ca", flexShrink: 0 }}>
+                        {order.purchasedByProxyName}代买
+                      </span>
+                    )}
+                    {order.orderSource === "schedule" && (
+                      <span style={{ fontSize: "10px", padding: "1px 6px", borderRadius: "999px", background: "#f0fdf4", color: "#15803d", flexShrink: 0 }}>
+                        日程
+                      </span>
+                    )}
+                  </div>
+                  <span style={{ fontSize: "11px", fontWeight: 700, padding: "2px 8px", borderRadius: "999px", background: badge.bg, color: badge.fg, flexShrink: 0 }}>
                     {ORDER_STATUS_LABELS[order.status]}
                   </span>
                 </div>
 
                 <div style={{ display: "flex", gap: "10px", alignItems: "center" }}>
-                  <div style={{ width: "46px", height: "46px", borderRadius: "12px", background: sw.bg, color: sw.fg, display: "flex", alignItems: "center", justifyContent: "center", fontSize: "22px", flexShrink: 0 }}>
-                    {first?.icon || "📦"}
+                  <div style={{ width: "46px", height: "46px", borderRadius: "12px", background: hideMystery ? "#fdf2f8" : sw.bg, color: hideMystery ? "#be185d" : sw.fg, display: "flex", alignItems: "center", justifyContent: "center", fontSize: "22px", flexShrink: 0 }}>
+                    {hideMystery ? "🎁" : (first?.icon || "📦")}
                   </div>
                   <div style={{ flex: 1, minWidth: 0 }}>
-                    <strong style={{ fontSize: "12.5px", color: "#18181b", display: "block", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                      {first?.productName}{order.items.length > 1 ? ` 等 ${order.items.length} 件` : ""}
+                    <strong style={{ fontSize: "12.5px", color: hideMystery ? "#831843" : "#18181b", display: "block", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                      {hideMystery
+                        ? "神秘惊喜包裹（确认收货后揭晓）"
+                        : `${first?.productName}${order.items.length > 1 ? ` 等 ${order.items.length} 件` : ""}`}
                     </strong>
                     <div style={{ fontSize: "11px", color: "#71717a", marginTop: "2px" }}>
                       寄往 {order.address.cityName} · {order.address.recipientName}
                       {order.payment.kind === "subcard" ? " · 副卡" : ""}
                     </div>
                   </div>
-                  <strong style={{ fontSize: "14px", color: "#18181b" }}>¥{order.paidAmount}</strong>
+                  <strong style={{ fontSize: "14px", color: hideMystery ? "#be185d" : "#18181b" }}>
+                    {hideMystery ? "保密" : `¥${order.paidAmount}`}
+                  </strong>
                 </div>
 
                 {latestNode && (

@@ -366,15 +366,54 @@ export type ShopOrder = {
   afterSale?: ShopAfterSaleRecord;
   /** 是否已评价 */
   reviewed?: boolean;
-  /** 预留阶段 C 礼物字段 */
+  /** 阶段 C：礼物字段（char 送用户时 giftMystery=true，用户确认收货前保密不剧透） */
   isGift?: boolean;
   giftNote?: string;
+  giftFromName?: string;
+  giftMystery?: boolean;
+  giftRevealedAt?: string;
+  /** 阶段 C：富人管家/保姆代买标注 */
+  purchasedByProxyName?: string;
+  /** 阶段 C：消费来源（normal=常规下单, habit=阶层习惯, schedule=日程联动, chat_proposal=聊天AI提议, pay_for_me=代付） */
+  orderSource?: "normal" | "habit" | "schedule" | "chat_proposal" | "pay_for_me";
+  /** 阶段 C：关联的日程条目 ID（防重复提取） */
+  linkedScheduleItemId?: string;
   /** 丢件补发关联的上一单 ID */
   reshippedFromOrderId?: string;
   /** 已经同步过查手机短信的阶段键，防止重复发短信 */
   notifiedStages?: string[];
   createdAt: string;
   updatedAt: string;
+};
+
+/** 阶段 C：浏览足迹（角色浏览记录封顶 30 条，紧凑结构） */
+export type ShopBrowsingItem = {
+  productId: string;
+  storeId: string;
+  storeName: string;
+  categoryId: string;
+  productName: string;
+  price: number;
+  icon: string;
+  toneIdx: number;
+  viewedAt: string;
+};
+
+/** 阶段 C：char 发起的“帮我付一下”待确认代付请求（绝不自动扣用户资金） */
+export type ShopPayForMeRequest = {
+  id: string;
+  requesterCharacterId: string;
+  requesterName: string;
+  productName: string;
+  skuName: string;
+  unitPrice: number;
+  quantity: number;
+  totalAmount: number;
+  note?: string;
+  status: "pending" | "paid" | "declined";
+  orderId?: string;
+  createdAt: string;
+  resolvedAt?: string;
 };
 
 /** 超过 50 单后归并的月度购物汇总 */
@@ -400,9 +439,19 @@ export type ShopUserReview = {
 /** 购物系统近期提示词事件（严格紧凑，用于一行状态与事件段） */
 export type ShopRecentEvent = {
   id: string;
-  kind: "parcel_arrived" | "parcel_pickup" | "parcel_delay" | "parcel_lost" | "parcel_damaged" | "order_refund";
+  kind:
+    | "parcel_arrived"
+    | "parcel_pickup"
+    | "parcel_delay"
+    | "parcel_lost"
+    | "parcel_damaged"
+    | "order_refund"
+    | "gift_received"
+    | "gift_secret_in_transit"
+    | "gift_revealed"
+    | "char_shop_buy";
   orderId: string;
-  /** 严格隐私：只写商品名和金额量感/状态，绝不写具体门牌地址 */
+  /** 严格隐私：只写商品名和金额量感/状态，绝不写具体门牌地址；神秘礼物签收前绝不写商品名 */
   fact: string;
   createdAt: string;
 };
@@ -422,6 +471,14 @@ export type ShopAccountData = {
   myReviews: ShopUserReview[];
   /** 近期包裹与订单事件（供提示词事件段读取，上限 6 条） */
   recentEvents: ShopRecentEvent[];
+  /** 阶段 C：浏览足迹（上限 30 条，供查手机实时联动） */
+  browsingHistory: ShopBrowsingItem[];
+  /** 阶段 C：待确认代付请求（上限 10 条） */
+  payForMeRequests: ShopPayForMeRequest[];
+  /** 阶段 C：角色最近习惯性消费日期 YYYY-MM-DD（防同日重复生成） */
+  lastHabitShopDate?: string;
+  /** 阶段 C：已同步过的日程条目 ID 列表（防重复提取，保留最近 40 条） */
+  syncedScheduleIds?: string[];
   /** 阶段 D 预留：优惠券（≤ 30 张） */
   coupons: unknown[];
   updatedAt: string;

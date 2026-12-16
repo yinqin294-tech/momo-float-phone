@@ -3,6 +3,7 @@
 import { useEffect, useMemo, useState } from "react";
 import {
   ChevronLeft,
+  Clock,
   Heart,
   Home,
   MapPin,
@@ -26,6 +27,10 @@ import { generateCheckPhoneShopping } from "@/lib/checkphone-engine";
 import { useCheckPhoneRefresh } from "@/lib/checkphone-refresh-tracker";
 import { clearPhoneSnapshot, loadPhoneSnapshot, savePhoneSnapshot } from "@/lib/checkphone-storage";
 import {
+  ensureCharShoppingShelfLazily,
+  settleCharShoppingLifeLazily,
+} from "@/lib/shop-char-life-engine";
+import {
   ensureShopAddresses,
   reconcileShopOrdersLazily,
 } from "@/lib/shop-order-engine";
@@ -45,14 +50,15 @@ type CheckPhoneShoppingPageProps = {
   onBack: () => void;
 };
 
-type CharShopTabId = "orders" | "cart" | "favorites" | "addresses" | "snapshot";
+type CharShopTabId = "orders" | "cart" | "browsing" | "favorites" | "addresses" | "snapshot";
 
 const CHAR_SHOP_TABS: Array<{ id: CharShopTabId; label: string; icon: LucideIcon }> = [
-  { id: "orders", label: "订单物流", icon: Truck },
+  { id: "orders", label: "订单", icon: Truck },
   { id: "cart", label: "购物车", icon: ShoppingCart },
+  { id: "browsing", label: "足迹", icon: Clock },
   { id: "favorites", label: "收藏", icon: Heart },
-  { id: "addresses", label: "地址簿", icon: MapPin },
-  { id: "snapshot", label: "旧快照", icon: Home },
+  { id: "addresses", label: "地址", icon: MapPin },
+  { id: "snapshot", label: "快照", icon: Home },
 ];
 
 /**
@@ -78,11 +84,13 @@ export function CheckPhoneShoppingPage({ character, onBack }: CheckPhoneShopping
   useEffect(() => {
     reconcileShopOrdersLazily(charAccountId);
     ensureShopAddresses(charAccountId);
+    ensureCharShoppingShelfLazily(character.id);
+    void settleCharShoppingLifeLazily(character.id).then(() => setVersion(v => v + 1));
     setVersion(v => v + 1);
     const onUpdated = () => setVersion(v => v + 1);
     window.addEventListener(SHOP_UPDATED_EVENT, onUpdated);
     return () => window.removeEventListener(SHOP_UPDATED_EVENT, onUpdated);
-  }, [charAccountId]);
+  }, [charAccountId, character.id]);
 
   useEffect(() => {
     let cancelled = false;
@@ -227,8 +235,7 @@ export function CheckPhoneShoppingPage({ character, onBack }: CheckPhoneShopping
           type="button"
           aria-label="同步实时包裹"
           onClick={() => {
-            reconcileShopOrdersLazily(charAccountId);
-            setVersion(v => v + 1);
+            void settleCharShoppingLifeLazily(character.id).then(() => setVersion(v => v + 1));
           }}
           style={{
             border: "1px solid #e4e4e7",
@@ -303,6 +310,40 @@ export function CheckPhoneShoppingPage({ character, onBack }: CheckPhoneShopping
                   </div>
                 );
               })
+            )}
+          </div>
+        ) : activeTab === "browsing" ? (
+          /* 角色最近浏览足迹（上限 30 条，来自真实订单 + 兴趣模板惰性联动） */
+          <div style={{ display: "flex", flexDirection: "column", gap: "10px" }}>
+            {charShopData.browsingHistory.length === 0 ? (
+              <div style={{ background: "#fff", borderRadius: "16px", padding: "32px 16px", textAlign: "center", color: "#71717a", fontSize: "12.5px" }}>
+                {character.name}暂无浏览足迹。
+              </div>
+            ) : (
+              <div style={{ display: "grid", gridTemplateColumns: "repeat(2, minmax(0, 1fr))", gap: "10px" }}>
+                {charShopData.browsingHistory.map(item => {
+                  const sw = getProductSwatch(item.toneIdx, item.categoryId);
+                  const cachedProd = cache.products[item.productId];
+                  return (
+                    <div
+                      key={`${item.productId}_${item.viewedAt}`}
+                      role="button"
+                      tabIndex={0}
+                      onClick={() => cachedProd && setSelectedProductId(cachedProd.id)}
+                      style={{ background: "#fff", borderRadius: "14px", padding: "10px", display: "flex", flexDirection: "column", gap: "5px", cursor: cachedProd ? "pointer" : "default" }}
+                    >
+                      <div style={{ height: "72px", borderRadius: "10px", background: sw.bg, color: sw.fg, display: "flex", alignItems: "center", justifyContent: "center", fontSize: "26px" }}>
+                        {item.icon}
+                      </div>
+                      <strong style={{ fontSize: "12px", color: "#18181b", display: "-webkit-box", WebkitLineClamp: 2, WebkitBoxOrient: "vertical", overflow: "hidden" }}>
+                        {item.productName}
+                      </strong>
+                      <span style={{ fontSize: "10.5px", color: "#71717a" }}>{item.storeName}</span>
+                      <strong style={{ fontSize: "13px", color: "#ea580c", marginTop: "auto" }}>¥{item.price}</strong>
+                    </div>
+                  );
+                })}
+              </div>
             )}
           </div>
         ) : activeTab === "favorites" ? (
@@ -417,7 +458,7 @@ export function CheckPhoneShoppingPage({ character, onBack }: CheckPhoneShopping
           background: "#fff",
           borderTop: "1px solid #f0f0f2",
           display: "grid",
-          gridTemplateColumns: "repeat(5, 1fr)",
+          gridTemplateColumns: "repeat(6, 1fr)",
           alignItems: "center",
           zIndex: 40,
         }}

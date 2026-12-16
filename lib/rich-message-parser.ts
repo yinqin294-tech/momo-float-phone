@@ -86,6 +86,23 @@ export type ParsedAccountProposal =
         kind: "company_reduce_stake";
         companyNameOrId: string;
         reduceRatio: number;
+    }
+    | {
+        kind: "shop_buy";
+        productName: string;
+        amount: number;
+    }
+    | {
+        kind: "shop_gift";
+        productName: string;
+        amount: number;
+        giftNote?: string;
+    }
+    | {
+        kind: "shop_pay_for_me";
+        productName: string;
+        amount: number;
+        note?: string;
     };
 
 export interface ParsedAIResponse {
@@ -821,6 +838,9 @@ const FINANCE_PROPOSAL_WITHDRAW_RE = /[\[【]\s*(?:银行取款|支取活期)\s*
 const FINANCE_PROPOSAL_STOCK_BUY_RE = /[\[【]\s*(?:股票买入|买入股票)\s*[：:]\s*([^\]】\n]{1,80})\s*[\]】]/g;
 const FINANCE_PROPOSAL_STOCK_SELL_RE = /[\[【]\s*(?:股票卖出|卖出股票)\s*[：:]\s*([^\]】\n]{1,80})\s*[\]】]/g;
 const FINANCE_PROPOSAL_REDUCE_STAKE_RE = /[\[【]\s*(?:股权减持|减持自家股票)\s*[：:]\s*([^\]】\n]{1,80})\s*[\]】]/g;
+const SHOP_PROPOSAL_BUY_RE = /[\[【]\s*(?:网购|买东西|商城购买)\s*[：:]\s*([^\]】\n]{1,80})\s*[\]】]/g;
+const SHOP_PROPOSAL_GIFT_RE = /[\[【]\s*(?:网购送礼|送礼网购)\s*[：:]\s*([^\]】\n]{1,120})\s*[\]】]/g;
+const SHOP_PROPOSAL_PAY_FOR_ME_RE = /[\[【]\s*(?:帮我付|求代付|代付一下)\s*[：:]\s*([^\]】\n]{1,100})\s*[\]】]/g;
 
 function parseAccountProposalControls(rawText: string): ParsedAccountProposal[] {
     const proposals: ParsedAccountProposal[] = [];
@@ -896,6 +916,35 @@ function parseAccountProposalControls(rawText: string): ParsedAccountProposal[] 
         }
     }
 
+    for (const match of rawText.matchAll(SHOP_PROPOSAL_BUY_RE)) {
+        const segs = match[1].split(/[：:|｜]/).map(s => s.trim()).filter(Boolean);
+        const productName = segs[0] || "";
+        const amount = parseIntPositive(segs[1]);
+        if (productName && amount > 0) {
+            proposals.push({ kind: "shop_buy", productName, amount });
+        }
+    }
+
+    for (const match of rawText.matchAll(SHOP_PROPOSAL_GIFT_RE)) {
+        const segs = match[1].split(/[：:|｜]/).map(s => s.trim()).filter(Boolean);
+        const productName = segs[0] || "";
+        const amount = parseIntPositive(segs[1]);
+        const giftNote = segs[2] || undefined;
+        if (productName && amount > 0) {
+            proposals.push({ kind: "shop_gift", productName, amount, giftNote });
+        }
+    }
+
+    for (const match of rawText.matchAll(SHOP_PROPOSAL_PAY_FOR_ME_RE)) {
+        const segs = match[1].split(/[：:|｜]/).map(s => s.trim()).filter(Boolean);
+        const productName = segs[0] || "";
+        const amount = parseIntPositive(segs[1]);
+        const note = segs[2] || undefined;
+        if (productName && amount > 0) {
+            proposals.push({ kind: "shop_pay_for_me", productName, amount, note });
+        }
+    }
+
     return proposals;
 }
 
@@ -958,6 +1007,9 @@ export function parseAIResponse(rawText: string, previousState: StateValue[]): P
         .replace(FINANCE_PROPOSAL_STOCK_BUY_RE, "")
         .replace(FINANCE_PROPOSAL_STOCK_SELL_RE, "")
         .replace(FINANCE_PROPOSAL_REDUCE_STAKE_RE, "")
+        .replace(SHOP_PROPOSAL_BUY_RE, "")
+        .replace(SHOP_PROPOSAL_GIFT_RE, "")
+        .replace(SHOP_PROPOSAL_PAY_FOR_ME_RE, "")
         .trim();
     actionCleaned = stripCalendarReminderControls(actionCleaned).trim();
     // 模型只返回控制标记时也保留一条自然可见的答复；否则没有消息落库，

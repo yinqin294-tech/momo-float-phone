@@ -53,6 +53,8 @@ export function ShopCheckoutModal({
   );
   const [paymentOptions, setPaymentOptions] = useState(() => listShopPaymentOptions(accountId));
   const [selectedPaymentId, setSelectedPaymentId] = useState<string>("self");
+  const [isGift, setIsGift] = useState(false);
+  const [giftNote, setGiftNote] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -149,11 +151,19 @@ export function ShopCheckoutModal({
         }
       : { kind: "self" as const };
 
+    if (isGift && activeAddress.recipientKind !== "character") {
+      setError("选择「赠送礼物」时，请先选择一位角色的收货地址。");
+      setSubmitting(false);
+      return;
+    }
+
     const res = await placeShopOrder({
       buyerAccountId: accountId,
       items,
       address: activeAddress,
       paymentChoice,
+      isGift,
+      giftNote: isGift ? giftNote.trim() || undefined : undefined,
       clearCartKeys,
     });
     setSubmitting(false);
@@ -431,6 +441,50 @@ export function ShopCheckoutModal({
 
           {mode === "checkout" && preview && (
             <>
+              {/* 1.5 阶段 C：作为礼物赠送给角色 */}
+              <div style={{ background: "#fff", borderRadius: "18px", padding: "13px 14px", display: "flex", flexDirection: "column", gap: "8px" }}>
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px" }}>
+                  <div>
+                    <strong style={{ fontSize: "13px", color: "#18181b", display: "block" }}>🎁 作为礼物赠送给 TA</strong>
+                    <span style={{ fontSize: "11px", color: "#71717a" }}>寄往角色地址，签收后触发礼物反应并记入礼物交易</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const nextGift = !isGift;
+                      setIsGift(nextGift);
+                      setError(null);
+                      if (nextGift && activeAddress?.recipientKind !== "character") {
+                        const firstCharAddr = addresses.find(a => a.recipientKind === "character");
+                        if (firstCharAddr) setSelectedAddressId(firstCharAddr.id);
+                      }
+                    }}
+                    style={{
+                      border: "none",
+                      borderRadius: "999px",
+                      padding: "6px 12px",
+                      background: isGift ? "#ff6b00" : "#f4f4f5",
+                      color: isGift ? "#fff" : "#52525b",
+                      fontSize: "11.5px",
+                      fontWeight: 700,
+                      cursor: "pointer",
+                      flexShrink: 0,
+                    }}
+                  >
+                    {isGift ? "已选赠送" : "选为礼物"}
+                  </button>
+                </div>
+                {isGift && (
+                  <input
+                    type="text"
+                    value={giftNote}
+                    onChange={e => setGiftNote(e.target.value)}
+                    placeholder="附上一句礼物卡片留言（选填）..."
+                    style={{ padding: "8px 10px", borderRadius: "10px", border: "1px solid #fed7aa", background: "#fff7ed", fontSize: "12px", color: "#431407" }}
+                  />
+                )}
+              </div>
+
               {/* 2. 支付方式（本人余额或持有副卡） */}
               <div style={{ background: "#fff", borderRadius: "18px", padding: "14px", display: "flex", flexDirection: "column", gap: "8px" }}>
                 <div style={{ display: "flex", alignItems: "center", gap: "6px", fontWeight: 700, fontSize: "13px", color: "#18181b" }}>

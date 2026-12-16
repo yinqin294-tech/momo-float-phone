@@ -14,6 +14,7 @@ import {
   loadStockMarket,
 } from "./finance-storage";
 import type { AccountFinanceHot } from "./finance-types";
+import { settleCharShoppingLifeLazily } from "./shop-char-life-engine";
 import { buildShopEventPromptNote, buildShopOneLineStatus } from "./shop-order-engine";
 
 const MAX_TOTAL_PROMPT_CHARS = 440;
@@ -228,6 +229,9 @@ export function buildAccountPromptContext(characterId?: string, characterName?: 
     if (!characterId) {
       return truncateSmart(userRes.line, MAX_TOTAL_PROMPT_CHARS);
     }
+    // 惰性触发角色购物生活与日程购买提取（零轮询，按日程 ID 与日期去重）
+    void settleCharShoppingLifeLazily(characterId);
+
     const charAccountId = getCharAccountId(characterId);
     const charLabel = `${(characterName || "角色").slice(0, 4)}财务`;
     const charRes = buildOneAccountLine(charAccountId, charLabel, { includeSecurityHint: true });
@@ -236,7 +240,7 @@ export function buildAccountPromptContext(characterId?: string, characterName?: 
     const shopEventNote = buildShopEventPromptNote(characterId);
     const hasParcelSignal = Boolean(shopEventNote) || /包裹|待评价/.test(userRes.line) || /包裹|待评价/.test(charRes.line);
     const parcelRuleHint = hasParcelSignal
-      ? "规则：快递到达、代收或延误/丢件/破损为已知事实，可依人设自然提及，勿编造未发生节点或泄露详细门牌。"
+      ? "规则：快递、代收、异常与已签收礼物为已知事实，依人设反应；标注保密的在途惊喜严禁剧透商品名；网购提议可用[网购:商品名:金额]/[网购送礼:商品名:金额:留言]/[帮我付:商品名:金额:备注]。"
       : null;
     const lines = [
       userRes.line,

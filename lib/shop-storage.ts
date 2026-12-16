@@ -49,6 +49,9 @@ export const SHOP_ACCOUNT_MAX_BYTES = 10240; // 10KB
 export const SHOP_CACHE_TTL_DAYS = 3;
 export const SHOP_MAX_CART_ITEMS = 30;
 export const SHOP_MAX_FAVORITES = 40;
+export const SHOP_MAX_CHAR_FAVORITES = 20;
+export const SHOP_MAX_CHAR_BROWSING = 30;
+export const SHOP_MAX_PAY_FOR_ME = 10;
 export const SHOP_MAX_SERVICE_MESSAGES_PER_STORE = 10;
 export const SHOP_MAX_SERVICE_THREADS = 8;
 export const SHOP_PAGE_SIZE = 20;
@@ -1124,6 +1127,9 @@ function createEmptyShopAccountData(accountId: string): ShopAccountData {
     addresses: [],
     myReviews: [],
     recentEvents: [],
+    browsingHistory: [],
+    payForMeRequests: [],
+    syncedScheduleIds: [],
     coupons: [],
     updatedAt: new Date().toISOString(),
   };
@@ -1166,15 +1172,19 @@ function compactShopAccountData(data: ShopAccountData): ShopAccountData {
     Array.isArray(data.monthlySummaries) ? data.monthlySummaries : [],
     50,
   );
+  const maxFav = data.accountId.startsWith("char:") ? SHOP_MAX_CHAR_FAVORITES : SHOP_MAX_FAVORITES;
   const next: ShopAccountData = {
     ...data,
     cart: data.cart.slice(0, SHOP_MAX_CART_ITEMS),
-    favoriteProductIds: [...new Set(data.favoriteProductIds)].slice(0, SHOP_MAX_FAVORITES),
+    favoriteProductIds: [...new Set(data.favoriteProductIds)].slice(0, maxFav),
     orders: archived.kept,
     monthlySummaries: archived.summaries,
     addresses: Array.isArray(data.addresses) ? data.addresses.slice(0, 10) : [],
     myReviews: Array.isArray(data.myReviews) ? data.myReviews.slice(0, 20) : [],
     recentEvents: Array.isArray(data.recentEvents) ? data.recentEvents.slice(0, 6) : [],
+    browsingHistory: Array.isArray(data.browsingHistory) ? data.browsingHistory.slice(0, SHOP_MAX_CHAR_BROWSING) : [],
+    payForMeRequests: Array.isArray(data.payForMeRequests) ? data.payForMeRequests.slice(0, SHOP_MAX_PAY_FOR_ME) : [],
+    syncedScheduleIds: Array.isArray(data.syncedScheduleIds) ? data.syncedScheduleIds.slice(-40) : [],
     coupons: Array.isArray(data.coupons) ? data.coupons.slice(0, 30) : [],
     updatedAt: new Date().toISOString(),
   };
@@ -1182,6 +1192,10 @@ function compactShopAccountData(data: ShopAccountData): ShopAccountData {
   let guard = 0;
   while (utf8Bytes(JSON.stringify(next)) > SHOP_ACCOUNT_MAX_BYTES && guard < 60) {
     guard += 1;
+    if (next.browsingHistory.length > 10) {
+      next.browsingHistory.pop();
+      continue;
+    }
     // 1. 优先压缩更早已完成/已取消订单的冗余时间线详情
     const oldCompletedIdx = (() => {
       for (let i = next.orders.length - 1; i >= 0; i -= 1) {
@@ -1205,6 +1219,10 @@ function compactShopAccountData(data: ShopAccountData): ShopAccountData {
     }
     if (next.favoriteProductIds.length > 10) {
       next.favoriteProductIds.pop();
+      continue;
+    }
+    if (next.browsingHistory.length > 4) {
+      next.browsingHistory.pop();
       continue;
     }
     // 2. 将最老的订单并入月度汇总以严格守住 10KB 红线
@@ -1244,6 +1262,10 @@ export function loadShopAccountData(accountId: string = USER_ACCOUNT_ID): ShopAc
       addresses: Array.isArray(parsed.addresses) ? parsed.addresses : [],
       myReviews: Array.isArray(parsed.myReviews) ? parsed.myReviews : [],
       recentEvents: Array.isArray(parsed.recentEvents) ? parsed.recentEvents : [],
+      browsingHistory: Array.isArray(parsed.browsingHistory) ? parsed.browsingHistory : [],
+      payForMeRequests: Array.isArray(parsed.payForMeRequests) ? parsed.payForMeRequests : [],
+      lastHabitShopDate: typeof parsed.lastHabitShopDate === "string" ? parsed.lastHabitShopDate : undefined,
+      syncedScheduleIds: Array.isArray(parsed.syncedScheduleIds) ? parsed.syncedScheduleIds : [],
       coupons: Array.isArray(parsed.coupons) ? parsed.coupons : [],
       updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : new Date().toISOString(),
     };
