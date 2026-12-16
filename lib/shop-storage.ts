@@ -17,9 +17,13 @@ import type {
   ShopCartItem,
   ShopCategoryDef,
   ShopConfig,
+  ShopDistanceLevel,
   ShopDomainEventKind,
   ShopGeoCity,
   ShopGeoStore,
+  ShopLogisticsSettings,
+  ShopMonthlySummary,
+  ShopOrder,
   ShopProduct,
   ShopQueryCacheSlot,
   ShopReviewCacheEntry,
@@ -156,15 +160,42 @@ export const STORE_TIER_PRICE_MULTIPLIER: Record<ShopStoreTier, [number, number]
 };
 
 /** 距离等级默认时效与运费配置（供详情估算、客服事实注入与阶段 B 复用） */
+export const DEFAULT_SHOP_LOGISTICS_SETTINGS: ShopLogisticsSettings = {
+  distanceTiers: {
+    0: { label: "同区直达", minHours: 6, maxHours: 24, shippingFee: 0, freeThreshold: 0 },
+    1: { label: "同城配送", minHours: 12, maxHours: 36, shippingFee: 6, freeThreshold: 49 },
+    2: { label: "邻近城市", minHours: 24, maxHours: 60, shippingFee: 8, freeThreshold: 88 },
+    3: { label: "跨区域干线", minHours: 48, maxHours: 96, shippingFee: 12, freeThreshold: 128 },
+    4: { label: "远程专线", minHours: 72, maxHours: 144, shippingFee: 18, freeThreshold: 199 },
+  },
+  autoConfirmDays: 7,
+  anomalyRates: {
+    delay: 0.06,
+    lost: 0.008,
+    damaged: 0.015,
+    rejected: 0.005,
+  },
+  extremeWeatherDelayRate: 0.35,
+  enableWeatherEffect: true,
+  weatherOverride: "auto",
+};
+
+export function formatDistanceEtaText(minHours: number, maxHours: number): string {
+  const minDays = Math.max(1, Math.round(minHours / 24));
+  const maxDays = Math.max(minDays, Math.ceil(maxHours / 24));
+  if (maxHours <= 24) return "预计次日达（约 1 天）";
+  return minDays === maxDays ? `预计 ${minDays} 天送达` : `预计 ${minDays}–${maxDays} 天送达`;
+}
+
 export const DISTANCE_LEVEL_CONFIG: Record<
-  0 | 1 | 2 | 3 | 4,
+  ShopDistanceLevel,
   { label: string; minHours: number; maxHours: number; etaText: string; shippingFee: number; freeThreshold: number }
 > = {
-  0: { label: "同区直达", minHours: 6, maxHours: 24, etaText: "预计次日达（约 1 天）", shippingFee: 0, freeThreshold: 0 },
-  1: { label: "同城配送", minHours: 12, maxHours: 36, etaText: "预计 1–2 天送达", shippingFee: 6, freeThreshold: 49 },
-  2: { label: "邻近城市", minHours: 24, maxHours: 60, etaText: "预计 2–3 天送达", shippingFee: 8, freeThreshold: 88 },
-  3: { label: "跨区域干线", minHours: 48, maxHours: 96, etaText: "预计 3–4 天送达", shippingFee: 12, freeThreshold: 128 },
-  4: { label: "远程专线", minHours: 72, maxHours: 144, etaText: "预计 4–6 天送达", shippingFee: 18, freeThreshold: 199 },
+  0: { ...DEFAULT_SHOP_LOGISTICS_SETTINGS.distanceTiers[0], etaText: formatDistanceEtaText(6, 24) },
+  1: { ...DEFAULT_SHOP_LOGISTICS_SETTINGS.distanceTiers[1], etaText: formatDistanceEtaText(12, 36) },
+  2: { ...DEFAULT_SHOP_LOGISTICS_SETTINGS.distanceTiers[2], etaText: formatDistanceEtaText(24, 60) },
+  3: { ...DEFAULT_SHOP_LOGISTICS_SETTINGS.distanceTiers[3], etaText: formatDistanceEtaText(48, 96) },
+  4: { ...DEFAULT_SHOP_LOGISTICS_SETTINGS.distanceTiers[4], etaText: formatDistanceEtaText(72, 144) },
 };
 
 const PRODUCT_SWATCH_PALETTES: Array<{ bg: string; fg: string }> = [
@@ -265,12 +296,54 @@ const accountWriteTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
 // ── 1. 配置（shop:config）与独立 API 绑定 ─────────────────────────────
 
+function normalizeLogisticsSettings(raw?: Partial<ShopLogisticsSettings>): ShopLogisticsSettings {
+  const def = DEFAULT_SHOP_LOGISTICS_SETTINGS;
+  const tiers = { ...def.distanceTiers };
+  if (raw?.distanceTiers && typeof raw.distanceTiers === "object") {
+    for (const lvl of [0, 1, 2, 3, 4] as ShopDistanceLevel[]) {
+      const t = raw.distanceTiers[lvl];
+      if (!t) continue;
+      const minH = Math.max(1, Math.min(240, Math.round(Number(t.minHours) || def.distanceTiers[lvl].minHours)));
+      const maxH = Math.max(minH, Math.min(360, Math.round(Number(t.maxHours) || def.distanceTiers[lvl].maxHours)));
+      tiers[lvl] = {
+        label: (t.label || def.distanceTiers[lvl].label).trim().slice(0, 10),
+        minHours: minH,
+        maxHours: maxH,
+        shippingFee: Math.max(0, Math.min(200, Math.round(Number(t.shippingFee ?? def.distanceTiers[lvl].shippingFee)))),
+        freeThreshold: Math.max(0, Math.min(9999, Math.round(Number(t.freeThreshold ?? def.distanceTiers[lvl].freeThreshold)))),
+      };
+    }
+  }
+  const clampRate = (v: unknown, fb: number) => {
+    const n = Number(v);
+    return Number.isFinite(n) ? Math.min(1, Math.max(0, Number(n.toFixed(4)))) : fb;
+  };
+  const weatherOpt = raw?.weatherOverride;
+  const validWeather = weatherOpt === "sunny" || weatherOpt === "rain" || weatherOpt === "storm" || weatherOpt === "blizzard" || weatherOpt === "typhoon"
+    ? weatherOpt
+    : "auto";
+  return {
+    distanceTiers: tiers,
+    autoConfirmDays: Math.min(30, Math.max(1, Math.round(Number(raw?.autoConfirmDays) || def.autoConfirmDays))),
+    anomalyRates: {
+      delay: clampRate(raw?.anomalyRates?.delay, def.anomalyRates.delay),
+      lost: clampRate(raw?.anomalyRates?.lost, def.anomalyRates.lost),
+      damaged: clampRate(raw?.anomalyRates?.damaged, def.anomalyRates.damaged),
+      rejected: clampRate(raw?.anomalyRates?.rejected, def.anomalyRates.rejected),
+    },
+    extremeWeatherDelayRate: clampRate(raw?.extremeWeatherDelayRate, def.extremeWeatherDelayRate),
+    enableWeatherEffect: raw?.enableWeatherEffect !== false,
+    weatherOverride: validWeather,
+  };
+}
+
 export function buildDefaultShopConfig(): ShopConfig {
   return {
     apiBind: { mode: "follow_chat" },
     priceOutlierMinRatio: 0.25,
     priceOutlierMaxRatio: 4.0,
     categories: DEFAULT_SHOP_CATEGORIES.map(c => ({ ...c })),
+    logistics: normalizeLogisticsSettings(),
     updatedAt: new Date().toISOString(),
   };
 }
@@ -312,6 +385,7 @@ export function loadShopConfig(): ShopConfig {
       priceOutlierMinRatio: Number.isFinite(minRatio) ? Math.min(0.8, Math.max(0.05, minRatio)) : def.priceOutlierMinRatio,
       priceOutlierMaxRatio: Number.isFinite(maxRatio) ? Math.min(20, Math.max(1.5, maxRatio)) : def.priceOutlierMaxRatio,
       categories: cats,
+      logistics: normalizeLogisticsSettings(parsed.logistics),
       updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : def.updatedAt,
     };
     return configCache;
@@ -330,6 +404,7 @@ export function saveShopConfig(next: Partial<ShopConfig>): ShopConfig {
     priceOutlierMinRatio: Math.min(0.8, Math.max(0.05, Number(next.priceOutlierMinRatio ?? current.priceOutlierMinRatio) || 0.25)),
     priceOutlierMaxRatio: Math.min(20, Math.max(1.5, Number(next.priceOutlierMaxRatio ?? current.priceOutlierMaxRatio) || 4.0)),
     categories: (next.categories && next.categories.length > 0 ? next.categories : current.categories).slice(0, 16),
+    logistics: normalizeLogisticsSettings(next.logistics ?? current.logistics),
     updatedAt: new Date().toISOString(),
   };
   configCache = merged;
@@ -526,9 +601,27 @@ export function resolveOrRegisterShipCity(cityName?: string): ShopGeoCity {
   return geo.cities[seededInt(`geo_fallback:${Date.now()}`, 0, geo.cities.length - 1)] ?? geo.cities[0];
 }
 
+export function registerOrUpdateGeoCity(city: ShopGeoCity): ShopGeoCity {
+  const geo = loadShopGeo();
+  const existingIdx = geo.cities.findIndex(c => c.id === city.id || c.name === city.name);
+  const nextCities = [...geo.cities];
+  if (existingIdx >= 0) {
+    nextCities[existingIdx] = { ...nextCities[existingIdx], ...city };
+  } else {
+    nextCities.push(city);
+  }
+  const next = trimGeoStoreToLimit({ ...geo, cities: nextCities });
+  geoCache = next;
+  if (typeof window !== "undefined") {
+    kvSet(SHOP_GEO_KEY, JSON.stringify(next));
+    emitShopUpdated("geo");
+  }
+  return city;
+}
+
 export function getCityDeliveryEstimate(shipFromCityId: string): {
   destCityName: string;
-  distanceLevel: 0 | 1 | 2 | 3 | 4;
+  distanceLevel: ShopDistanceLevel;
   label: string;
   etaText: string;
   shippingFee: number;
@@ -537,18 +630,18 @@ export function getCityDeliveryEstimate(shipFromCityId: string): {
   const geo = loadShopGeo();
   const dest = geo.cities.find(c => c.id === geo.localCityId) ?? geo.cities[0];
   const origin = geo.cities.find(c => c.id === shipFromCityId);
-  let level: 0 | 1 | 2 | 3 | 4 = origin?.distanceLevel ?? 2;
+  let level: ShopDistanceLevel = origin?.distanceLevel ?? 2;
   if (origin && dest && origin.id === dest.id) {
     level = 1;
   }
-  const cfg = DISTANCE_LEVEL_CONFIG[level];
+  const tierCfg = loadShopConfig().logistics.distanceTiers[level] ?? DISTANCE_LEVEL_CONFIG[level];
   return {
     destCityName: dest?.name || "本地",
     distanceLevel: level,
-    label: cfg.label,
-    etaText: cfg.etaText,
-    shippingFee: cfg.shippingFee,
-    freeThreshold: cfg.freeThreshold,
+    label: tierCfg.label,
+    etaText: formatDistanceEtaText(tierCfg.minHours, tierCfg.maxHours),
+    shippingFee: tierCfg.shippingFee,
+    freeThreshold: tierCfg.freeThreshold,
   };
 }
 
@@ -896,12 +989,13 @@ export function updateServiceProposalStatus(
   storeId: string,
   proposalId: string,
   status: "accepted" | "rejected" | "deferred_stage_b",
+  resolutionNote?: string,
 ): ShopServiceMessage[] {
   const cache = loadShopCache();
   const prev = cache.serviceThreads[storeId]?.messages ?? [];
   const nextMsgs = prev.map(m =>
     m.proposal && m.proposal.id === proposalId
-      ? { ...m, proposal: { ...m.proposal, status } }
+      ? { ...m, proposal: { ...m.proposal, status, ...(resolutionNote ? { resolutionNote } : {}) } }
       : m,
   );
   saveShopCache(
@@ -1026,35 +1120,102 @@ function createEmptyShopAccountData(accountId: string): ShopAccountData {
     cart: [],
     favoriteProductIds: [],
     orders: [],
+    monthlySummaries: [],
     addresses: [],
+    myReviews: [],
+    recentEvents: [],
     coupons: [],
     updatedAt: new Date().toISOString(),
   };
 }
 
+function archiveOverflowOrdersToSummaries(
+  orders: ShopOrder[],
+  existingSummaries: ShopMonthlySummary[],
+  maxHotOrders = 50,
+): { kept: ShopOrder[]; summaries: ShopMonthlySummary[] } {
+  if (orders.length <= maxHotOrders) {
+    return { kept: orders, summaries: existingSummaries };
+  }
+  const kept = orders.slice(0, maxHotOrders);
+  const overflow = orders.slice(maxHotOrders);
+  const byMonth = new Map<string, ShopMonthlySummary>();
+  for (const s of existingSummaries) {
+    byMonth.set(s.month, { ...s, byCategory: { ...s.byCategory } });
+  }
+  for (const ord of overflow) {
+    const month = (ord.createdAt || "").slice(0, 7) || formatIsoDate(new Date()).slice(0, 7);
+    const bucket = byMonth.get(month) ?? { month, orderCount: 0, totalSpent: 0, byCategory: {} };
+    bucket.orderCount += 1;
+    if (ord.status !== "canceled" && ord.status !== "refunded") {
+      bucket.totalSpent += ord.paidAmount || 0;
+    }
+    const cat = ord.items[0]?.categoryId || "other";
+    bucket.byCategory[cat] = (bucket.byCategory[cat] || 0) + 1;
+    byMonth.set(month, bucket);
+  }
+  const summaries = Array.from(byMonth.values())
+    .sort((a, b) => b.month.localeCompare(a.month))
+    .slice(0, 12);
+  return { kept, summaries };
+}
+
 function compactShopAccountData(data: ShopAccountData): ShopAccountData {
+  const archived = archiveOverflowOrdersToSummaries(
+    Array.isArray(data.orders) ? data.orders : [],
+    Array.isArray(data.monthlySummaries) ? data.monthlySummaries : [],
+    50,
+  );
   const next: ShopAccountData = {
     ...data,
     cart: data.cart.slice(0, SHOP_MAX_CART_ITEMS),
     favoriteProductIds: [...new Set(data.favoriteProductIds)].slice(0, SHOP_MAX_FAVORITES),
-    orders: Array.isArray(data.orders) ? data.orders.slice(0, 50) : [],
+    orders: archived.kept,
+    monthlySummaries: archived.summaries,
     addresses: Array.isArray(data.addresses) ? data.addresses.slice(0, 10) : [],
+    myReviews: Array.isArray(data.myReviews) ? data.myReviews.slice(0, 20) : [],
+    recentEvents: Array.isArray(data.recentEvents) ? data.recentEvents.slice(0, 6) : [],
     coupons: Array.isArray(data.coupons) ? data.coupons.slice(0, 30) : [],
     updatedAt: new Date().toISOString(),
   };
+
   let guard = 0;
-  while (utf8Bytes(JSON.stringify(next)) > SHOP_ACCOUNT_MAX_BYTES && guard < 40) {
+  while (utf8Bytes(JSON.stringify(next)) > SHOP_ACCOUNT_MAX_BYTES && guard < 60) {
     guard += 1;
+    // 1. 优先压缩更早已完成/已取消订单的冗余时间线详情
+    const oldCompletedIdx = (() => {
+      for (let i = next.orders.length - 1; i >= 0; i -= 1) {
+        if (next.orders[i].timeline.length > 2 && ["completed", "canceled", "refunded"].includes(next.orders[i].status)) {
+          return i;
+        }
+      }
+      return -1;
+    })();
+    if (oldCompletedIdx >= 0) {
+      const ord = next.orders[oldCompletedIdx];
+      next.orders[oldCompletedIdx] = {
+        ...ord,
+        timeline: [ord.timeline[0], ord.timeline[ord.timeline.length - 1]].filter(Boolean),
+      };
+      continue;
+    }
+    if (next.myReviews.length > 6) {
+      next.myReviews.pop();
+      continue;
+    }
     if (next.favoriteProductIds.length > 10) {
       next.favoriteProductIds.pop();
       continue;
     }
-    if (next.cart.length > 15) {
-      next.cart.pop();
+    // 2. 将最老的订单并入月度汇总以严格守住 10KB 红线
+    if (next.orders.length > 6) {
+      const shrink = archiveOverflowOrdersToSummaries(next.orders, next.monthlySummaries, next.orders.length - 2);
+      next.orders = shrink.kept;
+      next.monthlySummaries = shrink.summaries;
       continue;
     }
-    if (next.orders.length > 10) {
-      next.orders.pop();
+    if (next.cart.length > 15) {
+      next.cart.pop();
       continue;
     }
     break;
@@ -1078,8 +1239,11 @@ export function loadShopAccountData(accountId: string = USER_ACCOUNT_ID): ShopAc
       accountId,
       cart: Array.isArray(parsed.cart) ? parsed.cart : [],
       favoriteProductIds: Array.isArray(parsed.favoriteProductIds) ? parsed.favoriteProductIds : [],
-      orders: Array.isArray(parsed.orders) ? parsed.orders : [],
+      orders: Array.isArray(parsed.orders) ? (parsed.orders as ShopOrder[]) : [],
+      monthlySummaries: Array.isArray(parsed.monthlySummaries) ? parsed.monthlySummaries : [],
       addresses: Array.isArray(parsed.addresses) ? parsed.addresses : [],
+      myReviews: Array.isArray(parsed.myReviews) ? parsed.myReviews : [],
+      recentEvents: Array.isArray(parsed.recentEvents) ? parsed.recentEvents : [],
       coupons: Array.isArray(parsed.coupons) ? parsed.coupons : [],
       updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : new Date().toISOString(),
     };

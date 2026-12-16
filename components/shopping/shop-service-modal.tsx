@@ -4,6 +4,7 @@ import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { AlertCircle, CheckCircle2, Headphones, Loader2, Send, ShieldCheck, X } from "lucide-react";
 
 import { sendShopServiceMessage } from "@/lib/shop-catalog-engine";
+import { executeServiceProposalOnStore } from "@/lib/shop-order-engine";
 import {
   buildServiceFactsForStore,
   getStoreServiceMessages,
@@ -59,10 +60,30 @@ export function ShopServiceModal({ store, product, onClose }: ShopServiceModalPr
     void handleSend();
   }
 
-  function handleProposalAction(proposalId: string, decision: "confirm" | "reject") {
-    // 阶段 A 明确边界：客服只能提议退款/改地址，实际订单修改与账户退款执行将在阶段 B 挂接订单系统
-    const status = decision === "reject" ? "rejected" : "deferred_stage_b";
-    setMessages(updateServiceProposalStatus(store.id, proposalId, status));
+  async function handleProposalAction(proposalId: string, decision: "confirm" | "reject") {
+    const targetMsg = messages.find(m => m.proposal?.id === proposalId);
+    const prop = targetMsg?.proposal;
+    if (!prop) return;
+    if (decision === "reject") {
+      setMessages(updateServiceProposalStatus(store.id, proposalId, "rejected", "买家已取消该提议"));
+      return;
+    }
+    setSending(true);
+    const res = await executeServiceProposalOnStore({
+      storeId: store.id,
+      action: prop.action,
+      reason: prop.reason,
+      suggestedAddress: prop.suggestedAddress,
+    });
+    setSending(false);
+    setMessages(
+      updateServiceProposalStatus(
+        store.id,
+        proposalId,
+        res.ok ? "accepted" : "rejected",
+        res.note,
+      ),
+    );
   }
 
   return (
@@ -292,7 +313,7 @@ export function ShopServiceModal({ store, product, onClose }: ShopServiceModalPr
                       <div style={{ display: "flex", gap: "8px", marginTop: "2px" }}>
                         <button
                           type="button"
-                          onClick={() => handleProposalAction(msg.proposal!.id, "reject")}
+                          onClick={() => void handleProposalAction(msg.proposal!.id, "reject")}
                           style={{
                             flex: 1,
                             border: "1px solid #fed7aa",
@@ -309,7 +330,7 @@ export function ShopServiceModal({ store, product, onClose }: ShopServiceModalPr
                         </button>
                         <button
                           type="button"
-                          onClick={() => handleProposalAction(msg.proposal!.id, "confirm")}
+                          onClick={() => void handleProposalAction(msg.proposal!.id, "confirm")}
                           style={{
                             flex: 1.2,
                             border: "none",
@@ -325,13 +346,15 @@ export function ShopServiceModal({ store, product, onClose }: ShopServiceModalPr
                           提交代码校验
                         </button>
                       </div>
-                    ) : msg.proposal.status === "deferred_stage_b" ? (
+                    ) : msg.proposal.status === "accepted" ? (
                       <div style={{ display: "flex", alignItems: "center", gap: "5px", fontSize: "11px", color: "#15803d" }}>
                         <CheckCircle2 size={13} />
-                        <span>已记录提议（待阶段 B 订单与售后模块接入后执行校验与退款）</span>
+                        <span>{msg.proposal.resolutionNote || "已通过代码校验并执行"}</span>
                       </div>
                     ) : (
-                      <div style={{ fontSize: "11px", color: "#71717a" }}>已取消该提议</div>
+                      <div style={{ fontSize: "11px", color: "#71717a" }}>
+                        {msg.proposal.resolutionNote || "未执行该提议"}
+                      </div>
                     )}
                   </div>
                 )}

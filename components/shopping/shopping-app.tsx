@@ -26,6 +26,8 @@ import {
 } from "lucide-react";
 
 import { BlackMarketApp } from "@/components/shopping/black-market-app";
+import { ShopCheckoutModal } from "@/components/shopping/shop-checkout-modal";
+import { ShopOrderViews } from "@/components/shopping/shop-order-views";
 import { ShopProductDetail } from "@/components/shopping/shop-product-detail";
 import { ShopServiceModal } from "@/components/shopping/shop-service-modal";
 import { ShopSettingsModal } from "@/components/shopping/shop-settings-modal";
@@ -52,7 +54,7 @@ import {
   toggleFavoriteProduct,
   updateShopCartQuantity,
 } from "@/lib/shop-storage";
-import type { ShopCategoryDef, ShopProduct, ShopSku, ShopStore } from "@/lib/shop-types";
+import type { ShopCategoryDef, ShopOrderItem, ShopProduct, ShopSku, ShopStore } from "@/lib/shop-types";
 import { loadShoppingState } from "@/lib/shopping-storage";
 import type { ShoppingOrder } from "@/lib/shopping-types";
 
@@ -104,7 +106,13 @@ export function ShoppingApp({ onClose, visible = true, onIdle, onBusyChange }: S
   const [loading, setLoading] = useState(false);
   const [browseError, setBrowseError] = useState<string | null>(null);
   const [toast, setToast] = useState<{ ok: boolean; text: string } | null>(null);
-  const [stageBCheckoutNotice, setStageBCheckoutNotice] = useState(false);
+  const [checkoutPayload, setCheckoutPayload] = useState<{
+    mode: "checkout" | "address_only";
+    items: ShopOrderItem[];
+    clearCartKeys?: string[];
+  } | null>(null);
+  const [focusedOrderId, setFocusedOrderId] = useState<string | null>(null);
+  const [showLegacyOrders, setShowLegacyOrders] = useState(false);
 
   // 弹窗与彩蛋
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -636,26 +644,46 @@ export function ShoppingApp({ onClose, visible = true, onIdle, onBusyChange }: S
           </div>
         </div>
 
-        <button
-          type="button"
-          aria-label="商城设置"
-          onClick={() => setSettingsOpen(true)}
-          style={{
-            width: "38px",
-            height: "38px",
-            borderRadius: "50%",
-            border: "1px solid #eaeaea",
-            background: "#fff",
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "center",
-            color: "#333",
-            flexShrink: 0,
-            cursor: "pointer",
-          }}
-        >
-          <Settings2 size={18} />
-        </button>
+        <div style={{ display: "flex", alignItems: "center", gap: "8px", flexShrink: 0 }}>
+          <button
+            type="button"
+            aria-label="收货地址簿"
+            onClick={() => setCheckoutPayload({ mode: "address_only", items: [] })}
+            style={{
+              width: "38px",
+              height: "38px",
+              borderRadius: "50%",
+              border: "1px solid #eaeaea",
+              background: "#fff",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "center",
+              color: "#333",
+              cursor: "pointer",
+            }}
+          >
+            <MapPin size={17} />
+          </button>
+          <button
+            type="button"
+            aria-label="商城设置"
+            onClick={() => setSettingsOpen(true)}
+            style={{
+              width: "38px",
+              height: "38px",
+              borderRadius: "50%",
+              border: "1px solid #eaeaea",
+              background: "#fff",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "center",
+              color: "#333",
+              cursor: "pointer",
+            }}
+          >
+            <Settings2 size={18} />
+          </button>
+        </div>
       </header>
 
       {/* 黑市彩蛋转场 */}
@@ -697,6 +725,28 @@ export function ShoppingApp({ onClose, visible = true, onIdle, onBusyChange }: S
             isFavorite={favoriteSet.has(selectedProduct.id)}
             onToggleFavorite={handleToggleFavorite}
             onAddToCart={handleAddToCart}
+            onBuyNow={(prod, sku, qty) => {
+              setCheckoutPayload({
+                mode: "checkout",
+                items: [
+                  {
+                    productId: prod.id,
+                    skuId: sku.id,
+                    storeId: prod.storeId,
+                    storeName: prod.storeName,
+                    categoryId: prod.categoryId,
+                    productName: prod.name,
+                    skuName: sku.name,
+                    icon: prod.icon,
+                    toneIdx: prod.toneIdx,
+                    unitPrice: getSkuFinalPrice(prod, sku),
+                    quantity: qty,
+                    shipFromCityId: prod.shipFromCityId,
+                    shipFromCityName: prod.shipFromCityName,
+                  },
+                ],
+              });
+            }}
             onOpenStore={handleOpenStore}
             onOpenService={(st, prod) => setServiceContext({ store: st, product: prod })}
           />
@@ -1159,7 +1209,31 @@ export function ShoppingApp({ onClose, visible = true, onIdle, onBusyChange }: S
                     </div>
                     <button
                       type="button"
-                      onClick={() => setStageBCheckoutNotice(true)}
+                      onClick={() => {
+                        const orderItems: ShopOrderItem[] = accountData.cart.map(ci => {
+                          const prod = cache.products[ci.productId];
+                          return {
+                            productId: ci.productId,
+                            skuId: ci.skuId,
+                            storeId: ci.storeId,
+                            storeName: ci.storeName,
+                            categoryId: ci.categoryId,
+                            productName: ci.productName,
+                            skuName: ci.skuName,
+                            icon: ci.icon,
+                            toneIdx: ci.toneIdx,
+                            unitPrice: ci.currentUnitPrice,
+                            quantity: ci.quantity,
+                            shipFromCityId: prod?.shipFromCityId || "",
+                            shipFromCityName: ci.shipFromCityName,
+                          };
+                        });
+                        setCheckoutPayload({
+                          mode: "checkout",
+                          items: orderItems,
+                          clearCartKeys: accountData.cart.map(c => c.key),
+                        });
+                      }}
                       style={{
                         border: "none",
                         borderRadius: "14px",
@@ -1174,11 +1248,6 @@ export function ShoppingApp({ onClose, visible = true, onIdle, onBusyChange }: S
                       去结算 ({cartBadgeCount})
                     </button>
                   </div>
-                  {stageBCheckoutNotice && (
-                    <div style={{ padding: "9px 11px", borderRadius: "12px", background: "#fff7ed", color: "#9a3412", fontSize: "12px", lineHeight: 1.5 }}>
-                      当前已完成【阶段 A：商品、店铺、评价、客服与购物车】。地址簿、运费计算、账户 pay/副卡扣款与惰性物流时间线将在【阶段 B】接入，本阶段不改动账户余额。
-                    </div>
-                  )}
                 </div>
               </>
             )}
@@ -1220,40 +1289,37 @@ export function ShoppingApp({ onClose, visible = true, onIdle, onBusyChange }: S
             )}
           </div>
         ) : (
-          /* 7. 订单 Tab（阶段 A 只读兼容旧存量订单，零轮询） */
-          <div style={{ display: "flex", flexDirection: "column", gap: "10px" }}>
-            <div style={{ padding: "10px 12px", borderRadius: "14px", background: "#fff", border: "1px solid #ececef", fontSize: "12px", color: "#52525b", lineHeight: 1.5 }}>
-              全新订单状态机、地址簿、惰性物流时间线与售后系统将在【阶段 B】上线。下方为您保留的历史订单记录（只读）。
-            </div>
-            {legacyOrders.length === 0 ? (
-              <div style={{ background: "#fff", borderRadius: "18px", padding: "32px 16px", textAlign: "center", color: "#71717a", fontSize: "calc(12.5px*var(--app-text-scale,1))" }}>
-                暂无历史订单记录。
-              </div>
-            ) : (
-              legacyOrders.slice(0, SHOP_PAGE_SIZE).map(order => (
-                <div
-                  key={order.id}
-                  style={{
-                    background: "#fff",
-                    borderRadius: "16px",
-                    padding: "13px 14px",
-                    boxShadow: "0 3px 12px rgba(0,0,0,0.025)",
-                    display: "flex",
-                    flexDirection: "column",
-                    gap: "5px",
-                  }}
+          /* 7. 订单 Tab（阶段 B 完整状态机、SVG 物流、售后与评价，零轮询；下方折叠保留旧历史只读记录） */
+          <div style={{ display: "flex", flexDirection: "column", gap: "12px" }}>
+            <ShopOrderViews
+              accountId={USER_ACCOUNT_ID}
+              initialOrderId={focusedOrderId}
+              onOrderDetailOpenChange={id => setFocusedOrderId(id)}
+            />
+            {legacyOrders.length > 0 && !focusedOrderId && (
+              <div style={{ background: "#fff", borderRadius: "16px", padding: "11px 13px", border: "1px solid #ececef" }}>
+                <button
+                  type="button"
+                  onClick={() => setShowLegacyOrders(v => !v)}
+                  style={{ width: "100%", border: "none", background: "transparent", display: "flex", alignItems: "center", justifyContent: "space-between", fontSize: "12px", fontWeight: 600, color: "#71717a", cursor: "pointer" }}
                 >
-                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px" }}>
-                    <strong style={{ fontSize: "13px", color: "#18181b" }}>{order.merchantLabel}</strong>
-                    <span style={{ fontSize: "11px", color: "#ea580c", fontWeight: 700 }}>{order.statusLabel}</span>
+                  <span>历史旧版订单归档（{legacyOrders.length} 单，只读）</span>
+                  <span>{showLegacyOrders ? "收起" : "展开"}</span>
+                </button>
+                {showLegacyOrders && (
+                  <div style={{ display: "flex", flexDirection: "column", gap: "8px", marginTop: "10px" }}>
+                    {legacyOrders.slice(0, SHOP_PAGE_SIZE).map(order => (
+                      <div key={order.id} style={{ padding: "9px 10px", borderRadius: "12px", background: "#fafafa", fontSize: "11.5px", color: "#52525b" }}>
+                        <div style={{ display: "flex", justifyContent: "space-between" }}>
+                          <strong style={{ color: "#27272a" }}>{order.merchantLabel}</strong>
+                          <span>{order.statusLabel} · {order.totalLabel}</span>
+                        </div>
+                        <div style={{ marginTop: "2px" }}>{order.summary}</div>
+                      </div>
+                    ))}
                   </div>
-                  <div style={{ fontSize: "12px", color: "#52525b" }}>{order.summary}</div>
-                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", fontSize: "11px", color: "#a1a1aa" }}>
-                    <span>{order.timeLabel}</span>
-                    <strong style={{ color: "#18181b", fontSize: "13px" }}>{order.totalLabel}</strong>
-                  </div>
-                </div>
-              ))
+                )}
+              </div>
             )}
           </div>
         )}
@@ -1315,7 +1381,7 @@ export function ShoppingApp({ onClose, visible = true, onIdle, onBusyChange }: S
                 setSelectedTab(tab.id);
                 setSelectedProductId(null);
                 setSelectedStoreId(null);
-                setStageBCheckoutNotice(false);
+                setFocusedOrderId(null);
                 if (tab.id !== "home") setBrowseState(null);
                 resetScroll();
               }}
@@ -1369,6 +1435,25 @@ export function ShoppingApp({ onClose, visible = true, onIdle, onBusyChange }: S
           store={serviceContext.store}
           product={serviceContext.product}
           onClose={() => setServiceContext(null)}
+        />
+      )}
+
+      {/* 下单确认与地址簿弹窗 */}
+      {checkoutPayload && (
+        <ShopCheckoutModal
+          mode={checkoutPayload.mode}
+          items={checkoutPayload.items}
+          clearCartKeys={checkoutPayload.clearCartKeys}
+          accountId={USER_ACCOUNT_ID}
+          onClose={() => setCheckoutPayload(null)}
+          onOrderCreated={order => {
+            setSelectedProductId(null);
+            setSelectedStoreId(null);
+            setSelectedTab("orders");
+            setFocusedOrderId(order.id);
+            setVersion(v => v + 1);
+            showToast(`下单成功，已付款 ¥${order.paidAmount}`);
+          }}
         />
       )}
 

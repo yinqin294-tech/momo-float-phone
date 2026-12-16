@@ -34,6 +34,7 @@ type ShopProductDetailProps = {
   isFavorite: boolean;
   onToggleFavorite: (productId: string) => void;
   onAddToCart: (product: ShopProduct, sku: ShopSku, quantity: number) => { ok: boolean; error?: string };
+  onBuyNow?: (product: ShopProduct, sku: ShopSku, quantity: number) => void;
   onOpenStore: (storeId: string) => void;
   onOpenService: (store: ShopStore, product: ShopProduct) => void;
 };
@@ -50,6 +51,7 @@ export function ShopProductDetail({
   isFavorite,
   onToggleFavorite,
   onAddToCart,
+  onBuyNow,
   onOpenStore,
   onOpenService,
 }: ShopProductDetailProps) {
@@ -361,23 +363,43 @@ export function ShopProductDetail({
             onClick={handleAddCart}
             style={{
               flex: 1,
-              border: "none",
+              border: skuSoldOut ? "none" : "1px solid #fed7aa",
               borderRadius: "14px",
-              padding: "11px 16px",
-              background: skuSoldOut ? "#e4e4e7" : "#ff6b00",
-              color: skuSoldOut ? "#a1a1aa" : "#fff",
-              fontSize: "calc(13px*var(--app-text-scale,1))",
+              padding: "10px 10px",
+              background: skuSoldOut ? "#e4e4e7" : "#fff7ed",
+              color: skuSoldOut ? "#a1a1aa" : "#ea580c",
+              fontSize: "calc(12.5px*var(--app-text-scale,1))",
               fontWeight: 700,
               display: "inline-flex",
               alignItems: "center",
               justifyContent: "center",
-              gap: "6px",
+              gap: "5px",
               cursor: skuSoldOut ? "not-allowed" : "pointer",
             }}
           >
-            <ShoppingCart size={16} />
-            {skuSoldOut ? "暂时缺货" : `加入购物车 · ¥${unitPrice * quantity}`}
+            <ShoppingCart size={15} />
+            {skuSoldOut ? "缺货" : "加购"}
           </button>
+          {onBuyNow && (
+            <button
+              type="button"
+              disabled={skuSoldOut}
+              onClick={() => activeSku && onBuyNow(product, activeSku, quantity)}
+              style={{
+                flex: 1.25,
+                border: "none",
+                borderRadius: "14px",
+                padding: "10px 12px",
+                background: skuSoldOut ? "#e4e4e7" : "#ff6b00",
+                color: skuSoldOut ? "#a1a1aa" : "#fff",
+                fontSize: "calc(12.5px*var(--app-text-scale,1))",
+                fontWeight: 700,
+                cursor: skuSoldOut ? "not-allowed" : "pointer",
+              }}
+            >
+              {skuSoldOut ? "暂时缺货" : `立即购买 ¥${unitPrice * quantity}`}
+            </button>
+          )}
         </div>
 
         {cartNotice && (

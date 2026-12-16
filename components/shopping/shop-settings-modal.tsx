@@ -6,12 +6,13 @@ import { Check, Cpu, Database, Plus, RotateCcw, Settings2, Sliders, Trash2, X } 
 import { loadApiConfigs } from "@/lib/settings-storage";
 import {
   DEFAULT_SHOP_CATEGORIES,
+  DEFAULT_SHOP_LOGISTICS_SETTINGS,
   clearShopCache,
   getShopStorageStats,
   loadShopConfig,
   saveShopConfig,
 } from "@/lib/shop-storage";
-import type { ShopApiBindConfig, ShopCategoryDef } from "@/lib/shop-types";
+import type { ShopApiBindConfig, ShopCategoryDef, ShopDistanceLevel, ShopLogisticsSettings } from "@/lib/shop-types";
 
 type ShopSettingsModalProps = {
   onClose: () => void;
@@ -39,6 +40,9 @@ export function ShopSettingsModal({ onClose, onUpdated }: ShopSettingsModalProps
   );
   const [newCatName, setNewCatName] = useState("");
   const [newCatIcon, setNewCatIcon] = useState("🛍️");
+  const [logistics, setLogistics] = useState<ShopLogisticsSettings>(() =>
+    JSON.parse(JSON.stringify(initialConfig.logistics ?? DEFAULT_SHOP_LOGISTICS_SETTINGS)),
+  );
   const [notice, setNotice] = useState<string | null>(null);
 
   const selectedApi = useMemo(
@@ -106,6 +110,7 @@ export function ShopSettingsModal({ onClose, onUpdated }: ShopSettingsModalProps
       priceOutlierMinRatio: minVal,
       priceOutlierMaxRatio: maxVal,
       categories,
+      logistics,
     });
     onUpdated?.();
     onClose();
@@ -375,6 +380,127 @@ export function ShopSettingsModal({ onClose, onUpdated }: ShopSettingsModalProps
               >
                 <Plus size={13} /> 添加
               </button>
+            </div>
+          </div>
+
+          {/* 3.5 阶段 B：物流时效、运费、异常概率与天气设置 */}
+          <div style={{ background: "#fafafa", borderRadius: "16px", padding: "12px", display: "flex", flexDirection: "column", gap: "8px", border: "1px solid #f1f1f4" }}>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+              <strong style={{ fontSize: "calc(12.5px*var(--app-text-scale,1))", color: "#18181b" }}>
+                物流异常概率与天气规则
+              </strong>
+              <button
+                type="button"
+                onClick={() => setLogistics(JSON.parse(JSON.stringify(DEFAULT_SHOP_LOGISTICS_SETTINGS)))}
+                style={{ border: "none", background: "transparent", color: "#ea580c", fontSize: "11px", fontWeight: 600, cursor: "pointer" }}
+              >
+                恢复默认
+              </button>
+            </div>
+
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "7px", fontSize: "11px", color: "#52525b" }}>
+              <label style={{ display: "flex", flexDirection: "column", gap: "3px" }}>
+                <span>延误概率 (%)</span>
+                <input
+                  type="number"
+                  min="0"
+                  max="100"
+                  step="1"
+                  value={Math.round(logistics.anomalyRates.delay * 100)}
+                  onChange={e => setLogistics(prev => ({ ...prev, anomalyRates: { ...prev.anomalyRates, delay: Math.min(1, Math.max(0, (Number(e.target.value) || 0) / 100)) } }))}
+                  style={{ padding: "6px 8px", borderRadius: "9px", border: "1px solid #e4e4e7", background: "#fff", fontSize: "12px" }}
+                />
+              </label>
+              <label style={{ display: "flex", flexDirection: "column", gap: "3px" }}>
+                <span>极端天气延误 (%)</span>
+                <input
+                  type="number"
+                  min="0"
+                  max="100"
+                  step="5"
+                  value={Math.round(logistics.extremeWeatherDelayRate * 100)}
+                  onChange={e => setLogistics(prev => ({ ...prev, extremeWeatherDelayRate: Math.min(1, Math.max(0, (Number(e.target.value) || 0) / 100)) }))}
+                  style={{ padding: "6px 8px", borderRadius: "9px", border: "1px solid #e4e4e7", background: "#fff", fontSize: "12px" }}
+                />
+              </label>
+              <label style={{ display: "flex", flexDirection: "column", gap: "3px" }}>
+                <span>丢件概率 (%)</span>
+                <input
+                  type="number"
+                  min="0"
+                  max="100"
+                  step="0.5"
+                  value={Number((logistics.anomalyRates.lost * 100).toFixed(1))}
+                  onChange={e => setLogistics(prev => ({ ...prev, anomalyRates: { ...prev.anomalyRates, lost: Math.min(1, Math.max(0, (Number(e.target.value) || 0) / 100)) } }))}
+                  style={{ padding: "6px 8px", borderRadius: "9px", border: "1px solid #e4e4e7", background: "#fff", fontSize: "12px" }}
+                />
+              </label>
+              <label style={{ display: "flex", flexDirection: "column", gap: "3px" }}>
+                <span>破损概率 (%)</span>
+                <input
+                  type="number"
+                  min="0"
+                  max="100"
+                  step="0.5"
+                  value={Number((logistics.anomalyRates.damaged * 100).toFixed(1))}
+                  onChange={e => setLogistics(prev => ({ ...prev, anomalyRates: { ...prev.anomalyRates, damaged: Math.min(1, Math.max(0, (Number(e.target.value) || 0) / 100)) } }))}
+                  style={{ padding: "6px 8px", borderRadius: "9px", border: "1px solid #e4e4e7", background: "#fff", fontSize: "12px" }}
+                />
+              </label>
+              <label style={{ display: "flex", flexDirection: "column", gap: "3px" }}>
+                <span>自动确认收货 (天)</span>
+                <input
+                  type="number"
+                  min="1"
+                  max="30"
+                  value={logistics.autoConfirmDays}
+                  onChange={e => setLogistics(prev => ({ ...prev, autoConfirmDays: Math.min(30, Math.max(1, Math.round(Number(e.target.value) || 7))) }))}
+                  style={{ padding: "6px 8px", borderRadius: "9px", border: "1px solid #e4e4e7", background: "#fff", fontSize: "12px" }}
+                />
+              </label>
+              <label style={{ display: "flex", flexDirection: "column", gap: "3px" }}>
+                <span>天气来源/测试覆写</span>
+                <select
+                  value={logistics.weatherOverride}
+                  onChange={e => setLogistics(prev => ({ ...prev, weatherOverride: e.target.value as ShopLogisticsSettings["weatherOverride"] }))}
+                  style={{ padding: "6px 8px", borderRadius: "9px", border: "1px solid #e4e4e7", background: "#fff", fontSize: "12px" }}
+                >
+                  <option value="auto">自动(按城市日期)</option>
+                  <option value="sunny">晴朗(正常)</option>
+                  <option value="rain">小雨(正常)</option>
+                  <option value="storm">强暴雨(极端延误)</option>
+                  <option value="blizzard">暴雪(极端延误)</option>
+                  <option value="typhoon">台风(极端延误)</option>
+                </select>
+              </label>
+            </div>
+
+            <div style={{ display: "flex", flexDirection: "column", gap: "4px", marginTop: "2px" }}>
+              <span style={{ fontSize: "11px", color: "#71717a", fontWeight: 600 }}>各距离等级运费（元）</span>
+              <div style={{ display: "grid", gridTemplateColumns: "repeat(5, 1fr)", gap: "5px" }}>
+                {([0, 1, 2, 3, 4] as ShopDistanceLevel[]).map(lvl => (
+                  <label key={lvl} style={{ display: "flex", flexDirection: "column", gap: "2px", fontSize: "10px", color: "#52525b", textAlign: "center" }}>
+                    <span>{logistics.distanceTiers[lvl].label.slice(0, 2)}</span>
+                    <input
+                      type="number"
+                      min="0"
+                      max="100"
+                      value={logistics.distanceTiers[lvl].shippingFee}
+                      onChange={e => {
+                        const fee = Math.max(0, Math.min(100, Math.round(Number(e.target.value) || 0)));
+                        setLogistics(prev => ({
+                          ...prev,
+                          distanceTiers: {
+                            ...prev.distanceTiers,
+                            [lvl]: { ...prev.distanceTiers[lvl], shippingFee: fee },
+                          },
+                        }));
+                      }}
+                      style={{ width: "100%", boxSizing: "border-box", textAlign: "center", padding: "5px 2px", borderRadius: "8px", border: "1px solid #e4e4e7", background: "#fff", fontSize: "11.5px" }}
+                    />
+                  </label>
+                ))}
+              </div>
             </div>
           </div>
 

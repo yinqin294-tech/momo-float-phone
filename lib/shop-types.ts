@@ -1,9 +1,11 @@
 // lib/shop-types.ts
-// 购物系统核心类型定义（阶段 A：商品、店铺、评价、客服、购物车、城市表、缓存与体积守卫）
+// 购物系统核心类型定义（阶段 A：商品/店铺/评价/客服/购物车；阶段 B：地址簿/下单/付款/状态机/惰性物流/异常/售后/地图联动）
 
 export type ShopStoreTier = "budget" | "mid" | "premium" | "luxury";
 
 export type ShopDomainEventKind = "order" | "parcel" | "sale";
+
+export type ShopDistanceLevel = 0 | 1 | 2 | 3 | 4;
 
 /** 固定可配置类目（AI 不可增删） */
 export type ShopCategoryDef = {
@@ -27,7 +29,7 @@ export type ShopGeoCity = {
   /** 所属区域/省份/国家，虚构城市也可标注虚构区域 */
   region: string;
   /** 与主城/本地城市的距离等级：0同区 1同城 2邻近城市 3跨区域 4远程 */
-  distanceLevel: 0 | 1 | 2 | 3 | 4;
+  distanceLevel: ShopDistanceLevel;
   /** 来源：facing_map=同步自面对面地图, builtin=预置发货地, fictional=虚构城市 */
   source: "facing_map" | "builtin" | "fictional";
   /** 若来自面对面地图，关联 atlasId */
@@ -119,6 +121,7 @@ export type ShopReview = {
   /** 可选追评 */
   followUp?: string;
   dateLabel: string;
+  isUserReview?: boolean;
 };
 
 export type ShopReviewCacheEntry = {
@@ -148,6 +151,7 @@ export type ShopServiceProposal = {
   reason?: string;
   suggestedAddress?: string;
   status: "pending" | "accepted" | "rejected" | "deferred_stage_b";
+  resolutionNote?: string;
   createdAt: string;
 };
 
@@ -197,18 +201,259 @@ export type ShopCartItem = {
   addedAt: string;
 };
 
-/** 账户级购物数据（shop:<账户id>，严格 ≤ 10KB；阶段 A 承载购物车与收藏，预留阶段 B/D 字段） */
+// ── 阶段 B：地址簿、订单状态机、惰性物流、异常、售后、月度汇总、提示词事件 ──
+
+export type ShopRecipientKind = "user" | "character" | "npc";
+
+export type ShopAddress = {
+  id: string;
+  recipientKind: ShopRecipientKind;
+  /** 若为角色，记录 characterId */
+  recipientId?: string;
+  recipientName: string;
+  cityId: string;
+  cityName: string;
+  /** 地点名（可来自面对面地图） */
+  placeName: string;
+  /** 面对面地图关联（可选，用于精确坐标测距与在家判定） */
+  atlasId?: string;
+  placeId?: string;
+  x?: number;
+  y?: number;
+  note?: string;
+  isDefault?: boolean;
+};
+
+export type ShopOrderStatus =
+  | "pending_ship"      // 待发货
+  | "shipped"           // 已发货
+  | "in_transit"        // 运输中
+  | "out_for_delivery"  // 派送中
+  | "awaiting_pickup"   // 待收货（含代收）
+  | "signed"            // 已签收
+  | "to_review"         // 待评价
+  | "completed"         // 已完成
+  | "canceled"          // 发货前取消
+  | "refunding"         // 退款中
+  | "returning"         // 退货中
+  | "refunded"          // 已退款
+  | "lost"              // 丢件
+  | "rejected";         // 拒收
+
+export type ShopLogisticsStage =
+  | "created"
+  | "picked"
+  | "hub_arrive"
+  | "hub_depart"
+  | "dest_arrive"
+  | "delivering"
+  | "awaiting_pickup"
+  | "signed"
+  | "anomaly"
+  | "return_transit"
+  | "refunded";
+
+export type ShopLogisticsNode = {
+  id: string;
+  stage: ShopLogisticsStage;
+  at: string; // ISO 时间戳（订单创建时按种子随机规划，惰性显示 ≤ now 的节点）
+  city: string;
+  title: string;
+  detail: string;
+  isAnomaly?: boolean;
+};
+
+export type ShopAnomalyKind = "delay" | "lost" | "damaged" | "rejected";
+
+export type ShopLogisticsAnomaly = {
+  id: string;
+  kind: ShopAnomalyKind;
+  triggeredAt: string;
+  source: "auto" | "manual" | "ai";
+  reason: string;
+  /** 延误小时数（仅 delay 有值） */
+  delayHours?: number;
+  weatherTag?: string;
+  resolved?: boolean;
+};
+
+export type ShopAfterSaleKind = "refund_only" | "return_refund" | "reship";
+export type ShopAfterSaleReason =
+  | "quality"
+  | "damaged"
+  | "lost"
+  | "wrong_item"
+  | "no_reason"
+  | "cancel_before_ship";
+
+export type ShopAfterSaleRecord = {
+  id: string;
+  kind: ShopAfterSaleKind;
+  reason: ShopAfterSaleReason;
+  reasonDetail: string;
+  requestedAmount: number;
+  /** 无理由退货扣除运费自理后的实际可退金额 */
+  approvedAmount: number;
+  status: "pending" | "approved" | "returning" | "completed" | "rejected";
+  aiMerchantReply: string;
+  ruleCheckNote: string;
+  returnNode?: { at: string; text: string };
+  createdAt: string;
+  resolvedAt?: string;
+};
+
+export type ShopOrderItem = {
+  productId: string;
+  skuId: string;
+  storeId: string;
+  storeName: string;
+  categoryId: string;
+  productName: string;
+  skuName: string;
+  icon: string;
+  toneIdx: number;
+  unitPrice: number;
+  quantity: number;
+  shipFromCityId: string;
+  shipFromCityName: string;
+};
+
+export type ShopPaymentMethod = {
+  kind: "self" | "subcard";
+  /** 扣款账户 ID（本人为 payerAccountId；副卡为主账户 ownerAccountId） */
+  payerAccountId: string;
+  /** 副卡信息（退款必须退回 ownerAccountId 主账户） */
+  subCardId?: string;
+  subCardOwnerAccountId?: string;
+  subCardLabel?: string;
+  ledgerEntryId?: string;
+};
+
+export type ShopOrder = {
+  id: string;
+  /** 订单归属下单账户（user 或 char:<id>） */
+  buyerAccountId: string;
+  /** 若寄给某个角色，记录 characterId（用于 char 签收、查手机联动与提示词） */
+  recipientCharacterId?: string;
+  storeId: string;
+  storeName: string;
+  items: ShopOrderItem[];
+  /** 金额明细（全正整数/非负整数） */
+  goodsAmount: number;
+  shippingFee: number;
+  discountAmount: number;
+  paidAmount: number;
+  address: ShopAddress;
+  payment: ShopPaymentMethod;
+  shipFromCityId: string;
+  shipFromCityName: string;
+  distanceLevel: ShopDistanceLevel;
+  /** 天气快照（延误概率计算依据） */
+  weatherTag?: string;
+  /** 完整状态机当前态 */
+  status: ShopOrderStatus;
+  /** 创建时一次性规划的惰性物流节点 */
+  timeline: ShopLogisticsNode[];
+  /** 预计送达时间 ISO */
+  estimatedDeliveryAt: string;
+  /** 代收人说明（如 "驿站代收" / "保姆代收" / "门卫代收"） */
+  pickupHolder?: string;
+  /** 签收时间 ISO */
+  signedAt?: string;
+  /** 异常记录 */
+  anomaly?: ShopLogisticsAnomaly;
+  /** 售后单 */
+  afterSale?: ShopAfterSaleRecord;
+  /** 是否已评价 */
+  reviewed?: boolean;
+  /** 预留阶段 C 礼物字段 */
+  isGift?: boolean;
+  giftNote?: string;
+  /** 丢件补发关联的上一单 ID */
+  reshippedFromOrderId?: string;
+  /** 已经同步过查手机短信的阶段键，防止重复发短信 */
+  notifiedStages?: string[];
+  createdAt: string;
+  updatedAt: string;
+};
+
+/** 超过 50 单后归并的月度购物汇总 */
+export type ShopMonthlySummary = {
+  month: string; // YYYY-MM
+  orderCount: number;
+  totalSpent: number;
+  byCategory: Record<string, number>;
+};
+
+/** 我的评价（签收后提交） */
+export type ShopUserReview = {
+  id: string;
+  orderId: string;
+  productId: string;
+  productName: string;
+  skuName: string;
+  rating: 1 | 2 | 3 | 4 | 5;
+  content: string;
+  createdAt: string;
+};
+
+/** 购物系统近期提示词事件（严格紧凑，用于一行状态与事件段） */
+export type ShopRecentEvent = {
+  id: string;
+  kind: "parcel_arrived" | "parcel_pickup" | "parcel_delay" | "parcel_lost" | "parcel_damaged" | "order_refund";
+  orderId: string;
+  /** 严格隐私：只写商品名和金额量感/状态，绝不写具体门牌地址 */
+  fact: string;
+  createdAt: string;
+};
+
+/** 账户级购物数据（shop:<账户id>，严格 ≤ 10KB） */
 export type ShopAccountData = {
   accountId: string;
   cart: ShopCartItem[];
   favoriteProductIds: string[];
-  /** 阶段 B 预留：订单（热存 ≤ 50 单） */
-  orders: unknown[];
-  /** 阶段 B 预留：地址簿（≤ 10 条） */
-  addresses: unknown[];
+  /** 最近 50 单热存 */
+  orders: ShopOrder[];
+  /** 超过 50 单自动归并的月度汇总 */
+  monthlySummaries: ShopMonthlySummary[];
+  /** 收货地址簿（上限 10 条） */
+  addresses: ShopAddress[];
+  /** 我的评价（上限 20 条） */
+  myReviews: ShopUserReview[];
+  /** 近期包裹与订单事件（供提示词事件段读取，上限 6 条） */
+  recentEvents: ShopRecentEvent[];
   /** 阶段 D 预留：优惠券（≤ 30 张） */
   coupons: unknown[];
   updatedAt: string;
+};
+
+/** 5 档距离时效与运费配置 */
+export type ShopDistanceTierConfig = {
+  label: string;
+  minHours: number;
+  maxHours: number;
+  shippingFee: number;
+  freeThreshold: number;
+};
+
+/** 阶段 B 物流与异常概率可配置规则 */
+export type ShopLogisticsSettings = {
+  distanceTiers: Record<ShopDistanceLevel, ShopDistanceTierConfig>;
+  /** 自动确认收货天数（1~30，默认 7） */
+  autoConfirmDays: number;
+  /** 4 类异常基础概率（0 ~ 1） */
+  anomalyRates: {
+    delay: number;
+    lost: number;
+    damaged: number;
+    rejected: number;
+  };
+  /** 极端天气下延误概率（0 ~ 1，默认 0.35） */
+  extremeWeatherDelayRate: number;
+  /** 是否启用天气影响物流延误 */
+  enableWeatherEffect: boolean;
+  /** 测试用天气覆写：auto=按城市日期确定性模拟，其他值强制指定 */
+  weatherOverride: "auto" | "sunny" | "rain" | "storm" | "blizzard" | "typhoon";
 };
 
 /** 购物系统独立 API 与规则配置（shop:config） */
@@ -226,6 +471,8 @@ export type ShopConfig = {
   priceOutlierMaxRatio: number;
   /** 本地固定类目表（可配置，AI 不可增删） */
   categories: ShopCategoryDef[];
+  /** 阶段 B：物流时效、运费与异常触发概率配置 */
+  logistics: ShopLogisticsSettings;
   updatedAt: string;
 };
 

@@ -14,10 +14,11 @@ import {
   loadStockMarket,
 } from "./finance-storage";
 import type { AccountFinanceHot } from "./finance-types";
+import { buildShopEventPromptNote, buildShopOneLineStatus } from "./shop-order-engine";
 
-const MAX_TOTAL_PROMPT_CHARS = 360;
-const MAX_LINE_CHARS = 115;
-const MAX_FIN_EVENT_CHARS = 110;
+const MAX_TOTAL_PROMPT_CHARS = 440;
+const MAX_LINE_CHARS = 135;
+const MAX_FIN_EVENT_CHARS = 120;
 
 function truncateSmart(text: string, maxLen: number): string {
   if (text.length <= maxLen) return text;
@@ -194,6 +195,9 @@ function buildOneAccountLine(
   const cardBrief = buildSubCardBrief(hot);
   if (cardBrief) parts.push(cardBrief);
 
+  const shopBrief = buildShopOneLineStatus(accountId);
+  if (shopBrief) parts.push(shopBrief);
+
   if (options?.includeSecurityHint) {
     const recentFail = hot.accessLogs.slice(0, 5).some(log => !log.ok);
     if (recentFail) {
@@ -229,8 +233,19 @@ export function buildAccountPromptContext(characterId?: string, characterName?: 
     const charRes = buildOneAccountLine(charAccountId, charLabel, { includeSecurityHint: true });
 
     const eventNote = buildRecentFinanceEventNote(charRes.hot, charRes.fin, userRes.fin);
-    const lines = [userRes.line, charRes.line, ...(eventNote ? [eventNote] : [])];
-    return truncateSmart(lines.join("\n"), MAX_TOTAL_PROMPT_CHARS);
+    const shopEventNote = buildShopEventPromptNote(characterId);
+    const hasParcelSignal = Boolean(shopEventNote) || /包裹|待评价/.test(userRes.line) || /包裹|待评价/.test(charRes.line);
+    const parcelRuleHint = hasParcelSignal
+      ? "规则：快递到达、代收或延误/丢件/破损为已知事实，可依人设自然提及，勿编造未发生节点或泄露详细门牌。"
+      : null;
+    const lines = [
+      userRes.line,
+      charRes.line,
+      ...(shopEventNote ? [truncateSmart(shopEventNote, 88)] : []),
+      ...(eventNote ? [eventNote] : []),
+      ...(parcelRuleHint ? [parcelRuleHint] : []),
+    ];
+    return truncateSmart(lines.join("\n"), MAX_TOTAL_PROMPT_CHARS + (parcelRuleHint ? 60 : 0));
   } catch {
     return "";
   }
