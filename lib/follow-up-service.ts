@@ -41,7 +41,9 @@ import { dispatchChatMessageNotice } from "./chat-notification-events";
 import { settleShoppingPaymentRequest } from "./shopping-payment-request";
 import {
     createCharPayForMeRequest,
+    executeCharCancelOrderProposal,
     executeCharGiftToUserProposal,
+    executeCharRefundProposal,
     executeCharShopBuyProposal,
 } from "./shop-char-life-engine";
 import { acceptUnifiedTx, declineUnifiedTx, resolvePendingTxByFallback, validateAndApplyAiProposal } from "./account-transactions";
@@ -1138,6 +1140,17 @@ export async function parseAndSaveResponse(
                     productName: prop.productName,
                     amount: prop.amount,
                     note: prop.note,
+                });
+            } else if (prop.kind === "shop_cancel") {
+                executeCharCancelOrderProposal({
+                    characterId: sess.contactId,
+                    keyword: prop.keyword,
+                });
+            } else if (prop.kind === "shop_refund") {
+                void executeCharRefundProposal({
+                    characterId: sess.contactId,
+                    keyword: prop.keyword,
+                    reasonDetail: prop.reason,
                 });
             }
         }

@@ -29,7 +29,13 @@ import {
   formatCnyInt,
   loadAccountProfileCold,
 } from "@/lib/account-storage";
-import { generateAccountProfileWithAI } from "@/lib/account-profile-engine";
+import {
+  SPENDING_PERSONALITY_LABELS,
+  buildDefaultSpendingProfile,
+  generateAccountProfileWithAI,
+  generateSpendingProfileWithAI,
+  updateSpendingProfileManually,
+} from "@/lib/account-profile-engine";
 import { FINANCE_UPDATED_EVENT, loadAccountFinanceHot } from "@/lib/finance-storage";
 import { settleFinanceLazily } from "@/lib/finance-bank-engine";
 import {
@@ -106,6 +112,8 @@ export function RealAccountWalletView({
   const autoGenAttemptedRef = useRef<Set<string>>(new Set());
 
   const [showNonCash, setShowNonCash] = useState(false);
+  const [generatingSpending, setGeneratingSpending] = useState(false);
+  const [spendingVersion, setSpendingVersion] = useState(0);
   const [quickModal, setQuickModal] = useState<"transfer" | "red_packet" | "gift" | null>(null);
   const [showSubCards, setShowSubCards] = useState(false);
   const [showMonthly, setShowMonthly] = useState(false);
@@ -489,6 +497,80 @@ export function RealAccountWalletView({
               <ChevronRight size={15} className="opacity-50 shrink-0" />
             </button>
           ) : null}
+
+          {/* ── 消费画像卡（阶段 D：由 AI 读人设+记忆生成，联动商城大促囤货与金融习惯） ── */}
+          {(() => {
+            void spendingVersion;
+            const cold = loadAccountProfileCold(hot.id);
+            const sp = cold?.spendingProfile ?? buildDefaultSpendingProfile(hot.tierTag);
+            const tendencyMap = { low: "低囤货", medium: "适度囤货", high: "爱囤货" } as const;
+            return (
+              <div className="w-full rounded-2xl px-3 py-2.5 bg-[var(--c-input)] flex flex-col gap-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <Sparkles size={13} className="text-[var(--c-icon-active)] shrink-0" />
+                    <span className="ts-12 font-bold text-[var(--c-text-title)] truncate">
+                      消费画像 · {SPENDING_PERSONALITY_LABELS[sp.personality]}
+                    </span>
+                    <span className="ts-10 px-1.5 py-0.5 rounded-full bg-[var(--c-card)] text-[var(--c-text)] opacity-80 shrink-0">
+                      {tendencyMap[sp.stockupTendency]}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={generatingSpending}
+                    onClick={async () => {
+                      setGeneratingSpending(true);
+                      const res = await generateSpendingProfileWithAI(hot.id);
+                      setGeneratingSpending(false);
+                      setSpendingVersion(v => v + 1);
+                      flashToast(res.ok ? `已更新消费画像：${SPENDING_PERSONALITY_LABELS[res.spendingProfile.personality]}` : res.error);
+                    }}
+                    className="ts-10 px-2 py-1 rounded-lg bg-[var(--c-card)] border border-[var(--c-card-border)] text-[var(--c-icon-active)] font-semibold shrink-0 flex items-center gap-1"
+                  >
+                    {generatingSpending ? <Loader2 size={11} className="animate-spin" /> : <Sparkles size={11} />}
+                    {generatingSpending ? "生成中" : "AI 生成"}
+                  </button>
+                </div>
+                <div className="ts-11 text-[var(--c-text)] opacity-80 leading-snug">
+                  {sp.summary}
+                </div>
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <div className="flex items-center gap-1 flex-wrap">
+                    {sp.preferredCategories.map(cat => (
+                      <span key={cat} className="ts-10 px-1.5 py-0.5 rounded-md bg-[var(--c-card)] opacity-75">
+                        {cat}
+                      </span>
+                    ))}
+                  </div>
+                  <div className="flex items-center gap-1">
+                    {(["frugal", "rational", "indulgent", "impulsive"] as const).map(p => (
+                      <button
+                        key={p}
+                        type="button"
+                        onClick={() => {
+                          updateSpendingProfileManually(hot.id, {
+                            personality: p,
+                            stockupTendency: p === "impulsive" ? "high" : p === "frugal" ? "low" : "medium",
+                          });
+                          setSpendingVersion(v => v + 1);
+                          flashToast(`已切换为${SPENDING_PERSONALITY_LABELS[p]}`);
+                        }}
+                        className="ts-10 px-1.5 py-0.5 rounded-md border"
+                        style={{
+                          background: sp.personality === p ? "var(--c-icon-active)" : "var(--c-card)",
+                          color: sp.personality === p ? "#fff" : "var(--c-text)",
+                          borderColor: sp.personality === p ? "transparent" : "var(--c-card-border)",
+                        }}
+                      >
+                        {SPENDING_PERSONALITY_LABELS[p].slice(0, 2)}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            );
+          })()}
         </section>
 
         {/* ── 快捷入口（仅 user 自己钱包可用） ── */}

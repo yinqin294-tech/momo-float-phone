@@ -24,6 +24,14 @@ import {
   resolveCharacterDeliveryReceiver,
 } from "./shop-geo-engine";
 import {
+  deductFlashSaleStock,
+  ensureSaleCouponsAndEventsForAccount,
+  evaluateCouponDiscount,
+  getActiveShopSale,
+  markShopCouponUsed,
+  pruneExpiredCoupons,
+} from "./shop-promo-engine";
+import {
   deductSkuStock,
   emitShopDomainEvent,
   emitShopUpdated,
@@ -204,10 +212,13 @@ export function previewShopCheckout(params: {
   items: ShopOrderItem[];
   address: ShopAddress;
   discountAmount?: number;
+  couponId?: string | null;
+  accountId?: string;
   now?: Date;
 }): ShopCheckoutPreview {
   const now = params.now ?? new Date();
   const cfg = loadShopConfig().logistics;
+  const activeSale = getActiveShopSale(now);
   const first = params.items[0];
   const dist = computeDeliveryDistanceLevel({
     shipFromCityId: first?.shipFromCityId || "",
@@ -218,14 +229,31 @@ export function previewShopCheckout(params: {
   const goodsAmount = params.items.reduce((sum, item) => sum + item.unitPrice * item.quantity, 0);
   const freeShipping = tier.shippingFee === 0 || (tier.freeThreshold > 0 && goodsAmount >= tier.freeThreshold);
   const shippingFee = freeShipping ? 0 : tier.shippingFee;
-  const discountAmount = Math.min(goodsAmount, Math.max(0, Math.round(params.discountAmount ?? 0)));
+
+  let couponCut = 0;
+  if (params.couponId) {
+    const coupons = pruneExpiredCoupons(params.accountId || USER_ACCOUNT_ID, now);
+    const chosen = coupons.find(c => c.id === params.couponId);
+    if (chosen) {
+      couponCut = evaluateCouponDiscount({
+        coupon: chosen,
+        items: params.items,
+        goodsAmount,
+        shippingFee,
+        todayIso: formatIsoDate(now),
+      });
+    }
+  }
+  const discountAmount = Math.min(goodsAmount + shippingFee, Math.max(0, Math.round((params.discountAmount ?? 0) + couponCut)));
   const paidAmount = Math.max(1, goodsAmount + shippingFee - discountAmount);
 
   const weather = getLogisticsWeatherForCity(dist.destCityName, formatIsoDate(now));
-  const avgHours = Math.round((tier.minHours + tier.maxHours) / 2) + (cfg.enableWeatherEffect && weather.isExtreme ? 18 : 0);
+  const saleBonusHours = activeSale?.shipDelayBonusHours ?? 0;
+  const weatherBonusHours = cfg.enableWeatherEffect && weather.isExtreme ? 18 : 0;
+  const avgHours = Math.round((tier.minHours + tier.maxHours) / 2) + weatherBonusHours + saleBonusHours;
   const estimatedDeliveryAt = new Date(now.getTime() + avgHours * 3600_000).toISOString();
-  const minDays = Math.max(1, Math.round(tier.minHours / 24));
-  const maxDays = Math.max(minDays, Math.ceil((tier.maxHours + (cfg.enableWeatherEffect && weather.isExtreme ? 18 : 0)) / 24));
+  const minDays = Math.max(1, Math.round((tier.minHours + saleBonusHours) / 24));
+  const maxDays = Math.max(minDays, Math.ceil((tier.maxHours + weatherBonusHours + saleBonusHours) / 24));
   const etaText = tier.maxHours <= 24 && !weather.isExtreme
     ? "预计次日送达"
     : minDays === maxDays ? `预计 ${minDays} 天送达` : `预计 ${minDays}–${maxDays} 天送达`;
@@ -273,13 +301,18 @@ function buildPlannedLogisticsTimeline(params: {
   const tier = cfg.distanceTiers[params.distanceLevel];
   const baseMs = params.createdAt.getTime();
 
-  const totalHours = seededInt(`ord_dur:${params.orderId}`, tier.minHours, tier.maxHours);
-  const shipDelayHours = seededInt(`ord_ship:${params.orderId}`, 1, Math.max(2, Math.min(8, Math.round(totalHours * 0.15))));
+  const activeSale = getActiveShopSale(params.createdAt);
+  const saleDelayBonus = activeSale?.delayRateBonus ?? 0;
+  const saleShipBonus = activeSale ? Math.min(24, Math.max(4, Math.round(activeSale.shipDelayBonusHours * 0.6))) : 0;
 
-  // 判定自动小概率异常（参考可配置概率 + 极端天气延误加成）
-  const effectiveDelayRate = cfg.enableWeatherEffect && params.isExtremeWeather
+  const totalHours = seededInt(`ord_dur:${params.orderId}`, tier.minHours, tier.maxHours) + saleShipBonus;
+  const shipDelayHours = seededInt(`ord_ship:${params.orderId}`, 1, Math.max(2, Math.min(8, Math.round(totalHours * 0.15)))) + saleShipBonus;
+
+  // 判定自动小概率异常（参考可配置概率 + 极端天气延误加成 + 大促繁忙期加成）
+  const weatherDelayBase = cfg.enableWeatherEffect && params.isExtremeWeather
     ? Math.max(cfg.anomalyRates.delay, cfg.extremeWeatherDelayRate)
     : cfg.anomalyRates.delay;
+  const effectiveDelayRate = Math.min(0.85, weatherDelayBase + saleDelayBonus);
 
   const rAnom = seededRandom(`ord_anom:${params.orderId}`);
   let plannedAnomaly: ShopLogisticsAnomaly | undefined;
@@ -584,6 +617,8 @@ export type PlaceShopOrderInput = {
     | { kind: "self" }
     | { kind: "subcard"; ownerAccountId: string; cardId: string; cardLabel: string };
   discountAmount?: number;
+  couponId?: string | null;
+  flashSaleItemId?: string;
   isGift?: boolean;
   giftNote?: string;
   clearCartKeys?: string[];
@@ -616,10 +651,18 @@ export async function placeShopOrder(
   await ensureShopCityRegistered(first.shipFromCityName);
 
   const now = new Date();
+  if (input.flashSaleItemId) {
+    const flashRes = deductFlashSaleStock(input.flashSaleItemId, input.items[0]?.quantity || 1);
+    if (!flashRes.ok) {
+      return { ok: false, error: flashRes.error || "秒杀商品已抢光。" };
+    }
+  }
   const preview = previewShopCheckout({
     items: input.items,
     address: input.address,
     discountAmount: input.discountAmount,
+    couponId: input.couponId,
+    accountId: buyerAccountId,
     now,
   });
 
@@ -664,9 +707,12 @@ export async function placeShopOrder(
     ledgerEntryId = payRes.entry?.id;
   }
 
-  // 4. 付款成功后才扣减库存
+  // 4. 付款成功后才扣减库存并核销优惠券
   for (const item of input.items) {
     deductSkuStock(item.productId, item.skuId, item.quantity);
+  }
+  if (input.couponId) {
+    markShopCouponUsed(input.couponId, buyerAccountId);
   }
 
   // 5. 创建订单 + 一次性规划种子随机物流时间线
@@ -1682,8 +1728,9 @@ export function listShopPaymentOptions(buyerAccountId: string = USER_ACCOUNT_ID)
 // ── 12. 提示词注入摘要（严格隐私：只给商品名与状态/量感，不泄露详细地址） ─────────────────────────────
 
 export function buildShopOneLineStatus(accountId: string): string | null {
+  ensureSaleCouponsAndEventsForAccount(accountId);
   const orders = reconcileShopOrdersLazily(accountId);
-  if (orders.length === 0) return null;
+  const activeSale = getActiveShopSale();
 
   const todayIso = formatIsoDate(new Date());
   const inTransit = orders.filter(o => ["pending_ship", "shipped", "in_transit", "out_for_delivery", "awaiting_pickup"].includes(o.status));
@@ -1696,21 +1743,41 @@ export function buildShopOneLineStatus(accountId: string): string | null {
   if (arrivingToday.length > 0) {
     const firstOrd = arrivingToday[0];
     const firstTitle = firstOrd.isGift && firstOrd.giftMystery
-      ? "神秘惊喜包裹"
-      : firstOrd.items[0]?.productName?.slice(0, 8) || "包裹";
-    parts.push(`${arrivingToday.length}件包裹今日到(${firstTitle})`);
+      ? "神秘包裹"
+      : firstOrd.items[0]?.productName?.slice(0, 7) || "包裹";
+    parts.push(`${arrivingToday.length}包裹今到(${firstTitle})`);
   } else if (inTransit.length > 0) {
-    parts.push(`在途${inTransit.length}件包裹`);
+    parts.push(`在途${inTransit.length}包裹`);
   }
   if (toReviewCount > 0) {
-    parts.push(`${toReviewCount}单待评价`);
+    parts.push(`${toReviewCount}单待评`);
   }
+
+  // 近期大额购物感（近 7 天单笔 ≥ 500 元，只给商品名和量感，不泄露地址明细）
+  const sevenDaysAgo = Date.now() - 7 * 86_400_000;
+  const bigOrder = orders.find(
+    o =>
+      !["canceled", "refunded"].includes(o.status) &&
+      !(o.isGift && o.giftMystery) &&
+      o.paidAmount >= 500 &&
+      Date.parse(o.createdAt) >= sevenDaysAgo,
+  );
+  if (bigOrder) {
+    const name = bigOrder.items[0]?.productName?.slice(0, 7) || "大件";
+    parts.push(`近购${name}(${formatFuzzyAmount(bigOrder.paidAmount)})`);
+  }
+
+  if (activeSale && accountId === USER_ACCOUNT_ID) {
+    parts.push(`正值${activeSale.name.slice(0, 6)}`);
+  }
+
   return parts.length > 0 ? parts.join("，") : null;
 }
 
+/** 阶段 D 提示词收尾：购物事件段严格 ≤ 60 字，覆盖包裹到达、延误、礼物、大促、退款，严禁泄露具体门牌与神秘礼物商品名 */
 export function buildShopEventPromptNote(characterId?: string): string | null {
-  const userOrders = reconcileShopOrdersLazily(USER_ACCOUNT_ID);
-  void userOrders;
+  ensureSaleCouponsAndEventsForAccount(USER_ACCOUNT_ID);
+  reconcileShopOrdersLazily(USER_ACCOUNT_ID);
   const facts: string[] = [];
   const threeDaysAgo = Date.now() - 3 * 86_400_000;
 
@@ -1728,18 +1795,19 @@ export function buildShopEventPromptNote(characterId?: string): string | null {
 
   if (characterId) {
     const charAcctId = getCharAccountId(characterId);
+    ensureSaleCouponsAndEventsForAccount(charAcctId);
     const charOrders = reconcileShopOrdersLazily(charAcctId);
-    // 若角色有寄给用户的神秘礼物尚在途未签收，明确告知保密不剧透
     const hasSecretGift = charOrders.some(
       o => o.buyerAccountId === charAcctId && o.isGift && o.giftMystery && !["canceled", "refunded"].includes(o.status),
     );
     if (hasSecretGift) {
-      facts.push("你给对方寄了一份神秘礼物在途（签收前标注保密，可说有惊喜但严禁剧透商品名）");
+      facts.push("有寄给对方的神秘礼物在途(保密禁剧透)");
     }
     collectFrom(charAcctId, "");
   }
   collectFrom(USER_ACCOUNT_ID, "用户");
 
   if (facts.length === 0) return null;
-  return `包裹与礼物动态：${facts.slice(0, 2).join("；")}`;
+  const combined = `购物动态：${facts.slice(0, 2).join("；")}`;
+  return combined.length <= 60 ? combined : `${combined.slice(0, 59)}…`;
 }

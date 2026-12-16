@@ -17,6 +17,7 @@ import type {
   ShopCartItem,
   ShopCategoryDef,
   ShopConfig,
+  ShopCoupon,
   ShopDistanceLevel,
   ShopDomainEventKind,
   ShopGeoCity,
@@ -25,6 +26,7 @@ import type {
   ShopMonthlySummary,
   ShopOrder,
   ShopProduct,
+  ShopPromoSettings,
   ShopQueryCacheSlot,
   ShopReviewCacheEntry,
   ShopServiceFacts,
@@ -340,6 +342,12 @@ function normalizeLogisticsSettings(raw?: Partial<ShopLogisticsSettings>): ShopL
   };
 }
 
+export const DEFAULT_ECONOMY_PROMPT_BUDGET = 460;
+
+export const DEFAULT_SHOP_PROMO_SETTINGS: ShopPromoSettings = {
+  saleOverride: "auto",
+};
+
 export function buildDefaultShopConfig(): ShopConfig {
   return {
     apiBind: { mode: "follow_chat" },
@@ -347,6 +355,8 @@ export function buildDefaultShopConfig(): ShopConfig {
     priceOutlierMaxRatio: 4.0,
     categories: DEFAULT_SHOP_CATEGORIES.map(c => ({ ...c })),
     logistics: normalizeLogisticsSettings(),
+    promo: { ...DEFAULT_SHOP_PROMO_SETTINGS },
+    economyPromptBudget: DEFAULT_ECONOMY_PROMPT_BUDGET,
     updatedAt: new Date().toISOString(),
   };
 }
@@ -389,6 +399,10 @@ export function loadShopConfig(): ShopConfig {
       priceOutlierMaxRatio: Number.isFinite(maxRatio) ? Math.min(20, Math.max(1.5, maxRatio)) : def.priceOutlierMaxRatio,
       categories: cats,
       logistics: normalizeLogisticsSettings(parsed.logistics),
+      promo: parsed.promo && typeof parsed.promo.saleOverride === "string"
+        ? { saleOverride: parsed.promo.saleOverride }
+        : { ...DEFAULT_SHOP_PROMO_SETTINGS },
+      economyPromptBudget: Math.min(900, Math.max(240, Math.round(Number(parsed.economyPromptBudget) || DEFAULT_ECONOMY_PROMPT_BUDGET))),
       updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : def.updatedAt,
     };
     return configCache;
@@ -408,6 +422,8 @@ export function saveShopConfig(next: Partial<ShopConfig>): ShopConfig {
     priceOutlierMaxRatio: Math.min(20, Math.max(1.5, Number(next.priceOutlierMaxRatio ?? current.priceOutlierMaxRatio) || 4.0)),
     categories: (next.categories && next.categories.length > 0 ? next.categories : current.categories).slice(0, 16),
     logistics: normalizeLogisticsSettings(next.logistics ?? current.logistics),
+    promo: next.promo ?? current.promo ?? { ...DEFAULT_SHOP_PROMO_SETTINGS },
+    economyPromptBudget: Math.min(900, Math.max(240, Math.round(Number(next.economyPromptBudget ?? current.economyPromptBudget) || DEFAULT_ECONOMY_PROMPT_BUDGET))),
     updatedAt: new Date().toISOString(),
   };
   configCache = merged;
@@ -1020,11 +1036,26 @@ export function updateServiceProposalStatus(
 
 // ── 4. 价格计算、惰性销量增长、库存管理 ─────────────────────────────
 
+export type SaleDiscountResolverFn = (product: Pick<ShopProduct, "id" | "storeId" | "promoDiscount">) => number;
+let saleDiscountResolver: SaleDiscountResolverFn | null = null;
+
+export function registerSaleDiscountResolver(fn: SaleDiscountResolverFn): void {
+  saleDiscountResolver = fn;
+}
+
+/** 基准价不变，展示价 = 基准价(含规格价差) × 活动折扣 */
+export function getSkuBasePrice(product: ShopProduct, sku?: ShopSku): number {
+  return Math.max(1, Math.round(product.basePrice + (sku?.priceDelta ?? 0)));
+}
+
 export function getSkuFinalPrice(product: ShopProduct, sku?: ShopSku): number {
-  const raw = Math.max(1, Math.round(product.basePrice + (sku?.priceDelta ?? 0)));
-  const discount = typeof product.promoDiscount === "number" && product.promoDiscount > 0 && product.promoDiscount < 1
-    ? product.promoDiscount
-    : 1;
+  const raw = getSkuBasePrice(product, sku);
+  const resolved = saleDiscountResolver ? saleDiscountResolver(product) : undefined;
+  const discount = typeof resolved === "number" && resolved > 0 && resolved < 1
+    ? resolved
+    : typeof product.promoDiscount === "number" && product.promoDiscount > 0 && product.promoDiscount < 1
+      ? product.promoDiscount
+      : 1;
   return Math.max(1, Math.round(raw * discount));
 }
 
@@ -1185,7 +1216,13 @@ function compactShopAccountData(data: ShopAccountData): ShopAccountData {
     browsingHistory: Array.isArray(data.browsingHistory) ? data.browsingHistory.slice(0, SHOP_MAX_CHAR_BROWSING) : [],
     payForMeRequests: Array.isArray(data.payForMeRequests) ? data.payForMeRequests.slice(0, SHOP_MAX_PAY_FOR_ME) : [],
     syncedScheduleIds: Array.isArray(data.syncedScheduleIds) ? data.syncedScheduleIds.slice(-40) : [],
-    coupons: Array.isArray(data.coupons) ? data.coupons.slice(0, 30) : [],
+    coupons: Array.isArray(data.coupons)
+      ? (data.coupons as ShopCoupon[])
+          .filter(c => c && typeof c.id === "string" && c.status !== "expired" && c.expiresDate >= formatIsoDate(new Date()))
+          .slice(0, 30)
+      : [],
+    claimedSaleIds: Array.isArray(data.claimedSaleIds) ? data.claimedSaleIds.slice(-12) : [],
+    lastNotifiedSaleId: typeof data.lastNotifiedSaleId === "string" ? data.lastNotifiedSaleId : undefined,
     updatedAt: new Date().toISOString(),
   };
 
@@ -1266,7 +1303,9 @@ export function loadShopAccountData(accountId: string = USER_ACCOUNT_ID): ShopAc
       payForMeRequests: Array.isArray(parsed.payForMeRequests) ? parsed.payForMeRequests : [],
       lastHabitShopDate: typeof parsed.lastHabitShopDate === "string" ? parsed.lastHabitShopDate : undefined,
       syncedScheduleIds: Array.isArray(parsed.syncedScheduleIds) ? parsed.syncedScheduleIds : [],
-      coupons: Array.isArray(parsed.coupons) ? parsed.coupons : [],
+      coupons: Array.isArray(parsed.coupons) ? (parsed.coupons as ShopCoupon[]) : [],
+      claimedSaleIds: Array.isArray(parsed.claimedSaleIds) ? parsed.claimedSaleIds : [],
+      lastNotifiedSaleId: typeof parsed.lastNotifiedSaleId === "string" ? parsed.lastNotifiedSaleId : undefined,
       updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : new Date().toISOString(),
     };
     const compacted = compactShopAccountData(hydrated);

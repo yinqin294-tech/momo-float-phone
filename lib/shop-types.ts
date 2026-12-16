@@ -437,6 +437,81 @@ export type ShopUserReview = {
 };
 
 /** 购物系统近期提示词事件（严格紧凑，用于一行状态与事件段） */
+// ── 阶段 D：大促日历、优惠券、限时秒杀与经济提示词总预算 ──
+
+export type ShopSaleKind =
+  | "new_year"      // 年货节（锚定春节前）
+  | "valentine"     // 情人节 2.14
+  | "520"           // 520 礼遇季
+  | "618"           // 618 年中大促
+  | "qixi"          // 七夕
+  | "back_to_school"// 开学季（锚定 8 月下旬~9 月初）
+  | "double_11"     // 双11 狂欢节
+  | "double_12";    // 双12 年终返场
+
+export type ShopSaleEvent = {
+  id: string;
+  kind: ShopSaleKind;
+  name: string;
+  tagline: string;
+  startDate: string; // YYYY-MM-DD
+  endDate: string;   // YYYY-MM-DD
+  /** 大促物流发货延迟额外小时数 */
+  shipDelayBonusHours: number;
+  /** 大促延误概率加成（0~0.5） */
+  delayRateBonus: number;
+  /** 按店铺档次给定的折扣系数区间（基准价不变，展示价=基准价×折扣，奢侈档少打折） */
+  tierDiscountRanges: Record<ShopStoreTier, [number, number]>;
+};
+
+export type ShopCouponType = "full_reduce" | "percent_off" | "free_shipping";
+export type ShopCouponScope = "all" | "category" | "store";
+
+export type ShopCoupon = {
+  id: string;
+  title: string;
+  type: ShopCouponType;
+  /** 最低消费门槛（元，0 表示无门槛） */
+  threshold: number;
+  /** 面额：满减为减免元数；折扣为折扣百分比（如 85 表示 8.5 折，最高减 maxDiscount）；运费券为 0 */
+  value: number;
+  maxDiscount?: number;
+  scope: ShopCouponScope;
+  /** scope=category 时为 categoryId；scope=store 时为 storeId */
+  scopeTargetId?: string;
+  scopeLabel: string;
+  /** YYYY-MM-DD 过期日（含当天有效，次日自动清理） */
+  expiresDate: string;
+  status: "available" | "used" | "expired";
+  saleId?: string;
+  issuedAt: string;
+};
+
+export type ShopFlashSaleItem = {
+  id: string;
+  slotKey: string; // `${date}:${hourSlot}`
+  productId: string;
+  storeId: string;
+  storeName: string;
+  categoryId: string;
+  productName: string;
+  skuId: string;
+  skuName: string;
+  icon: string;
+  toneIdx: number;
+  shipFromCityId: string;
+  shipFromCityName: string;
+  originalPrice: number;
+  flashPrice: number;
+  totalStock: number;
+  remainingStock: number;
+};
+
+export type ShopPromoSettings = {
+  /** auto=自动按中国日历匹配大促，或指定大促种类用于随时体验/测试，off=关闭大促 */
+  saleOverride: "auto" | "off" | ShopSaleKind;
+};
+
 export type ShopRecentEvent = {
   id: string;
   kind:
@@ -449,7 +524,9 @@ export type ShopRecentEvent = {
     | "gift_received"
     | "gift_secret_in_transit"
     | "gift_revealed"
-    | "char_shop_buy";
+    | "char_shop_buy"
+    | "sale_start"
+    | "sale_stockup";
   orderId: string;
   /** 严格隐私：只写商品名和金额量感/状态，绝不写具体门牌地址；神秘礼物签收前绝不写商品名 */
   fact: string;
@@ -479,8 +556,12 @@ export type ShopAccountData = {
   lastHabitShopDate?: string;
   /** 阶段 C：已同步过的日程条目 ID 列表（防重复提取，保留最近 40 条） */
   syncedScheduleIds?: string[];
-  /** 阶段 D 预留：优惠券（≤ 30 张） */
-  coupons: unknown[];
+  /** 阶段 D：优惠券（上限 30 张，过期自动清理） */
+  coupons: ShopCoupon[];
+  /** 阶段 D：记录已领取过哪些大促礼包/已囤货的大促 ID（防重复发券/囤货） */
+  claimedSaleIds?: string[];
+  /** 阶段 D：记录当前已知的大促状态（用于派发 sale 开始/结束事件） */
+  lastNotifiedSaleId?: string;
   updatedAt: string;
 };
 
@@ -530,6 +611,10 @@ export type ShopConfig = {
   categories: ShopCategoryDef[];
   /** 阶段 B：物流时效、运费与异常触发概率配置 */
   logistics: ShopLogisticsSettings;
+  /** 阶段 D：大促配置 */
+  promo: ShopPromoSettings;
+  /** 阶段 D：整个经济系统（账户+金融+购物）注入提示词的总字数预算（可配置 240~900，默认 460） */
+  economyPromptBudget: number;
   updatedAt: string;
 };
 

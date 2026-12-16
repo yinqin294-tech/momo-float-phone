@@ -4,7 +4,9 @@ import { useMemo, useState } from "react";
 import { Check, Cpu, Database, Plus, RotateCcw, Settings2, Sliders, Trash2, X } from "lucide-react";
 
 import { loadApiConfigs } from "@/lib/settings-storage";
+import { SALE_KIND_LABELS } from "@/lib/shop-promo-engine";
 import {
+  DEFAULT_ECONOMY_PROMPT_BUDGET,
   DEFAULT_SHOP_CATEGORIES,
   DEFAULT_SHOP_LOGISTICS_SETTINGS,
   clearShopCache,
@@ -12,7 +14,14 @@ import {
   loadShopConfig,
   saveShopConfig,
 } from "@/lib/shop-storage";
-import type { ShopApiBindConfig, ShopCategoryDef, ShopDistanceLevel, ShopLogisticsSettings } from "@/lib/shop-types";
+import type {
+  ShopApiBindConfig,
+  ShopCategoryDef,
+  ShopDistanceLevel,
+  ShopLogisticsSettings,
+  ShopPromoSettings,
+  ShopSaleKind,
+} from "@/lib/shop-types";
 
 type ShopSettingsModalProps = {
   onClose: () => void;
@@ -42,6 +51,12 @@ export function ShopSettingsModal({ onClose, onUpdated }: ShopSettingsModalProps
   const [newCatIcon, setNewCatIcon] = useState("🛍️");
   const [logistics, setLogistics] = useState<ShopLogisticsSettings>(() =>
     JSON.parse(JSON.stringify(initialConfig.logistics ?? DEFAULT_SHOP_LOGISTICS_SETTINGS)),
+  );
+  const [saleOverride, setSaleOverride] = useState<ShopPromoSettings["saleOverride"]>(
+    initialConfig.promo?.saleOverride ?? "auto",
+  );
+  const [economyPromptBudget, setEconomyPromptBudget] = useState<string>(
+    String(initialConfig.economyPromptBudget ?? DEFAULT_ECONOMY_PROMPT_BUDGET),
   );
   const [notice, setNotice] = useState<string | null>(null);
 
@@ -111,6 +126,8 @@ export function ShopSettingsModal({ onClose, onUpdated }: ShopSettingsModalProps
       priceOutlierMaxRatio: maxVal,
       categories,
       logistics,
+      promo: { saleOverride },
+      economyPromptBudget: Math.min(900, Math.max(240, Math.round(Number(economyPromptBudget) || DEFAULT_ECONOMY_PROMPT_BUDGET))),
     });
     onUpdated?.();
     onClose();
@@ -501,6 +518,44 @@ export function ShopSettingsModal({ onClose, onUpdated }: ShopSettingsModalProps
                   </label>
                 ))}
               </div>
+            </div>
+          </div>
+
+          {/* 3.8 阶段 D：大促日历开关与整个经济系统提示词总预算 */}
+          <div style={{ background: "#fafafa", borderRadius: "16px", padding: "12px", display: "flex", flexDirection: "column", gap: "8px", border: "1px solid #f1f1f4" }}>
+            <strong style={{ fontSize: "calc(12.5px*var(--app-text-scale,1))", color: "#18181b" }}>
+              大促节奏与经济提示词总预算
+            </strong>
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "8px", fontSize: "11px", color: "#52525b" }}>
+              <label style={{ display: "flex", flexDirection: "column", gap: "3px" }}>
+                <span>大促日历模式</span>
+                <select
+                  value={saleOverride}
+                  onChange={e => setSaleOverride(e.target.value as ShopPromoSettings["saleOverride"])}
+                  style={{ padding: "6px 8px", borderRadius: "9px", border: "1px solid #e4e4e7", background: "#fff", fontSize: "12px" }}
+                >
+                  <option value="auto">自动(跟随中国日历)</option>
+                  <option value="off">关闭大促</option>
+                  {(Object.keys(SALE_KIND_LABELS) as ShopSaleKind[]).map(k => (
+                    <option key={k} value={k}>测试开启 · {SALE_KIND_LABELS[k]}</option>
+                  ))}
+                </select>
+              </label>
+              <label style={{ display: "flex", flexDirection: "column", gap: "3px" }}>
+                <span>经济提示词总预算(字)</span>
+                <input
+                  type="number"
+                  min="240"
+                  max="900"
+                  step="20"
+                  value={economyPromptBudget}
+                  onChange={e => setEconomyPromptBudget(e.target.value)}
+                  style={{ padding: "6px 8px", borderRadius: "9px", border: "1px solid #e4e4e7", background: "#fff", fontSize: "12px" }}
+                />
+              </label>
+            </div>
+            <div style={{ fontSize: "10.5px", color: "#71717a" }}>
+              覆盖账户/金融/购物全部注入，严格执行「事件段(≤60字)优先于一行状态」。
             </div>
           </div>
 

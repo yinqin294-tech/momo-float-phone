@@ -19,9 +19,12 @@ import {
   Sparkles,
   Store,
   Trash2,
+  Ticket,
   TrendingDown,
   TrendingUp,
   Truck,
+  X,
+  Zap,
   type LucideIcon,
 } from "lucide-react";
 
@@ -36,6 +39,11 @@ import { ConfirmDialog } from "@/components/ui";
 import { USER_ACCOUNT_ID } from "@/lib/account-types";
 import { fetchShopCatalogForQuery } from "@/lib/shop-catalog-engine";
 import {
+  ensureSaleCouponsAndEventsForAccount,
+  loadCurrentFlashSaleItems,
+  pruneExpiredCoupons,
+} from "@/lib/shop-promo-engine";
+import {
   SHOP_MAX_CART_ITEMS,
   SHOP_PAGE_SIZE,
   SHOP_UPDATED_EVENT,
@@ -47,6 +55,7 @@ import {
   getEnabledShopCategories,
   getProductSwatch,
   getProductTotalStock,
+  getSkuBasePrice,
   getSkuFinalPrice,
   loadShopAccountData,
   loadShopCache,
@@ -110,9 +119,11 @@ export function ShoppingApp({ onClose, visible = true, onIdle, onBusyChange }: S
     mode: "checkout" | "address_only";
     items: ShopOrderItem[];
     clearCartKeys?: string[];
+    flashSaleItemId?: string;
   } | null>(null);
   const [focusedOrderId, setFocusedOrderId] = useState<string | null>(null);
   const [showLegacyOrders, setShowLegacyOrders] = useState(false);
+  const [couponsModalOpen, setCouponsModalOpen] = useState(false);
 
   // 弹窗与彩蛋
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -126,6 +137,9 @@ export function ShoppingApp({ onClose, visible = true, onIdle, onBusyChange }: S
   const scrollRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
+    // 惰性检查大促状态、发放大促券并清理过期券（零轮询）
+    ensureSaleCouponsAndEventsForAccount(USER_ACCOUNT_ID);
+    setVersion(v => v + 1);
     const onUpdated = () => setVersion(v => v + 1);
     window.addEventListener(SHOP_UPDATED_EVENT, onUpdated);
     return () => window.removeEventListener(SHOP_UPDATED_EVENT, onUpdated);
@@ -176,6 +190,21 @@ export function ShoppingApp({ onClose, visible = true, onIdle, onBusyChange }: S
     void version;
     return buildLocalHomeRecommendations(10);
   }, [version]);
+
+  const flashSaleInfo = useMemo(() => {
+    void version;
+    return loadCurrentFlashSaleItems();
+  }, [version]);
+
+  const validCoupons = useMemo(() => {
+    void version;
+    return pruneExpiredCoupons(USER_ACCOUNT_ID);
+  }, [version]);
+
+  const availableCouponCount = useMemo(
+    () => validCoupons.filter(c => c.status === "available").length,
+    [validCoupons],
+  );
 
   const favoriteSet = useMemo(
     () => new Set(accountData.favoriteProductIds),
@@ -397,6 +426,8 @@ export function ShoppingApp({ onClose, visible = true, onIdle, onBusyChange }: S
     const totalStock = getProductTotalStock(product);
     const soldOut = totalStock <= 0;
     const minPrice = Math.min(...product.skus.map(s => getSkuFinalPrice(product, s)));
+    const minBasePrice = Math.min(...product.skus.map(s => getSkuBasePrice(product, s)));
+    const hasSaleCut = minPrice < minBasePrice;
     const sales = getEffectiveProductSales(product);
     const store = cache.stores[product.storeId];
 
@@ -528,9 +559,16 @@ export function ShoppingApp({ onClose, visible = true, onIdle, onBusyChange }: S
         </div>
 
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginTop: "auto", paddingTop: "2px" }}>
-          <span style={{ fontSize: "calc(14.5px*var(--app-text-scale,1))", fontWeight: 800, color: "#ea580c" }}>
-            ¥{minPrice}
-          </span>
+          <div style={{ display: "flex", alignItems: "baseline", gap: "4px", flexWrap: "wrap" }}>
+            <span style={{ fontSize: "calc(14.5px*var(--app-text-scale,1))", fontWeight: 800, color: "#ea580c" }}>
+              ¥{minPrice}
+            </span>
+            {hasSaleCut && (
+              <span style={{ fontSize: "10.5px", color: "#a1a1aa", textDecoration: "line-through" }}>
+                ¥{minBasePrice}
+              </span>
+            )}
+          </div>
           <button
             type="button"
             disabled={soldOut}
@@ -645,6 +683,29 @@ export function ShoppingApp({ onClose, visible = true, onIdle, onBusyChange }: S
         </div>
 
         <div style={{ display: "flex", alignItems: "center", gap: "8px", flexShrink: 0 }}>
+          <button
+            type="button"
+            aria-label="优惠券包"
+            onClick={() => setCouponsModalOpen(true)}
+            style={{
+              height: "38px",
+              padding: "0 10px",
+              borderRadius: "999px",
+              border: "1px solid #eaeaea",
+              background: availableCouponCount > 0 ? "#fff7ed" : "#fff",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "center",
+              gap: "4px",
+              color: availableCouponCount > 0 ? "#ea580c" : "#52525b",
+              fontSize: "11.5px",
+              fontWeight: 700,
+              cursor: "pointer",
+            }}
+          >
+            <Ticket size={15} />
+            {availableCouponCount > 0 ? availableCouponCount : ""}
+          </button>
           <button
             type="button"
             aria-label="收货地址簿"
@@ -1002,6 +1063,145 @@ export function ShoppingApp({ onClose, visible = true, onIdle, onBusyChange }: S
                 搜索
               </button>
             </form>
+
+            {/* 阶段 D：大促横幅与限时秒杀专区（大促期自动出现，零轮询） */}
+            {flashSaleInfo.activeSale && (
+              <div style={{ display: "flex", flexDirection: "column", gap: "10px" }}>
+                <div
+                  style={{
+                    borderRadius: "18px",
+                    padding: "13px 15px",
+                    background: "linear-gradient(135deg, #ff6b00 0%, #e11d48 100%)",
+                    color: "#fff",
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: "10px",
+                  }}
+                >
+                  <div style={{ minWidth: 0 }}>
+                    <div style={{ fontSize: "11px", opacity: 0.9, fontWeight: 600 }}>
+                      🎉 平台大促进行中 · 截至 {flashSaleInfo.activeSale.endDate.slice(5)}
+                    </div>
+                    <strong style={{ fontSize: "16px", display: "block", marginTop: "2px" }}>
+                      {flashSaleInfo.activeSale.name}
+                    </strong>
+                    <div style={{ fontSize: "11px", opacity: 0.9, marginTop: "2px" }}>
+                      {flashSaleInfo.activeSale.tagline}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setCouponsModalOpen(true)}
+                    style={{
+                      border: "none",
+                      borderRadius: "12px",
+                      padding: "7px 11px",
+                      background: "rgba(255,255,255,0.95)",
+                      color: "#e11d48",
+                      fontSize: "11.5px",
+                      fontWeight: 800,
+                      flexShrink: 0,
+                      cursor: "pointer",
+                    }}
+                  >
+                    券包({availableCouponCount})
+                  </button>
+                </div>
+
+                {/* 限时秒杀（每日三场，限量抢完即止） */}
+                {flashSaleInfo.items.length > 0 && (
+                  <div style={{ background: "#fff", borderRadius: "18px", padding: "12px", boxShadow: "0 3px 14px rgba(0,0,0,0.03)", display: "flex", flexDirection: "column", gap: "9px" }}>
+                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+                      <div style={{ display: "flex", alignItems: "center", gap: "5px" }}>
+                        <Zap size={15} color="#e11d48" fill="#e11d48" />
+                        <strong style={{ fontSize: "13.5px", color: "#18181b" }}>限时秒杀</strong>
+                        <span style={{ fontSize: "10.5px", padding: "1px 6px", borderRadius: "999px", background: "#fff1f2", color: "#be123c", fontWeight: 700 }}>
+                          {flashSaleInfo.slotLabel}
+                        </span>
+                      </div>
+                      <span style={{ fontSize: "10.5px", color: "#71717a" }}>{flashSaleInfo.nextSlotLabel}</span>
+                    </div>
+
+                    <div style={{ display: "flex", gap: "9px", overflowX: "auto", paddingBottom: "2px" }}>
+                      {flashSaleInfo.items.map(fi => {
+                        const out = fi.remainingStock <= 0;
+                        const sw = getProductSwatch(fi.toneIdx, fi.categoryId);
+                        return (
+                          <div
+                            key={fi.id}
+                            style={{
+                              minWidth: "136px",
+                              maxWidth: "136px",
+                              borderRadius: "14px",
+                              background: "#fafafa",
+                              border: "1px solid #f0f0f2",
+                              padding: "9px",
+                              display: "flex",
+                              flexDirection: "column",
+                              gap: "5px",
+                              opacity: out ? 0.65 : 1,
+                              flexShrink: 0,
+                            }}
+                          >
+                            <div style={{ height: "54px", borderRadius: "10px", background: sw.bg, color: sw.fg, display: "flex", alignItems: "center", justifyContent: "center", fontSize: "24px" }}>
+                              {fi.icon}
+                            </div>
+                            <strong style={{ fontSize: "11.5px", color: "#18181b", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                              {fi.productName}
+                            </strong>
+                            <div style={{ display: "flex", alignItems: "baseline", gap: "4px" }}>
+                              <strong style={{ fontSize: "13.5px", color: "#e11d48" }}>¥{fi.flashPrice}</strong>
+                              <span style={{ fontSize: "10px", color: "#a1a1aa", textDecoration: "line-through" }}>¥{fi.originalPrice}</span>
+                            </div>
+                            <button
+                              type="button"
+                              disabled={out}
+                              onClick={() => {
+                                if (out) return;
+                                setCheckoutPayload({
+                                  mode: "checkout",
+                                  flashSaleItemId: fi.id,
+                                  items: [
+                                    {
+                                      productId: fi.productId,
+                                      skuId: fi.skuId,
+                                      storeId: fi.storeId,
+                                      storeName: fi.storeName,
+                                      categoryId: fi.categoryId,
+                                      productName: fi.productName,
+                                      skuName: fi.skuName,
+                                      icon: fi.icon,
+                                      toneIdx: fi.toneIdx,
+                                      unitPrice: fi.flashPrice,
+                                      quantity: 1,
+                                      shipFromCityId: fi.shipFromCityId,
+                                      shipFromCityName: fi.shipFromCityName,
+                                    },
+                                  ],
+                                });
+                              }}
+                              style={{
+                                border: "none",
+                                borderRadius: "9px",
+                                padding: "5px",
+                                background: out ? "#e4e4e7" : "#e11d48",
+                                color: out ? "#71717a" : "#fff",
+                                fontSize: "11px",
+                                fontWeight: 700,
+                                cursor: out ? "not-allowed" : "pointer",
+                              }}
+                            >
+                              {out ? "已抢光" : `抢购(余${fi.remainingStock})`}
+                            </button>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
 
             {/* 固定类目入口网格 */}
             <div>
@@ -1461,12 +1661,51 @@ export function ShoppingApp({ onClose, visible = true, onIdle, onBusyChange }: S
         />
       )}
 
+      {/* 优惠券包弹窗（上限 30 张，过期自动清理） */}
+      {couponsModalOpen && (
+        <div style={{ position: "fixed", inset: 0, zIndex: 285, background: "rgba(0,0,0,0.48)", display: "flex", alignItems: "flex-end", justifyContent: "center" }} onClick={() => setCouponsModalOpen(false)}>
+          <div onClick={e => e.stopPropagation()} style={{ width: "100%", maxWidth: "460px", maxHeight: "75vh", background: "#f8f9fa", borderTopLeftRadius: "24px", borderTopRightRadius: "24px", display: "flex", flexDirection: "column", overflow: "hidden" }}>
+            <div style={{ background: "#fff", padding: "14px 18px", borderBottom: "1px solid #f0f0f2", display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+              <strong style={{ fontSize: "15px", color: "#18181b" }}>🎟️ 我的优惠券（{validCoupons.length}/30）</strong>
+              <button type="button" onClick={() => setCouponsModalOpen(false)} style={{ width: "30px", height: "30px", borderRadius: "50%", border: "none", background: "#f4f4f5", display: "flex", alignItems: "center", justifyContent: "center", cursor: "pointer" }}>
+                <X size={16} />
+              </button>
+            </div>
+            <div style={{ flex: 1, overflowY: "auto", padding: "14px 16px 24px", display: "flex", flexDirection: "column", gap: "9px" }}>
+              {validCoupons.length === 0 ? (
+                <div style={{ background: "#fff", borderRadius: "16px", padding: "32px 16px", textAlign: "center", color: "#71717a", fontSize: "12.5px" }}>
+                  当前暂无有效优惠券（大促期间自动发放，过期券会自动清理；可在商城设置中测试开启大促体验）。
+                </div>
+              ) : (
+                validCoupons.map(c => {
+                  const used = c.status === "used";
+                  return (
+                    <div key={c.id} style={{ background: "#fff", borderRadius: "16px", padding: "12px 14px", border: used ? "1px solid #ececef" : "1px solid #fed7aa", opacity: used ? 0.6 : 1, display: "flex", alignItems: "center", justifyContent: "space-between", gap: "10px" }}>
+                      <div>
+                        <strong style={{ fontSize: "13px", color: used ? "#71717a" : "#9a3412", display: "block" }}>{c.title}</strong>
+                        <div style={{ fontSize: "11px", color: "#71717a", marginTop: "2px" }}>
+                          {c.scopeLabel} · {c.threshold > 0 ? `满¥${c.threshold}可用` : "无门槛"} · 有效期至 {c.expiresDate}
+                        </div>
+                      </div>
+                      <span style={{ fontSize: "11px", fontWeight: 700, padding: "3px 8px", borderRadius: "999px", background: used ? "#f4f4f5" : "#fff7ed", color: used ? "#71717a" : "#ea580c", flexShrink: 0 }}>
+                        {used ? "已使用" : "可用"}
+                      </span>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* 下单确认与地址簿弹窗 */}
       {checkoutPayload && (
         <ShopCheckoutModal
           mode={checkoutPayload.mode}
           items={checkoutPayload.items}
           clearCartKeys={checkoutPayload.clearCartKeys}
+          flashSaleItemId={checkoutPayload.flashSaleItemId}
           accountId={USER_ACCOUNT_ID}
           onClose={() => setCheckoutPayload(null)}
           onOrderCreated={order => {
@@ -1484,7 +1723,10 @@ export function ShoppingApp({ onClose, visible = true, onIdle, onBusyChange }: S
       {settingsOpen && (
         <ShopSettingsModal
           onClose={() => setSettingsOpen(false)}
-          onUpdated={() => setVersion(v => v + 1)}
+          onUpdated={() => {
+            ensureSaleCouponsAndEventsForAccount(USER_ACCOUNT_ID);
+            setVersion(v => v + 1);
+          }}
         />
       )}
 

@@ -22,6 +22,21 @@ export function parseAccountId(accountId: string): { kind: AccountOwnerKind; cha
 
 export type WealthTierTag = "tight" | "modest" | "comfortable" | "affluent" | "wealthy";
 
+export type SpendingPersonality = "frugal" | "rational" | "indulgent" | "impulsive";
+
+/** 消费画像（联动钱包、金融与商城大促囤货行为，由 AI 读人设+记忆生成或用户微调） */
+export type AccountSpendingProfile = {
+  personality: SpendingPersonality;
+  /** 大促囤货倾向 */
+  stockupTendency: "low" | "medium" | "high";
+  /** 偏好消费类目（最多 3 个类目名/关键词） */
+  preferredCategories: string[];
+  /** 一句话消费观 */
+  summary: string;
+  generatedBy: "ai" | "default" | "manual";
+  updatedAt: string;
+};
+
 export type HousingKind = "own" | "rent" | "family" | "dorm" | "none";
 
 export type MealMode = "self_buy" | "home_cook" | "canteen" | "dine_out";
@@ -346,6 +361,8 @@ export type AccountProfileCold = {
   passwordHint?: string;
   /** 仅用户钱包生效：用户本人进入是否免输密码（角色反查岗仍需校验该密码） */
   userSelfPasswordFree?: boolean;
+  /** 阶段 D：消费画像（消费性格、大促囤货倾向与偏好类目，由 AI 读人设+记忆生成） */
+  spendingProfile?: AccountSpendingProfile;
   generatedBy: "ai" | "default" | "manual";
   createdAt: string;
   updatedAt: string;

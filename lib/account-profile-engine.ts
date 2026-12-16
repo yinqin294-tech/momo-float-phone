@@ -24,6 +24,7 @@ import {
   parseAccountId,
   type AccountHotState,
   type AccountProfileCold,
+  type AccountSpendingProfile,
   type EssentialBillKind,
   type HousingKind,
   type MealMode,
@@ -33,6 +34,7 @@ import {
   type RecurringItem,
   type RecurringItemState,
   type RecurringPeriod,
+  type SpendingPersonality,
   type SubCard,
   type WealthTierTag,
 } from "./account-types";
@@ -585,6 +587,9 @@ export async function generateAccountProfileWithAI(
     const cleaned = rawText.replace(/^```(?:json)?\s*|\s*```$/gi, "").trim();
     const parsedJson = JSON.parse(jsonrepair(cleaned)) as Record<string, unknown>;
     const normalized = validateAndNormalizeProfile(parsedJson, accountId, ownerName, "ai");
+    if (!normalized.spendingProfile) {
+      normalized.spendingProfile = buildDefaultSpendingProfile(normalized.tierTag, personaText);
+    }
     const applied = applyProfileToAccount(normalized, { resetCashToProfile: options?.resetCashToProfile ?? true });
     if (financeProfileSeedHook) {
       try {
@@ -604,6 +609,152 @@ export async function generateAccountProfileWithAI(
       error: err instanceof Error ? `AI 画像生成失败，已启用默认画像兜底：${err.message}` : "AI 画像生成失败，已启用默认画像兜底。",
     };
   }
+}
+
+export const SPENDING_PERSONALITY_LABELS: Record<SpendingPersonality, string> = {
+  frugal: "节俭克制型",
+  rational: "理性精明型",
+  indulgent: "品质享乐型",
+  impulsive: "情绪冲动型",
+};
+
+export function buildDefaultSpendingProfile(tierTag: WealthTierTag, personaHint = ""): AccountSpendingProfile {
+  let personality: SpendingPersonality =
+    tierTag === "tight" ? "frugal"
+    : tierTag === "wealthy" ? "indulgent"
+    : "rational";
+  if (/省钱|节俭|拮据|抠门|精打细算|清贫/.test(personaHint)) personality = "frugal";
+  else if (/冲动|剁手|买买买|情绪消费|爱逛街|囤货/.test(personaHint)) personality = "impulsive";
+  else if (/奢华|讲究|精致|挥霍|富豪|收藏|品味/.test(personaHint)) personality = "indulgent";
+
+  const stockupTendency =
+    personality === "impulsive" ? "high"
+    : personality === "frugal" ? "low"
+    : "medium";
+  const summaryMap: Record<SpendingPersonality, string> = {
+    frugal: "花钱精打细算，只在刚需和真低价时出手，不轻易被大促带节奏。",
+    rational: "注重性价比与实用度，大促会列清单比价后再按需购入。",
+    indulgent: "在意生活质感与情绪价值，遇到心头好或好物礼遇愿意爽快买单。",
+    impulsive: "容易被限时折扣和氛围种草，大促期间经常忍不住囤上一波。",
+  };
+  return {
+    personality,
+    stockupTendency,
+    preferredCategories: tierTag === "wealthy" || tierTag === "affluent"
+      ? ["礼赠轻奢", "家居生活", "美妆个护"]
+      : ["食品生鲜", "数码电子", "家居生活"],
+    summary: summaryMap[personality],
+    generatedBy: "default",
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+/** 钱包内独立触发：调用角色人设与记忆（或用户资料）由 AI 生成消费画像，联动商城大促囤货与金融习惯 */
+export async function generateSpendingProfileWithAI(
+  accountId: string,
+): Promise<{ ok: boolean; spendingProfile: AccountSpendingProfile; error?: string }> {
+  const hot = ensureAccountInitialized(accountId);
+  const cold = loadAccountProfileCold(accountId) ?? buildDefaultAccountProfile(accountId, hot.ownerName);
+  const parsed = parseAccountId(accountId);
+  const character = parsed.kind === "character" && parsed.characterId
+    ? loadCharacters().find(c => c.id === parsed.characterId)
+    : undefined;
+  const userIdentity = parsed.kind === "user" ? resolveUserIdentity() : null;
+  const memoryDigest = parsed.kind === "character" && parsed.characterId
+    ? await buildCharacterMemoryDigest(parsed.characterId)
+    : "";
+
+  const personaContext = parsed.kind === "character"
+    ? [
+        `人物：${hot.ownerName}（阶层：${hot.tierLabel}，现现金约 ${hot.cash} 元）`,
+        character?.persona ? `人设：${character.persona.slice(0, 1400)}` : "",
+        character?.personality ? `性格：${character.personality.slice(0, 400)}` : "",
+        memoryDigest ? `近期与核心记忆：\n${memoryDigest}` : "",
+      ].filter(Boolean).join("\n")
+    : [
+        `用户：${hot.ownerName}（阶层：${hot.tierLabel}，现现金约 ${hot.cash} 元）`,
+        userIdentity?.occupation ? `职业：${userIdentity.occupation}` : "",
+        userIdentity?.bio ? `简介：${userIdentity.bio}` : "",
+      ].filter(Boolean).join("\n");
+
+  const api = resolveAccountTextApi(parsed.characterId);
+  if (!api) {
+    const def = buildDefaultSpendingProfile(cold.tierTag, personaContext);
+    saveAccountProfileCold({ ...cold, spendingProfile: def });
+    return { ok: false, spendingProfile: def, error: "未配置可用文字 API，已按人设生成默认消费画像。" };
+  }
+
+  try {
+    const { sendLLMRequest } = await import("./chat-engine");
+    const raw = await sendLLMRequest(
+      api,
+      null,
+      [
+        {
+          role: "system",
+          content: [
+            "你是虚拟手机的消费心理与消费画像分析师。请结合人物设定、性格、财务阶层和记忆，生成一份真实的消费画像 JSON。",
+            "personality 只能取以下 4 个枚举之一：frugal(节俭克制型) | rational(理性精明型) | indulgent(品质享乐型) | impulsive(情绪冲动型)。",
+            "stockupTendency（大促囤货倾向）只能取 low | medium | high。",
+            "preferredCategories 为 2~3 个偏好的商城类目名（如 数码电子/服饰穿搭/美妆个护/家居生活/食品生鲜/运动户外/文创兴趣/礼赠轻奢）。",
+            "summary 为 40 字以内贴合该人物的一句话消费观。",
+            '只输出严格 JSON：{"personality":"rational","stockupTendency":"medium","preferredCategories":["家居生活","食品生鲜"],"summary":"..."}',
+          ].join("\n"),
+        },
+        { role: "user", content: personaContext },
+      ],
+      [],
+      { characterName: hot.ownerName },
+      { appId: "account_spending_profile", skipOutputRegex: true },
+    );
+    const cleaned = raw.replace(/^```(?:json)?\s*|\s*```$/gi, "").trim();
+    const obj = JSON.parse(jsonrepair(cleaned)) as Record<string, unknown>;
+    const validP = new Set<SpendingPersonality>(["frugal", "rational", "indulgent", "impulsive"]);
+    const rawP = String(obj.personality ?? "").trim().toLowerCase() as SpendingPersonality;
+    const personality: SpendingPersonality = validP.has(rawP) ? rawP : buildDefaultSpendingProfile(cold.tierTag, personaContext).personality;
+    const rawStock = String(obj.stockupTendency ?? "").trim().toLowerCase();
+    const stockupTendency = rawStock === "low" || rawStock === "high" ? rawStock : "medium";
+    const cats = Array.isArray(obj.preferredCategories)
+      ? obj.preferredCategories.map(c => cleanStr(c, 12)).filter(Boolean).slice(0, 3)
+      : ["家居生活", "食品生鲜"];
+    const summary = cleanStr(obj.summary, 60) || buildDefaultSpendingProfile(cold.tierTag, personaContext).summary;
+
+    const nextProfile: AccountSpendingProfile = {
+      personality,
+      stockupTendency,
+      preferredCategories: cats.length > 0 ? cats : ["家居生活"],
+      summary,
+      generatedBy: "ai",
+      updatedAt: new Date().toISOString(),
+    };
+    saveAccountProfileCold({ ...cold, spendingProfile: nextProfile });
+    return { ok: true, spendingProfile: nextProfile };
+  } catch (err) {
+    const def = buildDefaultSpendingProfile(cold.tierTag, personaContext);
+    saveAccountProfileCold({ ...cold, spendingProfile: def });
+    return {
+      ok: false,
+      spendingProfile: def,
+      error: err instanceof Error ? `消费画像 AI 生成失败，已回退默认：${err.message}` : "消费画像生成失败，已回退默认。",
+    };
+  }
+}
+
+export function updateSpendingProfileManually(
+  accountId: string,
+  patch: Partial<Pick<AccountSpendingProfile, "personality" | "stockupTendency" | "summary">>,
+): AccountSpendingProfile {
+  const hot = ensureAccountInitialized(accountId);
+  const cold = loadAccountProfileCold(accountId) ?? buildDefaultAccountProfile(accountId, hot.ownerName);
+  const base = cold.spendingProfile ?? buildDefaultSpendingProfile(cold.tierTag);
+  const next: AccountSpendingProfile = {
+    ...base,
+    ...patch,
+    generatedBy: "manual",
+    updatedAt: new Date().toISOString(),
+  };
+  saveAccountProfileCold({ ...cold, spendingProfile: next });
+  return next;
 }
 
 /** 仅在用户点开月度小结时按需调用 AI 生成一句点评并缓存到热数据中（可用角色口吻）。 */

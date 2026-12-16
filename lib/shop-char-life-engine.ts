@@ -19,10 +19,16 @@ import { getCharAccountId, USER_ACCOUNT_ID, type AccountHotState, type WealthTie
 import { loadCharacters } from "./character-storage";
 import {
   appendShopSmsToCharacterPhone,
+  applyShopAfterSale,
+  cancelOrderBeforeShipment,
   ensureShopAddresses,
   placeShopOrder,
   reconcileShopOrdersLazily,
 } from "./shop-order-engine";
+import {
+  ensureSaleCouponsAndEventsForAccount,
+  evaluateCharSaleStockupDecision,
+} from "./shop-promo-engine";
 import {
   SHOP_MAX_CHAR_BROWSING,
   SHOP_MAX_CHAR_FAVORITES,
@@ -403,6 +409,56 @@ export async function settleCharShoppingLifeLazily(characterId: string, now: Dat
     const afterHabit = loadShopAccountData(charAcctId);
     if (afterHabit.lastHabitShopDate !== todayIso) {
       saveShopAccountData({ ...afterHabit, lastHabitShopDate: todayIso });
+    }
+  }
+
+  // B2. 阶段 D：大促领券、营销短信与按消费画像的大促囤货（联动钱包消费画像 + 金融现金流）
+  const saleInfo = ensureSaleCouponsAndEventsForAccount(charAcctId, now);
+  if (saleInfo.activeSale) {
+    const curData = loadShopAccountData(charAcctId);
+    const stockupTag = `stockup:${saleInfo.activeSale.id}`;
+    if (!(curData.syncedScheduleIds ?? []).includes(stockupTag)) {
+      const decision = evaluateCharSaleStockupDecision(characterId, saleInfo.activeSale);
+      if (decision.shouldStockup && decision.budgetCap >= 35) {
+        const pool = CHAR_HABIT_TEMPLATE_POOL.filter(t => t.tiers.includes(hot.tierTag));
+        const tpl = (pool.length > 0 ? pool : CHAR_HABIT_TEMPLATE_POOL)[
+          seededInt(`sale_stk_tpl:${characterId}:${saleInfo.activeSale.id}`, 0, (pool.length || CHAR_HABIT_TEMPLATE_POOL.length) - 1)
+        ];
+        const item = buildOrderItemFromTemplate(tpl, decision.budgetCap);
+        const proxyInfo = findProxyBuyerInfo(charAcctId);
+        const addr = resolveDefaultCharAddress(characterId, proxyInfo.proxyName);
+        const res = await placeShopOrder({
+          buyerAccountId: charAcctId,
+          items: [item],
+          address: addr,
+          paymentChoice: { kind: "self" },
+        });
+        if (res.ok && res.order) {
+          const latest = loadShopAccountData(charAcctId);
+          saveShopAccountData(
+            {
+              ...latest,
+              syncedScheduleIds: [...(latest.syncedScheduleIds ?? []), stockupTag].slice(-40),
+              recentEvents: [
+                {
+                  id: generateAccountRecordId("sev"),
+                  kind: "sale_stockup",
+                  orderId: res.order.id,
+                  fact: `${saleInfo.activeSale.name}期间(${decision.personalityLabel})囤了「${item.productName.slice(0, 10)}」(${formatFuzzyAmount(res.order.paidAmount)})`,
+                  createdAt: now.toISOString(),
+                },
+                ...latest.recentEvents,
+              ].slice(0, 6),
+            },
+            { immediate: true },
+          );
+        }
+      } else {
+        saveShopAccountData({
+          ...curData,
+          syncedScheduleIds: [...(curData.syncedScheduleIds ?? []), stockupTag].slice(-40),
+        });
+      }
     }
   }
 
@@ -837,4 +893,61 @@ export async function respondToCharPayForMeRequest(
   });
 
   return { ok: true, order: paidOrder };
+}
+
+/** 阶段 D 聊天提议指令：char 提议取消未发货订单（代码校验仅允许取消 pending_ship 订单并全额退款） */
+export function executeCharCancelOrderProposal(params: {
+  characterId: string;
+  keyword?: string;
+}): { ok: boolean; reason?: string } {
+  const charAcctId = getCharAccountId(params.characterId);
+  const orders = reconcileShopOrdersLazily(charAcctId);
+  const kw = (params.keyword || "").trim();
+  const target = orders.find(
+    o =>
+      o.status === "pending_ship" &&
+      o.buyerAccountId === charAcctId &&
+      (!kw || o.items.some(i => i.productName.includes(kw)) || o.storeName.includes(kw)),
+  );
+  if (!target) return { ok: false, reason: "没有可取消的未发货订单" };
+  const res = cancelOrderBeforeShipment(target.id, charAcctId);
+  return { ok: res.ok, reason: res.error };
+}
+
+/** 阶段 D 聊天提议指令：char 提议对已买商品申请售后退款（代码按售后规则硬校验后退回 char 账户） */
+export async function executeCharRefundProposal(params: {
+  characterId: string;
+  keyword?: string;
+  reasonDetail?: string;
+}): Promise<{ ok: boolean; reason?: string }> {
+  const charAcctId = getCharAccountId(params.characterId);
+  const orders = reconcileShopOrdersLazily(charAcctId);
+  const kw = (params.keyword || "").trim();
+  const target = orders.find(
+    o =>
+      o.buyerAccountId === charAcctId &&
+      !["canceled", "refunded"].includes(o.status) &&
+      (!kw || o.items.some(i => i.productName.includes(kw)) || o.storeName.includes(kw)),
+  );
+  if (!target) return { ok: false, reason: "未找到可申请退款的订单" };
+  if (target.status === "pending_ship") {
+    const res = cancelOrderBeforeShipment(target.id, charAcctId);
+    return { ok: res.ok, reason: res.error };
+  }
+  const detail = params.reasonDetail || "";
+  const reason = /破损|坏|裂|碎/.test(detail)
+    ? "damaged"
+    : /丢|没收到/.test(detail)
+      ? "lost"
+      : /质量|瑕疵|故障/.test(detail)
+        ? "quality"
+        : "no_reason";
+  const res = await applyShopAfterSale({
+    orderId: target.id,
+    accountId: charAcctId,
+    kind: "refund_only",
+    reason,
+    reasonDetail: detail || "角色聊天申请售后退款",
+  });
+  return { ok: res.ok, reason: res.error };
 }

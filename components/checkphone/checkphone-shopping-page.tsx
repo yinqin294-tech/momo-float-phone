@@ -226,7 +226,7 @@ export function CheckPhoneShoppingPage({ character, onBack }: CheckPhoneShopping
               {character.name}的商城
             </strong>
             <span style={{ fontSize: "11px", color: "#16a34a", fontWeight: 600 }}>
-              实时联动 · {charShopData.orders.length} 笔订单 / {charShopData.cart.length} 件购物车
+              实时联动 · {charShopData.orders.length} 单 / {charShopData.cart.length} 车 / {(charShopData.coupons ?? []).filter(c => c.status === "available").length} 券
             </span>
           </div>
         </div>

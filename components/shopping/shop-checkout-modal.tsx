@@ -28,11 +28,13 @@ import {
   setDefaultShopAddress,
   upsertShopAddress,
 } from "@/lib/shop-order-engine";
+import { pickBestCouponForCheckout } from "@/lib/shop-promo-engine";
 import type { ShopAddress, ShopOrder, ShopOrderItem, ShopRecipientKind } from "@/lib/shop-types";
 
 type ShopCheckoutModalProps = {
   items: ShopOrderItem[];
   clearCartKeys?: string[];
+  flashSaleItemId?: string;
   mode?: "checkout" | "address_only";
   accountId?: string;
   onClose: () => void;
@@ -42,6 +44,7 @@ type ShopCheckoutModalProps = {
 export function ShopCheckoutModal({
   items,
   clearCartKeys,
+  flashSaleItemId,
   mode = "checkout",
   accountId = USER_ACCOUNT_ID,
   onClose,
@@ -55,6 +58,7 @@ export function ShopCheckoutModal({
   const [selectedPaymentId, setSelectedPaymentId] = useState<string>("self");
   const [isGift, setIsGift] = useState(false);
   const [giftNote, setGiftNote] = useState("");
+  const [selectedCouponId, setSelectedCouponId] = useState<string | "auto" | "none">("auto");
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -81,10 +85,31 @@ export function ShopCheckoutModal({
     [addresses, selectedAddressId],
   );
 
+  const basePreview = useMemo(() => {
+    if (mode !== "checkout" || items.length === 0 || !activeAddress) return null;
+    return previewShopCheckout({ items, address: activeAddress, accountId });
+  }, [mode, items, activeAddress, accountId]);
+
+  const couponEval = useMemo(() => {
+    if (!basePreview) return { bestCoupon: null, discountAmount: 0, eligibleCoupons: [] };
+    return pickBestCouponForCheckout({
+      accountId,
+      items,
+      goodsAmount: basePreview.goodsAmount,
+      shippingFee: basePreview.shippingFee,
+    });
+  }, [accountId, items, basePreview]);
+
+  const resolvedCouponId = selectedCouponId === "none"
+    ? null
+    : selectedCouponId === "auto"
+      ? couponEval.bestCoupon?.id ?? null
+      : selectedCouponId;
+
   const preview = useMemo(() => {
     if (mode !== "checkout" || items.length === 0 || !activeAddress) return null;
-    return previewShopCheckout({ items, address: activeAddress });
-  }, [mode, items, activeAddress]);
+    return previewShopCheckout({ items, address: activeAddress, couponId: resolvedCouponId, accountId });
+  }, [mode, items, activeAddress, resolvedCouponId, accountId]);
 
   const activePayment = useMemo(
     () => paymentOptions.find(p => p.id === selectedPaymentId) ?? paymentOptions[0],
@@ -162,6 +187,8 @@ export function ShopCheckoutModal({
       items,
       address: activeAddress,
       paymentChoice,
+      couponId: resolvedCouponId,
+      flashSaleItemId,
       isGift,
       giftNote: isGift ? giftNote.trim() || undefined : undefined,
       clearCartKeys,
@@ -528,6 +555,59 @@ export function ShopCheckoutModal({
                     </button>
                   );
                 })}
+              </div>
+
+              {/* 2.5 阶段 D：优惠券选择（自动选最优券，支持手动切换或不选） */}
+              <div style={{ background: "#fff", borderRadius: "18px", padding: "13px 14px", display: "flex", flexDirection: "column", gap: "8px" }}>
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", fontSize: "12.5px" }}>
+                  <strong style={{ color: "#18181b" }}>🎟️ 优惠券（自动最优）</strong>
+                  <span style={{ fontSize: "11px", color: couponEval.eligibleCoupons.length > 0 ? "#ea580c" : "#71717a", fontWeight: 600 }}>
+                    {couponEval.eligibleCoupons.length > 0 ? `${couponEval.eligibleCoupons.length} 张可用` : "暂无可用券"}
+                  </span>
+                </div>
+                {couponEval.eligibleCoupons.length > 0 && (
+                  <div style={{ display: "flex", gap: "6px", overflowX: "auto", paddingBottom: "2px" }}>
+                    <button
+                      type="button"
+                      onClick={() => setSelectedCouponId("none")}
+                      style={{
+                        flexShrink: 0,
+                        border: selectedCouponId === "none" ? "1.5px solid #18181b" : "1px solid #e4e4e7",
+                        background: selectedCouponId === "none" ? "#f4f4f5" : "#fff",
+                        borderRadius: "10px",
+                        padding: "5px 9px",
+                        fontSize: "11px",
+                        color: "#52525b",
+                        cursor: "pointer",
+                      }}
+                    >
+                      不使用
+                    </button>
+                    {couponEval.eligibleCoupons.map(({ coupon, discount }) => {
+                      const active = resolvedCouponId === coupon.id;
+                      return (
+                        <button
+                          key={coupon.id}
+                          type="button"
+                          onClick={() => setSelectedCouponId(coupon.id)}
+                          style={{
+                            flexShrink: 0,
+                            border: active ? "1.5px solid #ff6b00" : "1px solid #fed7aa",
+                            background: active ? "#fff7ed" : "#fff",
+                            borderRadius: "10px",
+                            padding: "5px 9px",
+                            fontSize: "11px",
+                            color: active ? "#c2410c" : "#7c2d12",
+                            fontWeight: active ? 700 : 500,
+                            cursor: "pointer",
+                          }}
+                        >
+                          {coupon.title} (-¥{discount})
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
 
               {/* 3. 金额明细与预计送达 */}

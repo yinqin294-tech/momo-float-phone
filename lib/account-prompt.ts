@@ -16,10 +16,10 @@ import {
 import type { AccountFinanceHot } from "./finance-types";
 import { settleCharShoppingLifeLazily } from "./shop-char-life-engine";
 import { buildShopEventPromptNote, buildShopOneLineStatus } from "./shop-order-engine";
+import { loadShopConfig } from "./shop-storage";
 
-const MAX_TOTAL_PROMPT_CHARS = 440;
-const MAX_LINE_CHARS = 135;
-const MAX_FIN_EVENT_CHARS = 120;
+const MAX_SHOP_EVENT_CHARS = 60;
+const MAX_FIN_EVENT_CHARS = 110;
 
 function truncateSmart(text: string, maxLen: number): string {
   if (text.length <= maxLen) return text;
@@ -213,43 +213,58 @@ function buildOneAccountLine(
   }
 
   return {
-    line: truncateSmart(`${rolePrefix}：${parts.join("，")}`, MAX_LINE_CHARS),
+    line: `${rolePrefix}：${parts.join("，")}`,
     hot,
     fin,
   };
 }
 
 /**
- * 构建注入到系统提示词的真实账户与金融状态（平时一人一行，触发事件/副卡消费时追加事件段）。
- * 严禁包含任何账户或银行卡密码明文。
+ * 阶段 D 收尾：构建整个经济系统（账户 + 金融 + 购物）的系统提示词注入。
+ * - 总预算由 loadShopConfig().economyPromptBudget 可配置控制（默认 460 字，范围 240~900）；
+ * - 严格保证【事件段优先于一行状态】：先保留购物事件段（≤60字）与金融副卡事件段，再按剩余预算分配 user/char 一行状态；
+ * - 严禁泄露任何账户/银行卡密码明文、具体收货门牌或未签收神秘礼物商品名。
  */
 export function buildAccountPromptContext(characterId?: string, characterName?: string): string {
   try {
-    const userRes = buildOneAccountLine(USER_ACCOUNT_ID, "用户财务");
+    const totalBudget = Math.min(900, Math.max(240, loadShopConfig().economyPromptBudget || 460));
+    const userRes = buildOneAccountLine(USER_ACCOUNT_ID, "用户经济");
     if (!characterId) {
-      return truncateSmart(userRes.line, MAX_TOTAL_PROMPT_CHARS);
+      return truncateSmart(userRes.line, totalBudget);
     }
-    // 惰性触发角色购物生活与日程购买提取（零轮询，按日程 ID 与日期去重）
+
+    // 惰性触发角色购物生活、全日程购买提取与大促囤货（零轮询）
     void settleCharShoppingLifeLazily(characterId);
 
     const charAccountId = getCharAccountId(characterId);
-    const charLabel = `${(characterName || "角色").slice(0, 4)}财务`;
+    const charLabel = `${(characterName || "角色").slice(0, 4)}经济`;
     const charRes = buildOneAccountLine(charAccountId, charLabel, { includeSecurityHint: true });
 
-    const eventNote = buildRecentFinanceEventNote(charRes.hot, charRes.fin, userRes.fin);
-    const shopEventNote = buildShopEventPromptNote(characterId);
-    const hasParcelSignal = Boolean(shopEventNote) || /包裹|待评价/.test(userRes.line) || /包裹|待评价/.test(charRes.line);
-    const parcelRuleHint = hasParcelSignal
-      ? "规则：快递、代收、异常与已签收礼物为已知事实，依人设反应；标注保密的在途惊喜严禁剧透商品名；网购提议可用[网购:商品名:金额]/[网购送礼:商品名:金额:留言]/[帮我付:商品名:金额:备注]。"
+    // 1. 优先构建事件段（事件段优先于一行状态）
+    const shopEvent = buildShopEventPromptNote(characterId);
+    const shopEventLine = shopEvent ? truncateSmart(shopEvent, MAX_SHOP_EVENT_CHARS) : null;
+    const finEventLine = buildRecentFinanceEventNote(charRes.hot, charRes.fin, userRes.fin);
+
+    const hasShopContext = Boolean(shopEventLine) || /包裹|待评|大促|近购/.test(userRes.line) || /包裹|待评|大促|近购/.test(charRes.line);
+    const ruleLine = hasShopContext
+      ? "规则：快递/礼物/大促为事实，保密惊喜禁剧透；指令[网购:名:额][网购送礼:名:额:语][取消订单:名][申请退款:名:因]均由代码校验。"
       : null;
-    const lines = [
-      userRes.line,
-      charRes.line,
-      ...(shopEventNote ? [truncateSmart(shopEventNote, 88)] : []),
-      ...(eventNote ? [eventNote] : []),
-      ...(parcelRuleHint ? [parcelRuleHint] : []),
+
+    const priorityBlocks: string[] = [];
+    if (shopEventLine) priorityBlocks.push(shopEventLine);
+    if (finEventLine) priorityBlocks.push(finEventLine);
+    if (ruleLine) priorityBlocks.push(ruleLine);
+
+    const priorityChars = priorityBlocks.reduce((s, b) => s + b.length + 1, 0);
+    const remainingForLines = Math.max(80, totalBudget - priorityChars);
+    const perLineBudget = Math.max(40, Math.floor((remainingForLines - 2) / 2));
+
+    const finalLines = [
+      ...priorityBlocks,
+      truncateSmart(charRes.line, perLineBudget),
+      truncateSmart(userRes.line, perLineBudget),
     ];
-    return truncateSmart(lines.join("\n"), MAX_TOTAL_PROMPT_CHARS + (parcelRuleHint ? 60 : 0));
+    return truncateSmart(finalLines.join("\n"), totalBudget);
   } catch {
     return "";
   }

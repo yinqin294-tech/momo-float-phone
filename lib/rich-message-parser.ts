@@ -103,6 +103,15 @@ export type ParsedAccountProposal =
         productName: string;
         amount: number;
         note?: string;
+    }
+    | {
+        kind: "shop_cancel";
+        keyword?: string;
+    }
+    | {
+        kind: "shop_refund";
+        keyword?: string;
+        reason?: string;
     };
 
 export interface ParsedAIResponse {
@@ -841,6 +850,8 @@ const FINANCE_PROPOSAL_REDUCE_STAKE_RE = /[\[【]\s*(?:股权减持|减持自家
 const SHOP_PROPOSAL_BUY_RE = /[\[【]\s*(?:网购|买东西|商城购买)\s*[：:]\s*([^\]】\n]{1,80})\s*[\]】]/g;
 const SHOP_PROPOSAL_GIFT_RE = /[\[【]\s*(?:网购送礼|送礼网购)\s*[：:]\s*([^\]】\n]{1,120})\s*[\]】]/g;
 const SHOP_PROPOSAL_PAY_FOR_ME_RE = /[\[【]\s*(?:帮我付|求代付|代付一下)\s*[：:]\s*([^\]】\n]{1,100})\s*[\]】]/g;
+const SHOP_PROPOSAL_CANCEL_RE = /[\[【]\s*(?:取消订单|取消网购)\s*[：:]\s*([^\]】\n]{1,60})\s*[\]】]/g;
+const SHOP_PROPOSAL_REFUND_RE = /[\[【]\s*(?:申请退款|网购退款)\s*[：:]\s*([^\]】\n]{1,100})\s*[\]】]/g;
 
 function parseAccountProposalControls(rawText: string): ParsedAccountProposal[] {
     const proposals: ParsedAccountProposal[] = [];
@@ -945,6 +956,18 @@ function parseAccountProposalControls(rawText: string): ParsedAccountProposal[] 
         }
     }
 
+    for (const match of rawText.matchAll(SHOP_PROPOSAL_CANCEL_RE)) {
+        const keyword = match[1].trim() || undefined;
+        proposals.push({ kind: "shop_cancel", keyword });
+    }
+
+    for (const match of rawText.matchAll(SHOP_PROPOSAL_REFUND_RE)) {
+        const segs = match[1].split(/[：:|｜]/).map(s => s.trim()).filter(Boolean);
+        const keyword = segs[0] || undefined;
+        const reason = segs[1] || undefined;
+        proposals.push({ kind: "shop_refund", keyword, reason });
+    }
+
     return proposals;
 }
 
@@ -1010,6 +1033,8 @@ export function parseAIResponse(rawText: string, previousState: StateValue[]): P
         .replace(SHOP_PROPOSAL_BUY_RE, "")
         .replace(SHOP_PROPOSAL_GIFT_RE, "")
         .replace(SHOP_PROPOSAL_PAY_FOR_ME_RE, "")
+        .replace(SHOP_PROPOSAL_CANCEL_RE, "")
+        .replace(SHOP_PROPOSAL_REFUND_RE, "")
         .trim();
     actionCleaned = stripCalendarReminderControls(actionCleaned).trim();
     // 模型只返回控制标记时也保留一条自然可见的答复；否则没有消息落库，
