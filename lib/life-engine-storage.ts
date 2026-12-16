@@ -214,8 +214,9 @@ function deriveLifeStatusFromScheduleBlock(
   const activityState = inferActivityState(active);
   const availability: LifeAvailability = active.availability
     ?? (activityState === "sleeping" ? "unreachable" : activityState === "working" ? "busy" : "available");
+  // 严格道路名规则：移动中只有存在真实道路名时才保留 location，否则留空，绝不拼造「前往xx路上」写入地点
   const location = activityState === "moving"
-    ? (active.toLocationName ? `前往${active.toLocationName}路上` : (active.location || "移动中"))
+    ? (active.location?.trim() || "")
     : (active.location || "");
   return {
     activity: active.title,

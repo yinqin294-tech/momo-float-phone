@@ -45,6 +45,7 @@ import {
 import { maybeAutoSyncCharacterLife, simulateCharacterLifeToNow } from "@/lib/life-engine";
 import { recordCalendarRemindersFromInteraction } from "@/lib/life-memory-bridge";
 import { proposeScheduleChangeFromInteraction } from "@/lib/world-schedule-engine";
+import { setCharacterLocationShared } from "@/lib/world-schedule-settings";
 import type { CharacterLifeState } from "@/lib/life-engine-types";
 import { generateChatCompletion, generateOfflineChatCompletion, flattenCompletionResult, ChatEngineError } from "@/lib/chat-engine";
 import { formatOfflineTurnXml as formatOfflineTurnXmlShared, buildOfflinePromptHistory as buildOfflinePromptHistoryShared } from "@/lib/offline-prompt-builder";
@@ -3387,6 +3388,7 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
             characterRemarkForUser,
             lifeStatusUpdate,
             scheduleChangeProposal,
+            locationShareUpdate,
             lifeCommitmentUpdate,
             calendarReminders,
             accountProposals,
@@ -3463,6 +3465,10 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
         }
         if (!session.isGroup && isCalendarLinkedToApps()) {
             consumeJustRecoveredContext(session.contactId);
+            if (locationShareUpdate !== undefined) {
+                setCharacterLocationShared(session.contactId, locationShareUpdate);
+                showChatToast(locationShareUpdate ? `📍 ${character?.name || "对方"}已向你开启地图位置共享` : `📍 ${character?.name || "对方"}已关闭地图位置共享`);
+            }
             if (lifeStatusUpdate) {
                 recordChatLifeDecision(session.contactId, lifeStatusUpdate);
             }

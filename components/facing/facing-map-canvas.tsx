@@ -21,6 +21,11 @@ import {
   type MapVectorRoadKind,
   type MapVectorZoneKind,
 } from "@/lib/facing-map-storage";
+import type {
+  DerivedMapPresenceResult,
+  MapPresenceCluster,
+  MapPresenceEntity,
+} from "@/lib/world-map-presence";
 
 const PLACE_CATEGORY_COLORS: Record<MapPlaceCategory, string> = {
   home: "#d97757",
@@ -58,13 +63,17 @@ const ROAD_STYLE: Record<MapVectorRoadKind, { outer: string; inner: string; widt
 };
 
 export function FacingMapCanvas({ atlas, page, characters, snapshot, selectedId, editing, travel, userPlaceId, userAvatar, userName,
-  renderMode = "auto", onPlace, onPoint, onMove, tileEditing = false, selectedTileId, onTile, onTileMove }: {
+  renderMode = "auto", onPlace, onPoint, onMove, tileEditing = false, selectedTileId, onTile, onTileMove,
+  livePresence, onSelectEntity, onSelectCluster }: {
   atlas: FacingAtlas; page: FacingMapPage; characters: Character[]; snapshot?: MapSnapshot; selectedId?: string;
   editing: boolean; tileEditing?: boolean; selectedTileId?: string; onTile?: (id: string) => void; onTileMove?: (id: string, point: MapPoint) => void;
   renderMode?: "auto" | "vector";
   travel?: { paths: { character?: Character; points: MapPoint[]; progress: number }[]; dashed: boolean };
   userPlaceId?: string; userAvatar?: string; userName: string;
   onPlace: (id: string) => void; onPoint: (point: MapPoint) => void; onMove: (id: string, point: MapPoint) => void;
+  livePresence?: DerivedMapPresenceResult;
+  onSelectEntity?: (entity: MapPresenceEntity) => void;
+  onSelectCluster?: (cluster: MapPresenceCluster) => void;
 }) {
   const frame = useRef<HTMLDivElement>(null);
   const [images, setImages] = useState<Record<string, string>>({});
@@ -78,7 +87,7 @@ export function FacingMapCanvas({ atlas, page, characters, snapshot, selectedId,
   const viewRef = useRef(view);
   const [movedPlace, setMovedPlace] = useState<{ id: string; point: MapPoint }>();
   const pointers = useRef(new Map<number, MapPoint>());
-  const gesture = useRef<{ origin: MapPoint; view: typeof view; distance?: number; placeId?: string; tileId?: string; targetTileId?: string; targetId?: string; moved: boolean } | undefined>(undefined);
+  const gesture = useRef<{ origin: MapPoint; view: typeof view; distance?: number; placeId?: string; tileId?: string; targetTileId?: string; targetId?: string; presenceId?: string; clusterId?: string; moved: boolean } | undefined>(undefined);
   const originalTile = page.tiles.find(tile => tile.id === movedTile?.id);
   const display = originalTile && movedTile ? transformMapTile(page, originalTile.id, { ...originalTile, ...movedTile.point }) : page;
   const bounds = mapBounds(display);
@@ -162,8 +171,10 @@ export function FacingMapCanvas({ atlas, page, characters, snapshot, selectedId,
     pointers.current.set(event.pointerId, point);
     const tileId = (event.target as Element).closest("[data-tile]")?.getAttribute("data-tile") ?? undefined;
     const placeId = (event.target as Element).closest("[data-place]")?.getAttribute("data-place") ?? undefined;
+    const presenceId = (event.target as Element).closest("[data-presence-id]")?.getAttribute("data-presence-id") ?? undefined;
+    const clusterId = (event.target as Element).closest("[data-cluster-id]")?.getAttribute("data-cluster-id") ?? undefined;
     const values = [...pointers.current.values()];
-    gesture.current = { origin: point, view: viewRef.current, moved: false, targetId: placeId, targetTileId: tileId, tileId: tileEditing ? tileId : undefined, placeId: editing && !tileEditing ? placeId : undefined };
+    gesture.current = { origin: point, view: viewRef.current, moved: false, targetId: placeId, targetTileId: tileId, presenceId, clusterId, tileId: tileEditing ? tileId : undefined, placeId: editing && !tileEditing ? placeId : undefined };
     if (values.length === 2) gesture.current = { origin: { x: (values[0].x + values[1].x) / 2, y: (values[0].y + values[1].y) / 2 },
       distance: Math.hypot(values[0].x - values[1].x, values[0].y - values[1].y), view: viewRef.current, moved: true };
   }
@@ -204,6 +215,14 @@ export function FacingMapCanvas({ atlas, page, characters, snapshot, selectedId,
     else if (previous?.placeId && previous.moved && movedPlace) { onMove(movedPlace.id, movedPlace.point); setMovedPlace(undefined); }
     else if (previous && !previous.moved && !previous.distance) {
       if (tileEditing && previous.targetTileId) { onTile?.(previous.targetTileId); gesture.current = undefined; return; }
+      if (!editing && previous.presenceId && livePresence) {
+        const hit = livePresence.singles.find(e => e.id === previous.presenceId);
+        if (hit && onSelectEntity) { onSelectEntity(hit); gesture.current = undefined; return; }
+      }
+      if (!editing && previous.clusterId && livePresence) {
+        const hitCluster = livePresence.clusters.find(c => c.id === previous.clusterId);
+        if (hitCluster && onSelectCluster) { onSelectCluster(hitCluster); gesture.current = undefined; return; }
+      }
       const target = world(point);
       const place = page.places.find(item => item.id === previous.targetId)
         ?? page.places.find(item => Math.hypot(item.x - target.x, item.y - target.y) * viewRef.current.scale < 30);
@@ -447,9 +466,167 @@ export function FacingMapCanvas({ atlas, page, characters, snapshot, selectedId,
                 {[place.district, place.address].filter(Boolean).join(" · ").slice(0, 28)}
               </text>
             )}
-            {!travel && members.map((member, index) => avatar(place, member.avatar, member.name, member.id, index - (members.length - 1) / 2))}
+            {!travel && !livePresence && members.map((member, index) => avatar(place, member.avatar, member.name, member.id, index - (members.length - 1) / 2))}
           </g>;
         })}
+        {/* 阶段 B：实时派生头像层（平滑移动过渡 + 移动轨迹 + 固定/主要 NPC 徽标 + 同屏上限聚合簇） */}
+        {!travel && !tileEditing && livePresence && (
+          <g className="fmap-live-presence">
+            {livePresence.singles.map(entity => (
+              entity.isMoving && entity.moveRoute && entity.moveRoute.length >= 2 ? (
+                <polyline
+                  key={`route-${entity.id}`}
+                  data-live-route={entity.id}
+                  points={entity.moveRoute.map(p => `${p.x},${p.y}`).join(" ")}
+                  fill="none"
+                  stroke={entity.kind === "major_npc" ? "#7b63a8" : "#3d7850"}
+                  strokeWidth={2.5 / view.scale}
+                  strokeDasharray={`${7 / view.scale} ${5 / view.scale}`}
+                  opacity={0.72}
+                  pointerEvents="none"
+                />
+              ) : null
+            ))}
+            {(() => {
+              // 同地点多个独立头像时轻微错开偏移
+              const placeOffsets = new Map<string, number>();
+              const placeTotals = new Map<string, number>();
+              for (const entity of livePresence.singles) {
+                if (!entity.isMoving && entity.placeId) {
+                  placeTotals.set(entity.placeId, (placeTotals.get(entity.placeId) ?? 0) + 1);
+                }
+              }
+              return livePresence.singles.map(entity => {
+                const radius = bubbleSize * 0.65;
+                let offset = 0;
+                if (!entity.isMoving && entity.placeId) {
+                  const idx = placeOffsets.get(entity.placeId) ?? 0;
+                  const total = placeTotals.get(entity.placeId) ?? 1;
+                  placeOffsets.set(entity.placeId, idx + 1);
+                  offset = idx - (total - 1) / 2;
+                }
+                const tx = entity.point.x + offset * radius * 1.65;
+                const ty = entity.point.y - radius * 2;
+                const clipId = `${clipPrefix}-live-${entity.id.replace(/[^a-zA-Z0-9_-]/g, "_")}`;
+                const ringColor = entity.kind === "fixed_npc"
+                  ? "#d97757"
+                  : entity.kind === "major_npc"
+                    ? "#7b63a8"
+                    : entity.isMoving
+                      ? "#3d7850"
+                      : "#d4ddd5";
+                const badgeText = entity.kind === "fixed_npc"
+                  ? "固"
+                  : entity.kind === "major_npc"
+                    ? "NPC"
+                    : entity.isMoving
+                      ? "行"
+                      : "";
+                return (
+                  <g
+                    key={`live-${entity.id}`}
+                    data-presence-id={entity.id}
+                    data-map-avatar={entity.id}
+                    role="button"
+                    tabIndex={0}
+                    aria-label={`${entity.name} · ${entity.activity}`}
+                    style={{
+                      transform: `translate(${tx}px, ${ty}px)`,
+                      transition: "transform 1.15s linear",
+                      cursor: "pointer",
+                    }}
+                    onKeyDown={event => {
+                      if (event.key === "Enter" || event.key === " ") {
+                        event.preventDefault();
+                        onSelectEntity?.(entity);
+                      }
+                    }}
+                  >
+                    <defs>
+                      <clipPath id={clipId} clipPathUnits="userSpaceOnUse">
+                        <circle cx={0} cy={0} r={radius * 0.87} />
+                      </clipPath>
+                    </defs>
+                    <path d={`M ${-radius / 3} ${radius * 0.7} L 0 ${radius * 1.75} L ${radius / 3} ${radius * 0.7}`} fill="white" />
+                    <circle cx={0} cy={0} r={radius} fill="white" stroke={ringColor} strokeWidth={(entity.isMoving || entity.kind !== "character" ? 2.2 : 1.2) / view.scale} />
+                    <text x={0} y={radius * 0.32} fontSize={radius * 0.95} textAnchor="middle" fill="#455848">{entity.name.slice(0, 1)}</text>
+                    {entity.avatar ? (
+                      <image
+                        href={entity.avatar}
+                        x={-radius * 0.87}
+                        y={-radius * 0.87}
+                        width={radius * 1.74}
+                        height={radius * 1.74}
+                        preserveAspectRatio="xMidYMid slice"
+                        clipPath={`url(#${clipId})`}
+                        onError={event => { event.currentTarget.style.display = "none"; }}
+                      />
+                    ) : null}
+                    {badgeText ? (
+                      <g transform={`translate(${radius * 0.72}, ${-radius * 0.72})`}>
+                        <circle cx={0} cy={0} r={radius * 0.44} fill={ringColor} stroke="#ffffff" strokeWidth={1 / view.scale} />
+                        <text x={0} y={radius * 0.16} fontSize={radius * 0.42} fontWeight={700} fill="#ffffff" textAnchor="middle">{badgeText}</text>
+                      </g>
+                    ) : null}
+                  </g>
+                );
+              });
+            })()}
+            {livePresence.clusters.map(cluster => {
+              const lead = cluster.members[0];
+              if (!lead) return null;
+              const radius = bubbleSize * 0.7;
+              const tx = cluster.point.x;
+              const ty = cluster.point.y - radius * 2;
+              const clipId = `${clipPrefix}-cluster-${cluster.id.replace(/[^a-zA-Z0-9_-]/g, "_")}`;
+              return (
+                <g
+                  key={cluster.id}
+                  data-cluster-id={cluster.id}
+                  role="button"
+                  tabIndex={0}
+                  aria-label={`${cluster.placeName || "聚合地点"}共 ${cluster.members.length} 人`}
+                  style={{
+                    transform: `translate(${tx}px, ${ty}px)`,
+                    transition: "transform 0.6s ease-out",
+                    cursor: "pointer",
+                  }}
+                  onKeyDown={event => {
+                    if (event.key === "Enter" || event.key === " ") {
+                      event.preventDefault();
+                      onSelectCluster?.(cluster);
+                    }
+                  }}
+                >
+                  <defs>
+                    <clipPath id={clipId} clipPathUnits="userSpaceOnUse">
+                      <circle cx={0} cy={0} r={radius * 0.87} />
+                    </clipPath>
+                  </defs>
+                  <path d={`M ${-radius / 3} ${radius * 0.7} L 0 ${radius * 1.75} L ${radius / 3} ${radius * 0.7}`} fill="white" />
+                  <circle cx={0} cy={0} r={radius} fill="white" stroke="#2b5f8f" strokeWidth={2.2 / view.scale} />
+                  <text x={0} y={radius * 0.32} fontSize={radius * 0.9} textAnchor="middle" fill="#455848">{lead.name.slice(0, 1)}</text>
+                  {lead.avatar ? (
+                    <image
+                      href={lead.avatar}
+                      x={-radius * 0.87}
+                      y={-radius * 0.87}
+                      width={radius * 1.74}
+                      height={radius * 1.74}
+                      preserveAspectRatio="xMidYMid slice"
+                      clipPath={`url(#${clipId})`}
+                      onError={event => { event.currentTarget.style.display = "none"; }}
+                    />
+                  ) : null}
+                  <g transform={`translate(${radius * 0.75}, ${-radius * 0.72})`}>
+                    <circle cx={0} cy={0} r={radius * 0.5} fill="#2b5f8f" stroke="#ffffff" strokeWidth={1.2 / view.scale} />
+                    <text x={0} y={radius * 0.18} fontSize={radius * 0.48} fontWeight={700} fill="#ffffff" textAnchor="middle">+{cluster.members.length}</text>
+                  </g>
+                </g>
+              );
+            })}
+          </g>
+        )}
         {!travel && userPlace && avatar({ x: userPlace.x + 30 / view.scale, y: userPlace.y }, userAvatar, userName, "user")}
         {travel?.paths.map((path, index) => avatar(routePoint(path.points, path.progress), path.character ? path.character.avatar : userAvatar,
           path.character?.name ?? userName, `travel-${index}`, index))}

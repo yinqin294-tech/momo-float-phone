@@ -34,6 +34,20 @@ import { deleteFacingAtlas, renameFacingAtlas } from "@/lib/facing-map-storage";
 import { mapCharacterResidence, mapResidentIds, saveMapResidents } from "@/lib/facing-map-storage";
 import { facingParticipantIds } from "@/lib/facing-storage";
 import { loadMapPlans, saveMapPlan, formatMapPlan, mapPlanPlaces, validateMapPlan } from "@/lib/facing-map-plans";
+import { ensureAvatarThumb, resolveWorldAvatarSource } from "@/lib/avatar-thumb-cache";
+import {
+  deriveMapPresenceSnapshot,
+  type DerivedMapPresenceResult,
+  type MapPresenceCluster,
+  type MapPresenceEntity,
+} from "@/lib/world-map-presence";
+import {
+  isCharacterLocationShared,
+  loadWorldScheduleSettings,
+  setCharacterLocationShared,
+  WORLD_SCHEDULE_SETTINGS_UPDATED_EVENT,
+} from "@/lib/world-schedule-settings";
+import { WORLD_TIMELINE_UPDATED_EVENT } from "@/lib/world-schedule-engine";
 
 registerDynamicPrefix("ai_phone_facing_map_draft_v1:");
 type Sheet = "manage" | "transfer" | "templates" | "create" | "sources" | "generate" | "edit" | "animation" | "history" | "travel" | "invitations" | "tiles" | "scene-match" | "place-life" | null;
@@ -103,6 +117,9 @@ export function FacingMapApp({ character, characters, currentMeeting, initialPar
   const identityKey = identityId ?? "default";
   const [boundAtlasId, setBoundAtlasId] = useState<string | undefined>(() => getUserBoundAtlasId(identityId));
   const [pageScaleInput, setPageScaleInput] = useState("");
+  const [livePresence, setLivePresence] = useState<DerivedMapPresenceResult | undefined>(undefined);
+  const [selectedEntity, setSelectedEntity] = useState<MapPresenceEntity | undefined>(undefined);
+  const [selectedCluster, setSelectedCluster] = useState<MapPresenceCluster | undefined>(undefined);
   const userPlaceId = atlas?.userPlaces[identityKey];
   const isCurrentAtlasBound = Boolean(atlas && boundAtlasId === atlas.id);
   useEffect(()=>{onLocation?.(atlas&&(page?.parentPlaceId||userPlaceId)?{atlasId:atlas.id,placeId:page?.parentPlaceId||userPlaceId!}:undefined);},[atlas,page?.id,userPlaceId,onLocation]);
@@ -145,6 +162,79 @@ export function FacingMapApp({ character, characters, currentMeeting, initialPar
     return()=>{active=false;};
   },[atlas?.id]);
   useEffect(() => () => { if (candidate) URL.revokeObjectURL(candidate.url); }, [candidate]);
+
+  // 阶段 B：仅在地图页打开且页面可见时节流派生位置，离开页面或切后台立即停止计算（零后台轮询）
+  useEffect(() => {
+    if (!atlas || !page) {
+      setLivePresence(undefined);
+      return;
+    }
+    let disposed = false;
+    let timer: ReturnType<typeof setInterval> | null = null;
+
+    const computeNow = () => {
+      if (disposed) return;
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      const result = deriveMapPresenceSnapshot({
+        atlas,
+        page,
+        characters,
+        focusCharacterIds: [character.id],
+      });
+      setLivePresence(result);
+      // 若当前正打开活动卡，同步刷新其活动与移动进度
+      setSelectedEntity(prev => (prev ? result.allEntities.find(e => e.id === prev.id) ?? prev : undefined));
+      setSelectedCluster(prev => (prev ? result.clusters.find(c => c.id === prev.id) : undefined));
+    };
+
+    const startTimer = () => {
+      if (timer) {
+        clearInterval(timer);
+        timer = null;
+      }
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      const intervalMs = Math.max(2000, (loadWorldScheduleSettings().mapRefreshIntervalSec || 5) * 1000);
+      timer = setInterval(computeNow, intervalMs);
+    };
+
+    // 预热角色与 NPC 头像缩略图并复用缓存
+    const thumbJobs = characters.map(c => ensureAvatarThumb(c.id, resolveWorldAvatarSource(c)));
+    void Promise.allSettled(thumbJobs).then(() => {
+      if (!disposed) computeNow();
+    });
+
+    computeNow();
+    startTimer();
+
+    const onVisChange = () => {
+      if (disposed) return;
+      if (document.visibilityState === "hidden") {
+        if (timer) { clearInterval(timer); timer = null; }
+      } else {
+        computeNow();
+        startTimer();
+      }
+    };
+    const onExternalSync = () => {
+      if (disposed) return;
+      computeNow();
+      startTimer();
+    };
+
+    document.addEventListener("visibilitychange", onVisChange);
+    window.addEventListener(WORLD_TIMELINE_UPDATED_EVENT, onExternalSync);
+    window.addEventListener(WORLD_SCHEDULE_SETTINGS_UPDATED_EVENT, onExternalSync);
+    window.addEventListener("calendar-updated", onExternalSync);
+
+    return () => {
+      disposed = true;
+      if (timer) clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisChange);
+      window.removeEventListener(WORLD_TIMELINE_UPDATED_EVENT, onExternalSync);
+      window.removeEventListener(WORLD_SCHEDULE_SETTINGS_UPDATED_EVENT, onExternalSync);
+      window.removeEventListener("calendar-updated", onExternalSync);
+    };
+  }, [atlas, page, characters, character.id]);
   useEffect(()=>{
     if(sheet!=="generate"||!atlas||!page||replacement)return;
     kvSet(`ai_phone_facing_map_draft_v1:${atlas.id}:${page.id}:${extension?.direction??"base"}`,JSON.stringify({plan,planId,planName,requirement,width:settings.width,height:settings.height,referenceCharacterIds,includeUser}));
@@ -606,7 +696,10 @@ export function FacingMapApp({ character, characters, currentMeeting, initialPar
           editing={editing && !busy && !animation} tileEditing={tileEditing && !busy && !animation} selectedTileId={selectedTileId}
           onTile={setSelectedTileId} onTileMove={(id, point) => { const tile = page.tiles.find(item => item.id === id); if (tile && !busy) void saveTile({ ...tile, ...point }); }}
           travel={animation?.mode === "route" ? { paths: animatedPaths, dashed: settings.line === "dashed" } : undefined}
-          onPlace={id => { if (!busy && !animation) void selectPlace(id); }} onPoint={point => { if (!busy && !animation) addPoint(point); }}
+          livePresence={snapshotId ? undefined : livePresence}
+          onSelectEntity={entity => { setSelectedCluster(undefined); setSelectedEntity(entity); }}
+          onSelectCluster={cluster => { setSelectedEntity(undefined); setSelectedCluster(cluster); }}
+          onPlace={id => { setSelectedEntity(undefined); setSelectedCluster(undefined); if (!busy && !animation) void selectPlace(id); }} onPoint={point => { setSelectedEntity(undefined); setSelectedCluster(undefined); if (!busy && !animation) addPoint(point); }}
           onMove={(id, point) => void movePlace(id, point)} />
       {page.parentPlaceId && !page.places.length && !busy && !animation && (
         <div className="fmap-interior-cta">
@@ -627,7 +720,102 @@ export function FacingMapApp({ character, characters, currentMeeting, initialPar
         </div>
       )}
       {tileEditing && !animation && <div className="fmap-tile-tools"><span>拖动图块调整位置</span><button type="button" className="facing-small" onClick={() => setSheet("tiles")}>编辑所选图块</button><button type="button" className="facing-small" onClick={() => setTileEditing(false)}>完成移动</button></div>}
-      {selected && !tileEditing && !animation && (() => {
+      {selectedEntity && !tileEditing && !animation && (
+        <div className="fmap-detail" role="dialog" aria-label={`${selectedEntity.name}的当前活动`}>
+          <div className="facing-row">
+            <h2>
+              {selectedEntity.name}
+              <small style={{ marginLeft: 8, fontWeight: 400, opacity: 0.72 }}>
+                {selectedEntity.kind === "fixed_npc"
+                  ? "固定 NPC"
+                  : selectedEntity.kind === "major_npc"
+                    ? `主要 NPC${selectedEntity.relationToChar ? ` · ${selectedEntity.relationToChar}` : ""}`
+                    : "实时日程"}
+              </small>
+            </h2>
+            <button className="facing-icon" aria-label="关闭活动卡" onClick={() => setSelectedEntity(undefined)}><X size={16} /></button>
+          </div>
+          <div className="fmap-meta-chips">
+            <span className="fmap-meta-chip">
+              {selectedEntity.isMoving
+                ? `🚶 移动中${typeof selectedEntity.moveProgress === "number" ? `（${Math.round(selectedEntity.moveProgress * 100)}%）` : ""}`
+                : `📍 ${selectedEntity.placeName || "当前地点"}`}
+            </span>
+            {selectedEntity.isMoving && selectedEntity.roadName && (
+              <span className="fmap-meta-chip">🛣️ {selectedEntity.roadName}</span>
+            )}
+            {selectedEntity.relatedCharacterName && (
+              <span className="fmap-meta-chip">🔗 关联：{selectedEntity.relatedCharacterName}</span>
+            )}
+            {selectedEntity.businessHours && (
+              <span className="fmap-meta-chip">🕒 营业 {selectedEntity.businessHours.start}-{selectedEntity.businessHours.end}</span>
+            )}
+            {selectedEntity.canTriggerStory && (
+              <span className="fmap-meta-chip">✨ 剧情入口</span>
+            )}
+          </div>
+          <p>{selectedEntity.activity}</p>
+          <div className="facing-choices">
+            {selectedEntity.placeId && (
+              <button
+                type="button"
+                className="facing-primary"
+                onClick={() => {
+                  const targetPlaceId = selectedEntity.placeId;
+                  const targetCharId = selectedEntity.kind === "character" ? selectedEntity.id : selectedEntity.relatedCharacterId;
+                  setSelectedEntity(undefined);
+                  if (targetPlaceId) setSelectedId(targetPlaceId);
+                  if (targetCharId) prepareTrip(targetCharId);
+                }}
+              >
+                前往此处
+              </button>
+            )}
+            {selectedEntity.kind === "character" && (
+              <button
+                type="button"
+                className="facing-small"
+                onClick={() => {
+                  const curShared = isCharacterLocationShared(selectedEntity.id);
+                  setCharacterLocationShared(selectedEntity.id, !curShared);
+                  setBgNotice(!curShared ? `已开启 ${selectedEntity.name} 的位置共享` : `已关闭 ${selectedEntity.name} 的位置共享`);
+                }}
+              >
+                {loadWorldScheduleSettings().sharedLocationCharacterIds.includes(selectedEntity.id) ? "取消位置共享" : "加入位置共享"}
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+      {selectedCluster && !selectedEntity && !tileEditing && !animation && (
+        <div className="fmap-detail" role="dialog" aria-label={`${selectedCluster.placeName || "该地点"}聚合列表`}>
+          <div className="facing-row">
+            <h2>{selectedCluster.placeName || "当前地点"}（共 {selectedCluster.members.length} 人）</h2>
+            <button className="facing-icon" aria-label="关闭聚合列表" onClick={() => setSelectedCluster(undefined)}><X size={16} /></button>
+          </div>
+          <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+            {selectedCluster.members.map(member => (
+              <button
+                key={member.id}
+                type="button"
+                className="fmap-character"
+                onClick={() => { setSelectedCluster(undefined); setSelectedEntity(member); }}
+              >
+                {member.avatar ? <img src={member.avatar} alt="" /> : <span>{member.name.slice(0, 1)}</span>}
+                <span>
+                  <strong>
+                    {member.name}
+                    {member.kind !== "character" ? ` · ${member.relationToChar || (member.kind === "fixed_npc" ? "固定NPC" : "主要NPC")}` : ""}
+                  </strong>
+                  <small>{member.activity}</small>
+                </span>
+                <span>查看</span>
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+      {selected && !selectedEntity && !selectedCluster && !tileEditing && !animation && (() => {
         const userCurLoc = resolveUserCurrentMapLocation(identityId, character.id);
         const distFromUser = userPlaceId
           ? calculatePlacesDistance(atlas, userPlaceId, selected.id)

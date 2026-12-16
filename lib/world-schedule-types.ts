@@ -110,6 +110,14 @@ export type WorldScheduleSettings = {
   chatScheduleChangeCooldownSec: number;
   /** 切后台/关闭超过该分钟数后，回来走离线粗粒度补账 */
   offlineThresholdMinutes: number;
+  /** 阶段 B：地图位置可见性模式（all=全部开启生活系统的角色可见；shared_only=仅开启位置共享的可见；hidden=全部隐藏） */
+  mapVisibilityMode: "all" | "shared_only" | "hidden";
+  /** 阶段 B：已向你开启位置共享的角色 ID 列表（可由设置或聊天/剧情标记切换） */
+  sharedLocationCharacterIds: string[];
+  /** 阶段 B：地图同屏显示的头像数量上限（超出自动聚合） */
+  mapMaxVisibleAvatars: number;
+  /** 阶段 B：地图页打开时的节流刷新间隔（秒；离开地图立即停止计算） */
+  mapRefreshIntervalSec: number;
 };
 
 export type WorldDailyCallStats = {

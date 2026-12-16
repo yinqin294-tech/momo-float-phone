@@ -38,6 +38,10 @@ import {
 } from "./settings-storage";
 import { getLogisticsWeatherForCity } from "./shop-geo-engine";
 import { loadShopGeo } from "./shop-storage";
+import {
+  estimateIntercityMinutesFromShopGeo,
+  findRoadNameBetweenNodes,
+} from "./world-map-presence";
 import { loadRecentWorldEvents, publishWorldEvent } from "./world-event-bus";
 import {
   enqueueWorldLlmTask,
@@ -243,6 +247,29 @@ export function buildWorldLocationNodesForCharacter(characterId: string): WorldL
     });
   }
 
+  // 外地城市节点：沿用购物系统的虚构/现实城市表（shop:geo），与物流共用同一城市表
+  try {
+    const shopGeo = loadShopGeo();
+    for (const city of shopGeo.cities) {
+      if (city.id === shopGeo.localCityId) continue;
+      const key = normalizeMatchKey(city.name);
+      if (!key || seenNames.has(key)) continue;
+      const id = `city:${city.id}`;
+      if (seenIds.has(id)) continue;
+      seenIds.add(id);
+      seenNames.add(key);
+      nodes.push({
+        id,
+        name: city.name,
+        category: "transit",
+        city: city.name,
+        tier: city.distanceLevel,
+      });
+    }
+  } catch {
+    // shop:geo 未初始化时安全忽略
+  }
+
   // 保底节点：确保未建地图标点的角色至少有「住处」和「附近街区」可选
   const hasHome = nodes.some(n => n.category === "home" || n.isHomeForCharacterIds?.includes(characterId));
   if (!hasHome) {
@@ -263,7 +290,7 @@ export function buildWorldLocationNodesForCharacter(characterId: string): WorldL
     });
   }
 
-  return nodes.slice(0, 32);
+  return nodes.slice(0, 36);
 }
 
 /** 严格将 AI 提议的节点 id / 地点名映射到已有节点池 */
@@ -354,9 +381,9 @@ export function estimateTravelMinutesBetweenNodes(
     }
   }
 
-  // 2. 跨城判断
+  // 2. 跨城判断（优先沿用购物系统虚构城市表的 distanceLevel 估算）
   if (from.city && to.city && normalizeMatchKey(from.city) !== normalizeMatchKey(to.city)) {
-    return 60;
+    return estimateIntercityMinutesFromShopGeo(from.city, to.city) ?? 60;
   }
 
   // 3. 无坐标按节点 tier / 分类估算
@@ -468,6 +495,11 @@ function makeScheduleItemsFromWindow(params: {
 }): CalendarScheduleItem[] {
   const nowIso = new Date().toISOString();
   const segments = splitRangeByMidnight(params.startMs, params.endMs);
+  // 严格道路名规则：移动块只在地图上存在真实道路名称时写入 location，无道路名时留空 ""，绝不写入「前往xx路上 / xx路程」
+  const resolvedMovingLocation = params.activityState === "moving"
+    ? findRoadNameBetweenNodes(params.fromNode, params.node)
+    : params.node.name;
+
   return segments.map((seg, idx) => ({
     id: `wt_${Date.now()}_${Math.random().toString(36).slice(2, 7)}_${idx}`,
     date: seg.date,
@@ -476,9 +508,7 @@ function makeScheduleItemsFromWindow(params: {
     endTime: seg.endTime,
     startAt: seg.startAt,
     endAt: seg.endAt,
-    location: params.activityState === "moving"
-      ? `前往${params.node.name}路上`
-      : params.node.name,
+    location: resolvedMovingLocation,
     locationNodeId: params.node.id,
     ...(params.activityState === "moving" && params.fromNode
       ? {
@@ -655,7 +685,7 @@ function commitValidatedTimelineBlocks(params: {
     const nextStatus = {
       activity: derived.activity || derived.block.title,
       location: derived.status === "moving"
-        ? (derived.toNodeName ? `前往${derived.toNodeName}路上` : "移动中")
+        ? (derived.block.location?.trim() || "")
         : (derived.nodeName || ""),
       availability: derived.availability || "available",
       reason: derived.availability && derived.availability !== "available" ? (derived.activity || "") : "",

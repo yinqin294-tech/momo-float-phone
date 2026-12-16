@@ -136,6 +136,8 @@ export interface ParsedAIResponse {
     lifeStatusUpdate?: ParsedLifeStatusUpdate;
     /** 角色在聊天中临时改变接下来计划的提议（可由 [改日程:...] 或 [生活状态:...] 触发） */
     scheduleChangeProposal?: ParsedScheduleChangeProposal;
+    /** 阶段 B：角色在聊天或剧情中主动开启/关闭对你的地图位置共享（隐藏控制标记） */
+    locationShareUpdate?: boolean;
     /** 角色在聊天中达成的新约定/习惯/克制（隐藏控制标记） */
     lifeCommitmentUpdate?: ParsedLifeCommitmentUpdate;
     /** 角色在私聊/群聊中明确约定某天要做的事（立即写入日历备忘录，不展示标记） */
@@ -1055,11 +1057,21 @@ export function parseAIResponse(rawText: string, previousState: StateValue[]): P
     const meetingInvite = extractMeetingInvite(parsedSV.cleanText);
 
     // 1.5. Strip AI hallucination XML/bracket action shells
+    let locationShareUpdate: boolean | undefined;
+    const locShareMatches = Array.from(
+        parsedSV.cleanText.matchAll(/[\[【]\s*(?:位置共享|共享位置)\s*[：:]\s*(开启|打开|关闭|停止|on|off)\s*[\]】]/gi),
+    );
+    if (locShareMatches.length > 0) {
+        const lastFlag = (locShareMatches[locShareMatches.length - 1][1] || "").toLowerCase();
+        locationShareUpdate = lastFlag === "开启" || lastFlag === "打开" || lastFlag === "on";
+    }
+
     let actionCleaned = stripActionShells(meetingInvite.cleaned)
         .replace(/[\[【]\s*(?:接受|拒绝)头像推荐\s*[\]】]/g, "")
         .replace(/[\[【]\s*(?:给用户备注|给你备注|用户备注)\s*[：:]\s*[^\]】\n]{1,40}\s*[\]】]/g, "")
         .replace(/[\[【]\s*生活状态\s*[：:]\s*[^\]】\n]{1,120}\s*[\]】]/g, "")
         .replace(/[\[【]\s*(?:改日程|变更日程|调整日程)\s*[：:]\s*[^\]】\n]{1,140}\s*[\]】]/g, "")
+        .replace(/[\[【]\s*(?:位置共享|共享位置)\s*[：:]\s*(?:开启|打开|关闭|停止|on|off)\s*[\]】]/gi, "")
         .replace(/[\[【]\s*生活约定\s*[：:]\s*[^\]】\n]{1,120}\s*[\]】]/g, "")
         .replace(ACCOUNT_PROPOSAL_SPEND_RE, "")
         .replace(ACCOUNT_PROPOSAL_SUBCARD_RE, "")
@@ -1142,6 +1154,7 @@ export function parseAIResponse(rawText: string, previousState: StateValue[]): P
         characterRemarkForUser,
         lifeStatusUpdate,
         scheduleChangeProposal,
+        locationShareUpdate,
         lifeCommitmentUpdate,
         calendarReminders: calendarReminders.length > 0 ? calendarReminders : undefined,
         accountProposals: accountProposals.length > 0 ? accountProposals : undefined,

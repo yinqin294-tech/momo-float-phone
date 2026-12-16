@@ -24,6 +24,10 @@ export const DEFAULT_WORLD_SCHEDULE_SETTINGS: WorldScheduleSettings = {
   chatScheduleChangeEnabled: true,
   chatScheduleChangeCooldownSec: 120,
   offlineThresholdMinutes: 15,
+  mapVisibilityMode: "all",
+  sharedLocationCharacterIds: [],
+  mapMaxVisibleAvatars: 8,
+  mapRefreshIntervalSec: 5,
 };
 
 function clampInt(value: unknown, fallback: number, min: number, max: number): number {
@@ -55,7 +59,44 @@ export function normalizeWorldScheduleSettings(raw?: Partial<WorldScheduleSettin
       5,
       180,
     ),
+    mapVisibilityMode:
+      input.mapVisibilityMode === "shared_only" || input.mapVisibilityMode === "hidden"
+        ? input.mapVisibilityMode
+        : "all",
+    sharedLocationCharacterIds: Array.isArray(input.sharedLocationCharacterIds)
+      ? Array.from(new Set(input.sharedLocationCharacterIds.map(id => String(id || "").trim()).filter(Boolean)))
+      : [],
+    mapMaxVisibleAvatars: clampInt(
+      input.mapMaxVisibleAvatars,
+      DEFAULT_WORLD_SCHEDULE_SETTINGS.mapMaxVisibleAvatars,
+      2,
+      24,
+    ),
+    mapRefreshIntervalSec: clampInt(
+      input.mapRefreshIntervalSec,
+      DEFAULT_WORLD_SCHEDULE_SETTINGS.mapRefreshIntervalSec,
+      2,
+      60,
+    ),
   };
+}
+
+/** 开启或关闭某角色对你的地图位置共享（支持设置页切换与剧情/聊天触发） */
+export function setCharacterLocationShared(characterId: string, shared: boolean): WorldScheduleSettings {
+  const cleanId = characterId.trim();
+  const cur = loadWorldScheduleSettings();
+  if (!cleanId) return cur;
+  const set = new Set(cur.sharedLocationCharacterIds);
+  if (shared) set.add(cleanId);
+  else set.delete(cleanId);
+  return saveWorldScheduleSettings({ sharedLocationCharacterIds: Array.from(set) });
+}
+
+export function isCharacterLocationShared(characterId: string, settings?: WorldScheduleSettings): boolean {
+  const cfg = settings ?? loadWorldScheduleSettings();
+  if (cfg.mapVisibilityMode === "hidden") return false;
+  if (cfg.mapVisibilityMode === "all") return true;
+  return cfg.sharedLocationCharacterIds.includes(characterId);
 }
 
 export function loadWorldScheduleSettings(): WorldScheduleSettings {

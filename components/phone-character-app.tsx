@@ -1,7 +1,8 @@
 "use client";
 
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import type { Character } from "@/lib/character-types";
+import type { Character, CharacterNpcConfig, CharacterNpcFollowRule, CharacterNpcKind } from "@/lib/character-types";
+import { listAllFacingMapPlaceChoices } from "@/lib/world-map-presence";
 import {
   createCharacter,
   exportCharacterAsJson,
@@ -2247,6 +2248,19 @@ function CharArchiveView({
   const [polaroidImageX, setPolaroidImageX] = useState(char.polaroidImageX ?? 50);
   const [polaroidImageY, setPolaroidImageY] = useState(char.polaroidImageY ?? 50);
   const [polaroidImageZoom, setPolaroidImageZoom] = useState(char.polaroidImageZoom ?? 1);
+  const [npcConfig, setNpcConfig] = useState<CharacterNpcConfig>(() => ({
+    enabled: char.npcConfig?.enabled === true,
+    npcKind: char.npcConfig?.npcKind === "fixed" ? "fixed" : "major",
+    relatedCharacterId: char.npcConfig?.relatedCharacterId || "",
+    relationToChar: char.npcConfig?.relationToChar || "",
+    followRule: char.npcConfig?.followRule || "none",
+    defaultLocationNodeId: char.npcConfig?.defaultLocationNodeId || "",
+    defaultLocationName: char.npcConfig?.defaultLocationName || "",
+    businessHours: char.npcConfig?.businessHours
+      ? { start: char.npcConfig.businessHours.start || "09:00", end: char.npcConfig.businessHours.end || "21:00" }
+      : undefined,
+    canTriggerStory: char.npcConfig?.canTriggerStory !== false,
+  }));
   const previewPointers = useRef(new Map<number, { x: number; y: number }>());
   const previewGesture = useRef<{ distance: number; zoom: number } | null>(null);
   const previewImageState = useRef({ x: polaroidImageX, y: polaroidImageY, zoom: polaroidImageZoom });
@@ -2337,6 +2351,20 @@ function CharArchiveView({
     if (polaroidImageZoom !== (char.polaroidImageZoom ?? 1)) return true;
     const origTags = char.tags || [];
     if (tags.length !== origTags.length || tags.some((t, i) => t !== origTags[i])) return true;
+    const origNpc = char.npcConfig;
+    const origEnabled = origNpc?.enabled === true;
+    if (npcConfig.enabled !== origEnabled) return true;
+    if (npcConfig.enabled) {
+      if (npcConfig.npcKind !== (origNpc?.npcKind ?? "major")) return true;
+      if ((npcConfig.relatedCharacterId || "") !== (origNpc?.relatedCharacterId || "")) return true;
+      if ((npcConfig.relationToChar || "") !== (origNpc?.relationToChar || "")) return true;
+      if ((npcConfig.followRule || "none") !== (origNpc?.followRule || "none")) return true;
+      if ((npcConfig.defaultLocationNodeId || "") !== (origNpc?.defaultLocationNodeId || "")) return true;
+      if ((npcConfig.defaultLocationName || "") !== (origNpc?.defaultLocationName || "")) return true;
+      if ((npcConfig.businessHours?.start || "") !== (origNpc?.businessHours?.start || "")) return true;
+      if ((npcConfig.businessHours?.end || "") !== (origNpc?.businessHours?.end || "")) return true;
+      if ((npcConfig.canTriggerStory !== false) !== (origNpc?.canTriggerStory !== false)) return true;
+    }
     return false;
   }
 
@@ -2365,6 +2393,19 @@ function CharArchiveView({
       setPolaroidImageX(char.polaroidImageX ?? 50);
       setPolaroidImageY(char.polaroidImageY ?? 50);
       setPolaroidImageZoom(char.polaroidImageZoom ?? 1);
+      setNpcConfig({
+        enabled: char.npcConfig?.enabled === true,
+        npcKind: char.npcConfig?.npcKind === "fixed" ? "fixed" : "major",
+        relatedCharacterId: char.npcConfig?.relatedCharacterId || "",
+        relationToChar: char.npcConfig?.relationToChar || "",
+        followRule: char.npcConfig?.followRule || "none",
+        defaultLocationNodeId: char.npcConfig?.defaultLocationNodeId || "",
+        defaultLocationName: char.npcConfig?.defaultLocationName || "",
+        businessHours: char.npcConfig?.businessHours
+          ? { start: char.npcConfig.businessHours.start || "09:00", end: char.npcConfig.businessHours.end || "21:00" }
+          : undefined,
+        canTriggerStory: char.npcConfig?.canTriggerStory !== false,
+      });
       previewImageState.current = {
         x: char.polaroidImageX ?? 50,
         y: char.polaroidImageY ?? 50,
@@ -2430,6 +2471,21 @@ function CharArchiveView({
         polaroidImageX: clampCharacterImageValue(polaroidImageX, 0, 100, 50),
         polaroidImageY: clampCharacterImageValue(polaroidImageY, 0, 100, 50),
         polaroidImageZoom: clampCharacterImageValue(polaroidImageZoom, 1, 3, 1),
+        npcConfig: npcConfig.enabled
+          ? {
+            enabled: true,
+            npcKind: npcConfig.npcKind,
+            relatedCharacterId: npcConfig.relatedCharacterId?.trim() || undefined,
+            relationToChar: npcConfig.relationToChar?.trim() || undefined,
+            followRule: npcConfig.npcKind === "major" ? (npcConfig.followRule || "none") : "none",
+            defaultLocationNodeId: npcConfig.defaultLocationNodeId?.trim() || undefined,
+            defaultLocationName: npcConfig.defaultLocationName?.trim() || undefined,
+            businessHours: npcConfig.businessHours?.start && npcConfig.businessHours?.end
+              ? { start: npcConfig.businessHours.start.trim(), end: npcConfig.businessHours.end.trim() }
+              : undefined,
+            canTriggerStory: npcConfig.canTriggerStory !== false,
+          }
+          : undefined,
       }, createVersion);
     }
   }
@@ -2896,6 +2952,202 @@ function CharArchiveView({
               )}
             </div>
           )}
+
+          {/* 世界层·阶段 B：NPC 地图与联动设定（固定 NPC / 主要 NPC，零 AI 调用） */}
+          {(isEditing || char.npcConfig?.enabled) && (() => {
+            const otherChars = loadCharacters().filter(c => c.id !== char.id && !c.npcConfig?.enabled);
+            const mapPlaceChoices = isEditing ? listAllFacingMapPlaceChoices() : [];
+            const relatedName = otherChars.find(c => c.id === npcConfig.relatedCharacterId)?.name;
+            const followRuleLabelMap: Record<CharacterNpcFollowRule, string> = {
+              none: "仅停留在默认地点",
+              work: "跟随关联角色工作地（如助理/同事）",
+              home: "常驻关联角色住处（如保姆/家人）",
+              on_call: "随叫随到（如司机，移动时伴随）",
+              companion: "仅日程同行时现身（如朋友/父母）",
+            };
+            return (
+              <div className="char-log-entry mb-4 border-t border-dashed border-[#999] pt-3">
+                <div className="flex items-center justify-between gap-2 mb-2 flex-wrap">
+                  <span className="char-log-entry-header !mb-0">WORLD NPC / 地图联动设定</span>
+                  {isEditing && (
+                    <label className="flex items-center gap-1.5 ts-11 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={npcConfig.enabled}
+                        onChange={e => setNpcConfig(prev => ({ ...prev, enabled: e.target.checked }))}
+                      />
+                      <span>按 NPC 规则参与地图</span>
+                    </label>
+                  )}
+                </div>
+
+                {!isEditing && char.npcConfig?.enabled ? (
+                  <div className="ts-12 flex flex-col gap-1 opacity-85">
+                    <div>
+                      类型：{char.npcConfig.npcKind === "fixed" ? "固定 NPC（按营业时间出现）" : "主要 NPC（随关联角色日程派生，零调用）"}
+                    </div>
+                    {char.npcConfig.relationToChar && (
+                      <div>与角色关系：{relatedName ? `${relatedName}的` : ""}{char.npcConfig.relationToChar}</div>
+                    )}
+                    {char.npcConfig.npcKind === "major" && (
+                      <div>跟随规则：{followRuleLabelMap[char.npcConfig.followRule || "none"]}</div>
+                    )}
+                    {(char.npcConfig.defaultLocationName || char.npcConfig.defaultLocationNodeId) && (
+                      <div>默认地点：{char.npcConfig.defaultLocationName || char.npcConfig.defaultLocationNodeId}</div>
+                    )}
+                    {char.npcConfig.businessHours && (
+                      <div>营业/在岗时间：{char.npcConfig.businessHours.start} ~ {char.npcConfig.businessHours.end}</div>
+                    )}
+                    <div>触发剧情入口：{char.npcConfig.canTriggerStory !== false ? "允许" : "关闭"}</div>
+                  </div>
+                ) : isEditing && npcConfig.enabled ? (
+                  <div className="flex flex-col gap-2.5 ts-12 mt-2">
+                    <div className="flex gap-2">
+                      {([
+                        ["major", "主要 NPC（随角色日程）"],
+                        ["fixed", "固定 NPC（定点营业）"],
+                      ] as Array<[CharacterNpcKind, string]>).map(([kind, label]) => (
+                        <button
+                          key={kind}
+                          type="button"
+                          className={`char-wall-option ${npcConfig.npcKind === kind ? "is-active" : ""}`}
+                          onClick={() => setNpcConfig(prev => ({
+                            ...prev,
+                            npcKind: kind,
+                            businessHours: kind === "fixed" && !prev.businessHours ? { start: "09:00", end: "21:00" } : prev.businessHours,
+                          }))}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-2">
+                      <label className="flex flex-col gap-1">
+                        <span className="ts-10 opacity-70">关联角色（char）</span>
+                        <select
+                          className="ui-input ts-12"
+                          value={npcConfig.relatedCharacterId || ""}
+                          onChange={e => setNpcConfig(prev => ({ ...prev, relatedCharacterId: e.target.value }))}
+                        >
+                          <option value="">无关联角色</option>
+                          {otherChars.map(c => (
+                            <option key={c.id} value={c.id}>{c.name}</option>
+                          ))}
+                        </select>
+                      </label>
+                      <label className="flex flex-col gap-1">
+                        <span className="ts-10 opacity-70">与 char 的关系</span>
+                        <input
+                          className="ui-input ts-12"
+                          placeholder="如：助理、保姆、司机、父母、朋友"
+                          value={npcConfig.relationToChar || ""}
+                          onChange={e => setNpcConfig(prev => ({ ...prev, relationToChar: e.target.value }))}
+                        />
+                      </label>
+                    </div>
+
+                    {npcConfig.npcKind === "major" && (
+                      <label className="flex flex-col gap-1">
+                        <span className="ts-10 opacity-70">跟随规则（读关联 char 日程，零 AI 调用，联动自动写极简记忆）</span>
+                        <select
+                          className="ui-input ts-12"
+                          value={npcConfig.followRule || "none"}
+                          onChange={e => setNpcConfig(prev => ({ ...prev, followRule: e.target.value as CharacterNpcFollowRule }))}
+                        >
+                          <option value="work">跟随工作地（助理 / 同事）</option>
+                          <option value="home">常驻关联角色住处（保姆 / 家人）</option>
+                          <option value="on_call">随叫随到（司机，移动时伴随）</option>
+                          <option value="companion">日程同行时出现（朋友 / 父母）</option>
+                          <option value="none">仅停留在默认地点</option>
+                        </select>
+                      </label>
+                    )}
+
+                    <div className="grid grid-cols-2 gap-2">
+                      <label className="flex flex-col gap-1">
+                        <span className="ts-10 opacity-70">默认地图地点（可选标点）</span>
+                        <select
+                          className="ui-input ts-12"
+                          value={npcConfig.defaultLocationNodeId || ""}
+                          onChange={e => {
+                            const picked = mapPlaceChoices.find(p => p.nodeId === e.target.value);
+                            setNpcConfig(prev => ({
+                              ...prev,
+                              defaultLocationNodeId: e.target.value,
+                              defaultLocationName: picked ? picked.placeName : prev.defaultLocationName,
+                            }));
+                          }}
+                        >
+                          <option value="">手填或按关联角色派生</option>
+                          {mapPlaceChoices.map(p => (
+                            <option key={p.nodeId} value={p.nodeId}>{p.label}</option>
+                          ))}
+                        </select>
+                      </label>
+                      <label className="flex flex-col gap-1">
+                        <span className="ts-10 opacity-70">默认地点名称（兜底匹配）</span>
+                        <input
+                          className="ui-input ts-12"
+                          placeholder="如：花店、公寓、咖啡馆"
+                          value={npcConfig.defaultLocationName || ""}
+                          onChange={e => setNpcConfig(prev => ({ ...prev, defaultLocationName: e.target.value }))}
+                        />
+                      </label>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-2">
+                      <label className="flex flex-col gap-1">
+                        <span className="ts-10 opacity-70">营业 / 在岗开始（HH:MM）</span>
+                        <input
+                          type="time"
+                          className="ui-input ts-12"
+                          value={npcConfig.businessHours?.start || ""}
+                          onChange={e => {
+                            const start = e.target.value;
+                            setNpcConfig(prev => ({
+                              ...prev,
+                              businessHours: start || prev.businessHours?.end
+                                ? { start: start || "09:00", end: prev.businessHours?.end || "21:00" }
+                                : undefined,
+                            }));
+                          }}
+                        />
+                      </label>
+                      <label className="flex flex-col gap-1">
+                        <span className="ts-10 opacity-70">营业 / 在岗结束（HH:MM）</span>
+                        <input
+                          type="time"
+                          className="ui-input ts-12"
+                          value={npcConfig.businessHours?.end || ""}
+                          onChange={e => {
+                            const end = e.target.value;
+                            setNpcConfig(prev => ({
+                              ...prev,
+                              businessHours: end || prev.businessHours?.start
+                                ? { start: prev.businessHours?.start || "09:00", end: end || "21:00" }
+                                : undefined,
+                            }));
+                          }}
+                        />
+                      </label>
+                    </div>
+
+                    <label className="flex items-center gap-2 cursor-pointer pt-1">
+                      <input
+                        type="checkbox"
+                        checked={npcConfig.canTriggerStory !== false}
+                        onChange={e => setNpcConfig(prev => ({ ...prev, canTriggerStory: e.target.checked }))}
+                      />
+                      <span>允许作为剧情触发入口</span>
+                    </label>
+                  </div>
+                ) : isEditing ? (
+                  <p className="ts-10 opacity-60">勾选上方开关后，可将其设为固定 NPC（按营业时间出现）或主要 NPC（零调用跟随主角色日程，并自动记录极简联动记忆）。</p>
+                ) : null}
+              </div>
+            );
+          })()}
 
         </div>
 

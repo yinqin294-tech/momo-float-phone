@@ -147,7 +147,7 @@ function cleanLocationName(raw: string): string {
 function isUsableLocationName(name: string): boolean {
   if (!name || name.length < 2) return false;
   if (IGNORED_GENERIC_LOCATIONS.has(name)) return false;
-  if (/^(?:正在|在路上|坐车|开车|打车|坐地铁|坐公交|步行|回家路上|去.+路上)$/.test(name)) return false;
+  if (/^(?:正在|在路上|移动中|坐车|开车|打车|坐地铁|坐公交|步行|回家路上|去.+路上|前往.+路上|前往.+|.+路程)$/.test(name)) return false;
   return true;
 }
 

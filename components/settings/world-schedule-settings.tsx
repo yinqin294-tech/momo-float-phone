@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
-import { Activity, Clock, RefreshCw, RotateCcw, Sparkles } from "lucide-react";
+import { Activity, Clock, MapPin, RefreshCw, RotateCcw, Sparkles } from "lucide-react";
 import { Toggle } from "../ui/form";
 import {
   getWorldTimelineDiagnostics,
@@ -12,6 +12,7 @@ import {
   loadWorldScheduleSettings,
   resetWorldScheduleSettings,
   saveWorldScheduleSettings,
+  setCharacterLocationShared,
   WORLD_SCHEDULE_QUOTA_UPDATED_EVENT,
   WORLD_SCHEDULE_SETTINGS_UPDATED_EVENT,
 } from "@/lib/world-schedule-settings";
@@ -329,6 +330,95 @@ export function WorldScheduleSettings({ onNotice }: WorldScheduleSettingsProps) 
           max={180}
           step={5}
           onChange={v => updatePatch({ offlineThresholdMinutes: v })}
+        />
+      </div>
+
+      {/* 阶段 B：地图联动、位置可见性与性能控制 */}
+      <div className="app-card p-3.5 flex flex-col gap-3">
+        <div className="flex items-center gap-2">
+          <MapPin size={15} style={{ color: "var(--c-accent)" }} />
+          <span className="ts-14 font-semibold">地图位置可见性与性能</span>
+        </div>
+
+        <div className="flex flex-col gap-1.5">
+          <div className="ts-13 font-medium" style={{ color: "var(--c-text-primary)" }}>
+            角色位置可见性
+          </div>
+          <div className="ts-11" style={{ color: "var(--c-text-muted)" }}>
+            支持设为「仅开启位置共享可见」，也可在聊天或剧情里由角色输出 [位置共享:开启] 触发
+          </div>
+          <div className="grid grid-cols-3 gap-1.5 mt-1">
+            {([
+              ["all", "全部可见"],
+              ["shared_only", "仅已共享"],
+              ["hidden", "全部隐藏"],
+            ] as const).map(([mode, label]) => (
+              <button
+                key={mode}
+                type="button"
+                className={`py-1.5 px-2 rounded-lg ts-12 border ${settings.mapVisibilityMode === mode ? "font-semibold" : ""}`}
+                style={{
+                  background: settings.mapVisibilityMode === mode ? "var(--c-accent)" : "var(--c-surface-2)",
+                  color: settings.mapVisibilityMode === mode ? "#fff" : "var(--c-text-primary)",
+                  borderColor: settings.mapVisibilityMode === mode ? "var(--c-accent)" : "var(--c-border)",
+                }}
+                onClick={() => updatePatch({ mapVisibilityMode: mode })}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {diag && diag.characters.length > 0 ? (
+          <div className="flex flex-col gap-1.5">
+            <div className="ts-12 font-medium" style={{ color: "var(--c-text-secondary)" }}>
+              位置共享白名单（按角色开关）
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {diag.characters.map(c => {
+                const shared = settings.sharedLocationCharacterIds.includes(c.characterId);
+                return (
+                  <button
+                    key={c.characterId}
+                    type="button"
+                    className="py-1 px-2.5 rounded-full ts-12 border"
+                    style={{
+                      background: shared ? "var(--c-accent)" : "var(--c-surface-2)",
+                      color: shared ? "#fff" : "var(--c-text-primary)",
+                      borderColor: shared ? "var(--c-accent)" : "var(--c-border)",
+                    }}
+                    onClick={() => {
+                      const next = setCharacterLocationShared(c.characterId, !shared);
+                      setSettings(next);
+                      refreshDiagnostics();
+                    }}
+                  >
+                    {shared ? "✓ " : ""}{c.characterName}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        ) : null}
+
+        <NumberRow
+          label="同屏头像数量上限"
+          desc="超出上限或同地点拥挤时自动聚合为 +N 气泡，优先保留关注角色与移动中对象"
+          value={settings.mapMaxVisibleAvatars}
+          min={2}
+          max={24}
+          step={1}
+          onChange={v => updatePatch({ mapMaxVisibleAvatars: v })}
+        />
+        <NumberRow
+          label="地图页刷新节流间隔（秒）"
+          desc="仅在地图页打开且前台可见时生效，离开地图立即停止计算"
+          value={settings.mapRefreshIntervalSec}
+          min={2}
+          max={60}
+          step={1}
+          onChange={v => updatePatch({ mapRefreshIntervalSec: v })}
         />
       </div>
 
