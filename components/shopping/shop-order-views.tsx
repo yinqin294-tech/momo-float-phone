@@ -215,6 +215,11 @@ export function ShopOrderViews({
     [orders, selectedOrderId],
   );
 
+  const pendingPayForMe = useMemo(
+    () => (accountId === USER_ACCOUNT_ID && !readOnly ? (accountData.payForMeRequests ?? []).filter(r => r.status === "pending") : []),
+    [accountId, readOnly, accountData.payForMeRequests],
+  );
+
   function refreshNow() {
     reconcileShopOrdersLazily(accountId);
     setVersion(v => v + 1);
@@ -802,11 +807,6 @@ export function ShopOrderViews({
   }
 
   // ── 订单列表视图（按状态筛选 + 分页 ≤20 条/页 + 待确认代付 + 月度汇总） ─────────────────────────────
-
-  const pendingPayForMe = useMemo(
-    () => (accountId === USER_ACCOUNT_ID && !readOnly ? accountData.payForMeRequests.filter(r => r.status === "pending") : []),
-    [accountId, readOnly, accountData.payForMeRequests],
-  );
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: "11px" }}>

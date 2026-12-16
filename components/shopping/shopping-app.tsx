@@ -939,7 +939,7 @@ export function ShoppingApp({ onClose, visible = true, onIdle, onBusyChange }: S
         ) : selectedTab === "home" ? (
           /* 4. 首页（类目入口 + 搜索 + 待确认代付提醒 + 纯本地缓存推荐位，零 AI 调用） */
           <div style={{ display: "flex", flexDirection: "column", gap: "16px" }}>
-            {accountData.payForMeRequests.some(r => r.status === "pending") && (
+            {(accountData.payForMeRequests ?? []).some(r => r.status === "pending") && (
               <button
                 type="button"
                 onClick={() => { setSelectedTab("orders"); resetScroll(); }}
@@ -957,7 +957,7 @@ export function ShoppingApp({ onClose, visible = true, onIdle, onBusyChange }: S
                 }}
               >
                 <span style={{ fontSize: "12px", color: "#9a3412", fontWeight: 700 }}>
-                  💳 有 {accountData.payForMeRequests.filter(r => r.status === "pending").length} 条来自 TA 的待确认代付请求
+                  💳 有 {(accountData.payForMeRequests ?? []).filter(r => r.status === "pending").length} 条来自 TA 的待确认代付请求
                 </span>
                 <span style={{ fontSize: "11.5px", color: "#ea580c", fontWeight: 700 }}>去处理 ›</span>
               </button>

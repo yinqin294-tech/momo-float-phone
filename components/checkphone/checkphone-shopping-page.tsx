@@ -315,13 +315,13 @@ export function CheckPhoneShoppingPage({ character, onBack }: CheckPhoneShopping
         ) : activeTab === "browsing" ? (
           /* 角色最近浏览足迹（上限 30 条，来自真实订单 + 兴趣模板惰性联动） */
           <div style={{ display: "flex", flexDirection: "column", gap: "10px" }}>
-            {charShopData.browsingHistory.length === 0 ? (
+            {(charShopData.browsingHistory ?? []).length === 0 ? (
               <div style={{ background: "#fff", borderRadius: "16px", padding: "32px 16px", textAlign: "center", color: "#71717a", fontSize: "12.5px" }}>
                 {character.name}暂无浏览足迹。
               </div>
             ) : (
               <div style={{ display: "grid", gridTemplateColumns: "repeat(2, minmax(0, 1fr))", gap: "10px" }}>
-                {charShopData.browsingHistory.map(item => {
+                {(charShopData.browsingHistory ?? []).map(item => {
                   const sw = getProductSwatch(item.toneIdx, item.categoryId);
                   const cachedProd = cache.products[item.productId];
                   return (
