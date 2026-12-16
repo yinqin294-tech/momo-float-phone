@@ -1,0 +1,170 @@
+import type { CalendarAvailability, CalendarScheduleItem } from "./calendar-types";
+
+/** 时间线块的核心状态枚举（供日程引擎、状态栏、后续地图位置派生共用） */
+export type WorldActivityState = "home" | "out" | "moving" | "sleeping" | "working" | "other";
+
+/** 时间线块的生成来源 */
+export type WorldBlockSource =
+  | "rolling"
+  | "chat_change"
+  | "story"
+  | "renew"
+  | "fallback"
+  | "offline_backfill"
+  | "manual";
+
+/** 世界事件影响标签（严格限幅，供后续金融/剧情/购物模块订阅） */
+export type WorldEventImpact = {
+  industry?: string;
+  company?: string;
+  direction?: "up" | "down" | "neutral";
+  /** 强度严格限制为 1 ~ 3 */
+  intensity: 1 | 2 | 3;
+};
+
+/** 挂载在日程块上的可空事件标签 */
+export type WorldScheduleEventTag = {
+  type: string;
+  summary?: string;
+  industry?: string;
+  company?: string;
+  direction?: "up" | "down" | "neutral";
+  intensity?: 1 | 2 | 3;
+};
+
+export type WorldEventSource = "schedule" | "story" | "chat" | "global";
+
+/** 世界事件总线标准载荷：谁在何时何地发生了什么、带什么影响标签 */
+export type WorldEvent = {
+  id: string;
+  timestamp: string;
+  actorId?: string;
+  actorName?: string;
+  actorType: "character" | "npc" | "company" | "global";
+  locationNodeId?: string;
+  locationName?: string;
+  type: string;
+  summary: string;
+  impact?: WorldEventImpact;
+  source: WorldEventSource;
+  dedupeKey?: string;
+};
+
+/** 可用地点节点（来自面对面地图标点或角色常去池兜底） */
+export type WorldLocationNode = {
+  id: string;
+  name: string;
+  category: string;
+  atlasId?: string;
+  pageId?: string;
+  placeId?: string;
+  x?: number;
+  y?: number;
+  city?: string;
+  country?: string;
+  isHomeForCharacterIds?: string[];
+  tier?: 0 | 1 | 2 | 3 | 4;
+};
+
+/** 由「日程 + 当前时间」实时派生出的角色位置（永不单独存储） */
+export type DerivedScheduleLocation = {
+  characterId: string;
+  status: "staying" | "moving" | "unknown";
+  nodeId?: string;
+  nodeName?: string;
+  fromNodeId?: string;
+  fromNodeName?: string;
+  toNodeId?: string;
+  toNodeName?: string;
+  /** 处于移动中时的路线插值进度 0~1 */
+  progress?: number;
+  activity?: string;
+  activityState?: WorldActivityState;
+  availability?: CalendarAvailability;
+  block?: CalendarScheduleItem;
+  at: string;
+};
+
+/** 统一 AI 调用优先级：聊天回复 > 改日程 > 滚动生成 > 其他 */
+export type WorldLlmPriority = "chat" | "schedule_change" | "schedule_roll" | "other";
+
+/** 阶段 A：世界时间线与日程调度设置项 */
+export type WorldScheduleSettings = {
+  /** 总开关：启用前台实时滚动时间线（关闭后不自动滚动，仍保留手动/离线补账） */
+  enabled: boolean;
+  /** 单次 AI 滚动生成的窗口长度上限（分钟，硬上限 30） */
+  windowMaxMinutes: number;
+  /** 预取提前量（当前时间线剩余 <= 该分钟数时预取下一段） */
+  prefetchLeadMinutes: number;
+  /** 同批合并调用最多包含几个角色 */
+  maxBatchCharacters: number;
+  /** 世界调度最大并发请求数 */
+  maxConcurrency: number;
+  /** 每天世界层 AI 调用上限（达上限后平滑降级为 fallback 延长） */
+  dailyCallLimit: number;
+  /** 省钱模式：延长稳定状态续约、减少非必要滚动调用 */
+  economyMode: boolean;
+  /** 允许聊天/剧情触发即时改日程 */
+  chatScheduleChangeEnabled: boolean;
+  /** 聊天改日程冷却时间（秒，同一角色在冷却内合并/跳过重复 AI 重排） */
+  chatScheduleChangeCooldownSec: number;
+  /** 切后台/关闭超过该分钟数后，回来走离线粗粒度补账 */
+  offlineThresholdMinutes: number;
+};
+
+export type WorldDailyCallStats = {
+  date: string; // YYYY-MM-DD
+  totalCalls: number;
+  rollingCalls: number;
+  chatChangeCalls: number;
+  otherCalls: number;
+  renewCount: number;
+  fallbackCount: number;
+  updatedAt: string;
+};
+
+/** 聊天或剧情中提议改日程的输入载荷 */
+export type WorldScheduleChangeProposal = {
+  characterId: string;
+  source: "chat" | "story";
+  activity: string;
+  location?: string;
+  locationNodeId?: string;
+  availability?: CalendarAvailability;
+  activityState?: WorldActivityState;
+  durationMinutes?: number;
+  companions?: string[];
+  reason?: string;
+  /** 合并时用于上下文摘要 */
+  note?: string;
+};
+
+/** 给设置页只读状态诊断条展示的运行时快照 */
+export type WorldCharacterTimelineDiagnostic = {
+  characterId: string;
+  characterName: string;
+  currentBlockTitle: string;
+  currentLocation: string;
+  currentLocationNodeId?: string;
+  activityState?: WorldActivityState;
+  blockSource?: WorldBlockSource;
+  currentEndTime?: string;
+  horizonEndAt?: string;
+  remainingMinutes: number;
+  isMoving: boolean;
+  moveProgress?: number;
+};
+
+export type WorldTimelineDiagnostics = {
+  schedulerRunning: boolean;
+  lastTickAt: string | null;
+  lastActiveAt: string | null;
+  activeChatRequests: number;
+  queueRunning: number;
+  queuePending: number;
+  dailyStats: WorldDailyCallStats;
+  dailyLimit: number;
+  enabledCharacterCount: number;
+  recentEventCount: number;
+  characters: WorldCharacterTimelineDiagnostic[];
+};

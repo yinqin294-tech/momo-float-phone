@@ -1,0 +1,377 @@
+"use client";
+
+import { useCallback, useEffect, useState } from "react";
+import { Activity, Clock, RefreshCw, RotateCcw, Sparkles } from "lucide-react";
+import { Toggle } from "../ui/form";
+import {
+  getWorldTimelineDiagnostics,
+  rollWorldSchedulesTick,
+  WORLD_TIMELINE_UPDATED_EVENT,
+} from "@/lib/world-schedule-engine";
+import {
+  loadWorldScheduleSettings,
+  resetWorldScheduleSettings,
+  saveWorldScheduleSettings,
+  WORLD_SCHEDULE_QUOTA_UPDATED_EVENT,
+  WORLD_SCHEDULE_SETTINGS_UPDATED_EVENT,
+} from "@/lib/world-schedule-settings";
+import { WORLD_EVENTS_UPDATED_EVENT } from "@/lib/world-event-bus";
+import type {
+  WorldBlockSource,
+  WorldScheduleSettings as WorldScheduleSettingsType,
+  WorldTimelineDiagnostics,
+} from "@/lib/world-schedule-types";
+
+type WorldScheduleSettingsProps = {
+  onNotice: (msg: string) => void;
+};
+
+const SOURCE_LABELS: Record<WorldBlockSource, string> = {
+  rolling: "滚动生成",
+  chat_change: "聊天修改",
+  story: "剧情修改",
+  renew: "稳定续约",
+  fallback: "降级兜底",
+  offline_backfill: "离线补账",
+  manual: "手动日程",
+};
+
+const STATE_LABELS: Record<string, string> = {
+  home: "在家",
+  out: "外出",
+  moving: "移动中",
+  sleeping: "睡觉",
+  working: "工作",
+  other: "其他",
+};
+
+function formatClockTime(iso?: string | null): string {
+  if (!iso) return "暂无";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "暂无";
+  return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}:${String(d.getSeconds()).padStart(2, "0")}`;
+}
+
+export function WorldScheduleSettings({ onNotice }: WorldScheduleSettingsProps) {
+  const [settings, setSettings] = useState<WorldScheduleSettingsType>(() => loadWorldScheduleSettings());
+  const [diag, setDiag] = useState<WorldTimelineDiagnostics | null>(null);
+  const [tickBusy, setTickBusy] = useState(false);
+
+  const refreshDiagnostics = useCallback(() => {
+    setDiag(getWorldTimelineDiagnostics(new Date()));
+  }, []);
+
+  useEffect(() => {
+    setSettings(loadWorldScheduleSettings());
+    refreshDiagnostics();
+
+    const onSync = () => {
+      setSettings(loadWorldScheduleSettings());
+      refreshDiagnostics();
+    };
+    window.addEventListener(WORLD_SCHEDULE_SETTINGS_UPDATED_EVENT, onSync);
+    window.addEventListener(WORLD_SCHEDULE_QUOTA_UPDATED_EVENT, onSync);
+    window.addEventListener(WORLD_TIMELINE_UPDATED_EVENT, onSync);
+    window.addEventListener(WORLD_EVENTS_UPDATED_EVENT, onSync);
+    window.addEventListener("calendar-updated", onSync);
+    const interval = window.setInterval(refreshDiagnostics, 15_000);
+
+    return () => {
+      window.removeEventListener(WORLD_SCHEDULE_SETTINGS_UPDATED_EVENT, onSync);
+      window.removeEventListener(WORLD_SCHEDULE_QUOTA_UPDATED_EVENT, onSync);
+      window.removeEventListener(WORLD_TIMELINE_UPDATED_EVENT, onSync);
+      window.removeEventListener(WORLD_EVENTS_UPDATED_EVENT, onSync);
+      window.removeEventListener("calendar-updated", onSync);
+      window.clearInterval(interval);
+    };
+  }, [refreshDiagnostics]);
+
+  const updatePatch = (patch: Partial<WorldScheduleSettingsType>) => {
+    const next = saveWorldScheduleSettings(patch);
+    setSettings(next);
+    refreshDiagnostics();
+  };
+
+  const handleReset = () => {
+    const next = resetWorldScheduleSettings();
+    setSettings(next);
+    refreshDiagnostics();
+    onNotice("已恢复世界时间线默认设置");
+  };
+
+  const handleManualTick = async () => {
+    if (tickBusy) return;
+    setTickBusy(true);
+    try {
+      const res = await rollWorldSchedulesTick({ force: false });
+      refreshDiagnostics();
+      if (res.skippedReason === "no_eligible_characters") {
+        onNotice("暂无已开启生活系统的角色");
+      } else {
+        onNotice(`检查 ${res.checked} 人：续约 ${res.renewed}｜生成 ${res.rolledByAi}｜降级 ${res.fallbackCount}`);
+      }
+    } catch (err) {
+      onNotice(err instanceof Error ? err.message : "检查失败");
+    } finally {
+      setTickBusy(false);
+    }
+  };
+
+  return (
+    <div className="flex flex-col gap-4">
+      {/* 只读状态诊断条（供验收与日常观测） */}
+      <div className="app-card p-3.5 flex flex-col gap-2.5">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Activity size={16} style={{ color: "var(--c-accent)" }} />
+            <span className="ts-14 font-semibold">世界时间线运行诊断（只读）</span>
+          </div>
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              className="ui-btn ui-btn-outline py-1 px-2.5 ts-12 flex items-center gap-1"
+              onClick={refreshDiagnostics}
+              title="刷新诊断快照"
+            >
+              <RefreshCw size={12} />
+              刷新
+            </button>
+            <button
+              type="button"
+              className="ui-btn ui-btn-outline py-1 px-2.5 ts-12 flex items-center gap-1"
+              onClick={() => void handleManualTick()}
+              disabled={tickBusy}
+              title="立即执行一次预取检查"
+            >
+              <Sparkles size={12} />
+              {tickBusy ? "检查中..." : "立即检查"}
+            </button>
+          </div>
+        </div>
+
+        {diag ? (
+          <>
+            <div className="grid grid-cols-2 gap-2 ts-12" style={{ color: "var(--c-text-secondary)" }}>
+              <div className="rounded-lg px-2.5 py-2" style={{ background: "var(--c-surface-2)" }}>
+                <div>调度器状态</div>
+                <div className="ts-13 font-medium mt-0.5" style={{ color: "var(--c-text-primary)" }}>
+                  {diag.schedulerRunning ? "前台运行中" : "已暂停 / 未开启"}
+                </div>
+                <div className="ts-11 mt-0.5">上次检查：{formatClockTime(diag.lastTickAt)}</div>
+              </div>
+              <div className="rounded-lg px-2.5 py-2" style={{ background: "var(--c-surface-2)" }}>
+                <div>今日 AI 调用 / 上限</div>
+                <div className="ts-13 font-medium mt-0.5" style={{ color: "var(--c-text-primary)" }}>
+                  {diag.dailyStats.totalCalls} / {diag.dailyLimit}
+                  {settings.economyMode ? " (省钱折算)" : ""}
+                </div>
+                <div className="ts-11 mt-0.5">
+                  滚动 {diag.dailyStats.rollingCalls} · 改日程 {diag.dailyStats.chatChangeCalls}
+                </div>
+              </div>
+              <div className="rounded-lg px-2.5 py-2" style={{ background: "var(--c-surface-2)" }}>
+                <div>零调用续约 / 降级兜底</div>
+                <div className="ts-13 font-medium mt-0.5" style={{ color: "var(--c-text-primary)" }}>
+                  续约 {diag.dailyStats.renewCount} · 降级 {diag.dailyStats.fallbackCount}
+                </div>
+                <div className="ts-11 mt-0.5">事件总线缓存：{diag.recentEventCount} / 100</div>
+              </div>
+              <div className="rounded-lg px-2.5 py-2" style={{ background: "var(--c-surface-2)" }}>
+                <div>优先级队列快照</div>
+                <div className="ts-13 font-medium mt-0.5" style={{ color: "var(--c-text-primary)" }}>
+                  聊天 {diag.activeChatRequests} · 运行 {diag.queueRunning} · 排队 {diag.queuePending}
+                </div>
+                <div className="ts-11 mt-0.5">参与角色：{diag.enabledCharacterCount} 人</div>
+              </div>
+            </div>
+
+            {diag.characters.length > 0 ? (
+              <div className="flex flex-col gap-1.5 pt-1">
+                <div className="ts-11 font-medium" style={{ color: "var(--c-text-muted)" }}>
+                  已参与时间线的角色实时派生状态（位置由「日程 + 当前时间」实时计算）
+                </div>
+                {diag.characters.map(c => (
+                  <div
+                    key={c.characterId}
+                    className="rounded-lg px-2.5 py-2 ts-12 flex flex-col gap-1"
+                    style={{ background: "var(--c-surface-2)" }}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-medium" style={{ color: "var(--c-text-primary)" }}>
+                        {c.characterName}
+                      </span>
+                      <span className="ts-11" style={{ color: "var(--c-text-muted)" }}>
+                        {c.blockSource ? SOURCE_LABELS[c.blockSource] : "暂无块"}
+                        {c.activityState ? ` · ${STATE_LABELS[c.activityState] || c.activityState}` : ""}
+                      </span>
+                    </div>
+                    <div style={{ color: "var(--c-text-secondary)" }}>
+                      当前：{c.currentBlockTitle} @ {c.currentLocation}
+                      {c.isMoving && typeof c.moveProgress === "number"
+                        ? `（进度 ${Math.round(c.moveProgress * 100)}%）`
+                        : ""}
+                    </div>
+                    <div className="ts-11 flex items-center justify-between" style={{ color: "var(--c-text-muted)" }}>
+                      <span>剩余覆盖：{c.remainingMinutes} 分钟</span>
+                      <span>
+                        {c.horizonEndAt ? `覆盖至 ${formatClockTime(c.horizonEndAt).slice(0, 5)}` : "待预取"}
+                      </span>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <div className="ts-12 py-1" style={{ color: "var(--c-text-muted)" }}>
+                当前没有开启生活系统的角色。仅开启生活系统的角色会参与滚动日程，未开启的角色不会产生调用。
+              </div>
+            )}
+          </>
+        ) : null}
+      </div>
+
+      {/* 主开关与省钱模式 */}
+      <div className="menu-group">
+        <div className="menu-item">
+          <span className="settings-tools-menu-copy">
+            <span className="menu-label">启用前台实时滚动时间线</span>
+            <span className="menu-desc">App 打开时按预取窗口无缝接续；关闭时暂停并由离线机制粗粒度接管</span>
+          </span>
+          <span className="menu-right">
+            <Toggle checked={settings.enabled} onChange={v => updatePatch({ enabled: v })} />
+          </span>
+        </div>
+        <div className="menu-item">
+          <span className="settings-tools-menu-copy">
+            <span className="menu-label">省钱模式</span>
+            <span className="menu-desc">拉长稳定状态零调用续约，日调用上限按 60% 约束，达限自动降级延长</span>
+          </span>
+          <span className="menu-right">
+            <Toggle checked={settings.economyMode} onChange={v => updatePatch({ economyMode: v })} />
+          </span>
+        </div>
+        <div className="menu-item">
+          <span className="settings-tools-menu-copy">
+            <span className="menu-label">允许聊天 / 剧情即时改日程</span>
+            <span className="menu-desc">角色在互动中改变计划时只改现在往后的部分，绝不动已发生日程</span>
+          </span>
+          <span className="menu-right">
+            <Toggle checked={settings.chatScheduleChangeEnabled} onChange={v => updatePatch({ chatScheduleChangeEnabled: v })} />
+          </span>
+        </div>
+      </div>
+
+      {/* 数值参数配置 */}
+      <div className="app-card p-3.5 flex flex-col gap-3">
+        <div className="flex items-center gap-2">
+          <Clock size={15} style={{ color: "var(--c-accent)" }} />
+          <span className="ts-14 font-semibold">滚动节奏与配额参数</span>
+        </div>
+
+        <NumberRow
+          label="单次滚动窗口长度上限（分钟）"
+          desc="每次 AI 最多生成 30 分钟，防止提前编造过长未来"
+          value={settings.windowMaxMinutes}
+          min={10}
+          max={30}
+          step={5}
+          onChange={v => updatePatch({ windowMaxMinutes: v })}
+        />
+        <NumberRow
+          label="预取提前量（分钟）"
+          desc="当前时间线剩余不足该分钟数时自动预取下一段"
+          value={settings.prefetchLeadMinutes}
+          min={1}
+          max={15}
+          step={1}
+          onChange={v => updatePatch({ prefetchLeadMinutes: v })}
+        />
+        <NumberRow
+          label="同批合并最多角色数"
+          desc="同一时刻需要滚动的角色合并为 1 次调用以省额度"
+          value={settings.maxBatchCharacters}
+          min={1}
+          max={10}
+          step={1}
+          onChange={v => updatePatch({ maxBatchCharacters: v })}
+        />
+        <NumberRow
+          label="世界调度最大并发数"
+          desc="受优先级队列约束：聊天回复永远优先，滚动生成自动让路"
+          value={settings.maxConcurrency}
+          min={1}
+          max={5}
+          step={1}
+          onChange={v => updatePatch({ maxConcurrency: v })}
+        />
+        <NumberRow
+          label="每日世界 AI 调用上限"
+          desc="达到上限后平滑降级为继续当前活动，绝不留空档或报错"
+          value={settings.dailyCallLimit}
+          min={5}
+          max={500}
+          step={5}
+          onChange={v => updatePatch({ dailyCallLimit: v })}
+        />
+        <NumberRow
+          label="聊天改日程冷却时间（秒）"
+          desc="同一角色在冷却期内跳过重复 AI 重排，改走本地校验即时生效"
+          value={settings.chatScheduleChangeCooldownSec}
+          min={15}
+          max={900}
+          step={15}
+          onChange={v => updatePatch({ chatScheduleChangeCooldownSec: v })}
+        />
+        <NumberRow
+          label="离线粗粒度补账阈值（分钟）"
+          desc="App 切后台或关闭超过该时长后，回来先由离线机制补账再接实时滚动"
+          value={settings.offlineThresholdMinutes}
+          min={5}
+          max={180}
+          step={5}
+          onChange={v => updatePatch({ offlineThresholdMinutes: v })}
+        />
+      </div>
+
+      <button
+        type="button"
+        className="ui-btn ui-btn-outline w-full flex items-center justify-center gap-1.5 py-2.5 ts-13"
+        onClick={handleReset}
+      >
+        <RotateCcw size={14} />
+        恢复默认参数
+      </button>
+    </div>
+  );
+}
+
+function NumberRow(props: {
+  label: string;
+  desc: string;
+  value: number;
+  min: number;
+  max: number;
+  step: number;
+  onChange: (value: number) => void;
+}) {
+  return (
+    <div className="flex items-center justify-between gap-3">
+      <div className="flex-1 min-w-0">
+        <div className="ts-13 font-medium" style={{ color: "var(--c-text-primary)" }}>{props.label}</div>
+        <div className="ts-11 mt-0.5" style={{ color: "var(--c-text-muted)" }}>{props.desc}</div>
+      </div>
+      <input
+        type="number"
+        className="ui-input text-center ts-13"
+        style={{ width: 76, padding: "6px 8px" }}
+        min={props.min}
+        max={props.max}
+        step={props.step}
+        value={props.value}
+        onChange={e => {
+          const parsed = Number(e.target.value);
+          if (Number.isFinite(parsed)) props.onChange(parsed);
+        }}
+      />
+    </div>
+  );
+}

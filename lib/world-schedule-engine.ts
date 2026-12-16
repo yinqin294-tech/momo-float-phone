@@ -1,0 +1,1372 @@
+import { loadCharacters } from "./character-storage";
+import { getRealCalendarDayContext } from "./calendar-china";
+import {
+  isCharacterLifeAutoSyncEnabled,
+  loadCalendarConfig,
+  replaceCharacterFutureScheduleItems,
+} from "./calendar-storage";
+import type { CalendarAvailability, CalendarScheduleItem } from "./calendar-types";
+import {
+  formatIsoDate,
+  getWeekdayLabel,
+  isCalendarTimeRangeAllowed,
+  pickScheduleColorKey,
+  sanitizeScheduleEmoji,
+} from "./calendar-utils";
+import { sendLLMRequest } from "./chat-engine";
+import { getCharacterWorldGroup } from "./character-world-storage";
+import { listAtlasPlacesFlattened } from "./facing-map-location";
+import {
+  calculateMapLocationDistance,
+  loadAllFacingAtlases,
+  loadFacingAtlases,
+  mapCharacterResidence,
+  type FacingAtlas,
+} from "./facing-map-storage";
+import { simulateCharacterLifeToNow } from "./life-engine";
+import {
+  applyMoodDecay,
+  loadCharacterLifeState,
+  saveCharacterLifeState,
+} from "./life-engine-storage";
+import type { CharacterLifeState } from "./life-engine-types";
+import {
+  loadApiConfigs,
+  loadBindingConfig,
+  loadPresets,
+  resolveBinding,
+} from "./settings-storage";
+import { getLogisticsWeatherForCity } from "./shop-geo-engine";
+import { loadShopGeo } from "./shop-storage";
+import { loadRecentWorldEvents, publishWorldEvent } from "./world-event-bus";
+import {
+  enqueueWorldLlmTask,
+  getWorldLlmQueueSnapshot,
+  WorldQuotaExceededError,
+} from "./world-llm-queue";
+import {
+  getEffectiveDailyCallLimit,
+  getWorldDailyCallStats,
+  loadWorldLastActiveAt,
+  loadWorldScheduleSettings,
+  recordWorldScheduleMetric,
+  saveWorldLastActiveAt,
+} from "./world-schedule-settings";
+import type {
+  WorldActivityState,
+  WorldBlockSource,
+  WorldCharacterTimelineDiagnostic,
+  WorldLocationNode,
+  WorldScheduleChangeProposal,
+  WorldScheduleEventTag,
+  WorldTimelineDiagnostics,
+} from "./world-schedule-types";
+import {
+  deriveCharacterLocationFromSchedule,
+  getActiveScheduleBlockAt,
+  getLatestScheduleBlockUpTo,
+  getTimelineHorizon,
+  inferActivityState,
+  resolveBlockTimeRangeMs,
+} from "./world-timeline-query";
+
+export const WORLD_TIMELINE_UPDATED_EVENT = "world-timeline-updated";
+
+const CHAT_CHANGE_DEBOUNCE_MS = 1600;
+const FALLBACK_DEFAULT_MINUTES = 20;
+const MAX_ROLLING_WINDOW_HARD_CAP = 30;
+const MIN_BLOCK_MINUTES = 5;
+
+let schedulerRunning = false;
+let lastTickAt: string | null = null;
+let rollingTickInFlight: Promise<WorldRollingTickResult> | null = null;
+
+// 聊天/剧情改日程的防抖与冷却表（按 characterId 隔离）
+const lastChatChangeAiAtByChar = new Map<string, number>();
+const pendingChatProposals = new Map<string, WorldScheduleChangeProposal[]>();
+const pendingChatTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+export type WorldRollingTickResult = {
+  checked: number;
+  renewed: number;
+  rolledByAi: number;
+  fallbackCount: number;
+  skippedReason?: string;
+};
+
+type RawAiTimelineBlock = {
+  durationMinutes?: number;
+  locationNodeId?: string;
+  locationName?: string;
+  activity?: string;
+  activityState?: string;
+  availability?: string;
+  companions?: string[];
+  emoji?: string;
+  eventTag?: {
+    type?: string;
+    summary?: string;
+    industry?: string;
+    company?: string;
+    direction?: string;
+    intensity?: number;
+  } | null;
+};
+
+type RawAiCharacterPlan = {
+  characterId?: string;
+  blocks?: RawAiTimelineBlock[];
+};
+
+function formatHHMM(date: Date): string {
+  return `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
+}
+
+function normalizeMatchKey(text: string): string {
+  return text.trim().toLowerCase().replace(/[\s·\-_・,，.。()（）]/g, "");
+}
+
+function normalizeActivityState(raw: unknown, fallbackText = ""): WorldActivityState {
+  if (raw === "home" || raw === "out" || raw === "moving" || raw === "sleeping" || raw === "working" || raw === "other") {
+    return raw;
+  }
+  return inferActivityState({ title: fallbackText, location: "" });
+}
+
+function normalizeAvailability(raw: unknown, activityState: WorldActivityState): CalendarAvailability {
+  if (raw === "busy" || raw === "忙碌") return "busy";
+  if (raw === "unreachable" || raw === "不可触达") return "unreachable";
+  if (raw === "available" || raw === "正常" || raw === "空闲") return "available";
+  if (activityState === "sleeping") return "unreachable";
+  if (activityState === "working") return "busy";
+  return "available";
+}
+
+function sanitizeEventTag(raw?: RawAiTimelineBlock["eventTag"]): WorldScheduleEventTag | null {
+  if (!raw || typeof raw !== "object") return null;
+  const type = String(raw.type || "").trim().slice(0, 40);
+  if (!type) return null;
+  const summary = typeof raw.summary === "string" && raw.summary.trim() ? raw.summary.trim().slice(0, 100) : undefined;
+  const industry = typeof raw.industry === "string" && raw.industry.trim() ? raw.industry.trim().slice(0, 24) : undefined;
+  const company = typeof raw.company === "string" && raw.company.trim() ? raw.company.trim().slice(0, 32) : undefined;
+  const direction = raw.direction === "up" || raw.direction === "down" ? raw.direction : "neutral";
+  const rawIntensity = Math.round(Number(raw.intensity));
+  const intensity: 1 | 2 | 3 = rawIntensity >= 3 ? 3 : rawIntensity <= 1 ? 1 : 2;
+  return {
+    type,
+    ...(summary ? { summary } : {}),
+    ...(industry ? { industry } : {}),
+    ...(company ? { company } : {}),
+    direction,
+    intensity,
+  };
+}
+
+function notifyTimelineUpdated(detail?: Record<string, unknown>): void {
+  if (typeof window === "undefined") return;
+  window.dispatchEvent(new CustomEvent(WORLD_TIMELINE_UPDATED_EVENT, { detail }));
+}
+
+export function setWorldSchedulerRunning(running: boolean): void {
+  schedulerRunning = running;
+}
+
+// ── 1. 参与角色与可用地点节点池 ──────────────────────────────────────────────
+
+/** 仅开启生活系统的角色参与滚动日程（未开启的不参与，按普通 NPC 规则处理） */
+export function listEligibleWorldScheduleCharacterIds(): string[] {
+  const chars = loadCharacters();
+  const calConfig = loadCalendarConfig();
+  return chars
+    .filter(c => {
+      const life = loadCharacterLifeState(c.id);
+      return life.enabled && isCharacterLifeAutoSyncEnabled(c.id, calConfig);
+    })
+    .map(c => c.id);
+}
+
+function getAtlasesForCharacter(characterId: string): FacingAtlas[] {
+  if (typeof window === "undefined") return [];
+  const worldId = mapCharacterResidence(characterId) ?? getCharacterWorldGroup(characterId)?.id ?? characterId;
+  const scoped = loadFacingAtlases(worldId);
+  if (scoped.length > 0) return scoped;
+  return loadAllFacingAtlases();
+}
+
+/** 收集角色可用的地点节点列表（来自面对面地图标点 + 角色常去地池 + 保底住处节点） */
+export function buildWorldLocationNodesForCharacter(characterId: string): WorldLocationNode[] {
+  const nodes: WorldLocationNode[] = [];
+  const seenIds = new Set<string>();
+  const seenNames = new Set<string>();
+
+  const atlases = getAtlasesForCharacter(characterId);
+  for (const atlas of atlases) {
+    const flat = listAtlasPlacesFlattened(atlas);
+    for (const entry of flat) {
+      if (entry.isInterior) continue;
+      const id = `map:${atlas.id}:${entry.place.id}`;
+      if (seenIds.has(id)) continue;
+      seenIds.add(id);
+      seenNames.add(normalizeMatchKey(entry.place.name));
+      nodes.push({
+        id,
+        name: entry.place.name,
+        category: entry.place.category || "other",
+        atlasId: atlas.id,
+        pageId: entry.page.id,
+        placeId: entry.place.id,
+        x: entry.place.x,
+        y: entry.place.y,
+        city: entry.place.city || atlas.city,
+        country: entry.place.country || atlas.country,
+        isHomeForCharacterIds: entry.place.homeCharacterIds,
+        tier: entry.place.homeCharacterIds?.includes(characterId) ? 0 : 1,
+      });
+    }
+  }
+
+  const life = loadCharacterLifeState(characterId);
+  for (const p of life.placePool || []) {
+    const clean = p.name?.trim();
+    if (!clean) continue;
+    const key = normalizeMatchKey(clean);
+    if (!key || seenNames.has(key)) continue;
+    seenNames.add(key);
+    const id = `pool:${key.slice(0, 24)}`;
+    if (seenIds.has(id)) continue;
+    seenIds.add(id);
+    nodes.push({
+      id,
+      name: clean,
+      category: /家|住处|公寓|卧室|宿舍/.test(clean) ? "home" : /公司|办公|学校|工作室/.test(clean) ? "work" : "other",
+      tier: p.tier,
+    });
+  }
+
+  // 保底节点：确保未建地图标点的角色至少有「住处」和「附近街区」可选
+  const hasHome = nodes.some(n => n.category === "home" || n.isHomeForCharacterIds?.includes(characterId));
+  if (!hasHome) {
+    nodes.unshift({
+      id: `fallback:home:${characterId}`,
+      name: "住处",
+      category: "home",
+      isHomeForCharacterIds: [characterId],
+      tier: 0,
+    });
+  }
+  if (nodes.length < 2) {
+    nodes.push({
+      id: `fallback:nearby:${characterId}`,
+      name: "附近街区",
+      category: "other",
+      tier: 1,
+    });
+  }
+
+  return nodes.slice(0, 32);
+}
+
+/** 严格将 AI 提议的节点 id / 地点名映射到已有节点池 */
+export function resolveLocationNode(
+  nodes: WorldLocationNode[],
+  requestedId?: string,
+  requestedName?: string,
+  fallbackNode?: WorldLocationNode,
+): WorldLocationNode {
+  if (requestedId) {
+    const byId = nodes.find(n => n.id === requestedId || n.placeId === requestedId);
+    if (byId) return byId;
+  }
+  const query = (requestedName || requestedId || "").trim();
+  if (query) {
+    const key = normalizeMatchKey(query);
+    if (key) {
+      const exact = nodes.find(n => normalizeMatchKey(n.name) === key);
+      if (exact) return exact;
+      if (key.length >= 2) {
+        const partial = nodes.find(n => {
+          const nk = normalizeMatchKey(n.name);
+          return nk.length >= 2 && (nk.includes(key) || key.includes(nk));
+        });
+        if (partial) return partial;
+      }
+      if (/家|卧室|客厅|公寓|宿舍|住处|睡觉/.test(query)) {
+        const home = nodes.find(n => n.category === "home");
+        if (home) return home;
+      }
+      if (/公司|办公|工位|会议|上班|工作室|学校/.test(query)) {
+        const work = nodes.find(n => n.category === "work");
+        if (work) return work;
+      }
+    }
+  }
+  return fallbackNode ?? nodes[0];
+}
+
+/** 估算两个地点节点之间的通行分钟数（优先坐标距离，其次按城市/层级估算） */
+export function estimateTravelMinutesBetweenNodes(
+  from?: WorldLocationNode | null,
+  to?: WorldLocationNode | null,
+): number {
+  if (!from || !to) return 0;
+  if (from.id === to.id || normalizeMatchKey(from.name) === normalizeMatchKey(to.name)) return 0;
+
+  // 1. 优先使用面对面地图真实距离计算
+  if (
+    typeof from.x === "number"
+    && typeof from.y === "number"
+    && typeof to.x === "number"
+    && typeof to.y === "number"
+    && from.atlasId
+    && to.atlasId
+  ) {
+    try {
+      const dist = calculateMapLocationDistance(
+        {
+          atlasId: from.atlasId,
+          pageId: from.pageId,
+          placeId: from.placeId,
+          name: from.name,
+          x: from.x,
+          y: from.y,
+          city: from.city,
+          country: from.country,
+        },
+        {
+          atlasId: to.atlasId,
+          pageId: to.pageId,
+          placeId: to.placeId,
+          name: to.name,
+          x: to.x,
+          y: to.y,
+          city: to.city,
+          country: to.country,
+        },
+      );
+      if (dist && Number.isFinite(dist.meters) && dist.meters > 0) {
+        if (dist.meters <= 400) return 5;
+        if (dist.meters <= 1500) return Math.max(6, Math.round(dist.meters / 140));
+        if (dist.meters <= 15_000) return Math.max(10, Math.min(35, Math.round(dist.meters / 450)));
+        return Math.max(30, Math.min(180, Math.round(dist.meters / 1000)));
+      }
+    } catch {
+      // 回落到层级估算
+    }
+  }
+
+  // 2. 跨城判断
+  if (from.city && to.city && normalizeMatchKey(from.city) !== normalizeMatchKey(to.city)) {
+    return 60;
+  }
+
+  // 3. 无坐标按节点 tier / 分类估算
+  const tierDiff = Math.abs((from.tier ?? 1) - (to.tier ?? 1));
+  if (tierDiff >= 2) return 20;
+  if (from.category === to.category) return 8;
+  return 12;
+}
+
+// ── 2. 稳定状态零调用续约判断 ──────────────────────────────────────────────────
+
+/** 判断一个末尾日程块是否属于「稳定状态」可由代码直接零调用续约 */
+export function isStableRenewableBlock(
+  lastBlock: CalendarScheduleItem | null,
+  lifeState: CharacterLifeState,
+  now: Date,
+  economyMode = false,
+): { renewable: boolean; extendMinutes: number; reason?: string } {
+  if (!lastBlock) return { renewable: false, extendMinutes: 0 };
+
+  // 有未消化的聊天锚点或活跃突发事件时，交由 AI 决定转折而非盲目续约
+  if (lifeState.pendingAnchors.length > 0) {
+    return { renewable: false, extendMinutes: 0, reason: "has_pending_anchor" };
+  }
+  if (lifeState.ongoingEvent?.status === "active") {
+    return { renewable: false, extendMinutes: 0, reason: "has_ongoing_event" };
+  }
+
+  const state = inferActivityState(lastBlock);
+  const title = lastBlock.title || "";
+  const hour = now.getHours();
+
+  // 1) 睡眠稳定期：深夜至早晨（22:00 ~ 07:30），直接代码续约，零 AI 调用
+  if (state === "sleeping") {
+    const inNightSleepWindow = hour >= 22 || hour < 7 || (hour === 7 && now.getMinutes() < 30);
+    if (inNightSleepWindow) {
+      return { renewable: true, extendMinutes: economyMode ? 30 : 25, reason: "sleeping_stable" };
+    }
+    // 午睡最多续一小段
+    if (hour >= 12 && hour < 14) {
+      return { renewable: true, extendMinutes: 15, reason: "nap_stable" };
+    }
+    return { renewable: false, extendMinutes: 0, reason: "wake_up_transition" };
+  }
+
+  // 2) 上班 / 上课 / 长会议 / 专注办公稳定期：在常规工作时段内自动续约
+  const isLongWorkOrMeeting =
+    state === "working"
+    || /上班|办公|长会议|开会|上课|自习|值班|拍戏|排练|写代码|赶稿/.test(title);
+  if (isLongWorkOrMeeting) {
+    const inWorkSlot = (hour >= 9 && hour < 11) || (hour >= 14 && hour < 17);
+    if (inWorkSlot) {
+      return { renewable: true, extendMinutes: economyMode ? 30 : 20, reason: "working_stable" };
+    }
+    return { renewable: false, extendMinutes: 0, reason: "work_slot_boundary" };
+  }
+
+  // 3) 省钱模式下：居家休闲块若还未满 60 分钟且处于同一块，适度续约一次
+  if (economyMode && state === "home" && lastBlock.blockSource !== "renew") {
+    return { renewable: true, extendMinutes: 20, reason: "economy_home_renew" };
+  }
+
+  return { renewable: false, extendMinutes: 0 };
+}
+
+// ── 3. 纯函数日程块构建与代码校验器（支持跨午夜拆分 + 路程补移动块） ─────────────
+
+function splitRangeByMidnight(
+  startMs: number,
+  endMs: number,
+): Array<{ date: string; startTime: string; endTime: string; startAt: string; endAt: string }> {
+  const segments: Array<{ date: string; startTime: string; endTime: string; startAt: string; endAt: string }> = [];
+  let cursor = startMs;
+  while (cursor < endMs) {
+    const curDate = new Date(cursor);
+    const dateIso = formatIsoDate(curDate);
+    const nextDayStart = new Date(curDate.getFullYear(), curDate.getMonth(), curDate.getDate() + 1, 0, 0, 0, 0).getTime();
+    const segEnd = Math.min(endMs, nextDayStart);
+    const startTime = formatHHMM(curDate);
+    // 跨午夜段截至 23:59，次日从 00:00 接续
+    const endTime = segEnd === nextDayStart ? "23:59" : formatHHMM(new Date(segEnd));
+    if (isCalendarTimeRangeAllowed(startTime, endTime)) {
+      segments.push({
+        date: dateIso,
+        startTime,
+        endTime,
+        startAt: new Date(cursor).toISOString(),
+        endAt: new Date(segEnd).toISOString(),
+      });
+    }
+    cursor = segEnd;
+  }
+  return segments;
+}
+
+function makeScheduleItemsFromWindow(params: {
+  startMs: number;
+  endMs: number;
+  title: string;
+  node: WorldLocationNode;
+  fromNode?: WorldLocationNode;
+  activityState: WorldActivityState;
+  availability: CalendarAvailability;
+  blockSource: WorldBlockSource;
+  companions?: string[];
+  emoji?: string;
+  eventTag?: WorldScheduleEventTag | null;
+  detail?: string;
+}): CalendarScheduleItem[] {
+  const nowIso = new Date().toISOString();
+  const segments = splitRangeByMidnight(params.startMs, params.endMs);
+  return segments.map((seg, idx) => ({
+    id: `wt_${Date.now()}_${Math.random().toString(36).slice(2, 7)}_${idx}`,
+    date: seg.date,
+    weekday: getWeekdayLabel(seg.date),
+    startTime: seg.startTime,
+    endTime: seg.endTime,
+    startAt: seg.startAt,
+    endAt: seg.endAt,
+    location: params.activityState === "moving"
+      ? `前往${params.node.name}路上`
+      : params.node.name,
+    locationNodeId: params.node.id,
+    ...(params.activityState === "moving" && params.fromNode
+      ? {
+        fromNodeId: params.fromNode.id,
+        fromLocationName: params.fromNode.name,
+        toNodeId: params.node.id,
+        toLocationName: params.node.name,
+      }
+      : {}),
+    title: params.title.slice(0, 40),
+    emoji: sanitizeScheduleEmoji(params.emoji || (params.activityState === "moving" ? "🚶" : undefined)),
+    colorKey: pickScheduleColorKey(`${seg.date}-${seg.startTime}-${params.title}`),
+    source: "generated",
+    blockSource: params.blockSource,
+    availability: params.availability,
+    activityState: params.activityState,
+    companions: params.companions?.length ? params.companions.slice(0, 6) : undefined,
+    eventTag: idx === 0 ? (params.eventTag ?? null) : null,
+    kind: params.eventTag ? "event" : "activity",
+    importanceTier: params.eventTag ? "notable" : "routine",
+    detail: params.detail,
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  }));
+}
+
+/**
+ * 核心代码校验器：
+ * 1. 绝不写入 <= cutoffMs 的过去部分；
+ * 2. 地点强校验为已有节点池中的节点；
+ * 3. 总时长受 windowMaxMinutes 硬约束（最多 30 分钟；若需补移动块则确保移动时间真实合理）；
+ * 4. 跨节点移动且未给足路程时间时，自动前置「移动中」块并顺延目标活动；
+ * 5. 事件标签强度严格限幅 1~3。
+ */
+export function validateAndAdjustProposedBlocks(params: {
+  cutoffMs: number;
+  startFromMs: number;
+  windowMaxMinutes: number;
+  previousNode: WorldLocationNode;
+  nodes: WorldLocationNode[];
+  proposed: RawAiTimelineBlock[];
+  blockSource: WorldBlockSource;
+  allowTravelOverflow?: boolean;
+}): {
+  valid: boolean;
+  items: CalendarScheduleItem[];
+  emittedEventTags: Array<{ tag: WorldScheduleEventTag; node: WorldLocationNode; timestamp: string }>;
+  reason?: string;
+} {
+  const safeMaxWindow = Math.max(MIN_BLOCK_MINUTES, Math.min(MAX_ROLLING_WINDOW_HARD_CAP, Math.round(params.windowMaxMinutes)));
+  const startCursor = Math.max(params.cutoffMs, params.startFromMs);
+
+  if (!Array.isArray(params.proposed) || params.proposed.length === 0) {
+    return { valid: false, items: [], emittedEventTags: [], reason: "empty_blocks" };
+  }
+
+  const items: CalendarScheduleItem[] = [];
+  const emittedEventTags: Array<{ tag: WorldScheduleEventTag; node: WorldLocationNode; timestamp: string }> = [];
+  let cursorMs = startCursor;
+  let currentNode = params.previousNode;
+  let usedMinutes = 0;
+
+  for (const raw of params.proposed.slice(0, 4)) {
+    const title = String(raw.activity || "").trim();
+    if (!title) continue;
+
+    const remainingBudget = safeMaxWindow - usedMinutes;
+    if (remainingBudget < MIN_BLOCK_MINUTES) break;
+
+    const targetNode = resolveLocationNode(params.nodes, raw.locationNodeId, raw.locationName, currentNode);
+    const activityState = normalizeActivityState(raw.activityState, `${title} ${targetNode.name}`);
+    const availability = normalizeAvailability(raw.availability, activityState);
+    const companions = Array.isArray(raw.companions)
+      ? raw.companions.map(c => String(c || "").trim()).filter(Boolean).slice(0, 6)
+      : undefined;
+    const requestedMin = Math.round(Number(raw.durationMinutes) || 15);
+    let durMin = Math.max(MIN_BLOCK_MINUTES, Math.min(remainingBudget, requestedMin));
+
+    // 路程校验：目标节点与当前所在节点不同且当前块不是 moving 时，自动核查并补足「移动」块
+    const travelMin = estimateTravelMinutesBetweenNodes(currentNode, targetNode);
+    if (travelMin > 0 && activityState !== "moving") {
+      const cappedTravel = Math.min(travelMin, params.allowTravelOverflow ? 45 : safeMaxWindow);
+      if (usedMinutes + cappedTravel <= safeMaxWindow || params.allowTravelOverflow) {
+        const moveEndMs = cursorMs + cappedTravel * 60_000;
+        items.push(
+          ...makeScheduleItemsFromWindow({
+            startMs: cursorMs,
+            endMs: moveEndMs,
+            title: `前往${targetNode.name}`,
+            node: targetNode,
+            fromNode: currentNode,
+            activityState: "moving",
+            availability: "available",
+            blockSource: params.blockSource,
+            companions,
+            emoji: "🚶",
+          }),
+        );
+        cursorMs = moveEndMs;
+        usedMinutes += cappedTravel;
+        currentNode = targetNode;
+        const leftAfterMove = safeMaxWindow - usedMinutes;
+        if (leftAfterMove < MIN_BLOCK_MINUTES) {
+          if (params.allowTravelOverflow) {
+            durMin = Math.min(durMin, 15);
+          } else {
+            // 本窗口都在路上，目标活动将在下一段滚动接续
+            break;
+          }
+        } else {
+          durMin = Math.min(durMin, leftAfterMove);
+        }
+      }
+    } else if (activityState === "moving" && travelMin > durMin) {
+      durMin = Math.min(params.allowTravelOverflow ? 45 : remainingBudget, travelMin);
+    }
+
+    const endMs = cursorMs + durMin * 60_000;
+    const eventTag = sanitizeEventTag(raw.eventTag);
+    const created = makeScheduleItemsFromWindow({
+      startMs: cursorMs,
+      endMs,
+      title,
+      node: targetNode,
+      fromNode: activityState === "moving" ? currentNode : undefined,
+      activityState,
+      availability,
+      blockSource: params.blockSource,
+      companions,
+      emoji: raw.emoji,
+      eventTag,
+    });
+    items.push(...created);
+    if (eventTag) {
+      emittedEventTags.push({
+        tag: eventTag,
+        node: targetNode,
+        timestamp: new Date(cursorMs).toISOString(),
+      });
+    }
+    cursorMs = endMs;
+    usedMinutes += durMin;
+    currentNode = targetNode;
+  }
+
+  if (items.length === 0) {
+    return { valid: false, items: [], emittedEventTags: [], reason: "no_valid_items" };
+  }
+
+  return { valid: true, items, emittedEventTags };
+}
+
+// ── 4. 落库辅助（同步日程时间线 + currentStatus 派生缓存 + 世界事件发布） ──────
+
+function commitValidatedTimelineBlocks(params: {
+  characterId: string;
+  characterName: string;
+  cutoff: Date;
+  items: CalendarScheduleItem[];
+  emittedEventTags?: Array<{ tag: WorldScheduleEventTag; node: WorldLocationNode; timestamp: string }>;
+  eventSource?: "schedule" | "chat" | "story";
+  clearPendingAnchors?: boolean;
+  now?: Date;
+}): void {
+  const now = params.now ?? new Date();
+  replaceCharacterFutureScheduleItems(params.characterId, params.cutoff, params.items, {
+    preserveManualAndReminders: true,
+  });
+
+  // 同步更新 lifeState.currentStatus 缓存，保证旧组件/聊天状态栏即时一致
+  const derived = deriveCharacterLocationFromSchedule(params.characterId, now);
+  const state = loadCharacterLifeState(params.characterId);
+  if (derived.block) {
+    const nextStatus = {
+      activity: derived.activity || derived.block.title,
+      location: derived.status === "moving"
+        ? (derived.toNodeName ? `前往${derived.toNodeName}路上` : "移动中")
+        : (derived.nodeName || ""),
+      availability: derived.availability || "available",
+      reason: derived.availability && derived.availability !== "available" ? (derived.activity || "") : "",
+      emoji: derived.block.emoji,
+      startedAt: derived.block.startAt || now.toISOString(),
+      expectedEndAt: derived.block.endAt,
+      source: (derived.block.blockSource === "chat_change" || derived.block.blockSource === "story"
+        ? "chat_decision"
+        : "simulation") as "chat_decision" | "simulation",
+    };
+    saveCharacterLifeState({
+      ...state,
+      currentStatus: nextStatus,
+      ...(params.clearPendingAnchors ? { pendingAnchors: [] } : {}),
+    });
+  } else if (params.clearPendingAnchors && state.pendingAnchors.length > 0) {
+    saveCharacterLifeState({ ...state, pendingAnchors: [] });
+  }
+
+  // 将带事件标签的日程块发布至世界事件总线（解耦供金融/剧情等模块订阅）
+  for (const entry of params.emittedEventTags ?? []) {
+    publishWorldEvent({
+      actorId: params.characterId,
+      actorName: params.characterName,
+      actorType: "character",
+      locationNodeId: entry.node.id,
+      locationName: entry.node.name,
+      type: entry.tag.type,
+      summary: entry.tag.summary || `${params.characterName}在${entry.node.name}：${entry.tag.type}`,
+      impact: entry.tag.industry || entry.tag.company
+        ? {
+          industry: entry.tag.industry,
+          company: entry.tag.company,
+          direction: entry.tag.direction,
+          intensity: entry.tag.intensity ?? 1,
+        }
+        : undefined,
+      source: params.eventSource ?? "schedule",
+      timestamp: entry.timestamp,
+    });
+  }
+
+  notifyTimelineUpdated({ characterId: params.characterId });
+}
+
+// ── 5. 续约与降级兜底（0 次 AI 调用，永不留空档） ────────────────────────────────
+
+function applyDeterministicExtension(params: {
+  characterId: string;
+  characterName: string;
+  now: Date;
+  horizonEnd: Date | null;
+  lastBlock: CalendarScheduleItem | null;
+  extendMinutes: number;
+  blockSource: "renew" | "fallback";
+}): void {
+  const nodes = buildWorldLocationNodesForCharacter(params.characterId);
+  const last = params.lastBlock;
+  const fallbackNode = resolveLocationNode(
+    nodes,
+    last?.toNodeId || last?.locationNodeId,
+    last?.toLocationName || last?.location,
+    nodes[0],
+  );
+  const startMs = Math.max(params.now.getTime(), params.horizonEnd?.getTime() ?? params.now.getTime());
+  const durMin = Math.max(MIN_BLOCK_MINUTES, Math.min(MAX_ROLLING_WINDOW_HARD_CAP, Math.round(params.extendMinutes)));
+  const endMs = startMs + durMin * 60_000;
+
+  let activityState: WorldActivityState = last ? inferActivityState(last) : (params.now.getHours() >= 23 || params.now.getHours() < 7 ? "sleeping" : "home");
+  let title = last?.title || (activityState === "sleeping" ? "休息睡觉" : "在室内休整");
+  // 若上一块刚好是移动中，延长时自然落地为抵达后活动
+  if (activityState === "moving") {
+    activityState = fallbackNode.category === "home" ? "home" : fallbackNode.category === "work" ? "working" : "out";
+    title = `在${fallbackNode.name}停留`;
+  }
+  const availability = normalizeAvailability(last?.availability, activityState);
+
+  const items = makeScheduleItemsFromWindow({
+    startMs,
+    endMs,
+    title,
+    node: fallbackNode,
+    activityState,
+    availability,
+    blockSource: params.blockSource,
+    companions: last?.companions,
+    emoji: last?.emoji,
+  });
+
+  // 续约/降级严格从 startMs 往后接续，不动过去与当前未走完的部分
+  commitValidatedTimelineBlocks({
+    characterId: params.characterId,
+    characterName: params.characterName,
+    cutoff: new Date(startMs),
+    items,
+    now: params.now,
+  });
+  recordWorldScheduleMetric(params.blockSource === "renew" ? "renew" : "fallback", 1, params.now);
+}
+
+// ── 6. LLM 批量滚动生成（合并调用 + 精简世界快照 + 重试 1 次 + 降级） ────────────
+
+function resolveWorldScheduleApiConfig(characterIds: string[]) {
+  const bindings = loadBindingConfig();
+  const apiConfigs = loadApiConfigs();
+  const presets = loadPresets();
+  for (const cid of characterIds) {
+    const slot = resolveBinding(bindings, cid, "calendar");
+    if (slot.apiConfigId) {
+      const api = apiConfigs.find(a => a.id === slot.apiConfigId);
+      if (api) {
+        const preset = slot.presetId ? presets.find(p => p.id === slot.presetId) ?? null : null;
+        return { apiConfig: api, preset };
+      }
+    }
+  }
+  const globalApi = apiConfigs[0] ?? null;
+  return globalApi ? { apiConfig: globalApi, preset: null } : null;
+}
+
+function extractJsonObject(raw: string): unknown {
+  const cleaned = raw.replace(/```(?:json)?\s*/gi, "").replace(/```/g, "").trim();
+  const start = cleaned.indexOf("{");
+  const end = cleaned.lastIndexOf("}");
+  if (start < 0 || end <= start) return null;
+  try {
+    return JSON.parse(cleaned.slice(start, end + 1));
+  } catch {
+    return null;
+  }
+}
+
+type BatchRollCandidate = {
+  characterId: string;
+  characterName: string;
+  personaBrief: string;
+  lifeState: CharacterLifeState;
+  nodes: WorldLocationNode[];
+  previousNode: WorldLocationNode;
+  startFromMs: number;
+  lastBlock: CalendarScheduleItem | null;
+};
+
+function buildCompactBatchRollPrompt(
+  candidates: BatchRollCandidate[],
+  now: Date,
+  windowMaxMinutes: number,
+  retryHint?: string,
+): string {
+  const todayIso = formatIsoDate(now);
+  const dayCtx = getRealCalendarDayContext(todayIso);
+  const geo = loadShopGeo();
+  const localCity = geo.cities.find(c => c.id === geo.localCityId)?.name || "本地";
+  const weather = getLogisticsWeatherForCity(localCity, todayIso);
+  const recentEvents = loadRecentWorldEvents(5);
+
+  const charSnapshots = candidates.map(c => {
+    const mood = applyMoodDecay(c.lifeState.mood, now);
+    const nodeTable = c.nodes.slice(0, 14).map(n => `${n.id}=${n.name}(${n.category})`).join("; ");
+    const anchors = c.lifeState.pendingAnchors.slice(-2).map(a => `${a.activity}${a.location ? `@${a.location}` : ""}`).join("；");
+    return [
+      `- id=${c.characterId}｜名=${c.characterName}｜人设=${c.personaBrief}`,
+      `  当前块=${c.lastBlock ? `${c.lastBlock.startTime}-${c.lastBlock.endTime} ${c.lastBlock.title}@${c.previousNode.name}(${c.previousNode.id})` : "无"}｜起始=${formatHHMM(new Date(c.startFromMs))}`,
+      `  心情=愉悦${mood.pleasure}/活力${mood.energy}｜待办锚点=${anchors || "无"}${c.lifeState.ongoingEvent?.status === "active" ? `｜进行中事件=${c.lifeState.ongoingEvent.title}` : ""}`,
+      `  可选地点节点=[${nodeTable}]`,
+    ].join("\n");
+  }).join("\n");
+
+  const eventLines = recentEvents.length > 0
+    ? recentEvents.map(e => `${e.actorName || e.actorType}:${e.summary}`).join("；")
+    : "无";
+
+  return [
+    `你是世界时间线调度器。请为下列角色规划从各自起始时刻往后最多 ${windowMaxMinutes} 分钟的下一段日程（1~2 块即可）。`,
+    `【世界快照】时间=${todayIso} ${formatHHMM(now)}｜日历=${dayCtx.summaryText}｜城市天气=${localCity}/${weather.label}｜近期世界事件=${eventLines}`,
+    `【角色状态与可用节点】\n${charSnapshots}`,
+    `【硬性规则】`,
+    `1. 只能从对应角色的「可选地点节点」中选择 locationNodeId，严禁编造不在列表里的地点。`,
+    `2. 每个角色所有块 durationMinutes 之和 <= ${windowMaxMinutes}（每块 5~${windowMaxMinutes} 分钟）。`,
+    `3. activityState 仅限: home | out | moving | sleeping | working | other；availability 仅限: available | busy | unreachable。`,
+    `4. 无特殊事件时 eventTag 填 null；确有显著事件时可附 {type,summary,industry?,company?,direction?,intensity:1|2|3}。`,
+    retryHint ? `【上次校验未通过，请修正】${retryHint}` : "",
+    `只输出严格 JSON，不要解释文字，格式如下：`,
+    `{"plans":[{"characterId":"...","blocks":[{"durationMinutes":20,"locationNodeId":"...","activity":"...","activityState":"home","availability":"available","companions":[],"emoji":"☕","eventTag":null}]}]}`,
+  ].filter(Boolean).join("\n");
+}
+
+async function runBatchAiRoll(
+  candidates: BatchRollCandidate[],
+  now: Date,
+  windowMaxMinutes: number,
+): Promise<{ rolledByAi: number; fallbackCount: number }> {
+  const apiBundle = resolveWorldScheduleApiConfig(candidates.map(c => c.characterId));
+  if (!apiBundle) {
+    for (const c of candidates) {
+      applyDeterministicExtension({
+        characterId: c.characterId,
+        characterName: c.characterName,
+        now,
+        horizonEnd: new Date(c.startFromMs),
+        lastBlock: c.lastBlock,
+        extendMinutes: Math.min(windowMaxMinutes, FALLBACK_DEFAULT_MINUTES),
+        blockSource: "fallback",
+      });
+    }
+    return { rolledByAi: 0, fallbackCount: candidates.length };
+  }
+
+  let remaining = [...candidates];
+  let rolledByAi = 0;
+  let fallbackCount = 0;
+
+  for (let attempt = 0; attempt < 2 && remaining.length > 0; attempt += 1) {
+    const retryHint = attempt === 1 ? "请返回合法 JSON，每个角色至少包含 1 个有效活动块，且 locationNodeId 必须来自可选节点。" : undefined;
+    const prompt = buildCompactBatchRollPrompt(remaining, now, windowMaxMinutes, retryHint);
+
+    let rawText = "";
+    try {
+      rawText = await enqueueWorldLlmTask({
+        priority: "schedule_roll",
+        quotaKind: "rolling",
+        label: `roll:${remaining.length}`,
+        run: () => sendLLMRequest(
+          apiBundle.apiConfig,
+          apiBundle.preset,
+          [{ role: "user", content: prompt }],
+          [],
+          { characterName: "世界时间线", userName: "系统" },
+          { appId: "calendar", appTags: ["calendar"], skipOutputRegex: true },
+        ),
+      });
+    } catch (err) {
+      // 配额耗尽或限流/网络失败：直接降级延长，不重试、不抛出
+      if (!(err instanceof WorldQuotaExceededError)) {
+        console.warn("[WorldSchedule] batch roll LLM failed, falling back:", err);
+      }
+      for (const c of remaining) {
+        applyDeterministicExtension({
+          characterId: c.characterId,
+          characterName: c.characterName,
+          now,
+          horizonEnd: new Date(c.startFromMs),
+          lastBlock: c.lastBlock,
+          extendMinutes: Math.min(windowMaxMinutes, FALLBACK_DEFAULT_MINUTES),
+          blockSource: "fallback",
+        });
+        fallbackCount += 1;
+      }
+      return { rolledByAi, fallbackCount };
+    }
+
+    const parsed = extractJsonObject(rawText) as { plans?: RawAiCharacterPlan[] } | null;
+    const plans = Array.isArray(parsed?.plans) ? parsed!.plans : [];
+    const failedForRetry: BatchRollCandidate[] = [];
+
+    for (const c of remaining) {
+      const plan = plans.find(p => p.characterId === c.characterId) ?? (remaining.length === 1 ? plans[0] : undefined);
+      const checked = validateAndAdjustProposedBlocks({
+        cutoffMs: now.getTime(),
+        startFromMs: c.startFromMs,
+        windowMaxMinutes,
+        previousNode: c.previousNode,
+        nodes: c.nodes,
+        proposed: plan?.blocks ?? [],
+        blockSource: "rolling",
+      });
+      if (checked.valid) {
+        commitValidatedTimelineBlocks({
+          characterId: c.characterId,
+          characterName: c.characterName,
+          cutoff: new Date(Math.max(now.getTime(), c.startFromMs)),
+          items: checked.items,
+          emittedEventTags: checked.emittedEventTags,
+          eventSource: "schedule",
+          clearPendingAnchors: true,
+          now,
+        });
+        rolledByAi += 1;
+      } else {
+        failedForRetry.push(c);
+      }
+    }
+    remaining = failedForRetry;
+  }
+
+  // 重试仍未通过的角色走平滑降级，绝不留空档
+  for (const c of remaining) {
+    applyDeterministicExtension({
+      characterId: c.characterId,
+      characterName: c.characterName,
+      now,
+      horizonEnd: new Date(c.startFromMs),
+      lastBlock: c.lastBlock,
+      extendMinutes: Math.min(windowMaxMinutes, FALLBACK_DEFAULT_MINUTES),
+      blockSource: "fallback",
+    });
+    fallbackCount += 1;
+  }
+
+  return { rolledByAi, fallbackCount };
+}
+
+// ── 7. 前台实时滚动 Tick 入口 ────────────────────────────────────────────────
+
+export async function rollWorldSchedulesTick(options?: {
+  now?: Date;
+  force?: boolean;
+  targetCharacterIds?: string[];
+}): Promise<WorldRollingTickResult> {
+  if (rollingTickInFlight && !options?.targetCharacterIds) {
+    return rollingTickInFlight;
+  }
+
+  const run = async (): Promise<WorldRollingTickResult> => {
+    const now = options?.now ?? new Date();
+    const settings = loadWorldScheduleSettings();
+    lastTickAt = now.toISOString();
+
+    if (!settings.enabled && !options?.force) {
+      return { checked: 0, renewed: 0, rolledByAi: 0, fallbackCount: 0, skippedReason: "disabled" };
+    }
+
+    const eligibleIds = options?.targetCharacterIds?.length
+      ? options.targetCharacterIds.filter(id => loadCharacterLifeState(id).enabled)
+      : listEligibleWorldScheduleCharacterIds();
+
+    if (eligibleIds.length === 0) {
+      return { checked: 0, renewed: 0, rolledByAi: 0, fallbackCount: 0, skippedReason: "no_eligible_characters" };
+    }
+
+    const charMap = new Map(loadCharacters().map(c => [c.id, c]));
+    let renewed = 0;
+    const aiCandidates: BatchRollCandidate[] = [];
+
+    for (const cid of eligibleIds) {
+      const char = charMap.get(cid);
+      if (!char) continue;
+      const horizon = getTimelineHorizon(cid, now);
+
+      // 只要剩余窗口大于预取提前量，无需任何操作
+      if (!options?.force && horizon.remainingMinutes > settings.prefetchLeadMinutes) {
+        continue;
+      }
+
+      const lifeState = loadCharacterLifeState(cid);
+      const lastBlock = horizon.lastBlock ?? getLatestScheduleBlockUpTo(cid, now);
+
+      // 优先检查稳定状态零调用续约
+      const stableCheck = isStableRenewableBlock(lastBlock, lifeState, now, settings.economyMode);
+      if (stableCheck.renewable) {
+        applyDeterministicExtension({
+          characterId: cid,
+          characterName: char.name,
+          now,
+          horizonEnd: horizon.horizonEnd,
+          lastBlock,
+          extendMinutes: Math.min(settings.windowMaxMinutes, stableCheck.extendMinutes),
+          blockSource: "renew",
+        });
+        renewed += 1;
+        continue;
+      }
+
+      const nodes = buildWorldLocationNodesForCharacter(cid);
+      const previousNode = resolveLocationNode(
+        nodes,
+        lastBlock?.toNodeId || lastBlock?.locationNodeId,
+        lastBlock?.toLocationName || lastBlock?.location || lifeState.currentStatus?.location,
+        nodes[0],
+      );
+      const startFromMs = Math.max(now.getTime(), horizon.horizonEnd?.getTime() ?? now.getTime());
+      aiCandidates.push({
+        characterId: cid,
+        characterName: char.name,
+        personaBrief: (char.briefPersona || char.personality || lifeState.profile.roleSummary || "日常角色").slice(0, 60),
+        lifeState,
+        nodes,
+        previousNode,
+        startFromMs,
+        lastBlock,
+      });
+    }
+
+    let rolledByAi = 0;
+    let fallbackCount = 0;
+    const batchSize = Math.max(1, settings.maxBatchCharacters);
+    for (let i = 0; i < aiCandidates.length; i += batchSize) {
+      const batch = aiCandidates.slice(i, i + batchSize);
+      const res = await runBatchAiRoll(batch, now, settings.windowMaxMinutes);
+      rolledByAi += res.rolledByAi;
+      fallbackCount += res.fallbackCount;
+    }
+
+    notifyTimelineUpdated({ tickAt: lastTickAt });
+    return {
+      checked: eligibleIds.length,
+      renewed,
+      rolledByAi,
+      fallbackCount,
+    };
+  };
+
+  if (options?.targetCharacterIds) {
+    return run();
+  }
+  rollingTickInFlight = run().finally(() => {
+    rollingTickInFlight = null;
+  });
+  return rollingTickInFlight;
+}
+
+// ── 8. 聊天 / 剧情即时改日程（防抖 + 合并 + 冷却 + 只改现在往后） ───────────────
+
+async function executeMergedScheduleChange(
+  characterId: string,
+  proposals: WorldScheduleChangeProposal[],
+  now = new Date(),
+): Promise<{ applied: boolean; usedAi: boolean }> {
+  const settings = loadWorldScheduleSettings();
+  if (!settings.chatScheduleChangeEnabled || proposals.length === 0) {
+    return { applied: false, usedAi: false };
+  }
+  const lifeState = loadCharacterLifeState(characterId);
+  if (!lifeState.enabled) {
+    return { applied: false, usedAi: false };
+  }
+  const char = loadCharacters().find(c => c.id === characterId);
+  const characterName = char?.name || characterId;
+
+  // 合并同一防抖窗口内的多条提议：以最新一条为主活动，其余拼入背景备注
+  const latest = proposals[proposals.length - 1];
+  const mergedNotes = proposals.map(p => `${p.activity}${p.location ? `@${p.location}` : ""}${p.note ? `(${p.note})` : ""}`).join(" → ");
+  const blockSource: WorldBlockSource = latest.source === "story" ? "story" : "chat_change";
+
+  const nodes = buildWorldLocationNodesForCharacter(characterId);
+  const activeBlock = getActiveScheduleBlockAt(characterId, now) ?? getLatestScheduleBlockUpTo(characterId, now);
+  const previousNode = resolveLocationNode(
+    nodes,
+    activeBlock?.toNodeId || activeBlock?.locationNodeId,
+    activeBlock?.toLocationName || activeBlock?.location || lifeState.currentStatus?.location,
+    nodes[0],
+  );
+  const targetNode = resolveLocationNode(nodes, latest.locationNodeId, latest.location, previousNode);
+
+  const requestedDuration = latest.durationMinutes && latest.durationMinutes > 0
+    ? Math.min(settings.windowMaxMinutes, Math.max(MIN_BLOCK_MINUTES, Math.round(latest.durationMinutes)))
+    : Math.min(settings.windowMaxMinutes, 25);
+
+  const applyLocalDeterministicChange = (): boolean => {
+    const inferredState = latest.activityState ?? normalizeActivityState(undefined, `${latest.activity} ${targetNode.name}`);
+    const checked = validateAndAdjustProposedBlocks({
+      cutoffMs: now.getTime(),
+      startFromMs: now.getTime(),
+      windowMaxMinutes: settings.windowMaxMinutes,
+      previousNode,
+      nodes,
+      proposed: [{
+        durationMinutes: requestedDuration,
+        locationNodeId: targetNode.id,
+        locationName: targetNode.name,
+        activity: latest.activity,
+        activityState: inferredState,
+        availability: latest.availability ?? normalizeAvailability(undefined, inferredState),
+        companions: latest.companions,
+      }],
+      blockSource,
+      allowTravelOverflow: true,
+    });
+    if (!checked.valid) return false;
+
+    commitValidatedTimelineBlocks({
+      characterId,
+      characterName,
+      cutoff: now,
+      items: checked.items,
+      emittedEventTags: checked.emittedEventTags,
+      eventSource: latest.source,
+      now,
+    });
+    publishWorldEvent({
+      actorId: characterId,
+      actorName: characterName,
+      actorType: "character",
+      locationNodeId: targetNode.id,
+      locationName: targetNode.name,
+      type: "schedule_changed",
+      summary: `${characterName}临时改了计划：${latest.activity}（@${targetNode.name}）`,
+      source: latest.source,
+      timestamp: now.toISOString(),
+    });
+    return true;
+  };
+
+  // 角色级冷却检查：冷却期内避免循环 AI 调用，直接本地校验落地立刻生效
+  const lastAiMs = lastChatChangeAiAtByChar.get(characterId) ?? 0;
+  const inCooldown = now.getTime() - lastAiMs < settings.chatScheduleChangeCooldownSec * 1000;
+  const apiBundle = inCooldown ? null : resolveWorldScheduleApiConfig([characterId]);
+
+  if (!apiBundle) {
+    return { applied: applyLocalDeterministicChange(), usedAi: false };
+  }
+
+  lastChatChangeAiAtByChar.set(characterId, now.getTime());
+  const nodeTable = nodes.slice(0, 14).map(n => `${n.id}=${n.name}(${n.category})`).join("; ");
+  const prompt = [
+    `角色「${characterName}」在${latest.source === "story" ? "剧情" : "聊天"}中改变了接下来的计划，请为其重排从此刻(${formatHHMM(now)})往后最多 ${settings.windowMaxMinutes} 分钟的日程（绝不修改过去）。`,
+    `变更意向：${mergedNotes}；期望地点：${targetNode.name}(${targetNode.id})；当前所在：${previousNode.name}(${previousNode.id})。`,
+    `可选地点节点：[${nodeTable}]`,
+    `只输出严格 JSON：{"blocks":[{"durationMinutes":20,"locationNodeId":"...","activity":"...","activityState":"out","availability":"available","companions":[],"emoji":"✨","eventTag":null}]}`,
+  ].join("\n");
+
+  try {
+    const rawText = await enqueueWorldLlmTask({
+      priority: "schedule_change",
+      quotaKind: "chat_change",
+      label: `change:${characterId}`,
+      run: () => sendLLMRequest(
+        apiBundle.apiConfig,
+        apiBundle.preset,
+        [{ role: "user", content: prompt }],
+        [],
+        { characterName: `改日程:${characterName}`, userName: "系统" },
+        { appId: "calendar", appTags: ["calendar"], skipOutputRegex: true },
+      ),
+    });
+    const parsed = extractJsonObject(rawText) as { blocks?: RawAiTimelineBlock[] } | null;
+    const checked = validateAndAdjustProposedBlocks({
+      cutoffMs: now.getTime(),
+      startFromMs: now.getTime(),
+      windowMaxMinutes: settings.windowMaxMinutes,
+      previousNode,
+      nodes,
+      proposed: parsed?.blocks ?? [],
+      blockSource,
+      allowTravelOverflow: true,
+    });
+    if (checked.valid) {
+      commitValidatedTimelineBlocks({
+        characterId,
+        characterName,
+        cutoff: now,
+        items: checked.items,
+        emittedEventTags: checked.emittedEventTags,
+        eventSource: latest.source,
+        now,
+      });
+      publishWorldEvent({
+        actorId: characterId,
+        actorName: characterName,
+        actorType: "character",
+        locationNodeId: checked.items[checked.items.length - 1]?.locationNodeId || targetNode.id,
+        locationName: checked.items[checked.items.length - 1]?.location || targetNode.name,
+        type: "schedule_changed",
+        summary: `${characterName}因互动调整了日程：${latest.activity}`,
+        source: latest.source,
+        timestamp: now.toISOString(),
+      });
+      return { applied: true, usedAi: true };
+    }
+  } catch (err) {
+    if (!(err instanceof WorldQuotaExceededError)) {
+      console.warn("[WorldSchedule] chat schedule change AI failed, using deterministic fallback:", err);
+    }
+  }
+
+  return { applied: applyLocalDeterministicChange(), usedAi: false };
+}
+
+/**
+ * 供聊天室（前台/后台）和剧情引擎调用的统一改日程提议入口：
+ * - 支持防抖合并（同一轮多次改动自动合并成 1 次）；
+ * - 支持角色级冷却，防止反馈循环；
+ * - 严格只改受影响角色从现在往后的部分。
+ */
+export function proposeScheduleChangeFromInteraction(
+  proposal: WorldScheduleChangeProposal,
+  options?: { immediate?: boolean; now?: Date },
+): Promise<{ applied: boolean; usedAi: boolean }> | void {
+  const settings = loadWorldScheduleSettings();
+  if (!settings.chatScheduleChangeEnabled) return;
+  const cleanActivity = proposal.activity?.trim();
+  if (!cleanActivity || !proposal.characterId) return;
+
+  const normalized: WorldScheduleChangeProposal = {
+    ...proposal,
+    activity: cleanActivity,
+  };
+
+  if (options?.immediate) {
+    const existing = pendingChatProposals.get(proposal.characterId) ?? [];
+    pendingChatProposals.delete(proposal.characterId);
+    const timer = pendingChatTimers.get(proposal.characterId);
+    if (timer) {
+      clearTimeout(timer);
+      pendingChatTimers.delete(proposal.characterId);
+    }
+    return executeMergedScheduleChange(proposal.characterId, [...existing, normalized], options.now ?? new Date());
+  }
+
+  const queue = pendingChatProposals.get(proposal.characterId) ?? [];
+  queue.push(normalized);
+  pendingChatProposals.set(proposal.characterId, queue);
+
+  const prevTimer = pendingChatTimers.get(proposal.characterId);
+  if (prevTimer) clearTimeout(prevTimer);
+
+  const timer = setTimeout(() => {
+    pendingChatTimers.delete(proposal.characterId);
+    const merged = pendingChatProposals.get(proposal.characterId) ?? [];
+    pendingChatProposals.delete(proposal.characterId);
+    if (merged.length > 0) {
+      void executeMergedScheduleChange(proposal.characterId, merged, new Date());
+    }
+  }, CHAT_CHANGE_DEBOUNCE_MS);
+  pendingChatTimers.set(proposal.characterId, timer);
+}
+
+// ── 9. 前台 / 后台离线粗粒度接管 ─────────────────────────────────────────────
+
+/**
+ * App 回到前台或重新打开时调用：
+ * - 若离线超过 offlineThresholdMinutes，先走现有 simulateCharacterLifeToNow 粗粒度补账过去缺口（不逐分钟模拟）；
+ * - 随后立刻执行一次实时滚动 tick 补齐当前向后的未来窗口。
+ */
+export async function handleWorldForegroundResume(now = new Date()): Promise<{
+  offlineMinutes: number;
+  didOfflineBackfill: boolean;
+  tickResult: WorldRollingTickResult;
+}> {
+  const settings = loadWorldScheduleSettings();
+  const prevActiveIso = loadWorldLastActiveAt();
+  const prevMs = prevActiveIso ? Date.parse(prevActiveIso) : NaN;
+  const offlineMinutes = Number.isFinite(prevMs)
+    ? Math.max(0, (now.getTime() - prevMs) / 60_000)
+    : 0;
+  saveWorldLastActiveAt(now.toISOString());
+
+  let didOfflineBackfill = false;
+  if (settings.enabled && offlineMinutes >= settings.offlineThresholdMinutes) {
+    const eligibleIds = listEligibleWorldScheduleCharacterIds();
+    // 粗粒度补账：复用既有生活系统离线接口，走最低优队列避免与刚打开的聊天抢额度
+    for (const cid of eligibleIds.slice(0, Math.max(2, settings.maxBatchCharacters))) {
+      try {
+        await enqueueWorldLlmTask({
+          priority: "other",
+          quotaKind: "other",
+          label: `offline_backfill:${cid}`,
+          run: () => simulateCharacterLifeToNow(cid, {
+            force: false,
+            now,
+            minGapMinutes: settings.offlineThresholdMinutes,
+          }),
+        });
+        didOfflineBackfill = true;
+      } catch (err) {
+        if (err instanceof WorldQuotaExceededError) break;
+      }
+    }
+  }
+
+  const tickResult = await rollWorldSchedulesTick({ now });
+  return { offlineMinutes: Math.round(offlineMinutes), didOfflineBackfill, tickResult };
+}
+
+export function markWorldBackgroundPaused(now = new Date()): void {
+  saveWorldLastActiveAt(now.toISOString());
+}
+
+// ── 10. 设置页只读状态诊断快照 ───────────────────────────────────────────────
+
+export function getWorldTimelineDiagnostics(now = new Date()): WorldTimelineDiagnostics {
+  const eligibleIds = listEligibleWorldScheduleCharacterIds();
+  const charMap = new Map(loadCharacters().map(c => [c.id, c]));
+  const queueSnap = getWorldLlmQueueSnapshot();
+  const dailyStats = getWorldDailyCallStats(now);
+  const dailyLimit = getEffectiveDailyCallLimit();
+  const recentEvents = loadRecentWorldEvents(100);
+
+  const characters: WorldCharacterTimelineDiagnostic[] = eligibleIds.map(cid => {
+    const char = charMap.get(cid);
+    const derived = deriveCharacterLocationFromSchedule(cid, now);
+    const horizon = getTimelineHorizon(cid, now);
+    return {
+      characterId: cid,
+      characterName: char?.name || cid,
+      currentBlockTitle: derived.activity || "（待生成）",
+      currentLocation: derived.status === "moving"
+        ? `${derived.fromNodeName || "出发地"} → ${derived.toNodeName || "目的地"}`
+        : (derived.nodeName || "未定位"),
+      currentLocationNodeId: derived.nodeId,
+      activityState: derived.activityState,
+      blockSource: derived.block?.blockSource,
+      currentEndTime: derived.block?.endTime,
+      horizonEndAt: horizon.horizonEnd?.toISOString(),
+      remainingMinutes: Math.round(horizon.remainingMinutes),
+      isMoving: derived.status === "moving",
+      moveProgress: derived.progress,
+    };
+  });
+
+  return {
+    schedulerRunning,
+    lastTickAt,
+    lastActiveAt: loadWorldLastActiveAt(),
+    activeChatRequests: queueSnap.activeChatRequests,
+    queueRunning: queueSnap.running,
+    queuePending: queueSnap.pending,
+    dailyStats,
+    dailyLimit,
+    enabledCharacterCount: eligibleIds.length,
+    recentEventCount: recentEvents.length,
+    characters,
+  };
+}

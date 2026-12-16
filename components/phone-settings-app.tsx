@@ -21,6 +21,7 @@ import { CloudServicesPage } from "./settings/cloud-services-setup";
 import { ToolboxSettings } from "./settings/toolbox-settings";
 import { ModerationCenter } from "./settings/moderation-center";
 import { AgentComputerSettings } from "./settings/agent-computer-settings";
+import { WorldScheduleSettings } from "./settings/world-schedule-settings";
 import { fetchIsAdmin } from "@/lib/moderation-client";
 import { PageShell } from "./ui/page-shell";
 import { CardGrid, FeaturedCard, type CardItem, type FeaturedCardItem } from "./ui/card-grid";
@@ -56,6 +57,7 @@ type SubPage =
     | "weixin"
     | "toolbox"
     | "agentComputer"
+    | "worldSchedule"
     | "moderation"
     | "about";
 
@@ -72,6 +74,7 @@ const SETTINGS_MENU = [
     { id: "weixin", icon: MessageSquare, label: "微信接入", desc: "iLink Bot", iconColor: CONTENT_APP_ACCENTS.chat , glass: "weixin" },
     { id: "toolbox", icon: Wrench, label: "聊天工具箱", desc: "外部工具调用", iconColor: BINDING_ACCENTS.voice , glass: "toolbox" },
     { id: "agentComputer", icon: Laptop, label: "角色电脑", desc: "云端小电脑（自部署）", iconColor: BINDING_ACCENTS.memory , glass: "agent-computer" },
+    { id: "worldSchedule", icon: Clock, label: "世界时间线与日程", desc: "滚动节奏、配额与实时诊断", iconColor: CONTENT_APP_ACCENTS.calendar , glass: "time-aware" },
     { id: "identity", icon: UserCircle, label: "用户身份", desc: "个人信息", iconColor: BINDING_ACCENTS.identity , glass: "identity" },
     { id: "about", icon: Info, label: "关于与声明", desc: "版本与协议", iconColor: BINDING_ACCENTS.memory , glass: "about" },
 ] as const;
@@ -324,6 +327,8 @@ export function PhoneSettingsApp({ onClose, onNotice }: SettingsPageProps) {
                 return <ToolboxSettings />;
             case "agentComputer":
                 return <AgentComputerSettings onNotice={onNotice} />;
+            case "worldSchedule":
+                return <WorldScheduleSettings onNotice={onNotice} />;
             case "moderation":
                 return <ModerationCenter onNotice={onNotice} />;
             case "identity":
@@ -453,6 +458,22 @@ export function PhoneSettingsApp({ onClose, onNotice }: SettingsPageProps) {
                                     <div className="card-featured-desc">切到后台时尽量保持网页运行，主动消息与轮询不中断</div>
                                 </div>
                                 <Toggle checked={keepAlive} onChange={handleKeepAliveChange} className="settings-toggle-control" />
+                            </div>
+                            <div
+                                className="app-card card-featured settings-toggle-card"
+                                role="button"
+                                tabIndex={0}
+                                style={{ cursor: "pointer" }}
+                                onClick={() => setCurrentPage("worldSchedule")}
+                            >
+                                <span className="card-icon" style={realtimeIconStyle}>
+                                    <Clock size={22} strokeWidth={1.75} />
+                                </span>
+                                <div className="card-featured-body">
+                                    <div className="card-featured-label">世界时间线与日程</div>
+                                    <div className="card-featured-desc">滚动窗口、并发配额、省钱模式与实时状态诊断</div>
+                                </div>
+                                <ChevronRight size={18} className="settings-account-chevron" />
                             </div>
                         </div>
                         {isAdmin ? (

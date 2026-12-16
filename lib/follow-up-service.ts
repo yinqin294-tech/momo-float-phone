@@ -33,6 +33,8 @@ import {
 import { loadFollowUpConfig } from "./settings-storage";
 import { parseAIResponse } from "./rich-message-parser";
 import type { ParsedMessagePart } from "./rich-message-parser";
+import { recordChatLifeDecision } from "./life-engine-storage";
+import { proposeScheduleChangeFromInteraction } from "./world-schedule-engine";
 import { getStatusRegionConfig, isCustomStatusRegionActive } from "./chat-status-region";
 import { isKnownStickerLabel } from "./sticker-data";
 import { loadCharacters } from "./character-storage";
@@ -1058,7 +1060,30 @@ export async function parseAndSaveResponse(
     const sess = sessions.find(s => s.id === sessionId);
     const previousState = sess && !sess.isGroup ? getLatestCharacterStateValues(sess.contactId) : [];
 
-    const { parts, stateValues, freshStateValues, statusPanel, innerMonologue, accountProposals } = parseAIResponse(rawText, previousState);
+    const { parts, stateValues, freshStateValues, statusPanel, innerMonologue, accountProposals, lifeStatusUpdate, scheduleChangeProposal } = parseAIResponse(rawText, previousState);
+
+    if (sess && !sess.isGroup && sess.contactId) {
+        if (lifeStatusUpdate) {
+            recordChatLifeDecision(sess.contactId, {
+                activity: lifeStatusUpdate.activity,
+                location: lifeStatusUpdate.location,
+                availability: lifeStatusUpdate.availability,
+                durationMinutes: lifeStatusUpdate.durationMinutes,
+            });
+        }
+        const changeProposal = scheduleChangeProposal ?? lifeStatusUpdate;
+        if (changeProposal?.activity) {
+            proposeScheduleChangeFromInteraction({
+                characterId: sess.contactId,
+                source: "chat",
+                activity: changeProposal.activity,
+                location: changeProposal.location,
+                availability: changeProposal.availability,
+                durationMinutes: changeProposal.durationMinutes,
+                note: scheduleChangeProposal?.note,
+            });
+        }
+    }
 
     if (sess && !sess.isGroup && sess.contactId && accountProposals && accountProposals.length > 0) {
         const charAcctId = getCharAccountId(sess.contactId);

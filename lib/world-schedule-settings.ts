@@ -1,0 +1,194 @@
+import { formatIsoDate } from "./calendar-utils";
+import { kvGet, kvSet, registerKvMigration } from "./kv-db";
+import type { WorldDailyCallStats, WorldScheduleSettings } from "./world-schedule-types";
+
+const WORLD_SCHEDULE_SETTINGS_KEY = "ai_phone_world_schedule_settings_v1";
+const WORLD_SCHEDULE_QUOTA_KEY = "ai_phone_world_schedule_quota_v1";
+const WORLD_LAST_ACTIVE_AT_KEY = "ai_phone_world_last_active_at_v1";
+
+registerKvMigration(WORLD_SCHEDULE_SETTINGS_KEY);
+registerKvMigration(WORLD_SCHEDULE_QUOTA_KEY);
+registerKvMigration(WORLD_LAST_ACTIVE_AT_KEY);
+
+export const WORLD_SCHEDULE_SETTINGS_UPDATED_EVENT = "world-schedule-settings-updated";
+export const WORLD_SCHEDULE_QUOTA_UPDATED_EVENT = "world-schedule-quota-updated";
+
+export const DEFAULT_WORLD_SCHEDULE_SETTINGS: WorldScheduleSettings = {
+  enabled: true,
+  windowMaxMinutes: 30,
+  prefetchLeadMinutes: 5,
+  maxBatchCharacters: 4,
+  maxConcurrency: 2,
+  dailyCallLimit: 80,
+  economyMode: false,
+  chatScheduleChangeEnabled: true,
+  chatScheduleChangeCooldownSec: 120,
+  offlineThresholdMinutes: 15,
+};
+
+function clampInt(value: unknown, fallback: number, min: number, max: number): number {
+  const n = typeof value === "number" ? value : Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, Math.round(n)));
+}
+
+export function normalizeWorldScheduleSettings(raw?: Partial<WorldScheduleSettings> | null): WorldScheduleSettings {
+  const input = raw || {};
+  return {
+    enabled: input.enabled !== false,
+    windowMaxMinutes: clampInt(input.windowMaxMinutes, DEFAULT_WORLD_SCHEDULE_SETTINGS.windowMaxMinutes, 10, 30),
+    prefetchLeadMinutes: clampInt(input.prefetchLeadMinutes, DEFAULT_WORLD_SCHEDULE_SETTINGS.prefetchLeadMinutes, 1, 15),
+    maxBatchCharacters: clampInt(input.maxBatchCharacters, DEFAULT_WORLD_SCHEDULE_SETTINGS.maxBatchCharacters, 1, 10),
+    maxConcurrency: clampInt(input.maxConcurrency, DEFAULT_WORLD_SCHEDULE_SETTINGS.maxConcurrency, 1, 5),
+    dailyCallLimit: clampInt(input.dailyCallLimit, DEFAULT_WORLD_SCHEDULE_SETTINGS.dailyCallLimit, 5, 500),
+    economyMode: input.economyMode === true,
+    chatScheduleChangeEnabled: input.chatScheduleChangeEnabled !== false,
+    chatScheduleChangeCooldownSec: clampInt(
+      input.chatScheduleChangeCooldownSec,
+      DEFAULT_WORLD_SCHEDULE_SETTINGS.chatScheduleChangeCooldownSec,
+      15,
+      900,
+    ),
+    offlineThresholdMinutes: clampInt(
+      input.offlineThresholdMinutes,
+      DEFAULT_WORLD_SCHEDULE_SETTINGS.offlineThresholdMinutes,
+      5,
+      180,
+    ),
+  };
+}
+
+export function loadWorldScheduleSettings(): WorldScheduleSettings {
+  if (typeof window === "undefined") return { ...DEFAULT_WORLD_SCHEDULE_SETTINGS };
+  try {
+    const raw = kvGet(WORLD_SCHEDULE_SETTINGS_KEY);
+    if (!raw) return { ...DEFAULT_WORLD_SCHEDULE_SETTINGS };
+    return normalizeWorldScheduleSettings(JSON.parse(raw) as Partial<WorldScheduleSettings>);
+  } catch {
+    return { ...DEFAULT_WORLD_SCHEDULE_SETTINGS };
+  }
+}
+
+export function saveWorldScheduleSettings(patch: Partial<WorldScheduleSettings>): WorldScheduleSettings {
+  const next = normalizeWorldScheduleSettings({
+    ...loadWorldScheduleSettings(),
+    ...patch,
+  });
+  if (typeof window !== "undefined") {
+    kvSet(WORLD_SCHEDULE_SETTINGS_KEY, JSON.stringify(next));
+    window.dispatchEvent(new CustomEvent(WORLD_SCHEDULE_SETTINGS_UPDATED_EVENT, { detail: next }));
+  }
+  return next;
+}
+
+export function resetWorldScheduleSettings(): WorldScheduleSettings {
+  const next = { ...DEFAULT_WORLD_SCHEDULE_SETTINGS };
+  if (typeof window !== "undefined") {
+    kvSet(WORLD_SCHEDULE_SETTINGS_KEY, JSON.stringify(next));
+    window.dispatchEvent(new CustomEvent(WORLD_SCHEDULE_SETTINGS_UPDATED_EVENT, { detail: next }));
+  }
+  return next;
+}
+
+function emptyDailyStats(todayIso: string): WorldDailyCallStats {
+  return {
+    date: todayIso,
+    totalCalls: 0,
+    rollingCalls: 0,
+    chatChangeCalls: 0,
+    otherCalls: 0,
+    renewCount: 0,
+    fallbackCount: 0,
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+export function getWorldDailyCallStats(now = new Date()): WorldDailyCallStats {
+  const todayIso = formatIsoDate(now);
+  if (typeof window === "undefined") return emptyDailyStats(todayIso);
+  try {
+    const raw = kvGet(WORLD_SCHEDULE_QUOTA_KEY);
+    if (!raw) return emptyDailyStats(todayIso);
+    const parsed = JSON.parse(raw) as Partial<WorldDailyCallStats>;
+    if (parsed.date !== todayIso) return emptyDailyStats(todayIso);
+    return {
+      date: todayIso,
+      totalCalls: Math.max(0, Math.round(Number(parsed.totalCalls) || 0)),
+      rollingCalls: Math.max(0, Math.round(Number(parsed.rollingCalls) || 0)),
+      chatChangeCalls: Math.max(0, Math.round(Number(parsed.chatChangeCalls) || 0)),
+      otherCalls: Math.max(0, Math.round(Number(parsed.otherCalls) || 0)),
+      renewCount: Math.max(0, Math.round(Number(parsed.renewCount) || 0)),
+      fallbackCount: Math.max(0, Math.round(Number(parsed.fallbackCount) || 0)),
+      updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : new Date().toISOString(),
+    };
+  } catch {
+    return emptyDailyStats(todayIso);
+  }
+}
+
+function persistDailyStats(stats: WorldDailyCallStats): WorldDailyCallStats {
+  if (typeof window !== "undefined") {
+    kvSet(WORLD_SCHEDULE_QUOTA_KEY, JSON.stringify(stats));
+    window.dispatchEvent(new CustomEvent(WORLD_SCHEDULE_QUOTA_UPDATED_EVENT, { detail: stats }));
+  }
+  return stats;
+}
+
+export function canConsumeWorldLlmQuota(now = new Date()): boolean {
+  const settings = loadWorldScheduleSettings();
+  const stats = getWorldDailyCallStats(now);
+  const effectiveLimit = settings.economyMode
+    ? Math.max(5, Math.floor(settings.dailyCallLimit * 0.6))
+    : settings.dailyCallLimit;
+  return stats.totalCalls < effectiveLimit;
+}
+
+export function getEffectiveDailyCallLimit(): number {
+  const settings = loadWorldScheduleSettings();
+  return settings.economyMode
+    ? Math.max(5, Math.floor(settings.dailyCallLimit * 0.6))
+    : settings.dailyCallLimit;
+}
+
+export function recordWorldLlmCall(
+  kind: "rolling" | "chat_change" | "other",
+  now = new Date(),
+): WorldDailyCallStats {
+  const cur = getWorldDailyCallStats(now);
+  const next: WorldDailyCallStats = {
+    ...cur,
+    totalCalls: cur.totalCalls + 1,
+    rollingCalls: cur.rollingCalls + (kind === "rolling" ? 1 : 0),
+    chatChangeCalls: cur.chatChangeCalls + (kind === "chat_change" ? 1 : 0),
+    otherCalls: cur.otherCalls + (kind === "other" ? 1 : 0),
+    updatedAt: now.toISOString(),
+  };
+  return persistDailyStats(next);
+}
+
+export function recordWorldScheduleMetric(
+  metric: "renew" | "fallback",
+  count = 1,
+  now = new Date(),
+): WorldDailyCallStats {
+  const cur = getWorldDailyCallStats(now);
+  const delta = Math.max(1, Math.round(count));
+  const next: WorldDailyCallStats = {
+    ...cur,
+    renewCount: cur.renewCount + (metric === "renew" ? delta : 0),
+    fallbackCount: cur.fallbackCount + (metric === "fallback" ? delta : 0),
+    updatedAt: now.toISOString(),
+  };
+  return persistDailyStats(next);
+}
+
+export function loadWorldLastActiveAt(): string | null {
+  if (typeof window === "undefined") return null;
+  const raw = kvGet(WORLD_LAST_ACTIVE_AT_KEY);
+  return raw && raw.trim() ? raw.trim() : null;
+}
+
+export function saveWorldLastActiveAt(iso = new Date().toISOString()): void {
+  if (typeof window === "undefined") return;
+  kvSet(WORLD_LAST_ACTIVE_AT_KEY, iso);
+}

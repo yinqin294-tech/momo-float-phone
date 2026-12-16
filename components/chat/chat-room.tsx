@@ -44,6 +44,7 @@ import {
 } from "@/lib/life-engine-storage";
 import { maybeAutoSyncCharacterLife, simulateCharacterLifeToNow } from "@/lib/life-engine";
 import { recordCalendarRemindersFromInteraction } from "@/lib/life-memory-bridge";
+import { proposeScheduleChangeFromInteraction } from "@/lib/world-schedule-engine";
 import type { CharacterLifeState } from "@/lib/life-engine-types";
 import { generateChatCompletion, generateOfflineChatCompletion, flattenCompletionResult, ChatEngineError } from "@/lib/chat-engine";
 import { formatOfflineTurnXml as formatOfflineTurnXmlShared, buildOfflinePromptHistory as buildOfflinePromptHistoryShared } from "@/lib/offline-prompt-builder";
@@ -2827,10 +2828,27 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                 freshStateValues,
                 statusPanel,
                 innerMonologue,
+                lifeStatusUpdate: groupLifeStatusUpdate,
+                scheduleChangeProposal: groupScheduleChangeProposal,
                 lifeCommitmentUpdate: groupCommitmentUpdate,
                 calendarReminders: groupCalendarReminders,
             } = parseAIResponse(groupResponseText, getCurrentStateForCharacter(r.characterId));
             if (isCalendarLinkedToApps()) {
+                if (groupLifeStatusUpdate) {
+                    recordChatLifeDecision(r.characterId, groupLifeStatusUpdate);
+                }
+                const groupChange = groupScheduleChangeProposal ?? groupLifeStatusUpdate;
+                if (groupChange?.activity) {
+                    proposeScheduleChangeFromInteraction({
+                        characterId: r.characterId,
+                        source: "chat",
+                        activity: groupChange.activity,
+                        location: groupChange.location,
+                        availability: groupChange.availability,
+                        durationMinutes: groupChange.durationMinutes,
+                        note: groupScheduleChangeProposal?.note,
+                    });
+                }
                 const remindersToSave = [...(groupCalendarReminders || [])];
                 if (groupCommitmentUpdate?.kind === "once" && groupCommitmentUpdate.targetDate) {
                     remindersToSave.push({
@@ -3368,6 +3386,7 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
             innerMonologue,
             characterRemarkForUser,
             lifeStatusUpdate,
+            scheduleChangeProposal,
             lifeCommitmentUpdate,
             calendarReminders,
             accountProposals,
@@ -3446,6 +3465,18 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
             consumeJustRecoveredContext(session.contactId);
             if (lifeStatusUpdate) {
                 recordChatLifeDecision(session.contactId, lifeStatusUpdate);
+            }
+            const changeProposal = scheduleChangeProposal ?? lifeStatusUpdate;
+            if (changeProposal?.activity) {
+                proposeScheduleChangeFromInteraction({
+                    characterId: session.contactId,
+                    source: "chat",
+                    activity: changeProposal.activity,
+                    location: changeProposal.location,
+                    availability: changeProposal.availability,
+                    durationMinutes: changeProposal.durationMinutes,
+                    note: scheduleChangeProposal?.note,
+                });
             }
             if (lifeCommitmentUpdate) {
                 upsertLifeCommitment(session.contactId, lifeCommitmentUpdate);

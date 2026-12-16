@@ -63,6 +63,7 @@ import {
 import { setDebugPromptSnapshot, type DebugPromptSnapshot } from "./debug-store";
 import { extractFinishReason } from "./api-helpers";
 import { fetchLlmPayload } from "./llm-http";
+import { enterChatLlmPriorityWindow } from "./world-llm-queue";
 import { loadMemoryConfig, incrementEventCounter } from "./memory-storage";
 import { retrieveCoreMemoriesForPrompt, retrieveMemoriesForPrompt } from "./memory-service";
 import { formatCoreMemories, formatLongTermMemories } from "./memory-injector";
@@ -852,6 +853,9 @@ export async function sendLLMStreamRequest(
     const llmAbort = new AbortController();
     const llmTimeout = setTimeout(() => llmAbort.abort(), 500_000);
     const detachExternalAbort = attachExternalAbort(llmAbort, options?.signal);
+    const releaseChatPriority = pluginPurpose === "chat" || pluginPurpose === "story"
+        ? enterChatLlmPriorityWindow()
+        : null;
 
     try {
         const response = await fetchLlmPayload(request, { signal: llmAbort.signal });
@@ -917,6 +921,7 @@ export async function sendLLMStreamRequest(
         const detail = error instanceof Error ? error.message : String(error);
         throw new ChatEngineError(`Stream Network Error connecting to AI Provider: ${detail}`);
     } finally {
+        releaseChatPriority?.();
         clearTimeout(llmTimeout);
         detachExternalAbort();
     }
@@ -1019,6 +1024,9 @@ export async function sendLLMRequest(
     const llmAbort = new AbortController();
     const llmTimeout = setTimeout(() => llmAbort.abort(), 500_000);
     const detachExternalAbort = attachExternalAbort(llmAbort, options?.signal);
+    const releaseChatPriority = pluginPurpose === "chat" || pluginPurpose === "story"
+        ? enterChatLlmPriorityWindow()
+        : null;
 
     try {
         const response = await fetchLlmPayload(request, { signal: llmAbort.signal });
@@ -1098,6 +1106,7 @@ export async function sendLLMRequest(
             `Network Error connecting to AI Provider: ${detail}\n请求诊断：provider=${requestDebugInfo.provider}, model=${requestDebugInfo.model}, app=${requestDebugInfo.appId}, messages=${requestDebugInfo.messageCount}, bodySize=${requestDebugInfo.bodySize}, estimatedTokens=${requestDebugInfo.bodyTokenEstimate}, largestMessage=${requestDebugInfo.largestMessageSize}, largestRole=${requestDebugInfo.largestMessageRole}, largestIndex=${requestDebugInfo.largestMessageIndex}`,
         );
     } finally {
+        releaseChatPriority?.();
         clearTimeout(llmTimeout);
         detachExternalAbort();
     }
@@ -1192,6 +1201,9 @@ export async function sendLLMToolStreamRequest(
     const llmAbort = new AbortController();
     const llmTimeout = setTimeout(() => llmAbort.abort(), 500_000);
     const detachExternalAbort = attachExternalAbort(llmAbort, options?.signal);
+    const releaseChatPriority = pluginPurpose === "chat" || pluginPurpose === "story"
+        ? enterChatLlmPriorityWindow()
+        : null;
     let rawResponse = "";
     let content = "";
     let reasoning = "";
@@ -1316,6 +1328,7 @@ export async function sendLLMToolStreamRequest(
         const detail = error instanceof Error ? error.message : String(error);
         throw new ChatEngineError(`Tool Stream Network Error connecting to AI Provider: ${detail}`);
     } finally {
+        releaseChatPriority?.();
         clearTimeout(llmTimeout);
         detachExternalAbort();
     }
@@ -1346,6 +1359,9 @@ export async function sendLLMToolRequest(
     const llmAbort = new AbortController();
     const llmTimeout = setTimeout(() => llmAbort.abort(), 500_000);
     const detachExternalAbort = attachExternalAbort(llmAbort, options?.signal);
+    const releaseChatPriority = pluginPurpose === "chat" || pluginPurpose === "story"
+        ? enterChatLlmPriorityWindow()
+        : null;
 
     try {
         const response = await fetchLlmPayload(request, { signal: llmAbort.signal });
@@ -1426,6 +1442,7 @@ export async function sendLLMToolRequest(
         const detail = error instanceof Error ? error.message : String(error);
         throw new ChatEngineError(`Tool Network Error connecting to AI Provider: ${detail}`);
     } finally {
+        releaseChatPriority?.();
         clearTimeout(llmTimeout);
         detachExternalAbort();
     }
@@ -2121,7 +2138,7 @@ export async function buildChatPromptMessages(
                     role: "system",
                     content: [
                         "生活轨迹实时同步规则（仅在真的发生变化时按需输出，不要每轮强行输出，控制标记不会展示给用户）：",
-                        "1. 如果你在本轮对话中当场决定立刻去做某件事、换地点，或进入忙碌/暂不可触达状态（如出门买咖啡、去开会、准备睡觉、现在去找用户），在回复末尾另起一行输出：[生活状态:事项|地点|正常或忙碌或不可触达|预计持续分钟数]",
+                        "1. 如果你在本轮对话中当场决定立刻去做某件事、换地点、临时改变接下来的计划，或进入忙碌/暂不可触达状态（如出门买咖啡、去开会、准备睡觉、现在去找用户），在回复末尾另起一行输出：[生活状态:事项|地点|正常或忙碌或不可触达|预计持续分钟数]（也可用 [改日程:事项|地点|正常或忙碌或不可触达|预计持续分钟数|可选原因]）；系统会自动为你重排此刻往后的日程且不改动过去。",
                         "2. 如果本轮与用户达成新的一次性约定、长期习惯/目标，或因在意用户决定克制某习惯，可在回复末尾另起一行输出：[生活约定:一次性或习惯或克制|简短内容|可选YYYY-MM-DD]",
                         "3. " + buildCalendarReminderPromptRule(now),
                     ].join("\n"),

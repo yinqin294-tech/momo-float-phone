@@ -38,6 +38,14 @@ export interface ParsedLifeStatusUpdate {
     durationMinutes?: number;
 }
 
+export interface ParsedScheduleChangeProposal {
+    activity: string;
+    location?: string;
+    availability?: "available" | "busy" | "unreachable";
+    durationMinutes?: number;
+    note?: string;
+}
+
 export interface ParsedLifeCommitmentUpdate {
     kind: "once" | "habit" | "restraint";
     title: string;
@@ -126,6 +134,8 @@ export interface ParsedAIResponse {
     characterRemarkForUser?: string;
     /** 角色在聊天中当场决定的实时生活状态变更（隐藏控制标记） */
     lifeStatusUpdate?: ParsedLifeStatusUpdate;
+    /** 角色在聊天中临时改变接下来计划的提议（可由 [改日程:...] 或 [生活状态:...] 触发） */
+    scheduleChangeProposal?: ParsedScheduleChangeProposal;
     /** 角色在聊天中达成的新约定/习惯/克制（隐藏控制标记） */
     lifeCommitmentUpdate?: ParsedLifeCommitmentUpdate;
     /** 角色在私聊/群聊中明确约定某天要做的事（立即写入日历备忘录，不展示标记） */
@@ -821,6 +831,26 @@ function parseLifeStatusControl(rawText: string): ParsedLifeStatusUpdate | undef
     return { activity, location, availability, durationMinutes };
 }
 
+const SCHEDULE_CHANGE_CONTROL_RE = /[\[【]\s*(?:改日程|变更日程|调整日程)\s*[：:]\s*([^\]】\n]{1,140})\s*[\]】]/;
+
+function parseScheduleChangeControl(rawText: string): ParsedScheduleChangeProposal | undefined {
+    const match = rawText.match(SCHEDULE_CHANGE_CONTROL_RE);
+    if (!match) return undefined;
+    const segments = match[1].split(/[|｜]/).map(s => s.trim());
+    const activity = segments[0]?.slice(0, 40) || "";
+    if (!activity) return undefined;
+    const location = segments[1] ? segments[1].slice(0, 32) : undefined;
+    const rawAvail = segments[2] || "";
+    let availability: ParsedScheduleChangeProposal["availability"];
+    if (rawAvail === "busy" || rawAvail.includes("忙")) availability = "busy";
+    else if (rawAvail === "unreachable" || rawAvail.includes("不可") || rawAvail.includes("静音") || rawAvail.includes("睡")) availability = "unreachable";
+    else if (rawAvail) availability = "available";
+    const durRaw = segments[3] ? parseInt(segments[3].replace(/[^\d]/g, ""), 10) : NaN;
+    const durationMinutes = Number.isFinite(durRaw) && durRaw > 0 ? Math.min(240, durRaw) : undefined;
+    const note = segments[4] ? segments[4].slice(0, 80) : undefined;
+    return { activity, location, availability, durationMinutes, note };
+}
+
 function parseLifeCommitmentControl(rawText: string): ParsedLifeCommitmentUpdate | undefined {
     const match = rawText.match(/[\[【]\s*生活约定\s*[：:]\s*([^\]】\n]{1,120})\s*[\]】]/);
     if (!match) return undefined;
@@ -977,6 +1007,14 @@ export function parseAIResponse(rawText: string, previousState: StateValue[]): P
     const characterRemarkMatch = rawText.match(/[\[【]\s*(?:给用户备注|给你备注|用户备注)\s*[：:]\s*([^\]】\n]{1,40})\s*[\]】]/);
     const characterRemarkForUser = characterRemarkMatch?.[1]?.trim();
     const lifeStatusUpdate = parseLifeStatusControl(rawText);
+    const scheduleChangeProposal = parseScheduleChangeControl(rawText) ?? (lifeStatusUpdate
+        ? {
+            activity: lifeStatusUpdate.activity,
+            location: lifeStatusUpdate.location,
+            availability: lifeStatusUpdate.availability,
+            durationMinutes: lifeStatusUpdate.durationMinutes,
+        }
+        : undefined);
     const lifeCommitmentUpdate = parseLifeCommitmentControl(rawText);
     const calendarReminders = parseCalendarReminderControls(rawText);
     const accountProposals = parseAccountProposalControls(rawText);
@@ -1021,6 +1059,7 @@ export function parseAIResponse(rawText: string, previousState: StateValue[]): P
         .replace(/[\[【]\s*(?:接受|拒绝)头像推荐\s*[\]】]/g, "")
         .replace(/[\[【]\s*(?:给用户备注|给你备注|用户备注)\s*[：:]\s*[^\]】\n]{1,40}\s*[\]】]/g, "")
         .replace(/[\[【]\s*生活状态\s*[：:]\s*[^\]】\n]{1,120}\s*[\]】]/g, "")
+        .replace(/[\[【]\s*(?:改日程|变更日程|调整日程)\s*[：:]\s*[^\]】\n]{1,140}\s*[\]】]/g, "")
         .replace(/[\[【]\s*生活约定\s*[：:]\s*[^\]】\n]{1,120}\s*[\]】]/g, "")
         .replace(ACCOUNT_PROPOSAL_SPEND_RE, "")
         .replace(ACCOUNT_PROPOSAL_SUBCARD_RE, "")
@@ -1102,6 +1141,7 @@ export function parseAIResponse(rawText: string, previousState: StateValue[]): P
         innerMonologue: restore(mono.content),
         characterRemarkForUser,
         lifeStatusUpdate,
+        scheduleChangeProposal,
         lifeCommitmentUpdate,
         calendarReminders: calendarReminders.length > 0 ? calendarReminders : undefined,
         accountProposals: accountProposals.length > 0 ? accountProposals : undefined,

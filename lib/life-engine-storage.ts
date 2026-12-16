@@ -23,6 +23,11 @@ import {
 } from "./life-memory-bridge";
 import { getAccountLifeEffectSummary } from "./account-settlement";
 import { getCharAccountId } from "./account-types";
+import {
+  getActiveScheduleBlockAt,
+  inferActivityState,
+  resolveBlockTimeRangeMs,
+} from "./world-timeline-query";
 
 const LIFE_ENGINE_STORAGE_KEY = "ai_phone_life_engine_v1";
 registerKvMigration(LIFE_ENGINE_STORAGE_KEY);
@@ -199,6 +204,31 @@ export function formatAvailabilityLabel(availability: LifeAvailability | undefin
  * 结合预计结束时间解析当前生效的状态。
  * 若处于不可触达状态但已过 expectedEndAt，则自动恢复为 available（可选落库，并记录刚刚恢复的语境）。
  */
+function deriveLifeStatusFromScheduleBlock(
+  characterId: string,
+  now: Date,
+): LifeCurrentStatus | null {
+  const active = getActiveScheduleBlockAt(characterId, now);
+  if (!active) return null;
+  const range = resolveBlockTimeRangeMs(active);
+  const activityState = inferActivityState(active);
+  const availability: LifeAvailability = active.availability
+    ?? (activityState === "sleeping" ? "unreachable" : activityState === "working" ? "busy" : "available");
+  const location = activityState === "moving"
+    ? (active.toLocationName ? `前往${active.toLocationName}路上` : (active.location || "移动中"))
+    : (active.location || "");
+  return {
+    activity: active.title,
+    location,
+    availability,
+    reason: availability === "available" ? "" : active.title,
+    emoji: active.emoji,
+    startedAt: range ? new Date(range.startMs).toISOString() : (active.startAt || now.toISOString()),
+    expectedEndAt: range ? new Date(range.endMs).toISOString() : active.endAt,
+    source: active.blockSource === "chat_change" || active.blockSource === "story" ? "chat_decision" : "simulation",
+  };
+}
+
 export function resolveEffectiveCurrentStatus(
   state: CharacterLifeState,
   now = new Date(),
@@ -207,6 +237,39 @@ export function resolveEffectiveCurrentStatus(
   status: LifeCurrentStatus | null;
   autoRecovered: boolean;
 } {
+  // 唯一时间线原则：开启生活系统的角色，当前状态优先由「日程 + 当前时间」实时派生
+  if (state.enabled) {
+    const derived = deriveLifeStatusFromScheduleBlock(state.characterId, now);
+    if (derived) {
+      const cur = state.currentStatus;
+      // 若之前标记为不可触达，而时间线已自然切到可触达块，则触发一次自动恢复语境清算
+      if (cur?.availability === "unreachable" && derived.availability !== "unreachable") {
+        if (options?.persistAutoRecovery) {
+          const missed = state.unreachableNotice.pendingCount || 0;
+          saveCharacterLifeState({
+            ...state,
+            currentStatus: derived,
+            unreachableNotice: {
+              pendingCount: 0,
+              pendingSince: undefined,
+              justRecoveredContext: missed > 0
+                ? {
+                  activity: cur.activity,
+                  location: cur.location,
+                  reason: cur.reason,
+                  missedCount: missed,
+                  recoveredAt: now.toISOString(),
+                }
+                : state.unreachableNotice.justRecoveredContext,
+            },
+          });
+        }
+        return { status: derived, autoRecovered: true };
+      }
+      return { status: derived, autoRecovered: false };
+    }
+  }
+
   const cur = state.currentStatus;
   if (!cur) return { status: null, autoRecovered: false };
   if (cur.availability === "unreachable" && cur.expectedEndAt) {

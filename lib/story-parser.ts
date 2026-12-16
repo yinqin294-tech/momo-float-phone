@@ -9,12 +9,51 @@ import {
 
 export const STORY_PARSER_VERSION = 9;
 
+export type ParsedStoryScheduleChange = {
+  activity: string;
+  location?: string;
+  availability?: "available" | "busy" | "unreachable";
+  durationMinutes?: number;
+  note?: string;
+};
+
 export type ParsedStoryResponse = {
   rawText: string;
   renderedText: string;
   summaryText: string;
   calendarReminders?: ParsedCalendarReminder[];
+  scheduleChangeProposal?: ParsedStoryScheduleChange;
 };
+
+const STORY_SCHEDULE_CHANGE_RE = /\[(?:改日程|日程变更|生活状态)[:：]([^\]\n]+)\]/g;
+
+function parseStoryScheduleChangeControl(rawText: string): {
+  proposal?: ParsedStoryScheduleChange;
+  stripped: string;
+} {
+  let proposal: ParsedStoryScheduleChange | undefined;
+  const stripped = rawText.replace(STORY_SCHEDULE_CHANGE_RE, (_full, inner: string) => {
+    const parts = inner.split(/[|｜]/).map(s => s.trim());
+    const activity = parts[0] || "";
+    if (activity) {
+      const location = parts[1] || undefined;
+      const availRaw = parts[2] || "";
+      const availability = /不可触达|unreachable/i.test(availRaw)
+        ? "unreachable"
+        : /忙碌|busy/i.test(availRaw)
+          ? "busy"
+          : /正常|空闲|available/i.test(availRaw)
+            ? "available"
+            : undefined;
+      const durMatch = (parts[3] || "").match(/\d+/);
+      const durationMinutes = durMatch ? Math.min(360, Math.max(5, Number(durMatch[0]))) : undefined;
+      const note = parts[4] || undefined;
+      proposal = { activity, location, availability, durationMinutes, note };
+    }
+    return "";
+  });
+  return { proposal, stripped };
+}
 
 function escapeTagName(tag: string): string {
   return tag.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -73,7 +112,8 @@ export function parseStoryResponse(
   options?: { summaryTag?: string; foldTags?: string; macroEngine?: MacroEngine; activeTags?: string[] },
 ): ParsedStoryResponse {
   const calendarReminders = parseCalendarReminderControls(rawText);
-  const trimmed = stripCalendarReminderControls(rawText).trim();
+  const { proposal: scheduleChangeProposal, stripped: withoutScheduleControls } = parseStoryScheduleChangeControl(rawText);
+  const trimmed = stripCalendarReminderControls(withoutScheduleControls).trim();
   // Strip fold-tag blocks (thinking/think) BEFORE extracting summary,
   // so that <summary> mentioned inside thinking content isn't matched first.
   // 注意跳过摘要标签本身——summary 也可以配进折叠标签（默认已包含），
@@ -139,5 +179,6 @@ export function parseStoryResponse(
     renderedText,
     summaryText,
     calendarReminders: calendarReminders.length > 0 ? calendarReminders : undefined,
+    scheduleChangeProposal,
   };
 }

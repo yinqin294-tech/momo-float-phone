@@ -46,6 +46,26 @@ export type CalendarScheduleItem = {
   placeTier?: 0 | 1 | 2 | 3 | 4;
   /** 角色生活引擎：是否为突发事件 */
   isSuddenEvent?: boolean;
+  /** 世界层时间线：精确开始/结束 ISO 时间戳（可选，缺失时由 date + startTime/endTime 推算） */
+  startAt?: string;
+  endAt?: string;
+  /** 世界层时间线：绑定的地点节点 ID（对应面对面地图 MapPlace.id 或常去节点 ID） */
+  locationNodeId?: string;
+  /** 世界层时间线：移动块的起点/终点节点 ID（仅 activityState="moving" 时使用） */
+  fromNodeId?: string;
+  toNodeId?: string;
+  fromLocationName?: string;
+  toLocationName?: string;
+  /** 世界层时间线：同行者列表（角色名 / 角色ID / NPC名） */
+  companions?: string[];
+  /** 世界层时间线：活动核心状态（在家/外出/移动中/睡觉/工作/其他） */
+  activityState?: import("./world-schedule-types").WorldActivityState;
+  /** 世界层时间线：可空事件标签（校验限幅后推入世界事件总线） */
+  eventTag?: import("./world-schedule-types").WorldScheduleEventTag | null;
+  /** 世界层时间线：日程块来源（滚动生成/聊天修改/剧情/续约/降级/离线补账/手动） */
+  blockSource?: import("./world-schedule-types").WorldBlockSource;
+  /** 世界层时间线：稳定状态预计自然结束时间（用于零 AI 调用续约判断） */
+  stableUntil?: string;
   createdAt: string;
   updatedAt: string;
 };

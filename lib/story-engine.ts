@@ -19,6 +19,7 @@ import { loadNativeTimelineAsync, prepareShortTermContext } from "./short-term-a
 import { buildCalendarScheduleMarker, getCurrentCalendarScheduleForPrompt, isCalendarLinkedToApps } from "./calendar-storage";
 import { buildCalendarReminderPromptRule, recordCalendarRemindersFromInteraction } from "./life-memory-bridge";
 import { upsertLifeCommitment } from "./life-engine-storage";
+import { proposeScheduleChangeFromInteraction } from "./world-schedule-engine";
 import { getWeekStartIso } from "./calendar-utils";
 import { parseStoryResponse } from "./story-parser";
 import { STORY_PARSER_VERSION } from "./story-parser";
@@ -330,22 +331,37 @@ export async function generateStoryCompletion(
     activeTags: ["story"],
   });
   const isIndependent = options?.storyMemory?.independent ?? sourceSession?.independentStory ?? false;
-  if (!isIndependent && parsed.calendarReminders?.length && isCalendarLinkedToApps()) {
+  if (!isIndependent && isCalendarLinkedToApps()) {
     const targetIds = Array.from(new Set([characterId, ...(options?.participantIds || [])])).filter(Boolean);
-    recordCalendarRemindersFromInteraction({
-      characterIds: targetIds,
-      reminders: parsed.calendarReminders,
-      source: "story",
-      alsoWriteUserCalendar: true,
-      sourceLabel: "剧情约定",
-    });
-    for (const cid of targetIds) {
-      for (const rem of parsed.calendarReminders) {
-        upsertLifeCommitment(cid, {
-          kind: "once",
-          title: rem.title,
-          targetDate: rem.date,
-          detail: rem.location ? `地点：${rem.location}` : undefined,
+    if (parsed.calendarReminders?.length) {
+      recordCalendarRemindersFromInteraction({
+        characterIds: targetIds,
+        reminders: parsed.calendarReminders,
+        source: "story",
+        alsoWriteUserCalendar: true,
+        sourceLabel: "剧情约定",
+      });
+      for (const cid of targetIds) {
+        for (const rem of parsed.calendarReminders) {
+          upsertLifeCommitment(cid, {
+            kind: "once",
+            title: rem.title,
+            targetDate: rem.date,
+            detail: rem.location ? `地点：${rem.location}` : undefined,
+          });
+        }
+      }
+    }
+    if (parsed.scheduleChangeProposal?.activity) {
+      for (const cid of targetIds) {
+        proposeScheduleChangeFromInteraction({
+          characterId: cid,
+          source: "story",
+          activity: parsed.scheduleChangeProposal.activity,
+          location: parsed.scheduleChangeProposal.location,
+          availability: parsed.scheduleChangeProposal.availability,
+          durationMinutes: parsed.scheduleChangeProposal.durationMinutes,
+          note: parsed.scheduleChangeProposal.note,
         });
       }
     }

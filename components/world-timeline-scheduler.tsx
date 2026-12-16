@@ -1,0 +1,109 @@
+"use client";
+
+import { useEffect } from "react";
+import {
+  handleWorldForegroundResume,
+  markWorldBackgroundPaused,
+  rollWorldSchedulesTick,
+  setWorldSchedulerRunning,
+} from "@/lib/world-schedule-engine";
+import {
+  loadWorldScheduleSettings,
+  WORLD_SCHEDULE_SETTINGS_UPDATED_EVENT,
+} from "@/lib/world-schedule-settings";
+
+const FOREGROUND_CHECK_INTERVAL_MS = 60_000;
+const INITIAL_RESUME_DELAY_MS = 4_000;
+
+/**
+ * 世界层时间线前台调度器：
+ * - 页面在前台可见时，每分钟检查一次已启用生活系统的角色时间线末端是否到达预取提前量；
+ * - 页面切到后台或关闭时暂停实时滚动并记录活跃时间；
+ * - 回到前台时若离线时长达到阈值，先由既有离线机制粗粒度补账，再无缝接回实时滚动。
+ */
+export function WorldTimelineScheduler() {
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+
+    let timer: ReturnType<typeof setInterval> | null = null;
+    let bootTimer: ReturnType<typeof setTimeout> | null = null;
+    let disposed = false;
+
+    const clearTickTimer = () => {
+      if (timer) {
+        clearInterval(timer);
+        timer = null;
+      }
+    };
+
+    const startForegroundLoop = () => {
+      clearTickTimer();
+      const settings = loadWorldScheduleSettings();
+      if (!settings.enabled || document.visibilityState !== "visible") {
+        setWorldSchedulerRunning(false);
+        return;
+      }
+      setWorldSchedulerRunning(true);
+      timer = setInterval(() => {
+        if (disposed || document.visibilityState !== "visible") return;
+        const latest = loadWorldScheduleSettings();
+        if (!latest.enabled) return;
+        void rollWorldSchedulesTick().catch(err => {
+          console.warn("[WorldTimelineScheduler] rolling tick error:", err);
+        });
+      }, FOREGROUND_CHECK_INTERVAL_MS);
+    };
+
+    const onVisibilityChange = () => {
+      if (disposed) return;
+      if (document.visibilityState === "hidden") {
+        clearTickTimer();
+        setWorldSchedulerRunning(false);
+        markWorldBackgroundPaused();
+      } else {
+        startForegroundLoop();
+        void handleWorldForegroundResume().catch(err => {
+          console.warn("[WorldTimelineScheduler] foreground resume error:", err);
+        });
+      }
+    };
+
+    const onPageHide = () => {
+      clearTickTimer();
+      setWorldSchedulerRunning(false);
+      markWorldBackgroundPaused();
+    };
+
+    const onSettingsUpdated = () => {
+      if (disposed) return;
+      startForegroundLoop();
+    };
+
+    // 启动稍作延迟，避免和首屏渲染、主题预热争抢主线程
+    bootTimer = setTimeout(() => {
+      if (disposed) return;
+      if (document.visibilityState === "visible") {
+        startForegroundLoop();
+        void handleWorldForegroundResume().catch(err => {
+          console.warn("[WorldTimelineScheduler] initial resume error:", err);
+        });
+      }
+    }, INITIAL_RESUME_DELAY_MS);
+
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    window.addEventListener("pagehide", onPageHide);
+    window.addEventListener(WORLD_SCHEDULE_SETTINGS_UPDATED_EVENT, onSettingsUpdated);
+
+    return () => {
+      disposed = true;
+      if (bootTimer) clearTimeout(bootTimer);
+      clearTickTimer();
+      setWorldSchedulerRunning(false);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      window.removeEventListener("pagehide", onPageHide);
+      window.removeEventListener(WORLD_SCHEDULE_SETTINGS_UPDATED_EVENT, onSettingsUpdated);
+    };
+  }, []);
+
+  return null;
+}

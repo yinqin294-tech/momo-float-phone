@@ -1,0 +1,142 @@
+import {
+  canConsumeWorldLlmQuota,
+  loadWorldScheduleSettings,
+  recordWorldLlmCall,
+} from "./world-schedule-settings";
+import type { WorldLlmPriority } from "./world-schedule-types";
+
+export class WorldQuotaExceededError extends Error {
+  constructor(message = "今日世界日程 AI 调用已达上限") {
+    super(message);
+    this.name = "WorldQuotaExceededError";
+  }
+}
+
+const PRIORITY_WEIGHT: Record<WorldLlmPriority, number> = {
+  chat: 0,
+  schedule_change: 1,
+  schedule_roll: 2,
+  other: 3,
+};
+
+type QueuedTask<T> = {
+  id: number;
+  priority: WorldLlmPriority;
+  quotaKind?: "rolling" | "chat_change" | "other";
+  skipQuota?: boolean;
+  label?: string;
+  run: () => Promise<T>;
+  resolve: (value: T) => void;
+  reject: (err: unknown) => void;
+};
+
+let nextTaskId = 1;
+let activeChatRequests = 0;
+let runningWorldTasks = 0;
+const pendingQueue: QueuedTask<unknown>[] = [];
+
+function getMaxConcurrency(): number {
+  const configured = loadWorldScheduleSettings().maxConcurrency;
+  return Math.max(1, Math.min(5, configured || 2));
+}
+
+function shouldDeferForChat(priority: WorldLlmPriority): boolean {
+  if (activeChatRequests <= 0) return false;
+  // 聊天进行中时，低优先级（滚动生成、其他后台任务）自动让路，绝不阻塞或争抢聊天限流额度
+  return priority === "schedule_roll" || priority === "other";
+}
+
+function drainQueue(): void {
+  const maxConc = getMaxConcurrency();
+  while (runningWorldTasks < maxConc && pendingQueue.length > 0) {
+    // 队列保持按优先级升序、同级 FIFO
+    pendingQueue.sort((a, b) => PRIORITY_WEIGHT[a.priority] - PRIORITY_WEIGHT[b.priority] || a.id - b.id);
+    const nextIdx = pendingQueue.findIndex(task => !shouldDeferForChat(task.priority));
+    if (nextIdx < 0) break;
+
+    const [task] = pendingQueue.splice(nextIdx, 1);
+    if (!task) break;
+
+    if (!task.skipQuota && task.priority !== "chat") {
+      if (!canConsumeWorldLlmQuota()) {
+        task.reject(new WorldQuotaExceededError());
+        continue;
+      }
+      recordWorldLlmCall(task.quotaKind ?? (task.priority === "schedule_change" ? "chat_change" : task.priority === "schedule_roll" ? "rolling" : "other"));
+    }
+
+    runningWorldTasks += 1;
+    Promise.resolve()
+      .then(() => task.run())
+      .then(
+        value => task.resolve(value),
+        err => task.reject(err),
+      )
+      .finally(() => {
+        runningWorldTasks = Math.max(0, runningWorldTasks - 1);
+        drainQueue();
+      });
+  }
+}
+
+/**
+ * 聊天高优请求进入时登记，保证世界层低优滚动请求主动避让。
+ * 返回释出回调（必须在 finally 中调用）。
+ */
+export function enterChatLlmPriorityWindow(): () => void {
+  activeChatRequests += 1;
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    activeChatRequests = Math.max(0, activeChatRequests - 1);
+    if (activeChatRequests === 0) {
+      drainQueue();
+    }
+  };
+}
+
+/**
+ * 将世界层 / 日程层的 AI 任务提交至统一优先级队列：
+ * 优先级严格遵循：chat > schedule_change > schedule_roll > other。
+ */
+export function enqueueWorldLlmTask<T>(options: {
+  priority: WorldLlmPriority;
+  quotaKind?: "rolling" | "chat_change" | "other";
+  skipQuota?: boolean;
+  label?: string;
+  run: () => Promise<T>;
+}): Promise<T> {
+  if (options.priority === "chat") {
+    const release = enterChatLlmPriorityWindow();
+    return Promise.resolve()
+      .then(() => options.run())
+      .finally(release);
+  }
+
+  return new Promise<T>((resolve, reject) => {
+    pendingQueue.push({
+      id: nextTaskId++,
+      priority: options.priority,
+      quotaKind: options.quotaKind,
+      skipQuota: options.skipQuota,
+      label: options.label,
+      run: options.run,
+      resolve: resolve as (value: unknown) => void,
+      reject,
+    });
+    drainQueue();
+  });
+}
+
+export function getWorldLlmQueueSnapshot(): {
+  activeChatRequests: number;
+  running: number;
+  pending: number;
+} {
+  return {
+    activeChatRequests,
+    running: runningWorldTasks,
+    pending: pendingQueue.length,
+  };
+}

@@ -255,6 +255,18 @@ export function upsertCalendarScheduleItem(
     ...(item.moodNote ? { moodNote: item.moodNote } : {}),
     ...(item.placeTier !== undefined ? { placeTier: item.placeTier } : {}),
     ...(item.isSuddenEvent ? { isSuddenEvent: true } : {}),
+    ...(item.startAt ? { startAt: item.startAt } : {}),
+    ...(item.endAt ? { endAt: item.endAt } : {}),
+    ...(item.locationNodeId ? { locationNodeId: item.locationNodeId } : {}),
+    ...(item.fromNodeId ? { fromNodeId: item.fromNodeId } : {}),
+    ...(item.toNodeId ? { toNodeId: item.toNodeId } : {}),
+    ...(item.fromLocationName ? { fromLocationName: item.fromLocationName } : {}),
+    ...(item.toLocationName ? { toLocationName: item.toLocationName } : {}),
+    ...(item.companions?.length ? { companions: item.companions } : {}),
+    ...(item.activityState ? { activityState: item.activityState } : {}),
+    ...(item.eventTag !== undefined ? { eventTag: item.eventTag } : {}),
+    ...(item.blockSource ? { blockSource: item.blockSource } : {}),
+    ...(item.stableUntil ? { stableUntil: item.stableUntil } : {}),
     createdAt: item.createdAt ?? now,
     updatedAt: now,
   };
@@ -407,6 +419,18 @@ export function normalizeGeneratedScheduleItems(
     moodNote?: string;
     placeTier?: CalendarScheduleItem["placeTier"];
     isSuddenEvent?: boolean;
+    startAt?: string;
+    endAt?: string;
+    locationNodeId?: string;
+    fromNodeId?: string;
+    toNodeId?: string;
+    fromLocationName?: string;
+    toLocationName?: string;
+    companions?: string[];
+    activityState?: CalendarScheduleItem["activityState"];
+    eventTag?: CalendarScheduleItem["eventTag"];
+    blockSource?: CalendarScheduleItem["blockSource"];
+    stableUntil?: string;
   }>,
 ): CalendarScheduleItem[] {
   const now = new Date().toISOString();
@@ -432,6 +456,18 @@ export function normalizeGeneratedScheduleItems(
         ...(item.moodNote?.trim() ? { moodNote: item.moodNote.trim() } : {}),
         ...(item.placeTier !== undefined ? { placeTier: item.placeTier } : {}),
         ...(item.isSuddenEvent ? { isSuddenEvent: true } : {}),
+        ...(item.startAt ? { startAt: item.startAt } : {}),
+        ...(item.endAt ? { endAt: item.endAt } : {}),
+        ...(item.locationNodeId ? { locationNodeId: item.locationNodeId } : {}),
+        ...(item.fromNodeId ? { fromNodeId: item.fromNodeId } : {}),
+        ...(item.toNodeId ? { toNodeId: item.toNodeId } : {}),
+        ...(item.fromLocationName ? { fromLocationName: item.fromLocationName } : {}),
+        ...(item.toLocationName ? { toLocationName: item.toLocationName } : {}),
+        ...(item.companions?.length ? { companions: item.companions } : {}),
+        ...(item.activityState ? { activityState: item.activityState } : {}),
+        ...(item.eventTag !== undefined ? { eventTag: item.eventTag } : {}),
+        ...(item.blockSource ? { blockSource: item.blockSource } : {}),
+        ...(item.stableUntil ? { stableUntil: item.stableUntil } : {}),
         createdAt: now,
         updatedAt: now,
       }))
@@ -500,4 +536,117 @@ export function getCalendarOwnerLabel(ownerType: CalendarOwnerType, ownerName: s
 
 export function getCalendarOwnerKey(ownerType: CalendarOwnerType, ownerId: string): string {
   return getOwnerStorageKey(ownerType, ownerId);
+}
+
+/**
+ * 世界层时间线专用写入：严格保护 <= cutoff（已发生部分）以及手动日程/约定备忘不被改写；
+ * 若某条自动生成的日程跨越 cutoff，则将其截断至 cutoff（保留已发生部分），然后写入 > cutoff 的新块。
+ */
+export function replaceCharacterFutureScheduleItems(
+  characterId: string,
+  cutoff: Date,
+  incomingFutureItems: CalendarScheduleItem[],
+  options?: {
+    /** 仅替换未来某日期及之后的条目（默认覆盖所有 > cutoff 的自动日程块，但永不删 manual/reminder） */
+    preserveManualAndReminders?: boolean;
+  },
+): { keptCount: number; addedCount: number } {
+  const preserveProtected = options?.preserveManualAndReminders !== false;
+  const cutoffIsoDate = formatIsoDate(cutoff);
+  const cutoffMinutes = cutoff.getHours() * 60 + cutoff.getMinutes();
+  const cutoffHHMM = `${String(cutoff.getHours()).padStart(2, "0")}:${String(cutoff.getMinutes()).padStart(2, "0")}`;
+  const nowIso = new Date().toISOString();
+
+  const existingPlans = loadOwnerCalendarPlans("character", characterId);
+  const touchedWeeks = new Set<string>();
+  const keptByWeek = new Map<string, CalendarScheduleItem[]>();
+
+  for (const plan of existingPlans) {
+    const kept: CalendarScheduleItem[] = [];
+    let changed = false;
+    for (const item of plan.items) {
+      const isProtected = preserveProtected && (item.source === "manual" || item.kind === "reminder");
+      if (isProtected || item.date < cutoffIsoDate) {
+        kept.push(item);
+        continue;
+      }
+      if (item.date > cutoffIsoDate) {
+        changed = true;
+        continue;
+      }
+      // 同一天：根据起止分钟与 cutoff 比较
+      const sMin = timeToMinutes(item.startTime);
+      const eMin = timeToMinutes(item.endTime);
+      if (Number.isNaN(sMin) || Number.isNaN(eMin)) {
+        kept.push(item);
+        continue;
+      }
+      if (eMin <= cutoffMinutes) {
+        // 已完全发生，严禁修改
+        kept.push(item);
+      } else if (sMin < cutoffMinutes && eMin > cutoffMinutes) {
+        // 正在进行中：保留 [startTime, cutoff]，截断未来部分
+        if (isCalendarTimeRangeAllowed(item.startTime, cutoffHHMM)) {
+          kept.push({
+            ...item,
+            endTime: cutoffHHMM,
+            endAt: cutoff.toISOString(),
+            updatedAt: nowIso,
+          });
+        }
+        changed = true;
+      } else {
+        // sMin >= cutoffMinutes：尚未发生的自动日程，可被未来计划替换
+        changed = true;
+      }
+    }
+    if (changed) {
+      touchedWeeks.add(plan.weekStart);
+    }
+    keptByWeek.set(plan.weekStart, kept);
+  }
+
+  // 过滤 incomingFutureItems：硬约束绝不写入 <= cutoff 的过去块
+  let addedCount = 0;
+  for (const raw of incomingFutureItems) {
+    if (raw.date < cutoffIsoDate) continue;
+    let startTime = normalizeTime(raw.startTime);
+    const endTime = normalizeTime(raw.endTime);
+    if (!startTime || !endTime) continue;
+    if (raw.date === cutoffIsoDate) {
+      const sMin = timeToMinutes(startTime);
+      const eMin = timeToMinutes(endTime);
+      if (Number.isNaN(sMin) || Number.isNaN(eMin) || eMin <= cutoffMinutes) continue;
+      if (sMin < cutoffMinutes) {
+        startTime = cutoffHHMM;
+      }
+    }
+    if (!isCalendarTimeRangeAllowed(startTime, endTime)) continue;
+
+    const weekStart = getWeekStartIso(new Date(`${raw.date}T00:00:00`));
+    const bucket = keptByWeek.get(weekStart) ?? loadCalendarWeekPlan("character", characterId, weekStart)?.items ?? [];
+    const nextItem: CalendarScheduleItem = {
+      ...raw,
+      startTime,
+      endTime,
+      updatedAt: nowIso,
+    };
+    bucket.push(nextItem);
+    keptByWeek.set(weekStart, bucket);
+    touchedWeeks.add(weekStart);
+    addedCount += 1;
+  }
+
+  let keptCount = 0;
+  for (const weekStart of touchedWeeks) {
+    const items = sortScheduleItems(keptByWeek.get(weekStart) ?? []);
+    keptCount += items.length;
+    replaceCalendarWeekItems("character", characterId, weekStart, items);
+  }
+
+  if (touchedWeeks.size > 0 && typeof window !== "undefined") {
+    window.dispatchEvent(new CustomEvent("calendar-updated", { detail: { characterId, source: "world_timeline" } }));
+  }
+
+  return { keptCount, addedCount };
 }
