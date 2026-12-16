@@ -1,4 +1,5 @@
 import { previewMessagesForApi, sendLLMRequest } from "./chat-engine";
+import { previewNewShopPromptPayload } from "./shop-catalog-engine";
 import { loadApiConfigs, loadBindingConfig } from "./settings-storage";
 import type { CheckPhoneShoppingProduct, CheckPhoneShoppingTone } from "./checkphone-config";
 import type { ApiConfig } from "./settings-types";
@@ -376,16 +377,5 @@ export async function previewShoppingPromptPayload(
   mode: "catalog" | "search",
   params?: { query?: string; refreshPrompt?: string; searchPrompt?: string },
 ): Promise<{ messages: LLMMessage[]; characterName: string; model: string; presetName: string }> {
-  const apiConfig = resolveShoppingApiConfig();
-  if (!apiConfig) throw new Error("未找到可用的 API 配置");
-  const prompt = mode === "search"
-    ? applySearchPromptTemplate(params?.searchPrompt || DEFAULT_SHOPPING_SEARCH_PROMPT, params?.query?.trim() || "礼物")
-    : (params?.refreshPrompt || DEFAULT_SHOPPING_REFRESH_PROMPT);
-  const messages = [{ role: "user" as const, content: prompt, _debugMeta: { marker: mode === "search" ? "shopping_search" : "shopping_catalog" } }];
-  return {
-    messages: previewMessagesForApi(apiConfig, null, messages),
-    characterName: mode === "search" ? "购物搜索" : "购物App",
-    model: apiConfig.defaultModel,
-    presetName: "(无预设)",
-  };
+  return previewNewShopPromptPayload(mode, { query: params?.query });
 }
