@@ -50,15 +50,17 @@ export function resolveEffectiveSuddenEventConfig(characterId: string): SuddenEv
 
 /** 截断对数正态抽样：产生有长尾的真实周期天数（平稳期可自然抽出一年以上） */
 function sampleNonUniformDays(minDays: number, maxDays: number, rng: () => number, longTailBoost = 1.0): number {
+  const safeMin = Number.isFinite(minDays) && minDays > 0 ? minDays : 14;
+  const safeMax = Number.isFinite(maxDays) && maxDays >= safeMin ? maxDays : safeMin + 30;
   const u1 = Math.max(1e-6, rng());
   const u2 = Math.max(1e-6, rng());
   const z = Math.sqrt(-2 * Math.log(u1)) * Math.cos(2 * Math.PI * u2);
   // 映射到 [0, 1] 并带轻微右偏长尾
   const skewed = Math.exp(z * 0.48);
   const norm = Math.max(0, Math.min(1.6 * longTailBoost, skewed / 1.35));
-  const span = Math.max(1, maxDays - minDays);
-  const sampled = minDays + span * Math.min(1.55, norm);
-  return Math.max(minDays, Math.round(sampled));
+  const span = Math.max(1, safeMax - safeMin);
+  const sampled = safeMin + span * Math.min(1.55, norm);
+  return Math.max(safeMin, Math.round(sampled));
 }
 
 /** 根据人设粗略估算初始天生多事程度（首次无数据时兜底，后续 AI 推导或用户可改） */
@@ -81,14 +83,16 @@ export function ensureSuddenEventState(
   now: Date,
   rng: () => number = Math.random,
 ): CharacterSuddenEventState {
-  if (life.suddenEventState && life.suddenEventState.regimeEndsAt) {
+  if (life.suddenEventState && life.suddenEventState.regimeEndsAt && Number.isFinite(Date.parse(life.suddenEventState.regimeEndsAt))) {
     return {
       ...life.suddenEventState,
       recentHistory: Array.isArray(life.suddenEventState.recentHistory) ? life.suddenEventState.recentHistory : [],
       chatDeclaredQueue: Array.isArray(life.suddenEventState.chatDeclaredQueue) ? life.suddenEventState.chatDeclaredQueue : [],
     };
   }
-  const calmDays = sampleNonUniformDays(cfg.calmPeriodMinDays, cfg.calmPeriodMaxDays, rng, 1.15);
+  const calmMin = Number.isFinite(cfg?.calmPeriodMinDays) ? cfg.calmPeriodMinDays : DEFAULT_SUDDEN_EVENT_CONFIG.calmPeriodMinDays;
+  const calmMax = Number.isFinite(cfg?.calmPeriodMaxDays) ? cfg.calmPeriodMaxDays : DEFAULT_SUDDEN_EVENT_CONFIG.calmPeriodMaxDays;
+  const calmDays = sampleNonUniformDays(calmMin, calmMax, rng, 1.15);
   return {
     regime: "calm",
     regimeEndsAt: new Date(now.getTime() + calmDays * DAY_MS).toISOString(),

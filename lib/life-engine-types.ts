@@ -135,6 +135,7 @@ export type SuddenEventHistoryEntry = {
   tier: SuddenEventTier;
   category: SuddenEventCategory;
   title: string;
+  subTypeTag?: string;
   source: "sudden" | "chat" | "shop" | "finance" | "story";
 };
 
@@ -155,7 +156,9 @@ export type CharacterSuddenEventState = {
   regimeEndsAt: string;
   /** 天生多事程度倍率（0.3 ~ 2.0，首次由 AI 读人设推导，用户可改） */
   troubleProneness: number;
+  /** 是否已由 AI 初评过多事程度 */
   troublePronenessInferred?: boolean;
+  /** 上次掷骰结算时间 ISO */
   lastRollAt?: string;
   lastMinorAt?: string;
   lastMediumAt?: string;
@@ -163,11 +166,6 @@ export type CharacterSuddenEventState = {
   /** 上一次中/大事件遗留的因果种子（短句），动荡期按概率承接 */
   lastCausalSeed?: string;
   lastCausalAt?: string;
-  /** 最近发生过的 20 条跨系统事件记录（去重 + 防同类别连发 + 防跨系统叠加） */
-  /** 是否已由 AI 初评过多事程度 */
-  troublePronenessInferred?: boolean;
-  /** 上次掷骰结算时间 ISO */
-  lastRollAt?: string;
   /** 聊天中当场口述、待织入下次日程的状况队列 */
   chatDeclaredQueue?: ChatDeclaredIncident[];
   /** 最近发生过的 20 条跨系统事件记录（去重 + 防同类别连发 + 防跨系统叠加） */
@@ -186,6 +184,7 @@ export type LifeImprint = {
   createdAt: string;
   updatedAt: string;
   editedByUser?: boolean;
+  lockedByUser?: boolean;
 };
 
 /** 地点标签库条目（纯文字，无地图坐标） */

@@ -1,10 +1,12 @@
 import { formatIsoDate } from "./calendar-utils";
 import { kvGet, kvSet, registerKvMigration } from "./kv-db";
-import type { SuddenEventCategory } from "./life-engine-types";
+import type {
+  SuddenEventCategory,
+  SuddenEventIntensityPreset,
+  SuddenEventTuningConfig,
+} from "./life-engine-types";
 import type {
   SuddenEventCharOverride,
-  SuddenEventConfig,
-  SuddenEventIntensityPreset,
   WorldDailyCallStats,
   WorldScheduleSettings,
 } from "./world-schedule-types";
@@ -20,25 +22,30 @@ registerKvMigration(WORLD_LAST_ACTIVE_AT_KEY);
 export const WORLD_SCHEDULE_SETTINGS_UPDATED_EVENT = "world-schedule-settings-updated";
 export const WORLD_SCHEDULE_QUOTA_UPDATED_EVENT = "world-schedule-quota-updated";
 
-const VALID_SUDDEN_CATEGORIES = new Set<SuddenEventCategory>([
-  "health",
-  "family",
+export const ALL_SUDDEN_EVENT_CATEGORIES: SuddenEventCategory[] = [
   "career",
+  "health",
   "finance",
   "social",
+  "family",
   "commute",
   "daily",
-]);
+  "housing",
+];
 
-export const DEFAULT_SUDDEN_EVENT_CONFIG: SuddenEventConfig = {
+const VALID_SUDDEN_CATEGORIES = new Set<SuddenEventCategory>(ALL_SUDDEN_EVENT_CATEGORIES);
+
+export const DEFAULT_SUDDEN_EVENT_CONFIG: SuddenEventTuningConfig = {
   intensityPreset: "realistic",
-  minorFreqMultiplier: 1.0,
-  mediumFreqMultiplier: 1.0,
-  majorFreqMultiplier: 1.0,
+  minorFreqLevel: 3,
+  mediumFreqLevel: 3,
+  majorFreqLevel: 3,
   mediumMinIntervalDays: 21,
   majorMinIntervalDays: 270,
-  calmPeriodDays: 150,
-  turbulentPeriodDays: 14,
+  calmPeriodMinDays: 90,
+  calmPeriodMaxDays: 240,
+  turbulentPeriodMinDays: 7,
+  turbulentPeriodMaxDays: 21,
   chainTendency: 0.65,
   blockedCategories: [],
   allowFinanceImpact: true,
@@ -46,47 +53,58 @@ export const DEFAULT_SUDDEN_EVENT_CONFIG: SuddenEventConfig = {
   allowTurbulenceResonance: true,
 };
 
-export const SUDDEN_EVENT_PRESETS: Record<Exclude<SuddenEventIntensityPreset, "custom">, Partial<SuddenEventConfig>> = {
+export const SUDDEN_EVENT_PRESETS: Record<Exclude<SuddenEventIntensityPreset, "custom">, Partial<SuddenEventTuningConfig>> = {
   off: {
     intensityPreset: "off",
-    minorFreqMultiplier: 0,
-    mediumFreqMultiplier: 0,
-    majorFreqMultiplier: 0,
+    minorFreqLevel: 1,
+    mediumFreqLevel: 1,
+    majorFreqLevel: 1,
   },
   calm: {
     intensityPreset: "calm",
-    minorFreqMultiplier: 0.55,
-    mediumFreqMultiplier: 0.45,
-    majorFreqMultiplier: 0.4,
+    minorFreqLevel: 2,
+    mediumFreqLevel: 2,
+    majorFreqLevel: 2,
     mediumMinIntervalDays: 35,
     majorMinIntervalDays: 365,
-    calmPeriodDays: 240,
-    turbulentPeriodDays: 10,
+    calmPeriodMinDays: 150,
+    calmPeriodMaxDays: 360,
+    turbulentPeriodMinDays: 5,
+    turbulentPeriodMaxDays: 12,
     chainTendency: 0.5,
   },
   realistic: {
     intensityPreset: "realistic",
-    minorFreqMultiplier: 1.0,
-    mediumFreqMultiplier: 1.0,
-    majorFreqMultiplier: 1.0,
+    minorFreqLevel: 3,
+    mediumFreqLevel: 3,
+    majorFreqLevel: 3,
     mediumMinIntervalDays: 21,
     majorMinIntervalDays: 270,
-    calmPeriodDays: 150,
-    turbulentPeriodDays: 14,
+    calmPeriodMinDays: 90,
+    calmPeriodMaxDays: 240,
+    turbulentPeriodMinDays: 7,
+    turbulentPeriodMaxDays: 21,
     chainTendency: 0.65,
   },
   dramatic: {
     intensityPreset: "dramatic",
-    minorFreqMultiplier: 1.6,
-    mediumFreqMultiplier: 1.8,
-    majorFreqMultiplier: 1.8,
+    minorFreqLevel: 4,
+    mediumFreqLevel: 5,
+    majorFreqLevel: 4,
     mediumMinIntervalDays: 10,
     majorMinIntervalDays: 120,
-    calmPeriodDays: 75,
-    turbulentPeriodDays: 21,
+    calmPeriodMinDays: 35,
+    calmPeriodMaxDays: 110,
+    turbulentPeriodMinDays: 12,
+    turbulentPeriodMaxDays: 30,
     chainTendency: 0.78,
   },
 };
+
+export function getSuddenEventPresetPatch(preset: SuddenEventIntensityPreset): Partial<SuddenEventTuningConfig> {
+  if (preset === "custom") return { intensityPreset: "custom" };
+  return { ...(SUDDEN_EVENT_PRESETS[preset] ?? SUDDEN_EVENT_PRESETS.realistic) };
+}
 
 export const DEFAULT_WORLD_SCHEDULE_SETTINGS: WorldScheduleSettings = {
   enabled: true,
@@ -131,10 +149,10 @@ function clampFloat(value: unknown, fallback: number, min: number, max: number, 
 }
 
 export function normalizeSuddenEventConfig(
-  raw?: Partial<SuddenEventConfig> | null,
-  base: SuddenEventConfig = DEFAULT_SUDDEN_EVENT_CONFIG,
-): SuddenEventConfig {
-  const input = raw || {};
+  raw?: Partial<SuddenEventTuningConfig> | null,
+  base: SuddenEventTuningConfig = DEFAULT_SUDDEN_EVENT_CONFIG,
+): SuddenEventTuningConfig {
+  const input = (raw || {}) as Partial<SuddenEventTuningConfig> & Record<string, unknown>;
   const preset: SuddenEventIntensityPreset =
     input.intensityPreset === "off"
     || input.intensityPreset === "calm"
@@ -148,15 +166,28 @@ export function normalizeSuddenEventConfig(
     ? Array.from(new Set(input.blockedCategories.filter((c): c is SuddenEventCategory => VALID_SUDDEN_CATEGORIES.has(c as SuddenEventCategory))))
     : [...base.blockedCategories];
 
+  const calmPeriodMinDays = clampInt(input.calmPeriodMinDays, base.calmPeriodMinDays, 14, 540);
+  const calmPeriodMaxDays = Math.max(
+    calmPeriodMinDays + 7,
+    clampInt(input.calmPeriodMaxDays, base.calmPeriodMaxDays, 30, 720),
+  );
+  const turbulentPeriodMinDays = clampInt(input.turbulentPeriodMinDays, base.turbulentPeriodMinDays, 2, 60);
+  const turbulentPeriodMaxDays = Math.max(
+    turbulentPeriodMinDays + 2,
+    clampInt(input.turbulentPeriodMaxDays, base.turbulentPeriodMaxDays, 4, 90),
+  );
+
   return {
     intensityPreset: preset,
-    minorFreqMultiplier: clampFloat(input.minorFreqMultiplier, base.minorFreqMultiplier, 0, 3, 2),
-    mediumFreqMultiplier: clampFloat(input.mediumFreqMultiplier, base.mediumFreqMultiplier, 0, 3, 2),
-    majorFreqMultiplier: clampFloat(input.majorFreqMultiplier, base.majorFreqMultiplier, 0, 3, 2),
+    minorFreqLevel: clampInt(input.minorFreqLevel, base.minorFreqLevel, 1, 5),
+    mediumFreqLevel: clampInt(input.mediumFreqLevel, base.mediumFreqLevel, 1, 5),
+    majorFreqLevel: clampInt(input.majorFreqLevel, base.majorFreqLevel, 1, 5),
     mediumMinIntervalDays: clampInt(input.mediumMinIntervalDays, base.mediumMinIntervalDays, 3, 180),
     majorMinIntervalDays: clampInt(input.majorMinIntervalDays, base.majorMinIntervalDays, 30, 730),
-    calmPeriodDays: clampInt(input.calmPeriodDays, base.calmPeriodDays, 14, 540),
-    turbulentPeriodDays: clampInt(input.turbulentPeriodDays, base.turbulentPeriodDays, 3, 60),
+    calmPeriodMinDays,
+    calmPeriodMaxDays,
+    turbulentPeriodMinDays,
+    turbulentPeriodMaxDays,
     chainTendency: clampFloat(input.chainTendency, base.chainTendency, 0, 0.9, 2),
     blockedCategories: blocked,
     allowFinanceImpact: input.allowFinanceImpact !== undefined ? Boolean(input.allowFinanceImpact) : base.allowFinanceImpact,
@@ -273,7 +304,7 @@ export function normalizeWorldScheduleSettings(raw?: Partial<WorldScheduleSettin
 export function getEffectiveSuddenEventConfig(
   characterId?: string,
   settings?: WorldScheduleSettings,
-): SuddenEventConfig {
+): SuddenEventTuningConfig {
   const cfg = settings ?? loadWorldScheduleSettings();
   const base = normalizeSuddenEventConfig(cfg.suddenEvent, DEFAULT_SUDDEN_EVENT_CONFIG);
   if (!characterId) return base;

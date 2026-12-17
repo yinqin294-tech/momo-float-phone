@@ -57,12 +57,6 @@ import {
 } from "./sudden-event-engine";
 import { loadRecentWorldEvents, publishWorldEvent } from "./world-event-bus";
 import {
-  applySuddenEventSideEffects,
-  rollSuddenEventForCharacter,
-  upsertLifeImprint,
-  type SuddenEventRollDirective,
-} from "./sudden-event-engine";
-import {
   enqueueWorldLlmTask,
   getWorldLlmQueueSnapshot,
   WorldQuotaExceededError,
@@ -960,7 +954,7 @@ function buildCompactBatchRollPrompt(
       `- id=${c.characterId}｜名=${c.characterName}｜人设=${c.personaBrief}`,
       `  当前块=${c.lastBlock ? `${c.lastBlock.startTime}-${c.lastBlock.endTime} ${c.lastBlock.title}@${c.previousNode.name}(${c.previousNode.id})` : "无"}｜起始=${formatHHMM(new Date(c.startFromMs))}`,
       `  心情=愉悦${mood.pleasure}/活力${mood.energy}｜待办锚点=${anchors || "无"}${imprints ? `｜人生烙印=${imprints}` : ""}`,
-      c.suddenDirective ? `  突发事件裁定（必须严格服从代码裁定）：${c.suddenDirective.promptInstruction}` : "",
+      c.suddenDirective ? `  突发事件裁定（必须严格服从代码裁定）：${c.suddenDirective.promptDirective}` : "",
       financeHints.length > 0 ? `  近期财务与市场参考素材（仅供参考，按情境自然采纳）：${financeHints.join("；")}` : "",
       shoppingHints.length > 0 ? `  购物与快递参考素材（可自然安排逛街/去商场/取快递/大促囤货）：${shoppingHints.join("；")}` : "",
       `  可选地点节点=[${nodeTable}]`,
@@ -1120,19 +1114,19 @@ async function runBatchAiRoll(
             const nextSuddenState = { ...dir.nextState };
             const oeu = plan?.ongoingEventUpdate;
 
-            if (dir.action === "resolve" || oeu?.action === "resolve") {
+            if (dir.action === "resolve_ongoing" || oeu?.action === "resolve") {
               if (nextOngoing) {
                 nextSuddenState.lastCausalSeed = oeu?.causalSeed?.trim().slice(0, 60) || nextOngoing.title;
                 nextSuddenState.lastCausalAt = now.toISOString();
               }
               nextOngoing = null;
-              if (dir.shouldEmitImprint && typeof plan?.lifeImprint === "string" && plan.lifeImprint.trim()) {
-                upsertLifeImprint(c.characterId, {
+              if (dir.requestLifeImprint && typeof plan?.lifeImprint === "string" && plan.lifeImprint.trim()) {
+                addOrUpdateLifeImprint(c.characterId, {
                   text: plan.lifeImprint.trim(),
                   sourceEventTitle: dir.ongoingEvent?.title || "人生经历",
                 }, now);
               }
-            } else if (dir.action === "continue" && nextOngoing) {
+            } else if (dir.action === "continue_ongoing" && nextOngoing) {
               nextOngoing = {
                 ...nextOngoing,
                 summary: oeu?.summary?.trim().slice(0, 180) || nextOngoing.summary,
@@ -1140,7 +1134,7 @@ async function runBatchAiRoll(
                 lastUpdatedAt: now.toISOString(),
                 progressStage: (nextOngoing.progressStage ?? 0) + 1,
               };
-            } else if (dir.action === "trigger" && (dir.tier === "medium" || dir.tier === "major")) {
+            } else if (dir.action === "trigger_new" && (dir.tier === "medium" || dir.tier === "major")) {
               const evTitle = (oeu?.title || checked.items[0]?.title || "突发状况").trim().slice(0, 48);
               const evSummary = (oeu?.summary || checked.items[0]?.detail || evTitle).trim().slice(0, 180);
               const durDays = dir.tier === "major" ? 10 : 3;
@@ -1165,7 +1159,7 @@ async function runBatchAiRoll(
               nextSuddenState.lastCausalAt = now.toISOString();
             }
 
-            const nextChatQueue = dir.action === "weave_chat_situation"
+            const nextChatQueue = dir.action === "chat_declared"
               ? (curLife.chatDeclaredSituations ?? []).slice(1)
               : (curLife.chatDeclaredSituations ?? []);
 
@@ -1176,22 +1170,18 @@ async function runBatchAiRoll(
               chatDeclaredSituations: nextChatQueue,
             });
 
-            if (dir.action === "trigger" && dir.tier && dir.category) {
+            if (dir.action === "trigger_new" && dir.tier && dir.category) {
               const firstItem = checked.items[0];
-              applySuddenEventSideEffects({
-                characterId: c.characterId,
-                characterName: c.characterName,
-                tier: dir.tier,
-                category: dir.category,
-                title: plan?.ongoingEventUpdate?.title || firstItem?.title || "突发事件",
-                summary: plan?.ongoingEventUpdate?.summary || firstItem?.detail || firstItem?.title || "发生突发事件",
-                locationNode: c.nodes.find(n => n.id === firstItem?.locationNodeId),
-                moneyProposal: plan?.moneyProposal ?? null,
-                financeImpact: firstItem?.eventTag ?? null,
-                phoneNotice: plan?.phoneNotice ?? null,
-                moodDelta: plan?.moodDelta ?? null,
+              recordCrossSystemRecentIncident(
+                c.characterId,
+                {
+                  tier: dir.tier,
+                  category: dir.category,
+                  title: plan?.ongoingEventUpdate?.title || firstItem?.title || "突发事件",
+                  source: "sudden",
+                },
                 now,
-              });
+              );
             }
           } catch (err) {
             console.warn("[WorldSchedule] sudden event post-process skipped:", err);
@@ -1291,20 +1281,14 @@ export async function rollWorldSchedulesTick(options?: {
         nodes[0],
       );
       const startFromMs = Math.max(now.getTime(), horizon.horizonEnd?.getTime() ?? now.getTime());
-      const lastRollMs = lifeState.suddenEventState?.lastRollAt
-        ? Date.parse(lifeState.suddenEventState.lastRollAt)
-        : (lifeState.lastSimulatedAt ? Date.parse(lifeState.lastSimulatedAt) : now.getTime() - 3600_000);
-      const elapsedHours = Number.isFinite(lastRollMs)
-        ? Math.max(0.25, (now.getTime() - lastRollMs) / 3600_000)
-        : 1;
-      const suddenDirective = rollSuddenEventForCharacter({
-        characterId: cid,
-        lifeState,
+      const suddenCfg = resolveEffectiveSuddenEventConfig(cid);
+      const suddenDirective = rollSuddenEventForSchedule({
+        life: lifeState,
+        cfg: suddenCfg,
         now,
-        elapsedHours,
         currentActivityState: lastBlock ? inferActivityState(lastBlock) : undefined,
         currentLocationName: previousNode.name,
-        financeHints: collectFinanceScheduleHintsForCharacter(cid, now),
+        financeStressHint: collectFinanceScheduleHintsForCharacter(cid, now).length > 0,
       });
 
       aiCandidates.push({
