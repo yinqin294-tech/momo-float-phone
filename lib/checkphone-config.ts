@@ -156,6 +156,12 @@ export type CheckPhoneChatConversation = {
   peerType?: "user" | "character" | "npc";
   peerUserKey?:string;
   peerCharacterId?: string;
+  /** 阶段 B1 多用户隔离：该真实用户会话归属的主用户实体 ID（user:<id>） */
+  peerUserId?: string;
+  /** 阶段 B1 多用户隔离：角色视角下经隐私过滤后的显示档位（full=完整，fuzzy=仅模糊提示） */
+  privacyLevel?: "full" | "fuzzy";
+  /** 阶段 B1 多用户隔离：是否为当前操作用户自己的会话 */
+  isCurrentUser?: boolean;
   pendingReply?: { operationId:string; sentMessageId:string; state?:"waiting"|"stopped"|"failed" };
   lastActivityAt?: string;
   id: string;

@@ -40,7 +40,8 @@ import {
     loadRegexes,
     resolveUserIdentity,
 } from "./settings-storage";
-import { resolveChatAccountUserIdentity } from "./chat-scope-storage";
+import { getActiveChatActor, getActiveUserEntityId, resolveChatAccountUserIdentity } from "./chat-scope-storage";
+import { resolveSessionOwnership } from "./data-access";
 import { buildChineseThinkingPrompt, resolveChineseThinkingPrompt, withChineseThinkingPrompt } from "./chinese-thinking-prompt";
 import { assemblePromptPayload, applyOutputRegex, type LLMMessage, type LLMContentPart } from "./llm-prompt-assembler";
 import { MacroEngine, postProcessTrim } from "./macro-engine";
@@ -1938,9 +1939,17 @@ export async function buildChatPromptMessages(
         ? []
         : (activeSlot.regexIds || []).map(id => allRegexes.find(r => r.id === id)).filter(Boolean) as typeof allRegexes;
 
+    const activeActor = getActiveChatActor();
+    const sessionOwnership = resolveSessionOwnership(session);
+    const targetUserEntityId = session.chatAccountId
+        ? (sessionOwnership.ownerUserIds[0] || activeActor.ownerUserEntityId)
+        : (activeActor.ownerUserEntityId || sessionOwnership.ownerUserIds[0] || getActiveUserEntityId());
+    // 阶段 B1：单聊中“我是谁”优先由当前操作用户决定（小号仍取小号人设），不再由对方角色的级联绑定覆盖
     const userIdentity = resolvedAppId === "chat"
-        ? resolveChatAccountUserIdentity(session.chatAccountId, character.id, resolvedAppId)
-        : resolveUserIdentity(character.id, resolvedAppId);
+        ? (session.chatAccountId
+            ? resolveChatAccountUserIdentity(session.chatAccountId, character.id, resolvedAppId)
+            : (activeActor.ownerIdentity || resolveChatAccountUserIdentity(session.chatAccountId, character.id, resolvedAppId)))
+        : (activeActor.ownerIdentity || resolveUserIdentity(character.id, resolvedAppId));
     const attachedImages = config.enableImageRecognition === true ? options?.attachedImages : undefined;
     const historyForPrompt: ChatMessage[] = attachedImages?.length
         ? [
@@ -1976,6 +1985,7 @@ export async function buildChatPromptMessages(
         excludeOfflineSessionId: options?.excludeOfflineSessionId,
         excludeChatSessionId: isOfflineMode ? undefined : session.id,
         promptTimestampOptions,
+        targetUserId: targetUserEntityId,
     });
     const { recentBlocks, truncatedHistory, wbActivationContext, unifiedRecentItems } = prepareShortTermContext(character.id, resolvedAppId, {
         timeline,
@@ -1987,6 +1997,7 @@ export async function buildChatPromptMessages(
         excludeChatSessionId: isOfflineMode ? undefined : session.id,
         userName: userIdentity?.name,
         promptTimestampOptions,
+        targetUserId: targetUserEntityId,
     });
     const promptHistory = applyVisionImagePromptLimit(
         truncatedHistory.map(msg => ({ ...msg })),
@@ -2000,8 +2011,8 @@ export async function buildChatPromptMessages(
     }
 
     const [memResults, coreResults, musicLocal, musicCloud] = await Promise.all([
-        retrieveMemoriesForPrompt(character.id, wbActivationContext, memConfig).catch(() => null),
-        retrieveCoreMemoriesForPrompt(character.id, memConfig).catch(() => null),
+        retrieveMemoriesForPrompt(character.id, wbActivationContext, memConfig, { targetUserId: targetUserEntityId }).catch(() => null),
+        retrieveCoreMemoriesForPrompt(character.id, memConfig, { targetUserId: targetUserEntityId }).catch(() => null),
         buildMusicLocalMacro(),
         buildMusicCloudMacro(),
     ]);
@@ -2045,6 +2056,7 @@ export async function buildChatPromptMessages(
         worldBooks,
         regexes,
         userIdentity,
+        targetUserId: targetUserEntityId,
         appId: resolvedAppId,
         appTags: effectiveAppTags,
         initialStateValues: getLatestCharacterStateValues(character.id),

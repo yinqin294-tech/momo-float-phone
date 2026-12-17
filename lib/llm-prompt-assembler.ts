@@ -22,6 +22,9 @@ import { buildGroupAdminBracketText } from "./group-admin";
 import { isCalendarLinkedToApps } from "./calendar-storage";
 import { buildCharacterLifeContextForPrompt, buildEffectiveCurrentScheduleText } from "./life-engine-storage";
 import { buildAccountPromptContext } from "./account-prompt";
+import { filterPromptCandidatesByOwnership, type PromptOwnershipCandidate } from "./data-access";
+import { getActiveUserEntityId } from "./chat-scope-storage";
+import { extractRawUserId, makeCharEntityId, makeUserEntityId } from "./entity-id";
 
 export type LLMMessageRole = "system" | "user" | "assistant" | "tool";
 export type LLMToolCallPayload = { id: string; name: string; args: Record<string, unknown>; thoughtSignature?: string };
@@ -54,6 +57,9 @@ export interface AssemblerInput {
     regexes: RegexConfig[];
     userIdentity?: UserIdentity | null;
     userName?: string;
+    /** 阶段 B1 多用户隔离：当前对话目标主用户 ID（"user:<id>" 或裸 ID），用于提示词归属与隐私二次检查 */
+    targetUserId?: string | null;
+    allowedUserIds?: string[];
     appId?: string;
     /** Multi-tag filtering: entry is included only when ALL its tags ⊆ appTags. Overrides appId for tag matching. */
     appTags?: string[];
@@ -422,6 +428,7 @@ function getMarkerContent(
     regexCtx?: RegexContext,
     characterRelations?: string | null,
     dwellingContext?: string | null,
+    targetUserId?: string | null,
 ): string | null {
     switch (identifier) {
         case "charDescription":
@@ -443,14 +450,14 @@ function getMarkerContent(
         case "calendarSchedule":
             return scheduleSummary?.trim() || null;
         case "accountStatus":
-            return buildAccountPromptContext(character.id, character.name) || null;
+            return buildAccountPromptContext(character.id, character.name, targetUserId) || null;
         case "memoryCore":
             return coreMemories?.trim() || null;
         case "memoryLongTerm":
             return longTermMemories?.trim() || null;
         case "characterRelations": {
             if (characterRelations === null) return null;
-            const relations = characterRelations?.trim() || formatCharacterRelationsForPrompt(character.id).trim();
+            const relations = characterRelations?.trim() || formatCharacterRelationsForPrompt(character.id, targetUserId).trim();
             return relations || null;
         }
         case "dwellingContext": {
@@ -650,6 +657,16 @@ export function assemblePromptPayload(input: AssemblerInput): LLMMessage[] {
     const timedWakeIntent = input.timedWakeIntent ?? "";
     const periodCareContext = input.periodCareContext ?? "";
     const resolvedUserName = userIdentity?.name || userName;
+    const explicitTargetUid = input.targetUserId
+        ? extractRawUserId(input.targetUserId)
+        : (userIdentity?.id && !userIdentity.id.startsWith("chat-alt-identity:") ? userIdentity.id : null);
+    const effectiveTargetUserId = explicitTargetUid ? makeUserEntityId(explicitTargetUid) : getActiveUserEntityId();
+    const promptOwnershipCtx = {
+        characterId: character.id,
+        targetUserId: effectiveTargetUserId,
+        allowedUserIds: input.allowedUserIds,
+        sourceLabel: `single:${appId}`,
+    };
     const blocks: PromptBlock[] = [];
     const timeAware = resolveTimeAware(input.timeAware);
     const promptTimeContext = input.timeContext ?? buildCharacterTimeContext(character.timeZone);
@@ -800,7 +817,32 @@ export function assemblePromptPayload(input: AssemblerInput): LLMMessage[] {
                     regexes, { macroEngine: engine, activeTags },
                     input.characterRelations,
                     input.dwellingContext,
+                    effectiveTargetUserId,
                 );
+                // 阶段 B1 拼装前二次归属校验闸门（失败丢弃并记审计日志，绝不中断对话）
+                if (markerContent && (
+                    p.identifier === "accountStatus"
+                    || p.identifier === "memoryCore"
+                    || p.identifier === "memoryLongTerm"
+                    || p.identifier === "characterRelations"
+                )) {
+                    const kind = p.identifier === "accountStatus"
+                        ? "account_status"
+                        : p.identifier === "memoryCore"
+                            ? "core_memory"
+                            : p.identifier === "memoryLongTerm"
+                                ? "long_term_memory"
+                                : "relation_fact";
+                    const checked = filterPromptCandidatesByOwnership([{
+                        id: `${character.id}:${p.identifier}`,
+                        kind,
+                        payload: markerContent,
+                        characterId: character.id,
+                        ownerUserId: effectiveTargetUserId,
+                        summaryLabel: p.identifier,
+                    }], promptOwnershipCtx);
+                    markerContent = checked.allowed[0]?.payload ?? null;
+                }
                 if (markerContent) {
                     if (p.identifier === "calendarSchedule") calendarMarkerInjected = true;
                     // Expand macros in marker content ({{char}}/{{user}} in char descriptions etc.)
@@ -917,12 +959,28 @@ export function assemblePromptPayload(input: AssemblerInput): LLMMessage[] {
         || (historyMarkerPrompt ? isPromptEnabled(historyMarkerPrompt, preset.prompt_order) : false);
     const useChronologicalShortTerm = Boolean(input.unifiedRecentItems && input.unifiedRecentItems.length > 0);
 
+    // 阶段 B1 拼装前二次归属校验闸门：对统一时间线中的事件条目做二次校验，不合规的静默丢弃并记日志
+    const auditedUnifiedRecentItems = input.unifiedRecentItems
+        ? filterPromptCandidatesByOwnership(
+            input.unifiedRecentItems.map((item, idx): PromptOwnershipCandidate<UnifiedRecentItem> => ({
+                id: `uri_${idx}`,
+                kind: item.kind === "history" ? "chat_history" : "short_term_event",
+                payload: item,
+                characterId: character.id,
+                ownerUserId: item.kind === "event" ? (item.ownerUserId ?? undefined) : undefined,
+                participantIds: item.kind === "event" ? item.participantIds : undefined,
+                summaryLabel: item.kind === "event" ? item.sourceTag : "history",
+            })),
+            promptOwnershipCtx,
+        ).allowed.map(entry => entry.payload)
+        : undefined;
+
     if (!historyInjectionEnabled) {
         // 历史注入被关闭：不输出 <shortTermMemory>、近期动态与聊天记录
     } else if (useChronologicalShortTerm) {
         pushChronologicalShortTermBlocks({
             blocks,
-            items: input.unifiedRecentItems!,
+            items: auditedUnifiedRecentItems ?? [],
             history,
             resolvedUserName,
             characterName: character.name,
@@ -1668,6 +1726,9 @@ export interface GroupAssemblerInput {
     appTags?: string[];
     userIdentity?: UserIdentity | null;
     userName?: string;
+    /** 阶段 B1 多用户隔离：群聊目标主用户与允许用户列表 */
+    targetUserId?: string | null;
+    allowedUserIds?: string[];
     groupName?: string;
     memberNames?: string;
     worldBookActivationContext?: string;
@@ -1996,6 +2057,11 @@ export function assembleGroupPromptPayload(input: GroupAssemblerInput): LLMMessa
                     break; // markers after divider are feature prompts, not member data
                 }
 
+                const groupTargetUid = input.targetUserId
+                    ? makeUserEntityId(extractRawUserId(input.targetUserId) || input.targetUserId)
+                    : (userIdentity?.id && !userIdentity.id.startsWith("chat-alt-identity:")
+                        ? makeUserEntityId(userIdentity.id)
+                        : getActiveUserEntityId());
                 // Get content for this marker using per-member data
                 let markerContent = getMarkerContent(
                     p.identifier, char, "",
@@ -2005,7 +2071,39 @@ export function assembleGroupPromptPayload(input: GroupAssemblerInput): LLMMessa
                     m.longTermMemories,
                     regexes, { macroEngine: engine, activeTags },
                     m.characterRelations,
+                    undefined,
+                    groupTargetUid,
                 );
+                if (markerContent && (
+                    p.identifier === "accountStatus"
+                    || p.identifier === "memoryCore"
+                    || p.identifier === "memoryLongTerm"
+                    || p.identifier === "characterRelations"
+                )) {
+                    const kind = p.identifier === "accountStatus"
+                        ? "account_status"
+                        : p.identifier === "memoryCore"
+                            ? "core_memory"
+                            : p.identifier === "memoryLongTerm"
+                                ? "long_term_memory"
+                                : "relation_fact";
+                    const checked = filterPromptCandidatesByOwnership([{
+                        id: `group:${char.id}:${p.identifier}`,
+                        kind,
+                        payload: markerContent,
+                        characterId: char.id,
+                        ownerUserId: groupTargetUid,
+                        participantIds: [makeCharEntityId(char.id), ...(groupTargetUid ? [groupTargetUid] : [])],
+                        summaryLabel: `group:${p.identifier}`,
+                    }], {
+                        characterId: char.id,
+                        allowedCharacterIds: members.map(item => item.character.id),
+                        targetUserId: groupTargetUid,
+                        allowedUserIds: input.allowedUserIds,
+                        sourceLabel: "group:member_marker",
+                    });
+                    markerContent = checked.allowed[0]?.payload ?? null;
+                }
                 if (markerContent) {
                     markerContent = engine.expand(markerContent);
                     markerContent = postProcessTrim(markerContent).trim();
@@ -2163,13 +2261,37 @@ export function assembleGroupPromptPayload(input: GroupAssemblerInput): LLMMessa
     const historyInjectionEnabled = !preset
         || (groupHistoryMarkerPrompt ? isPromptEnabled(groupHistoryMarkerPrompt, preset.prompt_order) : false);
 
+    const groupTargetUserId = input.targetUserId
+        ? makeUserEntityId(extractRawUserId(input.targetUserId) || input.targetUserId)
+        : (userIdentity?.id && !userIdentity.id.startsWith("chat-alt-identity:")
+            ? makeUserEntityId(userIdentity.id)
+            : getActiveUserEntityId());
+    const auditedGroupRecentItems = unifiedRecentItems
+        ? filterPromptCandidatesByOwnership(
+            unifiedRecentItems.map((item, idx): PromptOwnershipCandidate<UnifiedRecentItem> => ({
+                id: `guri_${idx}`,
+                kind: item.kind === "history" ? "chat_history" : "short_term_event",
+                payload: item,
+                ownerUserId: item.kind === "event" ? (item.ownerUserId ?? undefined) : undefined,
+                participantIds: item.kind === "event" ? item.participantIds : undefined,
+                summaryLabel: item.kind === "event" ? item.sourceTag : "group_history",
+            })),
+            {
+                allowedCharacterIds: members.map(item => item.character.id),
+                targetUserId: groupTargetUserId,
+                allowedUserIds: input.allowedUserIds,
+                sourceLabel: "group:short_term",
+            },
+        ).allowed.map(entry => entry.payload)
+        : undefined;
+
     // 4. Short-term memory / chat history
     if (!historyInjectionEnabled) {
         // 历史注入被关闭：不输出 <shortTermMemory>、近期动态与聊天记录
     } else if (useChronologicalShortTerm) {
         pushGroupChronologicalShortTermBlocks({
             blocks,
-            items: unifiedRecentItems!,
+            items: auditedGroupRecentItems ?? [],
             history,
             timeAware,
             timestampOptions: groupPromptTimestampOptions,

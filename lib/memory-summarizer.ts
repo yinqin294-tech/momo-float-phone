@@ -24,6 +24,8 @@ import { maybeRunCoreMemoryPipeline } from "./core-memory-builder";
 import { getNativeTimelineEntryKey } from "./native-timeline-key";
 import { memorySourceEventKey } from "./memory-source-deletions";
 import { persistShortMemoryChanges, pruneSummarizedShortTermSnapshots } from "./short-term-memory-records";
+import { getActiveUserEntityId, resolveDefaultUserIdForCharacter } from "./chat-scope-storage";
+import { dedupeEntityIds, extractRawUserId, makeCharEntityId, makeUserEntityId } from "./entity-id";
 
 /** Per-character lock to prevent concurrent summarization. */
 const summarizingSet = new Set<string>();
@@ -65,6 +67,8 @@ export async function runSummarizationPipeline(
         force?: boolean;
         /** 手动指定总结起点（覆盖进度水位线）；force 为真时忽略 */
         sinceTimestamp?: string;
+        /** 指定该轮记忆总结归属的目标主用户 ID（缺省取当前操作用户） */
+        targetUserId?: string | null;
     }
 ): Promise<{ success: boolean; error?: string }> {
     const config = loadMemoryConfig();
@@ -75,6 +79,14 @@ export async function runSummarizationPipeline(
         return { success: false, error: "未配置记忆总结 API（请在绑定配置 → 辅助API绑定中设置）" };
     }
 
+    const explicitTargetRaw = options?.targetUserId ? extractRawUserId(options.targetUserId) : null;
+    const effectiveTargetUserId = explicitTargetRaw
+        ? makeUserEntityId(explicitTargetRaw)
+        : (getActiveUserEntityId() || (() => {
+            const def = resolveDefaultUserIdForCharacter(characterId, "chat");
+            return def ? makeUserEntityId(def) : null;
+        })());
+
     // Read native app data (chat messages, moments) directly — no separate event log
     const afterTimestamp = options?.force
         ? undefined
@@ -83,7 +95,10 @@ export async function runSummarizationPipeline(
     // 进度水位线取「过滤后」最后一条的时间，因此关掉的来源不会把水位线推过头，
     // 但已被水位线越过的内容重新打开后也不会回补——这一点在设置里已注明。
     const allEntries = filterTimelineByAllowedSources(
-        loadNativeTimeline(characterId, afterTimestamp ? { afterTimestamp } : undefined),
+        loadNativeTimeline(characterId, {
+            ...(afterTimestamp ? { afterTimestamp } : {}),
+            ...(effectiveTargetUserId ? { targetUserId: effectiveTargetUserId } : {}),
+        }),
         config.shortTermAllowedSources,
     );
 
@@ -150,6 +165,21 @@ export async function runSummarizationPipeline(
             .filter((sessionId): sessionId is string => Boolean(sessionId)),
     ));
 
+    const entryOwners = dedupeEntityIds(allEntries.map(entry => entry.ownerUserId));
+    const resolvedOwnerUserId = entryOwners.length === 1
+        ? entryOwners[0]
+        : (effectiveTargetUserId || entryOwners[0] || undefined);
+    const hasMixedOwners = entryOwners.length > 1;
+    const isAllGroup = allEntries.length > 0 && allEntries.every(entry => entry.sourceDetail === "group");
+    const provenance: MemoryEntry["provenance"] = hasMixedOwners
+        ? "unknown"
+        : (isAllGroup ? "group" : (resolvedOwnerUserId ? "direct" : "unknown"));
+    const memoryParticipantIds = dedupeEntityIds([
+        makeCharEntityId(characterId),
+        resolvedOwnerUserId,
+        ...allEntries.flatMap(entry => entry.participantIds ?? []),
+    ]);
+
     // Save as long-term memory
     const now = new Date().toISOString();
     const longTermEntry: MemoryEntry = {
@@ -163,6 +193,9 @@ export async function runSummarizationPipeline(
         createdAt: now,
         updatedAt: now,
         sourceMessageIds: allEntries.map(entry => entry.id),
+        ...(resolvedOwnerUserId ? { ownerUserId: resolvedOwnerUserId } : {}),
+        ...(memoryParticipantIds.length ? { participantIds: memoryParticipantIds } : {}),
+        provenance,
         metadata: {
             summarizedEvents: allEntries.length,
             timeSpan: `${earliest} ~ ${latest}`,

@@ -10,7 +10,10 @@ import {characterPhoneContacts,mergeCharacterPhoneRefresh,ensureCharacterPhoneCh
 import {characterPhoneChatViewKey,loadCharacterPhoneChatView,saveCharacterPhoneDraft,markCharacterPhoneRead,markCharacterPhoneUpdates,phoneMessageDay,phoneMessageTime} from "@/lib/character-phone-chat-view";
 import {loadCharacters} from "@/lib/character-storage";
 import {resolveChatCharacterAvatar} from "@/lib/chat-storage";
-import {resolveUserIdentity} from "@/lib/settings-storage";
+import {loadUserIdentities,resolveUserIdentity} from "@/lib/settings-storage";
+import {ACTIVE_USER_UPDATED_EVENT,getActiveChatActor} from "@/lib/chat-scope-storage";
+import {PRIVACY_SETTINGS_UPDATED_EVENT} from "@/lib/privacy-settings";
+import {extractRawUserId} from "@/lib/entity-id";
 import {loadCharacterMomentsProfile,CHARACTER_MOMENTS_PROFILE_UPDATED} from "@/lib/character-moments-profile";
 import {getThemeAssetDataUrl} from "@/lib/theme-storage";
 import {generateCheckPhoneChat} from "@/lib/checkphone-engine";
@@ -31,10 +34,26 @@ export function CharacterPhoneChatPage({character,onBack}:{character:Character;o
  const busy=acting||refreshing;
  const sending=useRef(false),outbox=useRef(new Map<string,{text:string;id:string}>());
  const controller=useRef<AbortController|null>(null),mounted=useRef(true),log=useRef<HTMLDivElement>(null);
- const user=resolveUserIdentity(character.id,"checkphone"),chars=loadCharacters();
+ const [,setPrivacyTick]=useState(0);
+ useEffect(()=>{
+  const bump=()=>setPrivacyTick(v=>v+1);
+  window.addEventListener(PRIVACY_SETTINGS_UPDATED_EVENT,bump);
+  window.addEventListener(ACTIVE_USER_UPDATED_EVENT,bump);
+  return()=>{window.removeEventListener(PRIVACY_SETTINGS_UPDATED_EVENT,bump);window.removeEventListener(ACTIVE_USER_UPDATED_EVENT,bump);};
+ },[]);
+ const activeActor=getActiveChatActor();
+ const user=activeActor.identity??resolveUserIdentity(character.id,"checkphone"),identities=loadUserIdentities(),chars=loadCharacters();
  const conversations=characterPhoneContacts(character,snapshot?.payload),active=conversations.find(item=>item.id===activeId),group=snapshot?.payload.groups.find(item=>item.id===groupId);
  const name=active?.remark?.trim()||active?.name||group?.name||character.name;
- const peerAvatar=(item:CheckPhoneChatConversation)=>item.peerType==="user"?user?.avatarUrl:resolveChatCharacterAvatar(chars.find(char=>char.id===item.peerCharacterId));
+ const peerAvatar=(item:CheckPhoneChatConversation)=>{
+  if(item.privacyLevel==="fuzzy")return undefined;
+  if(item.peerType==="user"){
+   if(item.isCurrentUser)return user?.avatarUrl;
+   const rawUid=item.peerUserId?extractRawUserId(item.peerUserId):null;
+   return rawUid?identities.find(entry=>entry.id===rawUid)?.avatarUrl:undefined;
+  }
+  return resolveChatCharacterAvatar(chars.find(char=>char.id===item.peerCharacterId));
+ };
  useEffect(()=>{mounted.current=true;void ensureCharacterPhoneChat(character).then(value=>{if(mounted.current)setSnapshot(value);}).catch(e=>{if(mounted.current)setError(String(e));});return()=>{mounted.current=false;controller.current?.abort();controller.current=null;};},[character.id]);
  useEffect(()=>{let live=true;const refresh=()=>{const profile=loadCharacterMomentsProfile(character.id);if(profile.coverAssetId)void getThemeAssetDataUrl(profile.coverAssetId).then(url=>{if(live)setCover(url);});else setCover(null);};refresh();window.addEventListener(CHARACTER_MOMENTS_PROFILE_UPDATED,refresh);return()=>{live=false;window.removeEventListener(CHARACTER_MOMENTS_PROFILE_UPDATED,refresh);};},[character.id]);
  useEffect(()=>{const sync=(event:Event)=>{if((event as CustomEvent).detail?.characterId===character.id)void loadPhoneSnapshot<CheckPhoneChatPayload>(character.id,"chat").then(value=>{if(mounted.current){if(value)setView(markCharacterPhoneUpdates(character.id,snapshotRef.current?.payload??null,value.payload,openRef.current).view);setSnapshot(value);}});};window.addEventListener(PHONE_CHAT_CHANGED,sync);return()=>window.removeEventListener(PHONE_CHAT_CHANGED,sync);},[character.id]);
@@ -67,11 +86,11 @@ export function CharacterPhoneChatPage({character,onBack}:{character:Character;o
  return <section className="chat-app character-phone-chat" data-tabbar-hidden="" data-room-active={active||group?"":undefined} aria-label={`${character.name}的聊天APP`}>
  <PageShell className={active||group?"is-chat-thread":"is-chat-list"} title={active||group?name:""} onBack={active||group?back:undefined} leftAction={!active&&!group?<div className="phone-chat-owner"><button type="button" className="page-back-btn" aria-label="返回" onClick={onBack}><ChevronLeft size={24} strokeWidth={1.5}/></button><Avatar url={resolveChatCharacterAvatar(character)} name={character.name}/><span className="phone-chat-owner-meta"><strong>{character.name}</strong><small>● 在线</small></span></div>:undefined} rightAction={!active&&!group?<button type="button" className="phone-chat-refresh-btn" aria-label="刷新角色聊天" disabled={busy||!snapshot} onClick={()=>void refresh()}><RefreshCw size={14} className={refreshing?"animate-spin":undefined}/><span>刷新</span></button>:<span className="phone-chat-header-avatar"><Avatar url={resolveChatCharacterAvatar(character)} name={character.name}/></span>}>
  
- {active||group?<div className="character-phone-thread-layout">{active?.peerType==="user"&&<p className="phone-chat-user-remark">他给你的备注：{active.remark||"暂未设置"}</p>}<div ref={log} className="character-phone-messages" role="log" aria-label="角色手机聊天记录">{(active?.messages??group?.messages??[]).map((message,index,messages)=>{const outgoing=message.direction==="outgoing",day=phoneMessageDay(message.timeLabel),proxy=outgoing&&(message.source==="proxy"||message.id.startsWith("phone_")&&!message.id.startsWith("phone_generated_"));return <Fragment key={message.id}>{day&&day!==phoneMessageDay(messages[index-1]?.timeLabel??"")&&<div className="phone-chat-date-divider">{day}</div>}<div className={`character-phone-message ${outgoing?"is-outgoing":""}`} key={message.id}>
+ {active||group?<div className="character-phone-thread-layout">{active?.peerType==="user"&&active.privacyLevel!=="fuzzy"&&<p className="phone-chat-user-remark">{active.isCurrentUser?"他给你的备注":"备注"}：{active.remark||"暂未设置"}</p>}<div ref={log} className="character-phone-messages" role="log" aria-label="角色手机聊天记录">{active?.privacyLevel==="fuzzy"?<div className="phone-chat-empty"><p>对方已启用隐私保护：此处仅显示「{active.preview||"与某人有往来"}」，具体聊天内容与身份细节已隐藏。</p></div>:<>{(active?.messages??group?.messages??[]).map((message,index,messages)=>{const outgoing=message.direction==="outgoing",day=phoneMessageDay(message.timeLabel),proxy=outgoing&&(message.source==="proxy"||message.id.startsWith("phone_")&&!message.id.startsWith("phone_generated_"));return <Fragment key={message.id}>{day&&day!==phoneMessageDay(messages[index-1]?.timeLabel??"")&&<div className="phone-chat-date-divider">{day}</div>}<div className={`character-phone-message ${outgoing?"is-outgoing":""}`} key={message.id}>
  <Avatar url={outgoing?resolveChatCharacterAvatar(character):active?peerAvatar(active):undefined} name={outgoing?character.name:message.authorLabel||name}/><div className="character-phone-message-col"><small>{outgoing?character.name:message.authorLabel||name}</small><div className={outgoing?"chat-bubble-role-user":"chat-bubble-role-assistant"}><MessageBubble msg={{id:message.id,sessionId:activeId||groupId||"",role:outgoing?"user":"assistant",content:message.text,status:"sent",createdAt:message.timeLabel}} characterId={outgoing?character.id:active?.peerCharacterId??character.id} charName={name} userName={character.name}/></div><div className="phone-chat-message-meta"><time>{phoneMessageTime(message.timeLabel)}</time>{proxy&&<span>由你代发</span>}</div></div></div></Fragment>;})}
  {active&&!active.messages.length&&<div className="phone-chat-empty"><p>{active.peerType==="character"?"还没有这段聊天记录，可以生成与此人的日常交流，也可以直接代他发消息。":"这里还没有消息，可以直接代他发送。"}</p>{active.peerType==="character"&&<button className="ui-btn" disabled={busy} onClick={()=>void refresh()}>生成这段聊天记录</button>}</div>}
- {busy&&active?.id===receivingId&&active&&controller.current&&<div className="character-phone-message"><Avatar url={peerAvatar(active)} name={active.name}/><div className="character-phone-message-col"><div className="chat-bubble-role-assistant">{stream||`${active.name}正在打字中…`}</div></div></div>}</div>
- {active&&<div className="character-phone-composer-wrap"><p className="character-phone-proxy-note">正在代{character.name}回复{active.name}</p><form className="character-phone-composer" onSubmit={e=>{e.preventDefault();void send();}}><input aria-label="代回复内容" value={drafts[active.id]??""} onChange={e=>setView(saveCharacterPhoneDraft(character.id,active.id,e.target.value))} disabled={busy} placeholder="代他回复…"/><button type="submit" disabled={busy||!drafts[active.id]?.trim()} aria-label="发送代回复"><ArrowUp size={18} strokeWidth={2.2}/></button></form>{active.pendingReply&&!busy&&<div className="phone-chat-receive-state" role="status"><span>{active.pendingReply.state==="stopped"?"接收已停止，已发消息保留":active.pendingReply.state==="failed"?"接收失败，已发消息保留":"等待接收对方回复"}</span><button className="ui-btn" onClick={()=>void receive(active.id)}>继续接收</button></div>}</div>}
+ {busy&&active?.id===receivingId&&active&&controller.current&&<div className="character-phone-message"><Avatar url={peerAvatar(active)} name={active.name}/><div className="character-phone-message-col"><div className="chat-bubble-role-assistant">{stream||`${active.name}正在打字中…`}</div></div></div>}</>}</div>
+ {active&&active.privacyLevel!=="fuzzy"&&!(active.peerType==="user"&&active.isCurrentUser===false)&&<div className="character-phone-composer-wrap"><p className="character-phone-proxy-note">正在代{character.name}回复{active.name}</p><form className="character-phone-composer" onSubmit={e=>{e.preventDefault();void send();}}><input aria-label="代回复内容" value={drafts[active.id]??""} onChange={e=>setView(saveCharacterPhoneDraft(character.id,active.id,e.target.value))} disabled={busy} placeholder="代他回复…"/><button type="submit" disabled={busy||!drafts[active.id]?.trim()} aria-label="发送代回复"><ArrowUp size={18} strokeWidth={2.2}/></button></form>{active.pendingReply&&!busy&&<div className="phone-chat-receive-state" role="status"><span>{active.pendingReply.state==="stopped"?"接收已停止，已发消息保留":active.pendingReply.state==="failed"?"接收失败，已发消息保留":"等待接收对方回复"}</span><button className="ui-btn" onClick={()=>void receive(active.id)}>继续接收</button></div>}</div>}
  </div>:<>
  {(tab==="messages"||tab==="contacts")&&<><div className="phone-chat-search"><h1>{tab==="contacts"?"Contacts":"Chats"}</h1><label className="chat-search-bar"><Search size={16}/><input className="chat-search-input" aria-label="搜索角色手机会话" value={query} onChange={e=>setQuery(e.target.value)} placeholder="搜索联系人"/></label></div>
  {notice&&<p className="phone-chat-update-notice" role="status">{notice}</p>}{snapshot&&conversations.some(item=>item.peerType==="character")&&!conversations.some(item=>item.peerType==="character"&&item.messages.length>0)&&<p className="phone-chat-empty">同世界联系人已载入，点击右上角「刷新」生成几段日常交流记录。</p>}

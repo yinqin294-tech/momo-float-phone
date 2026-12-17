@@ -12,6 +12,9 @@ import {
 } from "./memory-storage";
 import { resolveAuxiliaryApiConfig } from "./settings-storage";
 import { simpleLLMCall } from "./api-helpers";
+import { getActiveUserEntityId } from "./chat-scope-storage";
+import { filterMemoryEntriesForDialogue, resolveMemoryEntryOwnership } from "./data-access";
+import { dedupeEntityIds, extractRawUserId, makeCharEntityId, makeUserEntityId } from "./entity-id";
 
 const coreBuildingSet = new Set<string>();
 
@@ -40,10 +43,15 @@ function formatCoreTimelineForSummarization(
 export async function runCoreMemoryPipeline(
     characterId: string,
     characterName: string,
-    options?: { force?: boolean },
+    options?: { force?: boolean; targetUserId?: string | null },
 ): Promise<{ success: boolean; error?: string; rebuiltCount?: number }> {
     const config = loadMemoryConfig();
-    const allLongTermEntries = await loadMemoryEntriesByType(characterId, "long_term");
+    const rawLongTermEntries = await loadMemoryEntriesByType(characterId, "long_term");
+    const explicitUid = options?.targetUserId ? extractRawUserId(options.targetUserId) : null;
+    const targetUserEntity = explicitUid ? makeUserEntityId(explicitUid) : getActiveUserEntityId();
+    const allLongTermEntries = targetUserEntity
+        ? filterMemoryEntriesForDialogue(rawLongTermEntries, characterId, targetUserEntity)
+        : rawLongTermEntries;
 
     if (allLongTermEntries.length === 0) {
         return { success: false, error: "没有可用于总结核心记忆的长期记忆" };
@@ -55,8 +63,8 @@ export async function runCoreMemoryPipeline(
     }
 
     const afterTimestamp = options?.force ? undefined : (getLastCoreSummarizedTimestamp(characterId) ?? undefined);
-    const entries = allLongTermEntries
-        .filter(entry => !afterTimestamp || entry.createdAt > afterTimestamp)
+    const filteredSourceEntries = allLongTermEntries.filter(entry => !afterTimestamp || entry.createdAt > afterTimestamp);
+    const entries = filteredSourceEntries
         .map(entry => ({
             id: entry.id,
             timestamp: entry.createdAt,
@@ -120,6 +128,21 @@ export async function runCoreMemoryPipeline(
     }
     const sourceSessionIds = Array.from(new Set(entries.flatMap(entry => entry.sourceSessionIds)));
 
+    const sourceOwnerships = filteredSourceEntries.map(resolveMemoryEntryOwnership);
+    const distinctOwners = dedupeEntityIds(sourceOwnerships.map(item => item.ownerUserId));
+    const coreOwnerUserId = distinctOwners.length === 1
+        ? distinctOwners[0]
+        : (targetUserEntity || distinctOwners[0] || undefined);
+    const coreProvenance: MemoryEntry["provenance"] =
+        distinctOwners.length > 1 || sourceOwnerships.every(item => item.provenance === "unknown")
+            ? "unknown"
+            : (sourceOwnerships.every(item => item.provenance === "group") ? "group" : "direct");
+    const coreParticipantIds = dedupeEntityIds([
+        makeCharEntityId(characterId),
+        coreOwnerUserId,
+        ...filteredSourceEntries.flatMap(item => item.participantIds ?? []),
+    ]);
+
     const coreEntry: MemoryEntry = {
         id: `mem_core_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
         characterId,
@@ -129,6 +152,9 @@ export async function runCoreMemoryPipeline(
         importance: 0.95,
         createdAt: now,
         updatedAt: now,
+        ...(coreOwnerUserId ? { ownerUserId: coreOwnerUserId } : {}),
+        ...(coreParticipantIds.length ? { participantIds: coreParticipantIds } : {}),
+        provenance: coreProvenance,
         metadata: {
             summarizedLongTermEntries: entries.length,
             timeSpan: `${earliest} ~ ${latest}`,

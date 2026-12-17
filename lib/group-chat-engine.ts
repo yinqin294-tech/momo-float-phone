@@ -54,7 +54,9 @@ import {
     loadWorldBooks,
     loadRegexes,
 } from "./settings-storage";
-import { resolveChatAccountUserIdentity } from "./chat-scope-storage";
+import { getActiveChatActor, getActiveUserEntityId, resolveChatAccountUserIdentity } from "./chat-scope-storage";
+import { resolveSessionOwnership } from "./data-access";
+import { dedupeEntityIds } from "./entity-id";
 import { buildChineseThinkingPrompt, resolveChineseThinkingPrompt, withChineseThinkingPrompt } from "./chinese-thinking-prompt";
 import {
     assembleGroupPromptPayload,
@@ -325,7 +327,19 @@ async function buildGroupChatPromptMessages(
         ? []
         : (activeSlot.regexIds || []).map(id => allRegexes.find(r => r.id === id)).filter(Boolean) as typeof allRegexes;
 
-    const userIdentity = resolveChatAccountUserIdentity(session.chatAccountId, undefined, "group_chat");
+    const activeActor = getActiveChatActor();
+    const sessionOwnership = resolveSessionOwnership(session);
+    const activeUserEntityId = getActiveUserEntityId();
+    const targetUserEntityId = session.chatAccountId
+        ? (sessionOwnership.ownerUserIds[0] || activeActor.ownerUserEntityId)
+        : (activeUserEntityId || sessionOwnership.ownerUserIds[0] || null);
+    const allowedUserIds = dedupeEntityIds([
+        ...sessionOwnership.ownerUserIds,
+        ...(targetUserEntityId ? [targetUserEntityId] : []),
+    ]);
+    const userIdentity = session.chatAccountId
+        ? resolveChatAccountUserIdentity(session.chatAccountId, undefined, "group_chat")
+        : (activeActor.ownerIdentity || resolveChatAccountUserIdentity(session.chatAccountId, undefined, "group_chat"));
     const userName = userIdentity?.name ?? "用户";
     const baseAppTags = options?.appTags ?? ["group_chat", "text"];
     // 围观群：追加 spectator tag 激活围观语境条目（tags 子集过滤，老条目不受影响）。
@@ -360,6 +374,8 @@ async function buildGroupChatPromptMessages(
             appId: "group_chat", userName,
             excludeOfflineSessionId: options?.excludeOfflineSessionId,
             promptTimestampOptions: getPromptTimestampOptionsForTimeContext(memberTimeContext),
+            targetUserId: targetUserEntityId,
+            allowedUserIds,
         });
         timelines.set(charId, timeline);
         const { wbActivationContext } = prepareShortTermContext(charId, "group_chat", {
@@ -369,12 +385,14 @@ async function buildGroupChatPromptMessages(
             excludeOfflineSessionId: options?.excludeOfflineSessionId,
             chatAccountId: session.chatAccountId || null,
             promptTimestampOptions: getPromptTimestampOptionsForTimeContext(memberTimeContext),
+            targetUserId: targetUserEntityId,
+            allowedUserIds,
         });
         let coreMemories = "", longTermMemories = "";
         try {
             const [coreResults, results] = await Promise.all([
-                retrieveCoreMemoriesForPrompt(charId, memConfig),
-                retrieveMemoriesForPrompt(charId, wbActivationContext, memConfig),
+                retrieveCoreMemoriesForPrompt(charId, memConfig, { targetUserId: targetUserEntityId }),
+                retrieveMemoriesForPrompt(charId, wbActivationContext, memConfig, { targetUserId: targetUserEntityId }),
             ]);
             coreMemories = formatCoreMemories(coreResults);
             longTermMemories = formatLongTermMemories(results);
@@ -418,6 +436,8 @@ async function buildGroupChatPromptMessages(
         includeNativeToolHistory: usesNativeActions,
         chatAccountId: session.chatAccountId || null,
         promptTimestampOptions: groupPromptTimestampOptions,
+        targetUserId: targetUserEntityId,
+        allowedUserIds,
     });
     const promptHistory = applyVisionImagePromptLimit(
         truncatedAnnotatedHistory.map(msg => ({ ...msg })),
@@ -486,6 +506,8 @@ async function buildGroupChatPromptMessages(
         appTags: activeAppTags,
         userIdentity,
         userName,
+        targetUserId: targetUserEntityId,
+        allowedUserIds,
         groupName: session.groupName,
         memberNames: memberNames.join("、"),
         worldBookActivationContext: wbActivationContext,

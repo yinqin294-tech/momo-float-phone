@@ -1,10 +1,17 @@
 // lib/account-prompt.ts
 // 财务状态极简提示词注入：user 与 char 各一行，合计严格 ≤ 150 字，金额模糊为量感，绝不泄露密码
 
-import { computeNetAssets, formatFuzzyAmount, loadAccountProfileCold } from "./account-storage";
+import {
+  computeNetAssets,
+  formatFuzzyAmount,
+  loadAccountProfileCold,
+  resolveEffectiveUserAccountId,
+} from "./account-storage";
 import { getAccountLifeEffectSummary, settleAccountLazily } from "./account-settlement";
 import { listSubCardsHeldBy } from "./account-transactions";
 import { getCharAccountId, USER_ACCOUNT_ID, type AccountHotState } from "./account-types";
+import { getActiveUserEntityId } from "./chat-scope-storage";
+import { extractRawUserId, makeUserEntityId } from "./entity-id";
 import { settleFinanceLazily } from "./finance-bank-engine";
 import {
   computeAccountDemandTotal,
@@ -64,7 +71,10 @@ function buildSubCardBrief(hot: AccountHotState): string | null {
     }
     return used > 0 ? `副卡本月用${formatFuzzyAmount(used)}` : `开有${activeIssued.length}张副卡`;
   }
-  const held = listSubCardsHeldBy(hot.ownerKind === "user" ? USER_ACCOUNT_ID : hot.id.replace(/^char:/, ""));
+  const holderKey = hot.ownerKind === "user"
+    ? (hot.id === USER_ACCOUNT_ID ? USER_ACCOUNT_ID : hot.id)
+    : hot.id.replace(/^char:/, "");
+  const held = listSubCardsHeldBy(holderKey);
   if (held.length > 0) {
     return `持${held[0].ownerName.slice(0, 4)}副卡`;
   }
@@ -132,11 +142,21 @@ function buildRecentFinanceEventNote(
   charHot: AccountHotState,
   charFin: AccountFinanceHot,
   userFin: AccountFinanceHot,
+  targetUserAccountId: string,
+  targetUserEntityId?: string | null,
 ): string | null {
   const facts: string[] = [];
   // 用户若使用了角色签发的副卡，角色必定能看到这部分副卡消费流水（独立注入，避免被截断）
+  // 阶段 B1 多用户隔离：仅匹配当前对话目标用户持有的副卡，不把其他用户的副卡消费混进提示词
   const sevenDaysAgo = Date.now() - 7 * 86_400_000;
-  const userSubCards = charHot.subCards.filter(c => c.holderType === "user" || c.holderId === USER_ACCOUNT_ID);
+  const targetRawUid = targetUserEntityId ? extractRawUserId(targetUserEntityId) : null;
+  const userSubCards = charHot.subCards.filter(c => {
+    if (c.holderType !== "user" && c.holderId !== USER_ACCOUNT_ID && !c.holderId.startsWith("user:")) return false;
+    if (targetUserAccountId === USER_ACCOUNT_ID && c.holderId === USER_ACCOUNT_ID) return true;
+    if (targetUserEntityId && c.holderId === targetUserEntityId) return true;
+    if (targetRawUid && c.holderId === targetRawUid) return true;
+    return false;
+  });
   if (userSubCards.length > 0) {
     const userTags = new Set(userSubCards.map(c => `副卡·${c.holderName}`.slice(0, 16)));
     const recentSubEntries = charHot.ledger
@@ -226,10 +246,18 @@ function buildOneAccountLine(
  * - 严格保证【事件段优先于一行状态】：先保留购物事件段（≤60字）与金融副卡事件段，再按剩余预算分配 user/char 一行状态；
  * - 严禁泄露任何账户/银行卡密码明文、具体收货门牌或未签收神秘礼物商品名。
  */
-export function buildAccountPromptContext(characterId?: string, characterName?: string): string {
+export function buildAccountPromptContext(
+  characterId?: string,
+  characterName?: string,
+  targetUserId?: string | null,
+): string {
   try {
     const totalBudget = Math.min(900, Math.max(240, loadShopConfig().economyPromptBudget || 460));
-    const userRes = buildOneAccountLine(USER_ACCOUNT_ID, "用户经济");
+    const resolvedRawUid = targetUserId ? extractRawUserId(targetUserId) : null;
+    const targetUserEntity = resolvedRawUid ? makeUserEntityId(resolvedRawUid) : getActiveUserEntityId();
+    // 阶段 B 期间：默认绑定用户别名映射到旧 "user" 账户，非默认用户使用各自独立账户 "user:<id>"
+    const effectiveUserAccountId = resolveEffectiveUserAccountId(targetUserEntity);
+    const userRes = buildOneAccountLine(effectiveUserAccountId, "用户经济");
     if (!characterId) {
       return truncateSmart(userRes.line, totalBudget);
     }
@@ -242,9 +270,15 @@ export function buildAccountPromptContext(characterId?: string, characterName?: 
     const charRes = buildOneAccountLine(charAccountId, charLabel, { includeSecurityHint: true });
 
     // 1. 优先构建事件段（事件段优先于一行状态）
-    const shopEvent = buildShopEventPromptNote(characterId);
+    const shopEvent = buildShopEventPromptNote(characterId, effectiveUserAccountId);
     const shopEventLine = shopEvent ? truncateSmart(shopEvent, MAX_SHOP_EVENT_CHARS) : null;
-    const finEventLine = buildRecentFinanceEventNote(charRes.hot, charRes.fin, userRes.fin);
+    const finEventLine = buildRecentFinanceEventNote(
+      charRes.hot,
+      charRes.fin,
+      userRes.fin,
+      effectiveUserAccountId,
+      targetUserEntity,
+    );
     // 阶段 C：有世界事件触发时才追加一小段「世界动态」，严格 ≤ 60 字
     const worldDynamicsLine = buildWorldDynamicsPromptNote(characterId) || null;
 

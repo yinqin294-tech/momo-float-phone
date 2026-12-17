@@ -2,12 +2,15 @@
 // 冷热分离持久化：acct:<id>（热数据 ≤8KB，600ms 防抖写盘）与 prof:<id>（冷数据，仅创建/编辑写）
 
 import { kvGet, kvKeysWithPrefix, kvRemove, kvSet, registerDynamicPrefix } from "./kv-db";
-import type {
-  AccountHotState,
-  AccountLedgerEntry,
-  AccountNoticeDetail,
-  AccountProfileCold,
-  NonCashAsset,
+import { loadBindingConfig, loadUserIdentities } from "./settings-storage";
+import {
+  USER_ACCOUNT_ID,
+  parseAccountId,
+  type AccountHotState,
+  type AccountLedgerEntry,
+  type AccountNoticeDetail,
+  type AccountProfileCold,
+  type NonCashAsset,
 } from "./account-types";
 
 export const ACCOUNT_HOT_PREFIX = "acct:";
@@ -327,18 +330,58 @@ export function emitCardDeclinedEvent(detail: {
   });
 }
 
+// ── 阶段 B 账户别名映射（默认绑定用户账户 === 旧固定 "user" 账户，避免现有余额消失或分裂） ──
+
+/** 获取全局默认绑定用户的裸 ID（未绑定时取首个身份）。 */
+export function getDefaultBoundUserIdForAccountAlias(): string | null {
+  if (typeof window === "undefined") return null;
+  const identities = loadUserIdentities();
+  if (identities.length === 0) return null;
+  const boundId = loadBindingConfig().globalDefaults.userIdentityId;
+  if (boundId && identities.some(item => item.id === boundId)) {
+    return boundId;
+  }
+  return identities[0]?.id ?? null;
+}
+
+/**
+ * 阶段 B 期间的存储账户 ID 归一：
+ * - 若传入的账户是默认绑定用户的 "user:<defaultId>"，映射回旧固定键 "user"，
+ *   确保现有余额/流水/密码原样延续不分裂，真正按用户拆分留待阶段 C；
+ * - 其他用户使用独立键 "user:<otherId>"；角色保持 "char:<id>"。
+ */
+export function resolveStorageAccountId(accountId: string): string {
+  const parsed = parseAccountId(accountId);
+  if (parsed.kind !== "user") return accountId;
+  if (parsed.isLegacyUser || !parsed.userId) return USER_ACCOUNT_ID;
+  const defaultUid = getDefaultBoundUserIdForAccountAlias();
+  if (defaultUid && parsed.userId === defaultUid) {
+    return USER_ACCOUNT_ID;
+  }
+  return `user:${parsed.userId}`;
+}
+
+/** 根据用户裸 ID 或实体 ID 解析其阶段 B 生效的存储账户 ID（默认用户返回 "user"，其他用户返回 "user:<id>"）。 */
+export function resolveEffectiveUserAccountId(userIdOrEntity?: string | null): string {
+  const clean = typeof userIdOrEntity === "string" ? userIdOrEntity.trim() : "";
+  if (!clean || clean === USER_ACCOUNT_ID) return USER_ACCOUNT_ID;
+  const normalized = clean.startsWith("user:") ? clean : `user:${clean}`;
+  return resolveStorageAccountId(normalized);
+}
+
 // ── 读写 API（热数据 600ms 防抖，冷数据即时写） ─────────────────────────────
 
 export function loadAccountHot(accountId: string): AccountHotState | null {
-  const cached = hotCache.get(accountId);
+  const storageId = resolveStorageAccountId(accountId);
+  const cached = hotCache.get(storageId);
   if (cached) return cached;
   if (typeof window === "undefined") return null;
-  const raw = kvGet(ACCOUNT_HOT_PREFIX + accountId);
+  const raw = kvGet(ACCOUNT_HOT_PREFIX + storageId);
   if (!raw) return null;
   try {
     const parsed = JSON.parse(raw) as AccountHotState;
     if (!parsed || typeof parsed !== "object" || typeof parsed.id !== "string") return null;
-    hotCache.set(accountId, parsed);
+    hotCache.set(storageId, parsed);
     return parsed;
   } catch {
     return null;
@@ -346,8 +389,10 @@ export function loadAccountHot(accountId: string): AccountHotState | null {
 }
 
 export function saveAccountHot(state: AccountHotState, options?: { immediate?: boolean }): AccountHotState {
+  const storageId = resolveStorageAccountId(state.id);
   const normalized = trimHotStateToBudget({
     ...state,
+    id: storageId,
     updatedAt: new Date().toISOString(),
   });
   hotCache.set(normalized.id, normalized);
@@ -384,7 +429,7 @@ export function saveAccountHot(state: AccountHotState, options?: { immediate?: b
 
 export function flushAccountStorage(accountId?: string): void {
   if (typeof window === "undefined") return;
-  const ids = accountId ? [accountId] : Array.from(pendingHotWrites.keys());
+  const ids = accountId ? [resolveStorageAccountId(accountId)] : Array.from(pendingHotWrites.keys());
   for (const id of ids) {
     const timer = pendingHotTimers.get(id);
     if (timer) {
@@ -400,15 +445,16 @@ export function flushAccountStorage(accountId?: string): void {
 }
 
 export function loadAccountProfileCold(accountId: string): AccountProfileCold | null {
-  const cached = coldCache.get(accountId);
+  const storageId = resolveStorageAccountId(accountId);
+  const cached = coldCache.get(storageId);
   if (cached) return cached;
   if (typeof window === "undefined") return null;
-  const raw = kvGet(ACCOUNT_COLD_PREFIX + accountId);
+  const raw = kvGet(ACCOUNT_COLD_PREFIX + storageId);
   if (!raw) return null;
   try {
     const parsed = JSON.parse(raw) as AccountProfileCold;
     if (!parsed || typeof parsed !== "object" || typeof parsed.id !== "string") return null;
-    coldCache.set(accountId, parsed);
+    coldCache.set(storageId, parsed);
     return parsed;
   } catch {
     return null;
@@ -417,8 +463,10 @@ export function loadAccountProfileCold(accountId: string): AccountProfileCold | 
 
 /** 冷数据只在创建与编辑画像/密码时写入 */
 export function saveAccountProfileCold(profile: AccountProfileCold): AccountProfileCold {
+  const storageId = resolveStorageAccountId(profile.id);
   const next: AccountProfileCold = {
     ...profile,
+    id: storageId,
     nonCash: profile.nonCash.slice(0, ACCOUNT_MAX_NON_CASH),
     updatedAt: new Date().toISOString(),
   };
@@ -431,18 +479,19 @@ export function saveAccountProfileCold(profile: AccountProfileCold): AccountProf
 }
 
 export function deleteAccountData(accountId: string): void {
-  hotCache.delete(accountId);
-  coldCache.delete(accountId);
-  const timer = pendingHotTimers.get(accountId);
+  const storageId = resolveStorageAccountId(accountId);
+  hotCache.delete(storageId);
+  coldCache.delete(storageId);
+  const timer = pendingHotTimers.get(storageId);
   if (timer) {
     clearTimeout(timer);
-    pendingHotTimers.delete(accountId);
+    pendingHotTimers.delete(storageId);
   }
-  pendingHotWrites.delete(accountId);
+  pendingHotWrites.delete(storageId);
   if (typeof window !== "undefined") {
-    kvRemove(ACCOUNT_HOT_PREFIX + accountId);
-    kvRemove(ACCOUNT_COLD_PREFIX + accountId);
-    emitAccountUpdated(accountId);
+    kvRemove(ACCOUNT_HOT_PREFIX + storageId);
+    kvRemove(ACCOUNT_COLD_PREFIX + storageId);
+    emitAccountUpdated(storageId);
   }
 }
 

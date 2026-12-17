@@ -4,6 +4,8 @@ import { kvGet, kvSet, registerKvMigration } from "./kv-db";
 import type { Character } from "./character-types";
 import type { MomentComment, MomentLike, MomentPost } from "./moments-types";
 import { loadUserIdentities, resolveUserIdentity } from "./settings-storage";
+import { extractRawUserId, makeCharEntityId, makeUserEntityId } from "./entity-id";
+import { resolvePrivacyPolicy } from "./privacy-settings";
 
 const CHARACTER_WORLDS_KEY = "ai_phone_character_worlds_v1";
 export const CHARACTER_WORLDS_UPDATED_EVENT = "character-worlds-updated";
@@ -436,7 +438,7 @@ export function getVisibleMomentLikesForCharacter(post: MomentPost, viewerCharac
     });
 }
 
-export function formatCharacterRelationsForPrompt(characterId: string): string {
+export function formatCharacterRelationsForPrompt(characterId: string, targetUserId?: string | null): string {
     const groups = loadCharacterWorldGroups();
     const group = groups.find(item => item.memberIds.includes(characterId)) ?? null;
     if (!group) return "";
@@ -445,10 +447,14 @@ export function formatCharacterRelationsForPrompt(characterId: string): string {
     if (!hasWorldSetup) return "";
 
     const characters = loadCharacters();
-    const userIdentity = resolveUserIdentity(characterId);
+    const identities = loadUserIdentities();
+    const explicitRawUid = targetUserId ? extractRawUserId(targetUserId) : null;
+    const userIdentity = (explicitRawUid
+        ? identities.find(identity => identity.id === explicitRawUid)
+        : null) || resolveUserIdentity(characterId);
     const userName = userIdentity?.name?.trim() || "用户";
     const nameById = new Map(characters.map(character => [character.id, character.name]));
-    for (const identity of loadUserIdentities()) {
+    for (const identity of identities) {
         nameById.set(getCharacterWorldUserNodeId(identity.id), identity.name?.trim() || "用户");
     }
     // 标注哪些同世界角色已是用户好友——供「推荐联系人」判断是否还需要发名片
@@ -470,7 +476,16 @@ export function formatCharacterRelationsForPrompt(characterId: string): string {
         lines.push(`同世界角色：${memberNames.join("、")}。`);
     }
 
+    const currentUserId = userIdentity?.id ?? null;
+    const charEntity = makeCharEntityId(characterId);
     for (const relation of group.relations) {
+        // 阶段 B1 多用户隔离：涉及其他用户节点的关系边，按那位用户对该角色的隐私设置决定是否带入粗粒度关系事实
+        const fromUid = getCharacterWorldUserIdentityId(relation.fromCharacterId);
+        const toUid = getCharacterWorldUserIdentityId(relation.toCharacterId);
+        const otherUids = [fromUid, toUid].filter((uid): uid is string => Boolean(uid && uid !== currentUserId));
+        if (otherUids.some(uid => !resolvePrivacyPolicy(makeUserEntityId(uid), charEntity).shareCoarseRelationFacts)) {
+            continue;
+        }
         const fromName = nameById.get(relation.fromCharacterId);
         const toName = nameById.get(relation.toCharacterId);
         if (!fromName || !toName) continue;

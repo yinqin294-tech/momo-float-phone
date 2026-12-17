@@ -12,6 +12,11 @@ import { loadMomentPosts, loadMomentComments } from "./moments-storage";
 import { loadCharacters } from "./character-storage";
 import { resolveUserIdentity } from "./settings-storage";
 import { resolveChatAccountUserIdentity } from "./chat-scope-storage";
+import {
+    filterPromptCandidatesByOwnership,
+    resolveSessionOwnership,
+} from "./data-access";
+import { dedupeEntityIds, extractRawUserId, makeUserEntityId } from "./entity-id";
 import { loadMemoryConfig } from "./memory-storage";
 import type { MemoryConfig } from "./memory-types";
 import { estimateTokens } from "./token-counter";
@@ -81,6 +86,9 @@ export type NativeTimelineEntry = {
     customAppId?: string;
     customAppName?: string;
     customAppLabel?: string;
+    /** 阶段 B1 多用户隔离：该条短期事件归属的主用户实体 ID 与参与方列表 */
+    ownerUserId?: string;
+    participantIds?: string[];
 };
 
 export type NativeMomentComment = {
@@ -115,6 +123,8 @@ export type UnifiedRecentItem =
         sourceApp: NativeTimelineEntry["sourceApp"];
         sourceTag: string;
         text: string;
+        ownerUserId?: string;
+        participantIds?: string[];
     }
     | {
         kind: "history";
@@ -190,6 +200,9 @@ function* assembleNativeTimeline(
         signal?: AbortSignal;
         timeAware?: boolean;
         promptTimestampOptions?: PromptTimestampOptions;
+        /** 阶段 B1 多用户隔离：当前对话的目标主用户 ID 与允许用户列表（会话级过滤，不逐条判隐私） */
+        targetUserId?: string | null;
+        allowedUserIds?: string[];
     }
 ): Generator<void, NativeTimelineEntry[], void> {
     const entries: NativeTimelineEntry[] = [];
@@ -199,6 +212,36 @@ function* assembleNativeTimeline(
     const charName = chars.find(c => c.id === characterId)?.name ?? "角色";
     const timeAware = resolvePromptTimeAware(options?.timeAware);
     const timestampOptions = options?.promptTimestampOptions;
+
+    const explicitTargetRaw = options?.targetUserId ? extractRawUserId(options.targetUserId) : null;
+    const targetUserEntity = explicitTargetRaw ? makeUserEntityId(explicitTargetRaw) : null;
+    const allowedUserEntities = dedupeEntityIds([
+        ...(targetUserEntity ? [targetUserEntity] : []),
+        ...(options?.allowedUserIds ?? []).map(id => {
+            const raw = extractRawUserId(id);
+            return raw ? makeUserEntityId(raw) : id;
+        }),
+    ]);
+    const hasUserIsolationFilter = allowedUserEntities.length > 0;
+    const checkSessionAllowed = (session: import("./chat-storage").ChatSession, label: string): ReturnType<typeof resolveSessionOwnership> | null => {
+        const ownership = resolveSessionOwnership(session);
+        if (!hasUserIsolationFilter) return ownership;
+        const guard = filterPromptCandidatesByOwnership([{
+            id: session.id,
+            kind: "chat_history",
+            payload: session.id,
+            characterId,
+            ownerUserIds: ownership.ownerUserIds,
+            participantIds: ownership.participantIds,
+            summaryLabel: label,
+        }], {
+            characterId,
+            targetUserId: targetUserEntity,
+            allowedUserIds: allowedUserEntities,
+            sourceLabel: `short_term:${options?.appId || "timeline"}`,
+        });
+        return guard.allowed.length > 0 ? ownership : null;
+    };
 
     // ── Chat messages ──
     const sessions = loadChatSessions();
@@ -210,8 +253,10 @@ function* assembleNativeTimeline(
     const directSessions = sessions.filter(s => !s.isGroup && s.contactId === characterId && matchesChatAccount(s) && s.id !== options?.excludeChatSessionId);
     const groupSessions = sessions.filter(s => s.isGroup && s.participantIds?.includes(characterId) && matchesChatAccount(s));
 
-    // Process group sessions
+    // Process group sessions (会话级一次归属与隐私判定，不逐条消息判断)
     for (const gs of groupSessions) {
+        const gsOwnership = checkSessionAllowed(gs, `group:${gs.groupName || gs.id}`);
+        if (!gsOwnership) continue;
         const sessionUserName = resolveChatAccountUserIdentity(gs.chatAccountId, undefined, "group_chat")?.name || gs.userNickname || userName;
         const messages = loadChatMessages(gs.id);
         for (const msg of messages) {
@@ -302,11 +347,15 @@ function* assembleNativeTimeline(
                 groupName: gs.groupName || "群聊",
                 timestamp: msg.createdAt,
                 content: `${msgLabel} ${sender}: ${content}`,
+                ...(gsOwnership.ownerUserIds[0] ? { ownerUserId: gsOwnership.ownerUserIds[0] } : {}),
+                ...(gsOwnership.participantIds.length ? { participantIds: gsOwnership.participantIds } : {}),
             });
         }
     }
 
     for (const session of directSessions) {
+        const directOwnership = checkSessionAllowed(session, `direct:${session.id}`);
+        if (!directOwnership) continue;
         const sessionUserName = resolveChatAccountUserIdentity(session.chatAccountId, characterId, "chat")?.name || session.userNickname || userName;
         const messages = loadChatMessages(session.id);
         for (const msg of messages) {
@@ -430,6 +479,8 @@ function* assembleNativeTimeline(
                 authorType: msg.role === "user" ? "user" : "character",
                 timestamp: msg.createdAt,
                 content: `${msgLabel} ${sender}: ${content}`,
+                ...(directOwnership.ownerUserIds[0] ? { ownerUserId: directOwnership.ownerUserIds[0] } : {}),
+                ...(directOwnership.participantIds.length ? { participantIds: directOwnership.participantIds } : {}),
             });
         }
     }
@@ -1054,6 +1105,9 @@ export function prepareShortTermContext(
         afterTimestamp?: string;
         timeAware?: boolean;
         promptTimestampOptions?: PromptTimestampOptions;
+        /** 阶段 B1 多用户隔离：当前对话目标主用户 ID 与允许用户列表 */
+        targetUserId?: string | null;
+        allowedUserIds?: string[];
     },
 ): {
     recentBlocks: RecentBlock[];
@@ -1072,6 +1126,8 @@ export function prepareShortTermContext(
         afterTimestamp: options?.afterTimestamp,
         timeAware,
         promptTimestampOptions: options?.promptTimestampOptions,
+        targetUserId: options?.targetUserId,
+        allowedUserIds: options?.allowedUserIds,
     });
 
     const memConfig = loadMemoryConfig();
@@ -1295,6 +1351,8 @@ export function prepareShortTermContext(
                 sourceApp: meta.entry.sourceApp,
                 sourceTag: meta.sourceTag,
                 text: meta.entry.content,
+                ...(meta.entry.ownerUserId ? { ownerUserId: meta.entry.ownerUserId } : {}),
+                ...(meta.entry.participantIds?.length ? { participantIds: meta.entry.participantIds } : {}),
             });
             continue;
         }
@@ -1327,6 +1385,9 @@ export function prepareGroupShortTermContext(
         timelines?: Map<string, NativeTimelineEntry[]>;
         timeAware?: boolean;
         promptTimestampOptions?: PromptTimestampOptions;
+        /** 阶段 B1 多用户隔离：当前群聊目标主用户与允许用户列表 */
+        targetUserId?: string | null;
+        allowedUserIds?: string[];
     },
 ): {
     truncatedHistory: ChatMessage[];
@@ -1349,6 +1410,8 @@ export function prepareGroupShortTermContext(
             chatAccountId: undefined,
             timeAware,
             promptTimestampOptions: options?.promptTimestampOptions,
+            targetUserId: options?.targetUserId,
+            allowedUserIds: options?.allowedUserIds,
         });
         timeline = filterTimelineByAllowedSources(mergeShortMemoryEntries(characterId, timeline), allowed);
         for (const entry of timeline) {
@@ -1546,6 +1609,8 @@ export function prepareGroupShortTermContext(
                                                                     entry.sourceApp === "chat" ? "recent_chat" : "recent_events"
                 ),
                 text: entry.content,
+                ...(entry.ownerUserId ? { ownerUserId: entry.ownerUserId } : {}),
+                ...(entry.participantIds?.length ? { participantIds: entry.participantIds } : {}),
             });
             continue;
         }

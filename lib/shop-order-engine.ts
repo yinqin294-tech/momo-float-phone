@@ -1803,9 +1803,13 @@ export function buildShopOneLineStatus(accountId: string): string | null {
 }
 
 /** 阶段 D 提示词收尾：购物事件段严格 ≤ 60 字，覆盖包裹到达、延误、礼物、大促、退款，严禁泄露具体门牌与神秘礼物商品名 */
-export function buildShopEventPromptNote(characterId?: string): string | null {
-  ensureSaleCouponsAndEventsForAccount(USER_ACCOUNT_ID);
-  reconcileShopOrdersLazily(USER_ACCOUNT_ID);
+export function buildShopEventPromptNote(
+  characterId?: string,
+  userAccountId: string = USER_ACCOUNT_ID,
+): string | null {
+  const effectiveUserAcctId = userAccountId || USER_ACCOUNT_ID;
+  ensureSaleCouponsAndEventsForAccount(effectiveUserAcctId);
+  reconcileShopOrdersLazily(effectiveUserAcctId);
   const facts: string[] = [];
   const threeDaysAgo = Date.now() - 3 * 86_400_000;
 
@@ -1833,7 +1837,7 @@ export function buildShopEventPromptNote(characterId?: string): string | null {
     }
     collectFrom(charAcctId, "");
   }
-  collectFrom(USER_ACCOUNT_ID, "用户");
+  collectFrom(effectiveUserAcctId, "用户");
 
   if (facts.length === 0) return null;
   const combined = `购物动态：${facts.slice(0, 2).join("；")}`;

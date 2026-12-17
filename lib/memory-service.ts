@@ -6,22 +6,41 @@ import { loadMemoryEntriesByType } from "./memory-storage";
 import { resolveAuxiliaryApiConfig } from "./settings-storage";
 import { generateEmbedding, resolveEmbeddingModel, cosineSimilarity } from "./memory-embedding";
 import { estimateTokens } from "./token-counter";
+import { getActiveUserEntityId } from "./chat-scope-storage";
+import { filterMemoryEntriesForDialogue } from "./data-access";
+
+export type RetrieveMemoriesOptions = {
+    /** 当前对话目标主用户 ID（裸 ID 或 "user:<id>"）；未传时默认取当前操作用户 */
+    targetUserId?: string | null;
+    /** 仅特殊管理视图使用：显式跳过跨用户隔离过滤 */
+    bypassUserIsolation?: boolean;
+};
 
 /**
  * Retrieve relevant long-term memories for prompt injection.
  * Strategy:
- *   1. Total tokens <= longTermTokenBudget → return all
- *   2. Over budget + embedding API configured → vector-rank, fill until budget
- *   3. Over budget + no embedding → time-sorted (newest first), fill until budget
+ *   1. Filter by targetUserId + privacy policy (legacy unknown memories stay bound to default user only)
+ *   2. Total tokens <= longTermTokenBudget → return all
+ *   3. Over budget + embedding API configured → vector-rank, fill until budget
+ *   4. Over budget + no embedding → time-sorted (newest first), fill until budget
  * Embedding API is resolved from auxiliary binding (global, not per-character).
  */
 export async function retrieveMemoriesForPrompt(
     characterId: string,
     currentContext: string,
-    config: MemoryConfig
+    config: MemoryConfig,
+    options?: RetrieveMemoriesOptions,
 ): Promise<MemoryEntry[]> {
-    const longTermEntries = await loadMemoryEntriesByType(characterId, "long_term");
-    if (longTermEntries.length === 0 || !currentContext.trim()) return [];
+    const rawEntries = await loadMemoryEntriesByType(characterId, "long_term");
+    if (rawEntries.length === 0 || !currentContext.trim()) return [];
+
+    const effectiveTargetUserId = options?.bypassUserIsolation
+        ? null
+        : (options?.targetUserId !== undefined ? options.targetUserId : getActiveUserEntityId());
+    const longTermEntries = effectiveTargetUserId
+        ? filterMemoryEntriesForDialogue(rawEntries, characterId, effectiveTargetUserId)
+        : rawEntries;
+    if (longTermEntries.length === 0) return [];
 
     const budget = config.longTermTokenBudget;
 
@@ -63,8 +82,17 @@ export async function retrieveMemoriesForPrompt(
 export async function retrieveCoreMemoriesForPrompt(
     characterId: string,
     config: MemoryConfig,
+    options?: RetrieveMemoriesOptions,
 ): Promise<MemoryEntry[]> {
-    const coreEntries = await loadMemoryEntriesByType(characterId, "core");
+    const rawCoreEntries = await loadMemoryEntriesByType(characterId, "core");
+    if (rawCoreEntries.length === 0) return [];
+
+    const effectiveTargetUserId = options?.bypassUserIsolation
+        ? null
+        : (options?.targetUserId !== undefined ? options.targetUserId : getActiveUserEntityId());
+    const coreEntries = effectiveTargetUserId
+        ? filterMemoryEntriesForDialogue(rawCoreEntries, characterId, effectiveTargetUserId)
+        : rawCoreEntries;
     if (coreEntries.length === 0) return [];
 
     const sorted = [...coreEntries].sort((a, b) => {

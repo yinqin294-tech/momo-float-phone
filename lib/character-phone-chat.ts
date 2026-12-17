@@ -1,9 +1,11 @@
 import {loadCharacters} from "./character-storage";
 import {getCharacterWorldGroup} from "./character-world-storage";
-import {loadChatScope} from "./chat-scope-storage";
-import {createOrGetSession,hydrateChatStorage,loadChatMessages,loadChatSessions,pushChatMessage,getChatMessagePreview} from "./chat-storage";
+import {getActiveChatActor,getActiveUserEntityId,loadChatScope} from "./chat-scope-storage";
+import {createOrGetSession,hydrateChatStorage,loadChatMessages,loadChatSessionsForObserver,pushChatMessage,getChatMessagePreview} from "./chat-storage";
 import {chatDb} from "./chat-db";
-import {loadApiConfigs,loadBindingConfig,resolveBinding,resolveUserIdentity} from "./settings-storage";
+import {loadApiConfigs,loadBindingConfig,loadUserIdentities,resolveBinding,resolveUserIdentity} from "./settings-storage";
+import {createCharacterObserver} from "./data-access";
+import {extractRawUserId,makeUserEntityId} from "./entity-id";
 import {sendLLMStreamRequest} from "./chat-engine";
 import {loadPhoneSnapshot,savePhoneSnapshot,updatePhoneSnapshot,updatePhoneSnapshotPair,recordCharacterPhoneChatMemory} from "./checkphone-storage";
 import {cleanStreamText} from "./stream-preview";
@@ -15,19 +17,108 @@ export const PHONE_CHAT_CHANGED="character-phone-chat-updated";
 const id=()=>globalThis.crypto.randomUUID();
 const norm=(name:string)=>name.normalize("NFKC").replace(/\s/g,"").toLowerCase();
 export function characterPhoneContacts(owner:Character,payload?:CheckPhoneChatPayload|null):CheckPhoneChatConversation[]{
- const chars=loadCharacters(),world=getCharacterWorldGroup(owner.id),user=resolveUserIdentity(owner.id,"checkphone");
+ const chars=loadCharacters(),world=getCharacterWorldGroup(owner.id),identities=loadUserIdentities();
+ const activeActor=getActiveChatActor();
+ const activeUserEntity=activeActor.ownerUserEntityId??getActiveUserEntityId();
+ const currentUser=activeActor.identity??resolveUserIdentity(owner.id,"checkphone");
  const account=loadChatScope().chatAccountId;
- const direct=loadChatSessions().find(session=>!session.isGroup&&session.contactId===owner.id&&(session.chatAccountId??null)===(account??null));
  const old=payload?.conversations??[];
- const userKey=JSON.stringify([account??null,user?.id??null]);
- const userOld=old.find(item=>item.peerType==="user"&&item.peerUserKey===userKey||!!direct&&item.id===`real_conv_${direct.id}`);
- const real=direct?loadChatMessages(direct.id).filter(m=>m.role!=="system"&&!m.isRetracted).slice(-80).map(m=>({id:m.id,text:getChatMessagePreview(m)||m.content,timeLabel:m.createdAt,direction:m.role==="user"?"incoming" as const:"outgoing" as const,source:m.mediaData?.characterPhoneOperationId?"proxy" as const:undefined})):[];
- const userRow:CheckPhoneChatConversation={...userOld,id:userOld?.id??(direct?`real_conv_${direct.id}`:`phone_user_${user?.id??"default"}_${account??"main"}`),peerType:"user",peerUserKey:userKey,name:user?.name||"用户",remark:direct?.characterRemarkForUser?.trim()||userOld?.remark?.trim()||(payload?.userRemarkKey===userKey?payload.userRemark?.trim():undefined)||undefined,pinned:true,preview:real.at(-1)?.text||userOld?.preview||"与用户的对话",timeLabel:real.at(-1)?.timeLabel||userOld?.timeLabel||"",tagLabel:"真实会话",messages:real.length?real:userOld?.messages??[]};
+
+ // 阶段 B1 多用户隔离：统一经角色视角观察者入口读取会话，只包含该角色参与且按隐私允许的记录
+ const observer=createCharacterObserver(owner.id,activeUserEntity);
+ const visibleDirectEntries=loadChatSessionsForObserver(observer)
+  .filter(({session})=>!session.isGroup&&session.contactId===owner.id);
+
+ const identityByEntity=new Map(identities.map(item=>[makeUserEntityId(item.id),item]));
+ const userRows:CheckPhoneChatConversation[]=[];
+ let hasCurrentUserRow=false;
+
+ for(const {session,decision} of visibleDirectEntries){
+  const ownerEntity=decision.ownerUserIds[0]??activeUserEntity??undefined;
+  const isCurrent=Boolean(decision.isOwn&&(!activeUserEntity||!ownerEntity||ownerEntity===activeUserEntity)&&(session.chatAccountId??null)===(account??null));
+  if(isCurrent)hasCurrentUserRow=true;
+  const ownerIdentity=ownerEntity?identityByEntity.get(ownerEntity):undefined;
+  const rawUid=ownerEntity?extractRawUserId(ownerEntity):null;
+  const userKey=JSON.stringify([session.chatAccountId??null,rawUid??null]);
+  const userOld=old.find(item=>item.id===`real_conv_${session.id}`||(item.peerType==="user"&&item.peerUserKey===userKey));
+
+  if(decision.level==="fuzzy"){
+   // 模糊隐私档位：不暴露对方真实姓名、备注、头像和具体聊天内容
+   userRows.push({
+    id:`real_conv_${session.id}`,
+    peerType:"user",
+    peerUserKey:userKey,
+    peerUserId:ownerEntity,
+    privacyLevel:"fuzzy",
+    isCurrentUser:false,
+    name:"某人",
+    preview:decision.maskedSummary||"与某人有往来",
+    timeLabel:session.updatedAt||"",
+    tagLabel:"隐私保护",
+    pinned:false,
+    messages:[],
+   });
+   continue;
+  }
+
+  const real=loadChatMessages(session.id)
+   .filter(m=>m.role!=="system"&&!m.isRetracted)
+   .slice(-80)
+   .map(m=>({
+    id:m.id,
+    text:getChatMessagePreview(m)||m.content,
+    timeLabel:m.createdAt,
+    direction:m.role==="user"?"incoming" as const:"outgoing" as const,
+    source:m.mediaData?.characterPhoneOperationId?"proxy" as const:undefined,
+   }));
+  const displayName=isCurrent
+   ?(currentUser?.name||ownerIdentity?.name||"用户")
+   :(ownerIdentity?.name||session.userNickname||"用户");
+  userRows.push({
+   ...userOld,
+   id:userOld?.id??`real_conv_${session.id}`,
+   peerType:"user",
+   peerUserKey:userKey,
+   peerUserId:ownerEntity,
+   privacyLevel:"full",
+   isCurrentUser:isCurrent,
+   name:displayName,
+   remark:session.characterRemarkForUser?.trim()||userOld?.remark?.trim()||(payload?.userRemarkKey===userKey?payload.userRemark?.trim():undefined)||undefined,
+   pinned:isCurrent,
+   preview:real.at(-1)?.text||userOld?.preview||"与用户的对话",
+   timeLabel:real.at(-1)?.timeLabel||userOld?.timeLabel||session.updatedAt||"",
+   tagLabel:isCurrent?"真实会话":"其他用户",
+   messages:real.length?real:userOld?.messages??[],
+  });
+ }
+
+ // 若当前操作用户与该角色尚未建立私聊会话，仍保留入口行供代发/发起对话
+ if(!hasCurrentUserRow){
+  const userKey=JSON.stringify([account??null,activeActor.ownerUserId??currentUser?.id??null]);
+  const userOld=old.find(item=>item.peerType==="user"&&item.peerUserKey===userKey);
+  userRows.unshift({
+   ...userOld,
+   id:userOld?.id??`phone_user_${activeActor.ownerUserId??currentUser?.id??"default"}_${account??"main"}`,
+   peerType:"user",
+   peerUserKey:userKey,
+   peerUserId:activeUserEntity??undefined,
+   privacyLevel:"full",
+   isCurrentUser:true,
+   name:currentUser?.name||"用户",
+   remark:userOld?.remark?.trim()||(payload?.userRemarkKey===userKey?payload.userRemark?.trim():undefined)||undefined,
+   pinned:true,
+   preview:userOld?.preview||"与用户的对话",
+   timeLabel:userOld?.timeLabel||"",
+   tagLabel:"真实会话",
+   messages:userOld?.messages??[],
+  });
+ }
+
  const known=chars.filter(char=>char.id!==owner.id&&world?.memberIds.includes(char.id));
  const rows=known.map(char=>{const prior=old.find(item=>item.peerCharacterId===char.id||norm(item.name)===norm(char.name));return {...prior,id:prior?.id??`phone_char_${char.id}`,peerCharacterId:char.id,peerType:"character" as const,name:char.name,preview:prior?.preview||"同世界角色",timeLabel:prior?.timeLabel||"",tagLabel:prior?.tagLabel||"同世界",messages:prior?.messages??[]};});
- const reserved=new Set([norm(userRow.name),...chars.map(char=>norm(char.name))]);
+ const reserved=new Set([...userRows.map(row=>norm(row.name)),...identities.map(item=>norm(item.name||"")),...chars.map(char=>norm(char.name))]);
  const npcs=old.filter(item=>item.peerType!=="user"&&!item.id.startsWith("real_conv_")&&!reserved.has(norm(item.name))).map(item=>({...item,peerType:"npc" as const,peerCharacterId:undefined}));
- return [userRow,...rows,...npcs].sort((a,b)=>Number(!!b.pinned)-Number(!!a.pinned)||(Date.parse(b.lastActivityAt||b.timeLabel)||0)-(Date.parse(a.lastActivityAt||a.timeLabel)||0));
+ return [...userRows,...rows,...npcs].sort((a,b)=>Number(!!b.pinned)-Number(!!a.pinned)||(Date.parse(b.lastActivityAt||b.timeLabel)||0)-(Date.parse(a.lastActivityAt||a.timeLabel)||0));
 }
 /** 刷新时保留已产生的聊天历史与待接收状态，模型新生成的对话作为增量添加。 */
 export function mergeCharacterPhoneRefresh(
@@ -86,6 +177,8 @@ export async function appendCharacterPhoneMessage(owner:Character,conversationId
  let snapshot=await loadPhoneSnapshot<CheckPhoneChatPayload>(owner.id,"chat")??await ensureCharacterPhoneChat(owner);
  const conversation=characterPhoneContacts(owner,snapshot.payload).find(item=>item.id===conversationId);
  if(!conversation)throw new Error("这段会话已不存在，请返回列表重新选择。");
+ if(conversation.privacyLevel==="fuzzy")throw new Error("该会话受隐私保护，仅显示模糊往来提示，无法代发消息。");
+ if(conversation.peerType==="user"&&conversation.isCurrentUser===false)throw new Error("只能代角色向当前操作用户的会话发送消息，不能越权代发给其他用户。");
  const existing=conversation.messages.find(message=>message.id===`phone_${operationId}:out`);
  if(existing)return snapshot;
  const at=new Date().toISOString();let messageId=`phone_${operationId}:out`;

@@ -2,7 +2,7 @@ import { loadCharacters } from "./character-storage";
 import { normalizeBilingualTextInput, splitBilingualText } from "./bilingual-text";
 import { previewMessagesForApi, sendLLMRequest } from "./chat-engine";
 import { getChatMessagePreview, loadChatMessages, loadChatSessions, type ChatMessage, type ChatSession } from "./chat-storage";
-import { loadChatScope } from "./chat-scope-storage";
+import { getActiveUserEntityId, getActiveUserIdentity, loadChatScope } from "./chat-scope-storage";
 import {
   CHECKPHONE_APP_SPECS,
   type CheckPhoneAssetsPayload,
@@ -124,17 +124,19 @@ async function buildCheckPhoneManifestMessages(
   const character = loadCharacters().find((item) => item.id === characterId);
   if (!character) throw new Error("角色不存在");
 
-  const userIdentity = resolveUserIdentity(characterId, "checkphone");
+  const targetUserId = getActiveUserEntityId();
+  const userIdentity = getActiveUserIdentity() ?? resolveUserIdentity(characterId, "checkphone");
   const settings = loadCheckPhoneSettings();
   const memConfig = loadMemoryConfig();
   const { recentBlocks, wbActivationContext, unifiedRecentItems } = prepareShortTermContext(characterId, "checkphone", {
     userName: userIdentity?.name ?? "用户",
     history: [],
+    targetUserId,
   });
 
   const [memories, coreMemories] = await Promise.all([
-    retrieveMemoriesForPrompt(characterId, wbActivationContext, memConfig).catch(() => null),
-    retrieveCoreMemoriesForPrompt(characterId, memConfig).catch(() => null),
+    retrieveMemoriesForPrompt(characterId, wbActivationContext, memConfig, { targetUserId }).catch(() => null),
+    retrieveCoreMemoriesForPrompt(characterId, memConfig, { targetUserId }).catch(() => null),
   ]);
 
   return assemblePromptPayload({
@@ -144,6 +146,7 @@ async function buildCheckPhoneManifestMessages(
     worldBooks,
     regexes,
     userIdentity,
+    targetUserId,
     appId: "checkphone",
     appTags: getCheckPhonePromptTags("manifest"),
     scheduleSummary: buildCalendarScheduleMarker("character", characterId, getWeekStartIso(new Date())),

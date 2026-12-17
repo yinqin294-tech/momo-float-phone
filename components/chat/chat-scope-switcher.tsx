@@ -7,12 +7,14 @@ import { BottomSheet } from "@/components/ui/modal";
 import { loadUserIdentities } from "@/lib/settings-storage";
 import { loadCharacterWorldGroups } from "@/lib/character-world-storage";
 import {
+    ACTIVE_USER_UPDATED_EVENT,
     CHAT_SCOPE_UPDATED_EVENT,
     clearChatScope,
+    getActiveChatActor,
     getChatScopeLabel,
     loadChatScope,
-    resolveBoundUserIdentityId,
     saveChatScope,
+    setActiveUserIdentity,
     type ChatScopeState,
 } from "@/lib/chat-scope-storage";
 import {
@@ -32,14 +34,21 @@ export function ChatScopeSwitcher({ onScopeChange }: { onScopeChange?: (scope: C
     const [editingAccountId, setEditingAccountId] = useState<string | null>(null);
     const [accountDraft, setAccountDraft] = useState({ userIdentityId: "", nickname: "", gender: "", age: "", signature: "", avatarUrl: "" });
 
+    const [actorTick, setActorTick] = useState(0);
+
     useEffect(() => {
-        const sync = () => setScope(loadChatScope());
+        const sync = () => {
+            setScope(loadChatScope());
+            setActorTick(v => v + 1);
+        };
         window.addEventListener(CHAT_SCOPE_UPDATED_EVENT, sync);
+        window.addEventListener(ACTIVE_USER_UPDATED_EVENT, sync);
         window.addEventListener("character-worlds-updated", sync);
         window.addEventListener("user-identities-updated", sync);
         window.addEventListener(CHAT_ALT_ACCOUNTS_UPDATED_EVENT, sync);
         return () => {
             window.removeEventListener(CHAT_SCOPE_UPDATED_EVENT, sync);
+            window.removeEventListener(ACTIVE_USER_UPDATED_EVENT, sync);
             window.removeEventListener("character-worlds-updated", sync);
             window.removeEventListener("user-identities-updated", sync);
             window.removeEventListener(CHAT_ALT_ACCOUNTS_UPDATED_EVENT, sync);
@@ -64,15 +73,21 @@ export function ChatScopeSwitcher({ onScopeChange }: { onScopeChange?: (scope: C
     const worlds = allWorlds;
     const accounts = open ? loadChatAltAccounts().filter(account => !account.deletedAt) : [];
     const isFiltered = Boolean(scope.chatAccountId || scope.userIdentityId || scope.worldId);
+    void actorTick;
+    const activeActor = getActiveChatActor(scope);
+    const activeOwnerName = activeActor.ownerIdentity?.name?.trim() || "默认用户";
+    const activeBadgeText = activeActor.chatAccountId
+        ? `${activeActor.identity?.name?.trim() || "小号"}·${activeOwnerName}`
+        : activeOwnerName;
 
     return (
         <>
             <button
                 type="button"
-                className="page-back-btn relative"
-                aria-label="切换身份和世界观"
+                className="relative inline-flex h-8 max-w-[132px] items-center gap-1.5 rounded-full border border-[var(--c-border)] bg-[var(--c-card,rgba(255,255,255,0.75))] px-2.5 text-[11px] font-semibold text-[var(--c-text-title)] transition-opacity active:opacity-75"
+                aria-label={`当前操作用户：${activeBadgeText}，点击切换`}
                 aria-expanded={open}
-                title={getChatScopeLabel(scope)}
+                title={`当前操作用户：${activeBadgeText}（${getChatScopeLabel(scope)}）`}
                 onClick={(event) => {
                     // Keep the sheet out of the header's backdrop/stacking context.
                     // Nested phones must keep their filter inside their own screen.
@@ -84,8 +99,18 @@ export function ChatScopeSwitcher({ onScopeChange }: { onScopeChange?: (scope: C
                     setOpen(true);
                 }}
             >
-                <SlidersHorizontal size={21} strokeWidth={1.65} />
-                {isFiltered && <span className="absolute right-[5px] top-[5px] h-2 w-2 rounded-full bg-[#ff4d6d] ring-2 ring-[var(--c-page-header-bg,#fff)]" />}
+                {activeActor.identity?.avatarUrl ? (
+                    <img
+                        src={activeActor.identity.avatarUrl}
+                        alt={activeBadgeText}
+                        className="h-4 w-4 shrink-0 rounded-full object-cover"
+                    />
+                ) : (
+                    <UserRound size={13} strokeWidth={2} className="shrink-0 opacity-80" />
+                )}
+                <span className="truncate">{activeBadgeText}</span>
+                <SlidersHorizontal size={12} strokeWidth={1.8} className="shrink-0 opacity-65" />
+                {isFiltered && <span className="absolute -right-[2px] -top-[2px] h-2 w-2 rounded-full bg-[#ff4d6d] ring-2 ring-[var(--c-page-header-bg,#fff)]" />}
             </button>
 
             {open && portalTarget && createPortal(
@@ -231,7 +256,9 @@ export function ChatScopeSwitcher({ onScopeChange }: { onScopeChange?: (scope: C
                                         image={identity.avatarUrl}
                                         selected={scope.userIdentityId === identity.id}
                                         onClick={() => {
-                                            update({ userIdentityId: identity.id });
+                                            const next = setActiveUserIdentity(identity.id, { chatAccountId: null });
+                                            setScope(next);
+                                            onScopeChange?.(next);
                                             setExpanded(null);
                                         }}
                                     />
