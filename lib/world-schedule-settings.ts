@@ -35,6 +35,10 @@ export const DEFAULT_WORLD_SCHEDULE_SETTINGS: WorldScheduleSettings = {
   financeImpactHalfLifeHours: 24,
   globalEventCooldownMinutes: 360,
   financeMaxRateShiftBp: 25,
+  storyEncounterEnabled: true,
+  storyTriggerProbability: 0.28,
+  storyCooldownMinutes: 45,
+  storyRhythmMode: "bursty",
 };
 
 function clampInt(value: unknown, fallback: number, min: number, max: number): number {
@@ -116,6 +120,20 @@ export function normalizeWorldScheduleSettings(raw?: Partial<WorldScheduleSettin
       5,
       100,
     ),
+    storyEncounterEnabled: input.storyEncounterEnabled !== false,
+    storyTriggerProbability: Number(
+      Math.max(0.05, Math.min(1, Number(input.storyTriggerProbability) || DEFAULT_WORLD_SCHEDULE_SETTINGS.storyTriggerProbability)).toFixed(2),
+    ),
+    storyCooldownMinutes: clampInt(
+      input.storyCooldownMinutes,
+      DEFAULT_WORLD_SCHEDULE_SETTINGS.storyCooldownMinutes,
+      5,
+      720,
+    ),
+    storyRhythmMode:
+      input.storyRhythmMode === "steady" || input.storyRhythmMode === "quiet"
+        ? input.storyRhythmMode
+        : "bursty",
   };
 }
 

@@ -132,6 +132,52 @@ export type WorldScheduleSettings = {
   globalEventCooldownMinutes: number;
   /** 阶段 C：银行利率单次浮动上限（基点 bp，如 25 = 0.25%） */
   financeMaxRateShiftBp: number;
+  /** 阶段 D：启用世界相遇与剧情联动 */
+  storyEncounterEnabled: boolean;
+  /** 阶段 D：单次相遇候选的基础触发概率（0.05 ~ 1.0） */
+  storyTriggerProbability: number;
+  /** 阶段 D：相遇剧情全局最小冷却时间（分钟） */
+  storyCooldownMinutes: number;
+  /** 阶段 D：相遇与突发事件共享节奏模式（steady=平稳 / bursty=扎堆与沉寂交替 / quiet=极少打扰） */
+  storyRhythmMode: WorldStoryRhythmMode;
+};
+
+export type WorldStoryRhythmMode = "steady" | "bursty" | "quiet";
+
+/** 阶段 D：代码检测出的同地点/营业时段相遇候选 */
+export type WorldEncounterCandidate = {
+  key: string;
+  kind: "user_char" | "user_fixed_npc" | "char_char" | "char_npc";
+  worldId: string;
+  atlasId: string;
+  placeId: string;
+  placeName: string;
+  actorIds: string[];
+  actorNames: string[];
+  includesUser: boolean;
+  primaryCharacterId?: string;
+  npcIds: string[];
+  contextSummary: string;
+};
+
+/** 阶段 D：非打断式世界偶遇事件卡（持久化上限 30 条） */
+export type WorldEncounterCard = {
+  id: string;
+  createdAt: string;
+  worldId: string;
+  atlasId: string;
+  placeId: string;
+  placeName: string;
+  kind: WorldEncounterCandidate["kind"];
+  title: string;
+  storyText: string;
+  actorIds: string[];
+  actorNames: string[];
+  includesUser: boolean;
+  primaryCharacterId?: string;
+  /** 代码校验后实际落地的写回摘要（如日程更新/扣款/世界事件/心情变化） */
+  appliedEffects: string[];
+  read: boolean;
 };
 
 export type WorldDailyCallStats = {

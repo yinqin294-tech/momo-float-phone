@@ -49,6 +49,12 @@ import {
 } from "@/lib/world-schedule-settings";
 import { WORLD_TIMELINE_UPDATED_EVENT } from "@/lib/world-schedule-engine";
 import { syncFinanceLandmarksToAtlases } from "@/lib/world-finance-bridge";
+import {
+  evaluateWorldEncountersTick,
+  getUnreadWorldEncounterCount,
+  openWorldEncounterDrawer,
+  WORLD_STORY_CARDS_UPDATED_EVENT,
+} from "@/lib/world-story-encounter";
 
 registerDynamicPrefix("ai_phone_facing_map_draft_v1:");
 type Sheet = "manage" | "transfer" | "templates" | "create" | "sources" | "generate" | "edit" | "animation" | "history" | "travel" | "invitations" | "tiles" | "scene-match" | "place-life" | null;
@@ -121,6 +127,7 @@ export function FacingMapApp({ character, characters, currentMeeting, initialPar
   const [livePresence, setLivePresence] = useState<DerivedMapPresenceResult | undefined>(undefined);
   const [selectedEntity, setSelectedEntity] = useState<MapPresenceEntity | undefined>(undefined);
   const [selectedCluster, setSelectedCluster] = useState<MapPresenceCluster | undefined>(undefined);
+  const [unreadEncounterCount, setUnreadEncounterCount] = useState<number>(() => getUnreadWorldEncounterCount());
   const userPlaceId = atlas?.userPlaces[identityKey];
   const isCurrentAtlasBound = Boolean(atlas && boundAtlasId === atlas.id);
   useEffect(()=>{onLocation?.(atlas&&(page?.parentPlaceId||userPlaceId)?{atlasId:atlas.id,placeId:page?.parentPlaceId||userPlaceId!}:undefined);},[atlas,page?.id,userPlaceId,onLocation]);
@@ -132,6 +139,12 @@ export function FacingMapApp({ character, characters, currentMeeting, initialPar
   const books = loadWorldBooks();
 
   useEffect(() => () => controller.current?.abort(), []);
+  useEffect(() => {
+    const syncUnread = () => setUnreadEncounterCount(getUnreadWorldEncounterCount());
+    syncUnread();
+    window.addEventListener(WORLD_STORY_CARDS_UPDATED_EVENT, syncUnread);
+    return () => window.removeEventListener(WORLD_STORY_CARDS_UPDATED_EVENT, syncUnread);
+  }, []);
   useEffect(() => {
     const onUpdated = (event: Event) => {
       const detail = (event as CustomEvent<{ worldId?: string; atlasId?: string; reason?: string; message?: string }>).detail;
@@ -634,7 +647,14 @@ export function FacingMapApp({ character, characters, currentMeeting, initialPar
   }
   async function arrive() {
     if (!atlas || !animation) return;
-    await onArrive(loadFacingAtlas(atlas.id) ?? atlas, animation.trip, visitId);
+    const targetPlaceId = animation.trip.placeId;
+    const latestAtlas = loadFacingAtlas(atlas.id) ?? atlas;
+    void evaluateWorldEncountersTick({
+      targetWorldId: latestAtlas.worldId,
+      focusUserPlace: { atlasId: latestAtlas.id, placeId: targetPlaceId },
+      userTriggeredBoost: true,
+    }).catch(() => {});
+    await onArrive(latestAtlas, animation.trip, visitId);
   }
   const sceneTitle = page?.parentPlaceId && atlas ? mapPlacePath(atlas, page.parentPlaceId) : atlas?.name ?? "世界地图";
   const animatedPaths = animation?.paths.flatMap(path => {
@@ -690,6 +710,15 @@ export function FacingMapApp({ character, characters, currentMeeting, initialPar
           })}
         >
           {isCurrentAtlasBound ? "✓ 我的地图" : "绑定地图"}
+        </button>
+        <button
+          type="button"
+          className="facing-small"
+          disabled={!!busy || !!animation}
+          onClick={() => openWorldEncounterDrawer()}
+          title="查看世界偶遇事件卡"
+        >
+          ✨偶遇{unreadEncounterCount > 0 ? `(${unreadEncounterCount})` : ""}
         </button>
         <button type="button" className="facing-small" disabled={!!busy || !!animation} onClick={() => setSheet("create")}><Plus size={14} />新建</button>
         <button type="button" className="facing-small" disabled={!!busy || !!animation} onClick={() => { setMapName(atlas.name); setPageScaleInput(String(getPageScaleMetersPer1000(page))); setDeleteConfirm(false); setSheet("manage"); }}>管理</button>
@@ -933,6 +962,11 @@ export function FacingMapApp({ character, characters, currentMeeting, initialPar
             }, identityId);
             setAtlas(saved);
             setBgNotice(`已将你的当前位置设为「${selected.name}」，聊天发位置时会自动按此计算距离`);
+            void evaluateWorldEncountersTick({
+              targetWorldId: atlas.worldId,
+              focusUserPlace: { atlasId: atlas.id, placeId: selected.id, placeName: selected.name },
+              userTriggeredBoost: true,
+            }).catch(() => {});
           })}>{userPlaceId === selected.id ? "我的当前位置" : "设为我的位置"}</button>
           {editing && <>
             {page.parentPlaceId && <button type="button" className="facing-small" disabled={!!busy}

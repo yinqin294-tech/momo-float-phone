@@ -494,6 +494,72 @@ export function WorldScheduleSettings({ onNotice }: WorldScheduleSettingsProps) 
         />
       </div>
 
+      {/* 阶段 D：世界相遇与剧情联动 */}
+      <div className="app-card p-3.5 flex flex-col gap-3">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Sparkles size={15} style={{ color: "var(--c-accent)" }} />
+            <span className="ts-14 font-semibold">世界相遇与剧情联动</span>
+          </div>
+          <Toggle
+            checked={settings.storyEncounterEnabled}
+            onChange={v => updatePatch({ storyEncounterEnabled: v })}
+          />
+        </div>
+        <div className="ts-11" style={{ color: "var(--c-text-muted)" }}>
+          你、角色与 NPC 在同一地点重叠或到访营业中固定 NPC 时产生候选，由代码控制概率、冷却与节奏，以非打断式通知/事件卡呈现。
+        </div>
+
+        <NumberRow
+          label="相遇基础触发概率（%）"
+          desc="默认 28%，每次候选检测通过冷却后按此概率与节奏倍率判定"
+          value={Math.round(settings.storyTriggerProbability * 100)}
+          min={5}
+          max={100}
+          step={5}
+          onChange={v => updatePatch({ storyTriggerProbability: v / 100 })}
+        />
+        <NumberRow
+          label="相遇全局最小冷却（分钟）"
+          desc="同组合同地点冷却为 2 倍；避免频繁刷屏，默认 45 分钟"
+          value={settings.storyCooldownMinutes}
+          min={5}
+          max={720}
+          step={5}
+          onChange={v => updatePatch({ storyCooldownMinutes: v })}
+        />
+
+        <div className="flex flex-col gap-1.5">
+          <div className="ts-13 font-medium" style={{ color: "var(--c-text-primary)" }}>
+            事件触发节奏（与突发事件同源节奏）
+          </div>
+          <div className="ts-11" style={{ color: "var(--c-text-muted)" }}>
+            「扎堆与沉寂」会自然出现短时间连发小插曲后进入较长平静期
+          </div>
+          <div className="grid grid-cols-3 gap-1.5 mt-1">
+            {([
+              ["steady", "平稳节奏"],
+              ["bursty", "扎堆与沉寂"],
+              ["quiet", "极少打扰"],
+            ] as const).map(([mode, label]) => (
+              <button
+                key={mode}
+                type="button"
+                className={`py-1.5 px-2 rounded-lg ts-12 border ${settings.storyRhythmMode === mode ? "font-semibold" : ""}`}
+                style={{
+                  background: settings.storyRhythmMode === mode ? "var(--c-accent)" : "var(--c-surface-2)",
+                  color: settings.storyRhythmMode === mode ? "#fff" : "var(--c-text-primary)",
+                  borderColor: settings.storyRhythmMode === mode ? "var(--c-accent)" : "var(--c-border)",
+                }}
+                onClick={() => updatePatch({ storyRhythmMode: mode })}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+        </div>
+      </div>
+
       <button
         type="button"
         className="ui-btn ui-btn-outline w-full flex items-center justify-center gap-1.5 py-2.5 ts-13"

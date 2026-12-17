@@ -8,6 +8,7 @@ import {
   setWorldSchedulerRunning,
 } from "@/lib/world-schedule-engine";
 import { initWorldFinanceBridge } from "@/lib/world-finance-bridge";
+import { evaluateWorldEncountersTick } from "@/lib/world-story-encounter";
 import {
   loadWorldScheduleSettings,
   WORLD_SCHEDULE_SETTINGS_UPDATED_EVENT,
@@ -51,9 +52,15 @@ export function WorldTimelineScheduler() {
         if (disposed || document.visibilityState !== "visible") return;
         const latest = loadWorldScheduleSettings();
         if (!latest.enabled) return;
-        void rollWorldSchedulesTick().catch(err => {
-          console.warn("[WorldTimelineScheduler] rolling tick error:", err);
-        });
+        void rollWorldSchedulesTick()
+          .then(() => {
+            if (!disposed && document.visibilityState === "visible") {
+              return evaluateWorldEncountersTick();
+            }
+          })
+          .catch(err => {
+            console.warn("[WorldTimelineScheduler] rolling tick error:", err);
+          });
       }, FOREGROUND_CHECK_INTERVAL_MS);
     };
 
