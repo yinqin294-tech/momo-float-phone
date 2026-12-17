@@ -5,11 +5,17 @@ import { Gift, PackageCheck, Search, UserRound, X } from "lucide-react";
 import type { Character } from "@/lib/character-types";
 import type { ShoppingGiftCandidate } from "@/lib/shopping-gift-utils";
 
+export type GiftUserRecipient = {
+    id: string;
+    name: string;
+};
+
 type GiftPickerModalProps = {
     gifts: ShoppingGiftCandidate[];
     isGroup?: boolean;
     recipients?: Character[];
-    onSend: (gift: ShoppingGiftCandidate, recipient?: Character) => void;
+    userRecipients?: GiftUserRecipient[];
+    onSend: (gift: ShoppingGiftCandidate, recipient?: Character, userRecipient?: GiftUserRecipient) => void;
     onClose: () => void;
 };
 
@@ -17,10 +23,12 @@ function normalizeSearchText(value: string): string {
     return value.trim().toLowerCase();
 }
 
-export function GiftPickerModal({ gifts, isGroup, recipients = [], onSend, onClose }: GiftPickerModalProps) {
+export function GiftPickerModal({ gifts, isGroup, recipients = [], userRecipients = [], onSend, onClose }: GiftPickerModalProps) {
     const [query, setQuery] = useState("");
     const [selectedGiftId, setSelectedGiftId] = useState(gifts[0]?.id ?? "");
-    const [selectedRecipientId, setSelectedRecipientId] = useState(recipients[0]?.id ?? "");
+    const [selectedRecipientId, setSelectedRecipientId] = useState(
+        userRecipients[0] ? `user:${userRecipients[0].id}` : (recipients[0]?.id ?? ""),
+    );
 
     const filteredGifts = useMemo(() => {
         const normalized = normalizeSearchText(query);
@@ -35,8 +43,13 @@ export function GiftPickerModal({ gifts, isGroup, recipients = [], onSend, onClo
     }, [gifts, query]);
 
     const selectedGift = filteredGifts.find(gift => gift.id === selectedGiftId) ?? filteredGifts[0] ?? null;
-    const selectedRecipient = recipients.find(recipient => recipient.id === selectedRecipientId);
-    const canSend = Boolean(selectedGift && (!isGroup || selectedRecipient));
+    const selectedUserRecipient = selectedRecipientId.startsWith("user:")
+        ? userRecipients.find(user => `user:${user.id}` === selectedRecipientId)
+        : undefined;
+    const selectedRecipient = selectedUserRecipient
+        ? undefined
+        : recipients.find(recipient => recipient.id === selectedRecipientId);
+    const canSend = Boolean(selectedGift && (!isGroup || selectedRecipient || selectedUserRecipient));
 
     return (
         <div className="modal-overlay" onClick={onClose}>
@@ -76,6 +89,26 @@ export function GiftPickerModal({ gifts, isGroup, recipients = [], onSend, onClo
                         <div className="flex flex-col gap-2">
                             <div className="ts-12 text-[var(--c-icon)]">送给</div>
                             <div className="flex gap-2 overflow-x-auto hide-scrollbar pb-1">
+                                {userRecipients.map(user => {
+                                    const key = `user:${user.id}`;
+                                    const selected = key === selectedRecipientId;
+                                    return (
+                                        <button
+                                            key={key}
+                                            type="button"
+                                            onClick={() => setSelectedRecipientId(key)}
+                                            className="h-9 px-3 rounded-full flex items-center gap-1.5 shrink-0 ts-12"
+                                            style={{
+                                                background: selected ? "color-mix(in srgb, var(--c-success) 18%, var(--c-input))" : "color-mix(in srgb, var(--c-input) 82%, transparent)",
+                                                color: selected ? "var(--c-success)" : "var(--c-text)",
+                                                boxShadow: selected ? "0 8px 18px color-mix(in srgb, var(--c-success) 14%, transparent)" : "none",
+                                            }}
+                                        >
+                                            <UserRound size={14} />
+                                            <span>{user.name}（用户）</span>
+                                        </button>
+                                    );
+                                })}
                                 {recipients.map(recipient => {
                                     const selected = recipient.id === selectedRecipientId;
                                     return (
@@ -172,7 +205,7 @@ export function GiftPickerModal({ gifts, isGroup, recipients = [], onSend, onClo
                         disabled={!canSend}
                         onClick={() => {
                             if (!selectedGift) return;
-                            onSend(selectedGift, selectedRecipient);
+                            onSend(selectedGift, selectedRecipient, selectedUserRecipient);
                         }}
                         className="h-11 rounded-2xl flex-1 ts-14 font-semibold text-white disabled:opacity-45"
                         style={{ background: "var(--c-success)" }}

@@ -1,10 +1,12 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { PageShell } from "@/components/ui/page-shell";
 import { RealAccountWalletView } from "@/components/account/real-account-wallet-view";
 import { loadCharacters } from "@/lib/character-storage";
-import { getCharAccountId, USER_ACCOUNT_ID } from "@/lib/account-types";
+import { resolveEffectiveUserAccountId } from "@/lib/account-storage";
+import { getCharAccountId, parseAccountId, USER_ACCOUNT_ID } from "@/lib/account-types";
+import { ACTIVE_USER_UPDATED_EVENT, getActiveChatActor } from "@/lib/chat-scope-storage";
 
 type WalletPanelProps = {
   onBack: () => void;
@@ -16,18 +18,44 @@ type WalletPanelProps = {
 
 export function WalletPanel({ onBack, initialAccountId, isReverseInspection = false }: WalletPanelProps) {
   const characters = useMemo(() => loadCharacters(), []);
+  const [activeUserTick, setActiveUserTick] = useState(0);
+  const activeActor = useMemo(() => {
+    void activeUserTick;
+    return getActiveChatActor();
+  }, [activeUserTick]);
+  const activeUserAccountId = useMemo(
+    () => resolveEffectiveUserAccountId(activeActor.ownerUserEntityId) || USER_ACCOUNT_ID,
+    [activeActor.ownerUserEntityId],
+  );
   const [selectedAccountId, setSelectedAccountId] = useState<string>(() =>
-    isReverseInspection ? USER_ACCOUNT_ID : initialAccountId || USER_ACCOUNT_ID,
+    isReverseInspection ? activeUserAccountId : initialAccountId || activeUserAccountId,
   );
 
-  const effectiveAccountId = isReverseInspection ? USER_ACCOUNT_ID : selectedAccountId;
-  const isUser = effectiveAccountId === USER_ACCOUNT_ID;
+  useEffect(() => {
+    const sync = () => {
+      setActiveUserTick(v => v + 1);
+      const nextUserAcct = resolveEffectiveUserAccountId(getActiveChatActor().ownerUserEntityId) || USER_ACCOUNT_ID;
+      setSelectedAccountId(curr => (parseAccountId(curr).kind === "user" ? nextUserAcct : curr));
+    };
+    window.addEventListener(ACTIVE_USER_UPDATED_EVENT, sync);
+    window.addEventListener("user-identities-updated", sync);
+    return () => {
+      window.removeEventListener(ACTIVE_USER_UPDATED_EVENT, sync);
+      window.removeEventListener("user-identities-updated", sync);
+    };
+  }, []);
+
+  const effectiveAccountId = isReverseInspection ? activeUserAccountId : selectedAccountId;
+  const isUser = effectiveAccountId === activeUserAccountId;
+  const activeUserLabel = activeActor.ownerIdentity?.name?.trim()
+    ? `我的钱包 · ${activeActor.ownerIdentity.name.trim()}`
+    : "我的钱包";
 
   const accountSwitcher = !isReverseInspection && characters.length > 0 ? (
     <div className="flex items-center gap-2 overflow-x-auto pb-1">
       <button
         type="button"
-        onClick={() => setSelectedAccountId(USER_ACCOUNT_ID)}
+        onClick={() => setSelectedAccountId(activeUserAccountId)}
         className="px-3.5 py-1.5 rounded-full ts-12 font-semibold shrink-0 border"
         style={{
           background: isUser ? "var(--c-icon-active)" : "var(--c-card)",
@@ -35,7 +63,7 @@ export function WalletPanel({ onBack, initialAccountId, isReverseInspection = fa
           borderColor: isUser ? "transparent" : "var(--c-card-border)",
         }}
       >
-        我的钱包
+        {activeUserLabel}
       </button>
       {characters.map(char => {
         const acctId = getCharAccountId(char.id);

@@ -8,6 +8,9 @@ import dynamic from "next/dynamic";
 import { BookOpen, Globe, LockKeyhole, MessageCircle, ShoppingBag, Settings, History, ChevronLeft } from "lucide-react";
 import { loadCharacters } from "@/lib/character-storage";
 import { loadShoppingState } from "@/lib/shopping-storage";
+import { loadShopAccountData } from "@/lib/shop-storage";
+import { resolveEffectiveUserAccountId } from "@/lib/account-storage";
+import { ORDER_STATUS_LABELS } from "@/lib/shop-order-engine";
 import { loadBooks } from "@/lib/reading-storage";
 import { getThemeAssetMap, readThemeProfile } from "@/lib/theme-storage";
 import { appendReverseReplay, loadReverseSession, loadReverseSettings, loadUserBrowser, resolveReversePermissions, reverseScope, isReverseRecordUnread } from "@/lib/reverse-phone-storage";
@@ -37,7 +40,50 @@ function InspectionPage({ screen, scope, characterId, onBack, onScreen }: { scre
   if (screen.app === "chat") return <div className="rp-chat-host"><PhoneChatApp key={`${scope.key}:${characterId}`} onClose={onBack} inspectionControl={screen.chat ?? { page: "messages" }} inspectionViewer={{characterId,scope}} /></div>;
   if (screen.app === "favorites") return <ReverseFavoritesPage scope={scope} characterId={characterId} screen={screen} onScreen={onScreen} onBack={onBack} />;
   const section = screen.section ?? (screen.app === "shopping" ? "cart" : screen.app === "browser" ? "history" : "shelf");
-  const shopping = screen.app === "shopping" ? loadShoppingState() : null;
+  // 阶段 B4：反查手机购物统一接入新版 shop:user:<userId>（旧版单用户存储仅作无新数据时的只读归档兜底）
+  const shopping = screen.app === "shopping" ? (() => {
+    const newShopAcctId = resolveEffectiveUserAccountId(scope.identityId);
+    const newShop = loadShopAccountData(newShopAcctId);
+    if (newShop.cart.length > 0 || newShop.orders.length > 0) {
+      return {
+        cartItems: newShop.cart.map(ci => ({
+          id: ci.key,
+          title: ci.productName,
+          subtitle: ci.skuName,
+          detail: `${ci.storeName} · ${ci.shipFromCityName}`,
+          priceLabel: `¥${ci.currentUnitPrice}`,
+          quantityLabel: `x ${ci.quantity}`,
+          merchantLabel: ci.storeName,
+          previewIcon: ci.icon || "🛍️",
+          tagLabel: "购物车",
+          tone: "ivory" as const,
+        })),
+        orders: newShop.orders.map(ord => ({
+          id: ord.id,
+          statusLabel: ORDER_STATUS_LABELS[ord.status] || ord.status,
+          timeLabel: ord.createdAt.slice(0, 16).replace("T", " "),
+          totalLabel: `¥${ord.paidAmount}`,
+          merchantLabel: ord.storeName,
+          summary: ord.items.map(i => `${i.productName} x${i.quantity}`).join("、"),
+          note: ord.giftNote || "",
+          items: ord.items.map(i => ({
+            id: `${i.productId}:${i.skuId}`,
+            title: i.productName,
+            subtitle: i.skuName,
+            detail: `${i.storeName} · ${i.skuName}`,
+            priceLabel: `¥${i.unitPrice}`,
+            quantityLabel: `x ${i.quantity}`,
+            merchantLabel: i.storeName,
+            previewIcon: i.icon || "📦",
+            tagLabel: "订单",
+            tone: "ivory" as const,
+          })),
+          shippingTimeline: [],
+        })),
+      };
+    }
+    return newShopAcctId === "user" ? loadShoppingState() : { cartItems: [], orders: [] };
+  })() : null;
   const entries = screen.app === "browser" ? loadUserBrowser(scope).filter(item => p.browser[item.kind]) : [];
   const books = screen.app === "reading" ? loadBooks() : [];
   const cartItem = p.shopping.cart && shopping?.cartItems.find(item => "cart:" + item.id === screen.itemId);

@@ -5,7 +5,9 @@ import { Check, ChevronLeft, ChevronRight } from "lucide-react";
 import { CHAT_MESSAGE_PUSHED_EVENT, CHAT_APP_SETTINGS_UPDATED_EVENT, loadChatAppSettings, loadChatSessions, loadChatContacts, ChatSession, createOrGetSession, createGroupSession, pushChatMessage, addChatContact, loadChatMessages, getLastVisibleSessionMessage, getChatMessagePreview, resolveChatCharacterAvatar } from "@/lib/chat-storage";
 import { loadCharacters } from "@/lib/character-storage";
 import { Character } from "@/lib/character-types";
-import { resolveUserIdentity, USER_IDENTITIES_UPDATED_EVENT } from "@/lib/settings-storage";
+import { loadUserIdentities, resolveUserIdentity, USER_IDENTITIES_UPDATED_EVENT } from "@/lib/settings-storage";
+import { evaluateSessionVisibility, getActiveUserObserver, resolveSessionOwnership } from "@/lib/data-access";
+import { extractRawUserId, makeUserEntityId } from "@/lib/entity-id";
 import type { UserIdentity } from "@/components/settings/user-identity";
 import { PENDING_REPLY_PREFIX } from "@/lib/friend-request-engine";
 import { clearRequestsForCharacter, dispatchFriendRequestUpdated } from "@/lib/friend-request-storage";
@@ -24,8 +26,10 @@ import {
 import { kvSet } from "@/lib/kv-db";
 import { ChatFallbackAvatar } from "./chat-fallback-avatar";
 import {
+    ACTIVE_USER_UPDATED_EVENT,
     CHAT_SCOPE_UPDATED_EVENT,
     characterMatchesChatScope,
+    getActiveChatActor,
     groupMatchesChatScope,
     loadChatScope,
     resolveChatScopeUserIdentity,
@@ -156,11 +160,13 @@ export function ChatMessageList({ defaultAppearance = false, inspection, onClose
         };
         window.addEventListener(USER_IDENTITIES_UPDATED_EVENT, syncIdentity);
         window.addEventListener(CHAT_SCOPE_UPDATED_EVENT, syncIdentity);
+        window.addEventListener(ACTIVE_USER_UPDATED_EVENT, syncIdentity);
         window.addEventListener("settings-bindings-updated", syncIdentity);
         window.addEventListener("character-worlds-updated", syncIdentity);
         return () => {
             window.removeEventListener(USER_IDENTITIES_UPDATED_EVENT, syncIdentity);
             window.removeEventListener(CHAT_SCOPE_UPDATED_EVENT, syncIdentity);
+            window.removeEventListener(ACTIVE_USER_UPDATED_EVENT, syncIdentity);
             window.removeEventListener("settings-bindings-updated", syncIdentity);
             window.removeEventListener("character-worlds-updated", syncIdentity);
         };
@@ -350,6 +356,8 @@ export function ChatMessageList({ defaultAppearance = false, inspection, onClose
                             const altAccount = findChatAltAccount(chatScope.chatAccountId);
                             const contactIds = new Set(altAccount ? altAccount.friendCharacterIds : loadChatContacts().map(c => c.characterId));
                             const allChars = loadCharacters();
+                            const allIdentities = loadUserIdentities();
+                            const activeObserver = !inspection ? getActiveUserObserver({ strictAltMatch: true }) : null;
                             const keyword = listFilter.trim().toLowerCase();
                             const showMascot = !inspection && mascotSettings.chatEnabled
                                 && listTab !== "group"
@@ -359,17 +367,29 @@ export function ChatMessageList({ defaultAppearance = false, inspection, onClose
                                 if (!sessionMatchesChatScope(s, chatScope)) return false;
                                 // Render the same allow-list the inspection engine reads, before applying ordinary list filters.
                                 if (inspectionSessionIds) return !s.isGroup && inspectionSessionIds.has(s.id);
-                                if (!(s.isGroup || contactIds.has(s.contactId))) return false;
-                                if (s.isGroup) {
-                                    if (!groupMatchesChatScope(s.participantIds, chatScope)) return false;
-                                } else if (!characterMatchesChatScope(s.contactId, chatScope)) {
+                                const isUserPeer = s.peerKind === "user" || s.contactId.startsWith("user:");
+                                if (!(s.isGroup || isUserPeer || contactIds.has(s.contactId))) return false;
+                                // 阶段 B2 多用户隔离：当前操作用户只看到自己是参与方的单聊和群聊（旧会话按默认绑定用户兜底）
+                                if (activeObserver && !evaluateSessionVisibility(s, activeObserver).visible) {
                                     return false;
+                                }
+                                if (chatScope.worldId) {
+                                    if (s.isGroup) {
+                                        if (!groupMatchesChatScope(s.participantIds, { ...chatScope, userIdentityId: null })) return false;
+                                    } else if (!isUserPeer && !characterMatchesChatScope(s.contactId, { ...chatScope, userIdentityId: null })) {
+                                        return false;
+                                    }
                                 }
                                 if (!hasSessionListContent(s.id)) return false;
                                 if (listTab === "private" && s.isGroup) return false;
                                 if (listTab === "group" && !s.isGroup) return false;
                                 if (!keyword) return true;
                                 if (s.isGroup) return (s.groupName || "群聊").toLowerCase().includes(keyword);
+                                if (isUserPeer) {
+                                    const rawPeerUid = extractRawUserId(s.contactId);
+                                    const peerUserName = s.alias || allIdentities.find(u => u.id === rawPeerUid)?.name || "用户";
+                                    return peerUserName.toLowerCase().includes(keyword);
+                                }
                                 const name = s.alias || allChars.find(c => c.id === s.contactId)?.name || "";
                                 return name.toLowerCase().includes(keyword);
                             })
@@ -715,13 +735,25 @@ export function ChatMessageList({ defaultAppearance = false, inspection, onClose
             {showGroupCreate && (
                 <GroupCreateModal
                     onClose={() => setShowGroupCreate(false)}
-                    onCreate={(groupName, participantIds, isSpectator) => {
-                        const newSession = createGroupSession(groupName, participantIds, { isSpectator });
-                                        const userName = resolveChatScopeUserIdentity(undefined, "group_chat")?.name ?? "用户";
+                    onCreate={(groupName, participantIds, isSpectator, userParticipantIds) => {
+                        const newSession = createGroupSession(groupName, participantIds, {
+                            isSpectator,
+                            userParticipantIds,
+                        });
+                        const activeActor = getActiveChatActor();
+                        const allIdentities = loadUserIdentities();
+                        const userName = activeActor.identity?.name || resolveChatScopeUserIdentity(undefined, "group_chat")?.name || "用户";
                         const allChars = loadCharacters();
-                        const memberNames = participantIds
-                            .map(id => allChars.find(c => c.id === id)?.name ?? "未知")
-                            .join("、");
+                        const extraUserNames = (userParticipantIds || [])
+                            .map(uid => {
+                                const raw = extractRawUserId(uid);
+                                return raw ? allIdentities.find(u => u.id === raw)?.name : null;
+                            })
+                            .filter((name): name is string => Boolean(name && name !== userName));
+                        const memberNames = [
+                            ...extraUserNames,
+                            ...participantIds.map(id => allChars.find(c => c.id === id)?.name ?? "未知"),
+                        ].join("、");
                         pushChatMessage({
                             sessionId: newSession.id,
                             role: "system",
@@ -792,26 +824,46 @@ function MascotSessionItem({
     );
 }
 
-function ContactPicker({ onClose, onSelect }: { onClose: () => void; onSelect: (charId: string) => void }) {
+function ContactPicker({ onClose, onSelect }: { onClose: () => void; onSelect: (contactId: string) => void }) {
     const currentScope = loadChatScope();
+    const activeActor = getActiveChatActor(currentScope);
     const altAccount = findChatAltAccount(currentScope.chatAccountId);
     const contacts = altAccount
         ? altAccount.friendCharacterIds.map(characterId => ({ id: `alt-contact:${altAccount.id}:${characterId}`, characterId, addedAt: altAccount.createdAt }))
         : loadChatContacts();
     const chars = loadCharacters();
+    const otherUsers = !altAccount
+        ? loadUserIdentities().filter(u => u.id !== activeActor.ownerUserId)
+        : [];
 
     const enrichedContacts = contacts
         .map(c => ({ ...c, char: chars.find(ch => ch.id === c.characterId) }))
-        .filter(c => c.char && characterMatchesChatScope(c.characterId, currentScope)) as (typeof contacts[number] & { char: Character })[];
+        .filter(c => c.char && (!currentScope.worldId || characterMatchesChatScope(c.characterId, { ...currentScope, userIdentityId: null }))) as (typeof contacts[number] & { char: Character })[];
 
     return (
         <div className="modal-overlay" onClick={onClose}>
             <div className="modal-dialog" onClick={e => e.stopPropagation()}>
                 <span className="modal-header-title">选择联系人</span>
-                {enrichedContacts.length === 0 ? (
+                {enrichedContacts.length === 0 && otherUsers.length === 0 ? (
                     <span className="menu-desc">暂无联系人，请先添加好友</span>
                 ) : (
                     <div className="chat-contact-list">
+                        {otherUsers.map(u => (
+                            <div
+                                key={`user:${u.id}`}
+                                className="chat-contact-item"
+                                onClick={() => onSelect(makeUserEntityId(u.id))}
+                            >
+                                <div className="chat-contact-avatar">
+                                    {u.avatarUrl ? (
+                                        <img src={u.avatarUrl} alt="" />
+                                    ) : (
+                                        <ChatFallbackAvatar />
+                                    )}
+                                </div>
+                                <span className="chat-contact-name">{u.name || "用户"}（用户）</span>
+                            </div>
+                        ))}
                         {enrichedContacts.map(c => (
                             <div
                                 key={c.characterId}
@@ -837,7 +889,16 @@ function ContactPicker({ onClose, onSelect }: { onClose: () => void; onSelect: (
 
 function SessionItem({ session, onSelect, isPinned, isIMessage }: { session: ChatSession, onSelect: () => void, isPinned?: boolean, isIMessage?: boolean }) {
     const chars = loadCharacters();
-    const character = chars.find(c => c.id === session.contactId);
+    const identities = loadUserIdentities();
+    const activeActor = getActiveChatActor();
+    const isUserPeer = !session.isGroup && (session.peerKind === "user" || session.contactId.startsWith("user:"));
+    const peerUser = isUserPeer ? (() => {
+        const own = resolveSessionOwnership(session);
+        const otherEntity = own.ownerUserIds.find(uid => uid !== activeActor.ownerUserEntityId) || session.contactId;
+        const rawUid = extractRawUserId(otherEntity);
+        return rawUid ? identities.find(u => u.id === rawUid) : undefined;
+    })() : undefined;
+    const character = !isUserPeer ? chars.find(c => c.id === session.contactId) : undefined;
     const lastVisibleMessage = getLastVisibleSessionMessage(session.id);
     const lastOfflineTurn = getLastChatOfflineTurn(session.id);
     // 线下记录比线上消息新时（含只在线下聊过的会话），列表展示线下摘要
@@ -849,10 +910,17 @@ function SessionItem({ session, onSelect, isPinned, isIMessage }: { session: Cha
 
     // Group chat: build grid of participant avatars (2×2)
     const isGroup = session.isGroup;
-    const userIdentity = isGroup ? resolveUserIdentity(undefined, "group_chat") : null;
+    const groupOwnership = isGroup ? resolveSessionOwnership(session) : null;
+    const groupUsers = isGroup && !session.isSpectator
+        ? (groupOwnership?.ownerUserIds.length
+            ? groupOwnership.ownerUserIds
+                .map(uid => identities.find(u => u.id === extractRawUserId(uid)))
+                .filter((u): u is UserIdentity => Boolean(u))
+            : [resolveUserIdentity(undefined, "group_chat")].filter((u): u is UserIdentity => Boolean(u)))
+        : [];
     const groupAvatarItems = isGroup
         ? [
-            ...(userIdentity ? [{ id: "self", name: userIdentity.name || "我", avatar: userIdentity.avatarUrl || "" }] : []),
+            ...groupUsers.map(u => ({ id: `user:${u.id}`, name: u.name || "我", avatar: u.avatarUrl || "" })),
             ...((session.participantIds || [])
                 .map(id => chars.find(c => c.id === id))
                 .filter(Boolean) as Character[])
@@ -886,8 +954,8 @@ function SessionItem({ session, onSelect, isPinned, isIMessage }: { session: Cha
                 </div>
             ) : (
                 <div className="minimal-avatar-wrapper">
-                    {resolveChatCharacterAvatar(character) ? (
-                        <img src={resolveChatCharacterAvatar(character)} className="w-full h-full object-cover pointer-events-none rounded-full" alt="" />
+                    {(isUserPeer ? peerUser?.avatarUrl : resolveChatCharacterAvatar(character)) ? (
+                        <img src={isUserPeer ? peerUser?.avatarUrl : resolveChatCharacterAvatar(character)} className="w-full h-full object-cover pointer-events-none rounded-full" alt="" />
                     ) : (
                         <ChatFallbackAvatar className="pointer-events-none rounded-full" />
                     )}
@@ -897,7 +965,7 @@ function SessionItem({ session, onSelect, isPinned, isIMessage }: { session: Cha
             <div className="flex-1 overflow-hidden h-[48px] flex flex-col justify-center gap-1">
                 <div className="flex justify-between items-center">
                     <span className={isIMessage ? "imessage-session-name ts-16 font-medium text-[var(--c-text-title)]" : "ts-16 font-medium text-[var(--c-text-title)] truncate"}>
-                        <span className="truncate">{isGroup ? (session.groupName || "群聊") : (session.alias || character?.name || `User_${session.contactId.slice(-4)}`)}</span>
+                        <span className="truncate">{isGroup ? (session.groupName || "群聊") : isUserPeer ? (session.alias || `${peerUser?.name || "用户"}（用户）`) : (session.alias || character?.name || `User_${session.contactId.slice(-4)}`)}</span>
                         {isIMessage && !isGroup && <IdentityBadge />}
                     </span>
                     <span className={isIMessage ? "imessage-session-time ts-12 text-[var(--c-icon)] font-medium" : "ts-12 text-[var(--c-icon)] font-medium"}>

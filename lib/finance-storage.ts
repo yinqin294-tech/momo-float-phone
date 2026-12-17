@@ -13,6 +13,7 @@ import {
   generateAccountRecordId,
   loadAccountHot,
   registerFinanceValuators,
+  resolveStorageAccountId,
   saveAccountHot,
   seededInt,
   toNonNegativeInt,
@@ -607,27 +608,28 @@ function trimFinanceHotToBudget(state: AccountFinanceHot): AccountFinanceHot {
 }
 
 export function loadAccountFinanceHot(accountId: string): AccountFinanceHot {
-  const cached = finHotCache.get(accountId);
+  const storageId = resolveStorageAccountId(accountId);
+  const cached = finHotCache.get(storageId);
   if (cached) return cached;
-  if (typeof window === "undefined") return createDefaultAccountFinanceHot(accountId);
-  const raw = kvGet(FIN_ACCOUNT_PREFIX + accountId);
+  if (typeof window === "undefined") return createDefaultAccountFinanceHot(storageId);
+  const raw = kvGet(FIN_ACCOUNT_PREFIX + storageId);
   if (!raw) {
-    const created = createDefaultAccountFinanceHot(accountId);
-    finHotCache.set(accountId, created);
-    kvSet(FIN_ACCOUNT_PREFIX + accountId, JSON.stringify(created));
+    const created = createDefaultAccountFinanceHot(storageId);
+    finHotCache.set(storageId, created);
+    kvSet(FIN_ACCOUNT_PREFIX + storageId, JSON.stringify(created));
     return created;
   }
   try {
     const parsed = JSON.parse(raw) as AccountFinanceHot;
     if (parsed && typeof parsed.accountId === "string" && Array.isArray(parsed.contracts)) {
-      finHotCache.set(accountId, parsed);
+      finHotCache.set(storageId, parsed);
       return parsed;
     }
   } catch {
     // ignore
   }
-  const created = createDefaultAccountFinanceHot(accountId);
-  finHotCache.set(accountId, created);
+  const created = createDefaultAccountFinanceHot(storageId);
+  finHotCache.set(storageId, created);
   return created;
 }
 
@@ -635,6 +637,7 @@ export function saveAccountFinanceHot(
   state: AccountFinanceHot,
   options?: { immediate?: boolean },
 ): AccountFinanceHot {
+  const storageId = resolveStorageAccountId(state.accountId);
   // 保持活期合约本金与所有银行卡的活期存款合计同步
   const demandTotal = state.bankCards.reduce((s, c) => s + toNonNegativeInt(c.demandBalance), 0);
   const syncedContracts = state.contracts.map(c =>
@@ -644,6 +647,7 @@ export function saveAccountFinanceHot(
   );
   const normalized = trimFinanceHotToBudget({
     ...state,
+    accountId: storageId,
     contracts: syncedContracts,
     updatedAt: new Date().toISOString(),
   });

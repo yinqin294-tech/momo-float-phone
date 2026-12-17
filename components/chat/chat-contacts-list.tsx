@@ -3,12 +3,17 @@
 import React, { useState, useEffect, useCallback, useRef, useMemo, useDeferredValue, useSyncExternalStore } from "react";
 import { loadChatContacts, ChatContact, createOrGetSession, ChatSession, addChatContact, pushChatMessage, loadChatMessages, resolveChatCharacterAvatar } from "@/lib/chat-storage";
 import {
+    ACTIVE_USER_UPDATED_EVENT,
     CHAT_SCOPE_UPDATED_EVENT,
     characterMatchesChatScope,
+    getActiveChatActor,
     loadChatScope,
     resolveChatScopeUserIdentity,
+    resolveDefaultUserIdForCharacter,
     type ChatScopeState,
 } from "@/lib/chat-scope-storage";
+import { loadUserIdentities } from "@/lib/settings-storage";
+import { makeUserEntityId } from "@/lib/entity-id";
 import { PENDING_REPLY_PREFIX } from "@/lib/friend-request-engine";
 import { loadCharacters } from "@/lib/character-storage";
 import { Character } from "@/lib/character-types";
@@ -120,6 +125,8 @@ export function ChatContactsList({ onCloseApp, onSelectSession, onSelectMascot, 
 
     const refresh = useCallback(() => {
         const altAccount = findChatAltAccount(chatScope.chatAccountId);
+        const activeActor = getActiveChatActor(chatScope);
+        const activeOwnerEntity = activeActor.ownerUserEntityId;
         const rawContacts: ChatContact[] = altAccount
             ? altAccount.friendCharacterIds.map(characterId => ({
                 id: `alt-contact:${altAccount.id}:${characterId}`,
@@ -130,7 +137,18 @@ export function ChatContactsList({ onCloseApp, onSelectSession, onSelectMascot, 
         const enriched = rawContacts.map(c => ({
             ...c,
             char: chars.find(ch => ch.id === c.characterId)
-        })).filter(c => c.char && characterMatchesChatScope(c.characterId, chatScope));
+        })).filter(c => {
+            if (!c.char) return false;
+            if (chatScope.worldId && !characterMatchesChatScope(c.characterId, { ...chatScope, userIdentityId: null })) {
+                return false;
+            }
+            if (altAccount) return true;
+            if (!activeOwnerEntity) return true;
+            // 阶段 B2：显式 ownerUserId 按所属用户隔离；旧无 ownerUserId 联系人归角色默认绑定用户（不消失不串）
+            if (c.ownerUserId) return c.ownerUserId === activeOwnerEntity;
+            const boundUid = resolveDefaultUserIdForCharacter(c.characterId, "chat");
+            return !boundUid || makeUserEntityId(boundUid) === activeOwnerEntity;
+        });
         enriched.sort((a, b) => (a.char?.name || "").localeCompare(b.char?.name || ""));
         setContacts(enriched);
 
@@ -155,14 +173,28 @@ export function ChatContactsList({ onCloseApp, onSelectSession, onSelectMascot, 
     useEffect(() => {
         const syncScope = () => setChatScope(loadChatScope());
         window.addEventListener(CHAT_SCOPE_UPDATED_EVENT, syncScope);
+        window.addEventListener(ACTIVE_USER_UPDATED_EVENT, syncScope);
+        window.addEventListener("user-identities-updated", syncScope);
         window.addEventListener("settings-bindings-updated", syncScope);
         window.addEventListener("character-worlds-updated", syncScope);
         return () => {
             window.removeEventListener(CHAT_SCOPE_UPDATED_EVENT, syncScope);
+            window.removeEventListener(ACTIVE_USER_UPDATED_EVENT, syncScope);
+            window.removeEventListener("user-identities-updated", syncScope);
             window.removeEventListener("settings-bindings-updated", syncScope);
             window.removeEventListener("character-worlds-updated", syncScope);
         };
     }, []);
+
+    const otherUserIdentities = useMemo(() => {
+        if (chatScope.chatAccountId) return [];
+        const activeOwnerId = getActiveChatActor(chatScope).ownerUserId;
+        const kw = deferredContactFilter.trim().toLowerCase();
+        return loadUserIdentities().filter(u =>
+            u.id !== activeOwnerId
+            && (!kw || (u.name || "").toLowerCase().includes(kw)),
+        );
+    }, [chatScope, deferredContactFilter]);
 
     /** Group contacts by pinyin initial */
     const { grouped, indexLetters } = useMemo(() => {
@@ -302,6 +334,36 @@ export function ChatContactsList({ onCloseApp, onSelectSession, onSelectMascot, 
                                 <div className="ts-13 text-[var(--c-text)] opacity-80 truncate font-normal">内置创作助手</div>
                             </div>
                         </div>
+                    </div>
+                )}
+
+                {/* 其他用户身份（支持用户之间互发消息） */}
+                {otherUserIdentities.length > 0 && (
+                    <div className="mb-3 flex flex-col gap-0">
+                        <div className="contact-letter-header text-[var(--c-icon)] py-2 ts-13 pl-1 font-semibold">其他用户身份</div>
+                        {otherUserIdentities.map(u => (
+                            <div
+                                key={`user:${u.id}`}
+                                onClick={() => onSelectSession(createOrGetSession(makeUserEntityId(u.id), null, { peerKind: "user" }))}
+                                className="minimal-list-item"
+                            >
+                                <div className="minimal-avatar-wrapper">
+                                    {u.avatarUrl ? (
+                                        <img src={u.avatarUrl} className="w-full h-full object-cover rounded-full" alt="" />
+                                    ) : (
+                                        <ChatFallbackAvatar className="rounded-full" />
+                                    )}
+                                </div>
+                                <div className="flex-1 overflow-hidden h-[48px] flex flex-col justify-center gap-1">
+                                    <div className="ts-16 font-medium text-[var(--c-text-title)] truncate">
+                                        {u.name || "未命名用户"}
+                                    </div>
+                                    <div className="ts-13 text-[var(--c-text)] opacity-80 truncate font-normal">
+                                        {u.occupation || u.bio || "用户身份 · 点击发起私聊"}
+                                    </div>
+                                </div>
+                            </div>
+                        ))}
                     </div>
                 )}
 

@@ -3,7 +3,7 @@
 // 存储键：shop:cache (≤30KB LRU), shop:geo (≤5KB), shop:<账户id> (≤10KB), shop:config
 
 import { formatIsoDate, parseIsoDate } from "./calendar-utils";
-import { loadAccountHot, seededInt } from "./account-storage";
+import { loadAccountHot, resolveStorageAccountId, seededInt } from "./account-storage";
 import { USER_ACCOUNT_ID, type WealthTierTag } from "./account-types";
 import { loadCharacters } from "./character-storage";
 import { loadAllFacingAtlases } from "./facing-map-storage";
@@ -722,14 +722,13 @@ function compactShopCache(store: ShopCacheStore): ShopCacheStore {
       for (const pid of slot.productIds) referencedProductIds.add(pid);
       for (const sid of slot.storeIds) referencedStoreIds.add(sid);
     }
-    // 也保留用户购物车/收藏里引用的商品
-    const userAcct = accountDataCache.get(USER_ACCOUNT_ID);
-    if (userAcct) {
-      for (const ci of userAcct.cart) {
+    // 阶段 B4 多用户隔离：保留所有已加载账户（含多个用户与角色）购物车/收藏里引用的商品，避免切用户后被 LRU 误删
+    for (const acct of accountDataCache.values()) {
+      for (const ci of acct.cart) {
         referencedProductIds.add(ci.productId);
         referencedStoreIds.add(ci.storeId);
       }
-      for (const fid of userAcct.favoriteProductIds) {
+      for (const fid of acct.favoriteProductIds) {
         referencedProductIds.add(fid);
       }
     }
@@ -950,8 +949,11 @@ export function upsertGeneratedCatalogBatch(params: {
     { immediate: true },
   );
 
-  // 同步刷新购物车中的最新价格，支持价格变动提示
-  syncCartPricesFromCache(USER_ACCOUNT_ID);
+  // 同步刷新所有已加载账户购物车中的最新价格，支持多用户价格变动提示
+  const acctIdsToSync = new Set<string>([USER_ACCOUNT_ID, ...accountDataCache.keys()]);
+  for (const acctId of acctIdsToSync) {
+    syncCartPricesFromCache(acctId);
+  }
   return slot;
 }
 
@@ -1279,19 +1281,20 @@ function compactShopAccountData(data: ShopAccountData): ShopAccountData {
 }
 
 export function loadShopAccountData(accountId: string = USER_ACCOUNT_ID): ShopAccountData {
-  const cached = accountDataCache.get(accountId);
+  const storageId = resolveStorageAccountId(accountId);
+  const cached = accountDataCache.get(storageId);
   if (cached) return cached;
-  if (typeof window === "undefined") return createEmptyShopAccountData(accountId);
-  const raw = kvGet(accountStorageKey(accountId));
+  if (typeof window === "undefined") return createEmptyShopAccountData(storageId);
+  const raw = kvGet(accountStorageKey(storageId));
   if (!raw) {
-    const empty = createEmptyShopAccountData(accountId);
-    accountDataCache.set(accountId, empty);
+    const empty = createEmptyShopAccountData(storageId);
+    accountDataCache.set(storageId, empty);
     return empty;
   }
   try {
     const parsed = JSON.parse(raw) as Partial<ShopAccountData>;
     const hydrated: ShopAccountData = {
-      accountId,
+      accountId: storageId,
       cart: Array.isArray(parsed.cart) ? parsed.cart : [],
       favoriteProductIds: Array.isArray(parsed.favoriteProductIds) ? parsed.favoriteProductIds : [],
       orders: Array.isArray(parsed.orders) ? (parsed.orders as ShopOrder[]) : [],
@@ -1309,17 +1312,18 @@ export function loadShopAccountData(accountId: string = USER_ACCOUNT_ID): ShopAc
       updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : new Date().toISOString(),
     };
     const compacted = compactShopAccountData(hydrated);
-    accountDataCache.set(accountId, compacted);
+    accountDataCache.set(storageId, compacted);
     return compacted;
   } catch {
-    const empty = createEmptyShopAccountData(accountId);
-    accountDataCache.set(accountId, empty);
+    const empty = createEmptyShopAccountData(storageId);
+    accountDataCache.set(storageId, empty);
     return empty;
   }
 }
 
 export function saveShopAccountData(data: ShopAccountData, options?: { immediate?: boolean }): ShopAccountData {
-  const compacted = compactShopAccountData(data);
+  const storageId = resolveStorageAccountId(data.accountId);
+  const compacted = compactShopAccountData({ ...data, accountId: storageId });
   accountDataCache.set(compacted.accountId, compacted);
   if (typeof window !== "undefined") {
     const key = accountStorageKey(compacted.accountId);

@@ -3,19 +3,30 @@
 import { useState } from "react";
 import { loadChatContacts, resolveChatCharacterAvatar } from "@/lib/chat-storage";
 import { loadCharacters } from "@/lib/character-storage";
-import { characterMatchesChatScope, resolveChatScopeUserIdentity } from "@/lib/chat-scope-storage";
+import { loadUserIdentities } from "@/lib/settings-storage";
+import { characterMatchesChatScope, getActiveChatActor, resolveChatScopeUserIdentity } from "@/lib/chat-scope-storage";
+import { makeAltEntityId, makeUserEntityId } from "@/lib/entity-id";
 import { Character } from "@/lib/character-types";
 import { Input } from "@/components/ui/form";
 import { ChatFallbackAvatar } from "./chat-fallback-avatar";
 
 type GroupCreateModalProps = {
     onClose: () => void;
-    onCreate: (groupName: string, participantIds: string[], isSpectator: boolean) => void;
+    onCreate: (groupName: string, participantIds: string[], isSpectator: boolean, userParticipantIds?: string[]) => void;
 };
 
 export function GroupCreateModal({ onClose, onCreate }: GroupCreateModalProps) {
+    const activeActor = getActiveChatActor();
+    const identities = loadUserIdentities();
+    const defaultUserEntity = activeActor.chatAccountId
+        ? makeAltEntityId(activeActor.chatAccountId)
+        : (activeActor.ownerUserId ? makeUserEntityId(activeActor.ownerUserId) : (identities[0] ? makeUserEntityId(identities[0].id) : ""));
+
     const [step, setStep] = useState<"pick" | "name">("pick");
     const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+    const [selectedUserEntities, setSelectedUserEntities] = useState<Set<string>>(
+        () => new Set(defaultUserEntity ? [defaultUserEntity] : []),
+    );
     const [groupName, setGroupName] = useState("");
     const [isSpectator, setIsSpectator] = useState(false);
 
@@ -34,14 +45,34 @@ export function GroupCreateModal({ onClose, onCreate }: GroupCreateModalProps) {
         });
     };
 
+    const toggleUser = (entityId: string) => {
+        setSelectedUserEntities(prev => {
+            const next = new Set(prev);
+            if (next.has(entityId)) {
+                // 非围观模式下至少保留一位用户
+                if (next.size > 1) next.delete(entityId);
+            } else {
+                next.add(entityId);
+            }
+            return next;
+        });
+    };
+
     const selectedChars = [...selectedIds]
         .map(id => chars.find(c => c.id === id))
         .filter(Boolean) as Character[];
 
-    const userName = resolveChatScopeUserIdentity(undefined, "group_chat")?.name || "我";
+    const selectedUserNames = [...selectedUserEntities].map(entityId => {
+        if (activeActor.chatAccountId && entityId === makeAltEntityId(activeActor.chatAccountId)) {
+            return activeActor.identity?.name || "小号";
+        }
+        const rawUid = entityId.replace(/^user:/, "");
+        return identities.find(u => u.id === rawUid)?.name || "用户";
+    });
+    const fallbackUserName = resolveChatScopeUserIdentity(undefined, "group_chat")?.name || "我";
     const defaultName = isSpectator
         ? selectedChars.map(c => c.name).join("、")
-        : [...selectedChars.map(c => c.name), userName].join("、");
+        : [...selectedChars.map(c => c.name), ...(selectedUserNames.length ? selectedUserNames : [fallbackUserName])].join("、");
 
     return (
         <div className="modal-overlay" onClick={onClose}>
@@ -112,6 +143,41 @@ export function GroupCreateModal({ onClose, onCreate }: GroupCreateModalProps) {
                                 </div>
                             ))}
                         </div>
+                        {!isSpectator && identities.length > 0 && (
+                            <div className="flex flex-col gap-1.5 w-full">
+                                <span className="ts-12 font-semibold text-[var(--c-text-title)]">
+                                    加入群聊的用户身份（可单选或多选）
+                                </span>
+                                <div className="flex flex-wrap gap-1.5">
+                                    {activeActor.chatAccountId && (
+                                        <button
+                                            type="button"
+                                            onClick={() => toggleUser(makeAltEntityId(activeActor.chatAccountId!))}
+                                            className={`ui-btn ts-12 py-1 px-2.5 ${selectedUserEntities.has(makeAltEntityId(activeActor.chatAccountId)) ? "ui-btn-primary" : "ui-btn-outline"}`}
+                                        >
+                                            小号：{activeActor.identity?.name || "小号"}
+                                        </button>
+                                    )}
+                                    {identities.map(u => {
+                                        const entityId = makeUserEntityId(u.id);
+                                        const picked = selectedUserEntities.has(entityId);
+                                        return (
+                                            <button
+                                                key={u.id}
+                                                type="button"
+                                                onClick={() => toggleUser(entityId)}
+                                                className={`ui-btn ts-12 py-1 px-2.5 ${picked ? "ui-btn-primary" : "ui-btn-outline"}`}
+                                            >
+                                                {u.name || "未命名用户"}
+                                            </button>
+                                        );
+                                    })}
+                                </div>
+                                <span className="ts-11 text-[var(--c-icon)]">
+                                    每个用户切换身份后以自己的名字发言，视图中的“我”会自动对应当前操作用户。
+                                </span>
+                            </div>
+                        )}
                         <label
                             className="flex items-start gap-2 w-full cursor-pointer select-none"
                             onClick={() => setIsSpectator(prev => !prev)}
@@ -135,7 +201,12 @@ export function GroupCreateModal({ onClose, onCreate }: GroupCreateModalProps) {
                                 返回
                             </button>
                             <button
-                                onClick={() => onCreate(groupName.trim() || defaultName, [...selectedIds], isSpectator)}
+                                onClick={() => onCreate(
+                                    groupName.trim() || defaultName,
+                                    [...selectedIds],
+                                    isSpectator,
+                                    isSpectator ? [] : [...selectedUserEntities],
+                                )}
                                 className="ui-btn ui-btn-success flex-1"
                             >
                                 创建

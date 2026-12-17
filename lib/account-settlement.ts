@@ -12,6 +12,7 @@ import {
   generateAccountRecordId,
   loadAccountHot,
   loadAccountProfileCold,
+  resolveStorageAccountId,
   saveAccountHot,
   seededInt,
   seededRandom,
@@ -538,26 +539,35 @@ export function settleAccountLazily(accountId: string, now: Date = new Date()): 
     changed = true;
   }
 
-  // 0.5 在途红包 24 小时超时惰性退回（资金守恒）
-  const expiredRedPackets = hot.pendingTxs.filter(
-    tx => tx.type === "red_packet" && tx.status === "pending" && tx.fromAccountId === accountId && tx.expiresAt && tx.expiresAt <= nowIso,
+  // 0.5 在途红包及用户间在途转账 24 小时超时惰性退回（资金守恒）
+  const normalizedSelfId = resolveStorageAccountId(accountId);
+  const expiredPendingTxs = hot.pendingTxs.filter(
+    tx =>
+      (tx.type === "red_packet" || tx.type === "transfer")
+      && tx.status === "pending"
+      && resolveStorageAccountId(tx.fromAccountId) === normalizedSelfId
+      && tx.expiresAt
+      && tx.expiresAt <= nowIso,
   );
-  if (expiredRedPackets.length > 0) {
+  if (expiredPendingTxs.length > 0) {
     let refundCash = 0;
     const refundEntries: AccountLedgerEntry[] = [];
     const expiredIds = new Set<string>();
-    for (const tx of expiredRedPackets) {
+    for (const tx of expiredPendingTxs) {
       expiredIds.add(tx.id);
       refundCash += tx.amount;
+      const isTransfer = tx.type === "transfer";
       refundEntries.push({
         id: generateAccountRecordId("rf"),
         t: nowIso,
         d: "in",
         a: tx.amount,
-        c: "红包退回",
-        n: `红包超时退回·${tx.toName}`,
-        src: "red_packet",
+        c: isTransfer ? "转账退回" : "红包退回",
+        n: isTransfer ? `转账超时退回·${tx.toName}` : `红包超时退回·${tx.toName}`,
+        src: isTransfer ? "transfer" : "red_packet",
         txId: tx.id,
+        ...(tx.toEntityId ? { cp: tx.toEntityId } : {}),
+        ...(tx.participantIds?.length ? { participantIds: tx.participantIds } : {}),
       });
       // 同步把收款方热态里的该笔在途红包标为 expired_refund
       const receiverHot = loadAccountHot(tx.toAccountId);

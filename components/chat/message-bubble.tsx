@@ -26,6 +26,8 @@ import remarkBreaks from "remark-breaks";
 import { createPortal } from "react-dom";
 import { Aperture, Blocks, FileSignature, MapPin, Maximize2, ReceiptText, Smartphone } from "lucide-react";
 import { USER_ACCOUNT_ID } from "@/lib/account-types";
+import { resolveEffectiveUserAccountId } from "@/lib/account-storage";
+import { getActiveChatActor } from "@/lib/chat-scope-storage";
 import { confirmIouProposal, forgiveIouContract } from "@/lib/finance-bank-engine";
 import { retryChatGeneratedImage } from "@/lib/generated-image-retry";
 import { hasCharacterReferenceImage, hasUserReferenceImage } from "@/lib/image-generation-service";
@@ -45,6 +47,8 @@ interface MessageBubbleProps {
     onUpdate?: (updated: ChatMessage) => void;
     charName?: string;
     userName?: string;
+    isSelfMessage?: boolean;
+    currentUserAccountId?: string;
     onSystemMessage?: (text: string) => void;
     groupSize?: number;
     onShowDetail?: (msg: ChatMessage) => void;
@@ -99,7 +103,7 @@ function PluginKindBubble({ msg, kind }: { msg: ChatMessage; kind: string }) {
  * Renders a message bubble based on its mediaType.
  * Falls back to ReactMarkdown for plain text messages.
  */
-export const MessageBubble = memo(function MessageBubble({ msg, onUpdate, charName, userName, onSystemMessage, groupSize, onShowDetail, characterId, onMusicPlay, onActionSelect, onMeetingInviteAction, displayContent, defaultTranslationExpanded = false, onFavoriteMedia, quoteSource, isIMessage }: MessageBubbleProps) {
+export const MessageBubble = memo(function MessageBubble({ msg, onUpdate, charName, userName, isSelfMessage, currentUserAccountId, onSystemMessage, groupSize, onShowDetail, characterId, onMusicPlay, onActionSelect, onMeetingInviteAction, displayContent, defaultTranslationExpanded = false, onFavoriteMedia, quoteSource, isIMessage }: MessageBubbleProps) {
     switch (msg.mediaType) {
         case "listening_invite":
             return <ListeningInviteCard msg={msg} />;
@@ -112,15 +116,15 @@ export const MessageBubble = memo(function MessageBubble({ msg, onUpdate, charNa
         case "contact_card":
             return <ContactCardBubble msg={msg} characterId={characterId} />;
         case "payment_request":
-            return <PaymentRequestBubble msg={msg} charName={charName} userName={userName} onShowDetail={onShowDetail} />;
+            return <PaymentRequestBubble msg={msg} charName={charName} userName={userName} isSelfMessage={isSelfMessage} onShowDetail={onShowDetail} />;
         case "iou":
-            return <IouBubble msg={msg} charName={charName} userName={userName} onUpdate={onUpdate} onSystemMessage={onSystemMessage} />;
+            return <IouBubble msg={msg} charName={charName} userName={userName} isSelfMessage={isSelfMessage} currentUserAccountId={currentUserAccountId} onUpdate={onUpdate} onSystemMessage={onSystemMessage} />;
         case "app_card":
             return <AppCardBubble msg={msg} characterId={characterId} characterName={msg.senderName || charName} />;
         case "image":
             return <ImageBubble msg={msg} onUpdate={onUpdate} characterId={characterId} onFavorite={onFavoriteMedia} />;
         case "location":
-            return <LocationBubble msg={msg} />;
+            return <LocationBubble msg={msg} isSelfMessage={isSelfMessage} />;
         case "poke":
             return <PokeBubble msg={msg} charName={charName} userName={userName} />;
         case "sticker":
@@ -128,7 +132,7 @@ export const MessageBubble = memo(function MessageBubble({ msg, onUpdate, charNa
         case "dice":
             return <DiceBubble msg={msg} />;
         case "quote":
-            return <QuoteBubble msg={msg} displayContent={displayContent} defaultTranslationExpanded={defaultTranslationExpanded} onActionSelect={onActionSelect} quoteSource={quoteSource} isIMessage={isIMessage} />;
+            return <QuoteBubble msg={msg} displayContent={displayContent} defaultTranslationExpanded={defaultTranslationExpanded} onActionSelect={onActionSelect} quoteSource={quoteSource} isIMessage={isIMessage} isSelfMessage={isSelfMessage} />;
         case "music_share":
             return <MusicShareBubble msg={msg} onPlay={onMusicPlay} />;
         case "media_file":
@@ -179,6 +183,8 @@ export const MessageBubble = memo(function MessageBubble({ msg, onUpdate, charNa
     }
     if (prev.charName !== next.charName) return false;
     if (prev.userName !== next.userName) return false;
+    if (prev.isSelfMessage !== next.isSelfMessage) return false;
+    if (prev.currentUserAccountId !== next.currentUserAccountId) return false;
     if (prev.groupSize !== next.groupSize) return false;
     if (prev.characterId !== next.characterId) return false;
     if (prev.displayContent !== next.displayContent) return false;
@@ -194,12 +200,16 @@ function IouBubble({
     msg,
     charName,
     userName,
+    isSelfMessage,
+    currentUserAccountId,
     onUpdate,
     onSystemMessage,
 }: {
     msg: ChatMessage;
     charName?: string;
     userName?: string;
+    isSelfMessage?: boolean;
+    currentUserAccountId?: string;
     onUpdate?: (updated: ChatMessage) => void;
     onSystemMessage?: (text: string) => void;
 }) {
@@ -209,7 +219,9 @@ function IouBubble({
     const ratePct = ((Number(md.iouAnnualRate || 0)) * 100);
     const termDays = Number(md.iouTermDays || 30);
     const isStoryOnly = md.walletTransactionId === "story_only";
-    const isFromAssistant = msg.role !== "user";
+    const isFromSelf = isSelfMessage ?? (msg.role === "user");
+    const isFromAssistant = !isFromSelf;
+    const activeAccountId = currentUserAccountId || resolveEffectiveUserAccountId(getActiveChatActor().ownerUserId);
     const directionText =
         md.iouLenderName && md.iouBorrowerName
             ? `${md.iouLenderName} 借给 ${md.iouBorrowerName}`
@@ -236,14 +248,14 @@ function IouBubble({
         status === "accepted" &&
         !isStoryOnly &&
         Boolean(md.iouContractId) &&
-        md.iouLenderId === USER_ACCOUNT_ID;
+        (md.iouLenderId === activeAccountId || (activeAccountId === USER_ACCOUNT_ID && md.iouLenderId === USER_ACCOUNT_ID));
 
     function handleRespond(accept: boolean) {
         if (!md.iouProposalId) return;
         setErrText(null);
         const res = confirmIouProposal({
             proposalId: md.iouProposalId,
-            actorAccountId: USER_ACCOUNT_ID,
+            actorAccountId: activeAccountId,
             accept,
         });
         if (!res.ok) {
@@ -260,8 +272,8 @@ function IouBubble({
         onUpdate?.({ ...msg, mediaData: nextMediaData });
         onSystemMessage?.(
             accept
-                ? `你已同意借条（¥${amount.toLocaleString("zh-CN")}，${termDays}天），资金已划转并生效`
-                : `你拒绝了这份电子借条（¥${amount.toLocaleString("zh-CN")}）`,
+                ? `${userName || "你"}已同意借条（¥${amount.toLocaleString("zh-CN")}，${termDays}天），资金已划转并生效`
+                : `${userName || "你"}拒绝了这份电子借条（¥${amount.toLocaleString("zh-CN")}）`,
         );
     }
 
@@ -269,7 +281,7 @@ function IouBubble({
         if (!md.iouContractId) return;
         setErrText(null);
         const res = forgiveIouContract({
-            lenderAccountId: USER_ACCOUNT_ID,
+            lenderAccountId: activeAccountId,
             contractId: md.iouContractId,
         });
         if (!res.ok) {
@@ -931,6 +943,7 @@ function QuoteBubble({
     onActionSelect,
     quoteSource,
     isIMessage,
+    isSelfMessage,
 }: {
     msg: ChatMessage;
     displayContent?: string;
@@ -938,13 +951,14 @@ function QuoteBubble({
     onActionSelect?: (text: string) => void;
     quoteSource?: ChatMessage;
     isIMessage?: boolean;
+    isSelfMessage?: boolean;
 }) {
     const rawPreview = quoteSource
         ? getQuotePreview(quoteSource)
         : (msg.mediaData?.quotePreview ? normalizeQuotePreviewText(msg.mediaData.quotePreview) : "");
     const previewText = rawPreview || "消息";
     const quoteMessageId = msg.mediaData?.quoteMessageId || quoteSource?.id;
-    const role = msg.role === "user" ? "user" : "assistant";
+    const role = (isSelfMessage ?? (msg.role === "user")) ? "user" : "assistant";
 
     const handleJumpToSource = (e: React.SyntheticEvent<HTMLElement>) => {
         e.stopPropagation();
@@ -1102,15 +1116,16 @@ function TransferBubble({ msg, charName, userName, onShowDetail }: {
 
 // ── Payment Request ─────────────────────────────
 
-function PaymentRequestBubble({ msg, charName, userName, onShowDetail }: {
-    msg: ChatMessage; charName?: string; userName?: string;
+function PaymentRequestBubble({ msg, charName, userName, isSelfMessage, onShowDetail }: {
+    msg: ChatMessage; charName?: string; userName?: string; isSelfMessage?: boolean;
     onShowDetail?: (msg: ChatMessage) => void;
 }) {
     const d = msg.mediaData;
     const status = d?.status;
     const isPaid = status === "paid";
     const isDeclined = status === "declined";
-    const requester = msg.role === "user" ? (userName || "你") : (msg.senderName || charName || "对方");
+    const isFromSelf = isSelfMessage ?? (msg.role === "user");
+    const requester = isFromSelf ? (userName || "你") : (d?.paymentRequesterName || d?.senderName || msg.senderName || charName || "对方");
     const amount = typeof d?.amount === "number" ? d.amount.toFixed(2) : d?.paymentRequestAmountLabel || "0.00";
     const itemsText = d?.paymentRequestItemsText || (d?.paymentRequestItems || [])
         .map(item => `${item.title}/${item.detail}/${item.priceLabel}/${item.quantityLabel}`)
@@ -1780,17 +1795,18 @@ function ImageBubble({
 
 // ── Location ─────────────────────────────
 
-function LocationBubble({ msg }: { msg: ChatMessage }) {
+function LocationBubble({ msg, isSelfMessage }: { msg: ChatMessage; isSelfMessage?: boolean }) {
     const d = msg.mediaData;
     const hasCoords = typeof d?.locationX === "number" && Number.isFinite(d.locationX)
         && typeof d?.locationY === "number" && Number.isFinite(d.locationY);
     const pinLeftPct = hasCoords ? Math.max(14, Math.min(86, (d!.locationX! / 1000) * 100)) : 50;
     const pinTopPct = hasCoords ? Math.max(18, Math.min(80, (d!.locationY! / 1000) * 100)) : 50;
     const subtitle = [d?.locationDistrict, d?.locationAddress].filter(Boolean).join(" · ");
+    const isFromSelf = isSelfMessage ?? (msg.role === "user");
     const distanceLabel = d?.locationDistanceText
         ? (d.locationDistanceText === "就在同一地点"
             ? "就在同一地点"
-            : `距${d.locationDistanceTargetName || (msg.role === "user" ? "对方" : "你")} ${d.locationDistanceText}`)
+            : `距${d.locationDistanceTargetName || (isFromSelf ? "对方" : "你")} ${d.locationDistanceText}`)
         : "";
 
     return (
@@ -2043,12 +2059,13 @@ function StickerBubble({ msg, characterId }: { msg: ChatMessage; characterId?: s
 interface MediaDetailModalProps {
     msg: ChatMessage;
     userName: string;
+    isFromSelf?: boolean;
     groupSize?: number;
     onAccept: (updatedMsg: ChatMessage, sysText: string, actionType: string) => void;
     onClose: () => void;
 }
 
-export function MediaDetailModal({ msg, userName, groupSize, onAccept, onClose }: MediaDetailModalProps) {
+export function MediaDetailModal({ msg, userName, isFromSelf, groupSize, onAccept, onClose }: MediaDetailModalProps) {
     const d = msg.mediaData;
     const isRedPacket = msg.mediaType === "red_packet";
     const isTransfer = msg.mediaType === "transfer";
@@ -2056,7 +2073,7 @@ export function MediaDetailModal({ msg, userName, groupSize, onAccept, onClose }
     const [paymentError, setPaymentError] = useState("");
     if (!isRedPacket && !isTransfer && !isPaymentRequest) return null;
 
-    const isFromUser = msg.role === "user";
+    const isFromUser = isFromSelf ?? (msg.role === "user");
     const senderDisplay = isFromUser ? userName : (d?.senderName || msg.senderName || "对方");
 
     // ── Red packet state ──

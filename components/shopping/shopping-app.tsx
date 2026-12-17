@@ -37,6 +37,8 @@ import { ShopSettingsModal } from "@/components/shopping/shop-settings-modal";
 import { ShopStoreView } from "@/components/shopping/shop-store-view";
 import { ConfirmDialog } from "@/components/ui";
 import { USER_ACCOUNT_ID } from "@/lib/account-types";
+import { resolveEffectiveUserAccountId } from "@/lib/account-storage";
+import { ACTIVE_USER_UPDATED_EVENT, getActiveChatActor } from "@/lib/chat-scope-storage";
 import { fetchShopCatalogForQuery } from "@/lib/shop-catalog-engine";
 import {
   ensureSaleCouponsAndEventsForAccount,
@@ -136,14 +138,29 @@ export function ShoppingApp({ onClose, visible = true, onIdle, onBusyChange }: S
   const blackMarketTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
 
+  const activeActor = useMemo(() => {
+    void version;
+    return getActiveChatActor();
+  }, [version]);
+  const activeShopAccountId = useMemo(
+    () => resolveEffectiveUserAccountId(activeActor.ownerUserEntityId) || USER_ACCOUNT_ID,
+    [activeActor.ownerUserEntityId],
+  );
+
   useEffect(() => {
     // 惰性检查大促状态、发放大促券并清理过期券（零轮询）
-    ensureSaleCouponsAndEventsForAccount(USER_ACCOUNT_ID);
+    ensureSaleCouponsAndEventsForAccount(activeShopAccountId);
     setVersion(v => v + 1);
     const onUpdated = () => setVersion(v => v + 1);
     window.addEventListener(SHOP_UPDATED_EVENT, onUpdated);
-    return () => window.removeEventListener(SHOP_UPDATED_EVENT, onUpdated);
-  }, []);
+    window.addEventListener(ACTIVE_USER_UPDATED_EVENT, onUpdated);
+    window.addEventListener("user-identities-updated", onUpdated);
+    return () => {
+      window.removeEventListener(SHOP_UPDATED_EVENT, onUpdated);
+      window.removeEventListener(ACTIVE_USER_UPDATED_EVENT, onUpdated);
+      window.removeEventListener("user-identities-updated", onUpdated);
+    };
+  }, [activeShopAccountId]);
 
   useEffect(() => {
     onBusyChange?.(loading);
@@ -178,13 +195,15 @@ export function ShoppingApp({ onClose, visible = true, onIdle, onBusyChange }: S
 
   const accountData = useMemo(() => {
     void version;
-    return loadShopAccountData(USER_ACCOUNT_ID);
-  }, [version]);
+    return loadShopAccountData(activeShopAccountId);
+  }, [version, activeShopAccountId]);
 
   const legacyOrders: ShoppingOrder[] = useMemo(() => {
     void version;
+    // 旧版单用户只读归档仅向默认绑定用户（映射到 USER_ACCOUNT_ID）展示，避免串到其他用户
+    if (activeShopAccountId !== USER_ACCOUNT_ID) return [];
     return loadShoppingState().orders;
-  }, [version]);
+  }, [version, activeShopAccountId]);
 
   const localRecommendation = useMemo(() => {
     void version;
@@ -198,8 +217,8 @@ export function ShoppingApp({ onClose, visible = true, onIdle, onBusyChange }: S
 
   const validCoupons = useMemo(() => {
     void version;
-    return pruneExpiredCoupons(USER_ACCOUNT_ID);
-  }, [version]);
+    return pruneExpiredCoupons(activeShopAccountId);
+  }, [version, activeShopAccountId]);
 
   const availableCouponCount = useMemo(
     () => validCoupons.filter(c => c.status === "available").length,
@@ -364,13 +383,13 @@ export function ShoppingApp({ onClose, visible = true, onIdle, onBusyChange }: S
 
   function handleToggleFavorite(productId: string) {
     const wasFav = favoriteSet.has(productId);
-    toggleFavoriteProduct(productId, USER_ACCOUNT_ID);
+    toggleFavoriteProduct(productId, activeShopAccountId);
     setVersion(v => v + 1);
     showToast(wasFav ? "已取消收藏" : "已加入收藏");
   }
 
   function handleAddToCart(product: ShopProduct, sku: ShopSku, quantity: number) {
-    const res = addItemToShopCart(product, sku, quantity, USER_ACCOUNT_ID);
+    const res = addItemToShopCart(product, sku, quantity, activeShopAccountId);
     setVersion(v => v + 1);
     if (res.ok) showToast(`已加购：${product.name.slice(0, 10)} (${sku.name})`);
     else showToast(res.error || "加入购物车失败", false);
@@ -387,7 +406,7 @@ export function ShoppingApp({ onClose, visible = true, onIdle, onBusyChange }: S
   }
 
   function handleCartQtyChange(cartKey: string, delta: number) {
-    const res = updateShopCartQuantity(cartKey, delta, USER_ACCOUNT_ID);
+    const res = updateShopCartQuantity(cartKey, delta, activeShopAccountId);
     setVersion(v => v + 1);
     if (!res.ok && res.error) showToast(res.error, false);
   }
@@ -1515,7 +1534,8 @@ export function ShoppingApp({ onClose, visible = true, onIdle, onBusyChange }: S
           /* 7. 订单 Tab（阶段 B 完整状态机、SVG 物流、售后与评价，零轮询；下方折叠保留旧历史只读记录） */
           <div style={{ display: "flex", flexDirection: "column", gap: "12px" }}>
             <ShopOrderViews
-              accountId={USER_ACCOUNT_ID}
+              key={activeShopAccountId}
+              accountId={activeShopAccountId}
               initialOrderId={focusedOrderId}
               onOrderDetailOpenChange={id => setFocusedOrderId(id)}
             />
@@ -1706,7 +1726,7 @@ export function ShoppingApp({ onClose, visible = true, onIdle, onBusyChange }: S
           items={checkoutPayload.items}
           clearCartKeys={checkoutPayload.clearCartKeys}
           flashSaleItemId={checkoutPayload.flashSaleItemId}
-          accountId={USER_ACCOUNT_ID}
+          accountId={activeShopAccountId}
           onClose={() => setCheckoutPayload(null)}
           onOrderCreated={order => {
             setSelectedProductId(null);
@@ -1724,7 +1744,7 @@ export function ShoppingApp({ onClose, visible = true, onIdle, onBusyChange }: S
         <ShopSettingsModal
           onClose={() => setSettingsOpen(false)}
           onUpdated={() => {
-            ensureSaleCouponsAndEventsForAccount(USER_ACCOUNT_ID);
+            ensureSaleCouponsAndEventsForAccount(activeShopAccountId);
             setVersion(v => v + 1);
           }}
         />
@@ -1739,7 +1759,7 @@ export function ShoppingApp({ onClose, visible = true, onIdle, onBusyChange }: S
           confirmLabel="删除"
           cancelLabel="取消"
           onConfirm={() => {
-            removeShopCartItem(confirmRemoveCartKey, USER_ACCOUNT_ID);
+            removeShopCartItem(confirmRemoveCartKey, activeShopAccountId);
             setConfirmRemoveCartKey(null);
             setVersion(v => v + 1);
           }}

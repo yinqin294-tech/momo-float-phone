@@ -5,6 +5,9 @@
 
 import { ChatSession, loadChatSessions, saveChatSessions } from "./chat-storage";
 import { loadCharacters } from "./character-storage";
+import { loadUserIdentities } from "./settings-storage";
+import { findChatAltAccount } from "./chat-alt-account-storage";
+import { parseEntityId } from "./entity-id";
 
 export const GROUP_SELF_KEY = "self";
 
@@ -35,9 +38,17 @@ export function getGroupRole(session: ChatSession, key: string): GroupRole {
     return "member";
 }
 
-/** Is this key currently part of the group? ("self" counts unless spectator) */
+/** Is this key currently part of the group? ("self" and explicit user:<id>/alt:<id> count unless spectator) */
 export function isGroupMemberKey(session: ChatSession, key: string): boolean {
     if (key === GROUP_SELF_KEY) return !session.isSpectator;
+    const parsed = parseEntityId(key);
+    if (parsed.kind === "user" || parsed.kind === "alt") {
+        if (session.isSpectator) return false;
+        if (session.entityParticipantIds?.length) {
+            return session.entityParticipantIds.includes(parsed.canonicalId);
+        }
+        return true;
+    }
     return (session.participantIds || []).includes(key);
 }
 
@@ -158,7 +169,16 @@ export function resolveGroupMemberKeyByName(
 
 export function getGroupMemberDisplayName(key: string, userName: string): string {
     if (key === GROUP_SELF_KEY) return userName;
-    const char = loadCharacters().find(c => c.id === key);
+    const parsed = parseEntityId(key);
+    if (parsed.kind === "user") {
+        const identity = loadUserIdentities().find(item => item.id === parsed.rawId);
+        return identity?.name || userName;
+    }
+    if (parsed.kind === "alt") {
+        const alt = findChatAltAccount(parsed.rawId);
+        return alt?.nickname || userName;
+    }
+    const char = loadCharacters().find(c => c.id === key || c.id === parsed.rawId);
     return char?.name || "未知";
 }
 

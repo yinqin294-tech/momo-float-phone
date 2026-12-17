@@ -4,10 +4,16 @@
 import {
   ACCOUNT_UPDATED_EVENT,
   formatCnyInt,
+  resolveEffectiveUserAccountId,
   toPositiveInt,
 } from "./account-storage";
 import { earn, pay, settleAccountLazily } from "./account-settlement";
 import { USER_ACCOUNT_ID, type AccountHotState } from "./account-types";
+import { ACTIVE_USER_UPDATED_EVENT, getActiveUserEntityId } from "./chat-scope-storage";
+
+function getActiveWalletAccountId(): string {
+  return resolveEffectiveUserAccountId(getActiveUserEntityId()) || USER_ACCOUNT_ID;
+}
 import type {
   WalletCard,
   WalletPaymentInput,
@@ -60,10 +66,15 @@ function ensureAccountToWalletBridge(): void {
   bridgeInstalled = true;
   window.addEventListener(ACCOUNT_UPDATED_EVENT, (event: Event) => {
     const detail = (event as CustomEvent<{ accountId?: string }>).detail;
-    if (!detail?.accountId || detail.accountId === USER_ACCOUNT_ID) {
+    const activeAcctId = getActiveWalletAccountId();
+    if (!detail?.accountId || detail.accountId === activeAcctId || detail.accountId === USER_ACCOUNT_ID) {
       const state = loadWalletState();
       window.dispatchEvent(new CustomEvent(WALLET_UPDATED_EVENT, { detail: state }));
     }
+  });
+  window.addEventListener(ACTIVE_USER_UPDATED_EVENT, () => {
+    const state = loadWalletState();
+    window.dispatchEvent(new CustomEvent(WALLET_UPDATED_EVENT, { detail: state }));
   });
 }
 
@@ -80,7 +91,7 @@ export function createDefaultWalletState(): WalletState {
 export function loadWalletState(): WalletState {
   if (typeof window === "undefined") return createDefaultWalletState();
   ensureAccountToWalletBridge();
-  const hot = settleAccountLazily(USER_ACCOUNT_ID);
+  const hot = settleAccountLazily(getActiveWalletAccountId());
   return mapAccountHotToWalletState(hot);
 }
 
@@ -152,7 +163,7 @@ export function creditWalletBalance(
   if (safeAmount <= 0) {
     return { ok: false, state: loadWalletState(), error: "入账金额必须是正整数。" };
   }
-  const res = earn(USER_ACCOUNT_ID, {
+  const res = earn(getActiveWalletAccountId(), {
     amount: safeAmount,
     title: title || detail || "余额入账",
     category,
@@ -182,7 +193,7 @@ export function payWithWalletAccount(input: WalletPaymentInput): WalletPaymentRe
   if (safeAmount <= 0) {
     return { ok: false, state: loadWalletState(), error: "付款金额必须是正整数。" };
   }
-  const res = pay(USER_ACCOUNT_ID, {
+  const res = pay(getActiveWalletAccountId(), {
     amount: safeAmount,
     title: input.title || input.detail || "消费支出",
     category: input.category || "消费",

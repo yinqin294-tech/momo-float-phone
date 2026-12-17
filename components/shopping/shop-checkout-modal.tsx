@@ -18,6 +18,9 @@ import {
 
 import { USER_ACCOUNT_ID } from "@/lib/account-types";
 import { loadCharacters } from "@/lib/character-storage";
+import { loadUserIdentities } from "@/lib/settings-storage";
+import { getActiveChatActor } from "@/lib/chat-scope-storage";
+import { makeUserEntityId } from "@/lib/entity-id";
 import { listFacingMapAddressOptions, type ShopMapLocationOption } from "@/lib/shop-geo-engine";
 import {
   deleteShopAddress,
@@ -64,9 +67,12 @@ export function ShopCheckoutModal({
 
   // 新增地址面板状态
   const [addingAddress, setAddingAddress] = useState(false);
+  const activeActor = useMemo(() => getActiveChatActor(), []);
+  const userIdentities = useMemo(() => loadUserIdentities(), []);
   const [recipientKind, setRecipientKind] = useState<ShopRecipientKind>("user");
+  const [recipientUserId, setRecipientUserId] = useState<string>(() => activeActor.ownerUserId || userIdentities[0]?.id || "");
   const [recipientCharId, setRecipientCharId] = useState<string>("");
-  const [recipientName, setRecipientName] = useState("我");
+  const [recipientName, setRecipientName] = useState(() => activeActor.ownerIdentity?.name || "我");
   const [cityName, setCityName] = useState("");
   const [placeName, setPlaceName] = useState("");
   const [note, setNote] = useState("");
@@ -131,10 +137,17 @@ export function ShopCheckoutModal({
     }
     setSavingAddr(true);
     setError(null);
+    const resolvedUserRecipientId = recipientUserId
+      ? makeUserEntityId(recipientUserId)
+      : (activeActor.ownerUserEntityId || "user");
     const res = await upsertShopAddress(
       {
         recipientKind,
-        recipientId: recipientKind === "character" ? recipientCharId || undefined : recipientKind === "user" ? "user" : undefined,
+        recipientId: recipientKind === "character"
+          ? recipientCharId || undefined
+          : recipientKind === "user"
+            ? resolvedUserRecipientId
+            : undefined,
         recipientName: recipientName.trim() || "收件人",
         cityName: cityName.trim(),
         placeName: placeName.trim(),
@@ -305,6 +318,24 @@ export function ShopCheckoutModal({
                     </button>
                   ))}
                 </div>
+
+                {recipientKind === "user" && userIdentities.length > 1 && (
+                  <select
+                    value={recipientUserId}
+                    onChange={e => {
+                      const u = userIdentities.find(item => item.id === e.target.value);
+                      setRecipientUserId(e.target.value);
+                      if (u) setRecipientName(u.name || "用户");
+                    }}
+                    style={{ padding: "8px 10px", borderRadius: "10px", border: "1px solid #e4e4e7", background: "#fff", fontSize: "12px" }}
+                  >
+                    {userIdentities.map(u => (
+                      <option key={u.id} value={u.id}>
+                        {u.name || "未命名用户"}{u.id === activeActor.ownerUserId ? "（当前用户）" : "（其他用户）"}
+                      </option>
+                    ))}
+                  </select>
+                )}
 
                 {recipientKind === "character" && characters.length > 0 && (
                   <select

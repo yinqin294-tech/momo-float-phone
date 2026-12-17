@@ -158,6 +158,21 @@ import {
 } from "@/lib/story-storage";
 
 // ── Call system message detection ──────────────────────────
+import {
+    ACTIVE_USER_UPDATED_EVENT as CHAT_ACTIVE_USER_UPDATED_EVENT,
+    getActiveChatActor as getRoomActiveChatActor,
+} from "@/lib/chat-scope-storage";
+import { resolveEffectiveUserAccountId as resolveRoomEffectiveUserAccountId } from "@/lib/account-storage";
+import { loadUserIdentities as loadRoomUserIdentities } from "@/lib/settings-storage";
+import { findChatAltAccount as findRoomChatAltAccount } from "@/lib/chat-alt-account-storage";
+import {
+    makeUserEntityId as makeRoomUserEntityId,
+    parseEntityId as parseRoomEntityId,
+    resolveOwnerUserEntityId as resolveRoomOwnerUserEntityId,
+} from "@/lib/entity-id";
+import type { TransferUserRecipient } from "./transfer-target-modal";
+import type { GiftUserRecipient } from "./gift-picker-modal";
+
 // Call messages are stored with user/assistant role for correct prompt alternation,
 // but should render as centered system notifications in the UI.
 const CALL_SYS_RE = /\[我(?:向.+)?(?:发起了|挂断了|拒绝了|取消了)(?:群?(?:语音|视频)通话)/;
@@ -686,6 +701,7 @@ const ChatTextInputBar = memo(forwardRef<ChatTextInputHandle, {
     characterId: string;
     stickerCharacterIds?: string[];
     isGroup: boolean;
+    isUserPeer?: boolean;
     isSpectator: boolean;
     muteUntilMs: number;
     isGenerating: boolean;
@@ -720,6 +736,7 @@ const ChatTextInputBar = memo(forwardRef<ChatTextInputHandle, {
     characterId,
     stickerCharacterIds,
     isGroup,
+    isUserPeer,
     isSpectator,
     muteUntilMs,
     isGenerating,
@@ -810,14 +827,16 @@ const ChatTextInputBar = memo(forwardRef<ChatTextInputHandle, {
     );
     const suggestEnabled = !inputLocked && !panelOpen && !suggestClosed && inputText.trim().length > 0;
     const plusMenuItems = [
-        ...(isIMessage ? [{icon:<MessageCircle size={22}/>, label:storyEntryEnabled ? "剧情入口" : "线下模式", onClick:onToggleOfflineMode}] : []),
-        ...(!isGroup ? [{ icon: <PhoneCall size={22} />, label: "他来查岗", onClick: onReversePhone }] : []),
+        ...(isIMessage && !isUserPeer ? [{icon:<MessageCircle size={22}/>, label:storyEntryEnabled ? "剧情入口" : "线下模式", onClick:onToggleOfflineMode}] : []),
+        ...(!isGroup && !isUserPeer ? [{ icon: <PhoneCall size={22} />, label: "他来查岗", onClick: onReversePhone }] : []),
         { icon: <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="var(--c-text)" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><rect x="3" y="3" width="18" height="18" rx="2" ry="2" /><circle cx="8.5" cy="8.5" r="1.5" /><polyline points="21 15 16 10 5 21" /></svg>, label: "照片墙", onClick: () => onOpenRichModal("photo") },
         { icon: <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="var(--c-text)" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><rect x="3" y="3" width="18" height="18" rx="2" ry="2" /><line x1="7" y1="8" x2="17" y2="8" /><line x1="7" y1="12" x2="14" y2="12" /><line x1="7" y1="16" x2="11" y2="16" /></svg>, label: "文字图片", onClick: () => onOpenRichModal("text_photo") },
-        { icon: <AlertCircle size={22} strokeWidth={1.5} color="var(--c-text)" />, label: "系统指令", onClick: () => onOpenRichModal("system_instruction") },
-        { icon: <Clapperboard size={22} strokeWidth={1.5} color={theaterMode ? "var(--c-icon-active)" : "var(--c-text)"} />, label: "番外指令模式", active: theaterMode, onClick: onToggleTheaterMode },
-        { icon: <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="var(--c-text)" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><path d="M23 7l-7 5 7 5V7z" /><rect x="1" y="5" width="15" height="14" rx="2" ry="2" /></svg>, label: "视频通话", onClick: onStartVideoCall },
-        { icon: <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="var(--c-text)" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z" /><path d="M19 10v2a7 7 0 0 1-14 0v-2" /><line x1="12" y1="19" x2="12" y2="22" /></svg>, label: "语音通话", onClick: onStartVoiceCall },
+        ...(!isUserPeer ? [
+            { icon: <AlertCircle size={22} strokeWidth={1.5} color="var(--c-text)" />, label: "系统指令", onClick: () => onOpenRichModal("system_instruction") },
+            { icon: <Clapperboard size={22} strokeWidth={1.5} color={theaterMode ? "var(--c-icon-active)" : "var(--c-text)"} />, label: "番外指令模式", active: theaterMode, onClick: onToggleTheaterMode },
+            { icon: <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="var(--c-text)" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><path d="M23 7l-7 5 7 5V7z" /><rect x="1" y="5" width="15" height="14" rx="2" ry="2" /></svg>, label: "视频通话", onClick: onStartVideoCall },
+            { icon: <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="var(--c-text)" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z" /><path d="M19 10v2a7 7 0 0 1-14 0v-2" /><line x1="12" y1="19" x2="12" y2="22" /></svg>, label: "语音通话", onClick: onStartVoiceCall },
+        ] : []),
         { icon: <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="var(--c-text)" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><rect x="2" y="5" width="20" height="14" rx="2" /><line x1="2" y1="10" x2="22" y2="10" /></svg>, label: "红包", onClick: () => onOpenRichModal("red_packet") },
         { icon: <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="var(--c-text)" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="12" r="10" /><text x="12" y="16" textAnchor="middle" fontSize="12" fill="var(--c-text)" stroke="none">¥</text></svg>, label: "转账", onClick: () => onOpenRichModal(isGroup ? "transfer_target" : "transfer") },
         ...(!isGroup ? [{ icon: <FileSignature size={22} strokeWidth={1.5} color="var(--c-text)" />, label: "借条", onClick: () => onOpenRichModal("iou") }] : []),
@@ -926,17 +945,19 @@ const ChatTextInputBar = memo(forwardRef<ChatTextInputHandle, {
             />
 
             <div className="chat-input-actions">
-                <button
-                    onClick={onToggleOfflineMode}
-                    className={`ui-bare-btn text-[var(--c-text)] ${isIMessage ? "chat-offline-toggle" : ""}`}
-                    aria-label={storyEntryEnabled ? "剧情入口" : "线下模式"}
-                    title={storyEntryEnabled ? "剧情入口" : "线下模式"}
-                >
-                    <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                        <path d="M21 10c0 7-9 13-9 13S3 17 3 10a9 9 0 0 1 18 0Z" />
-                        <circle cx="12" cy="10" r="3" />
-                    </svg>
-                </button>
+                {!isUserPeer && (
+                    <button
+                        onClick={onToggleOfflineMode}
+                        className={`ui-bare-btn text-[var(--c-text)] ${isIMessage ? "chat-offline-toggle" : ""}`}
+                        aria-label={storyEntryEnabled ? "剧情入口" : "线下模式"}
+                        title={storyEntryEnabled ? "剧情入口" : "线下模式"}
+                    >
+                        <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                            <path d="M21 10c0 7-9 13-9 13S3 17 3 10a9 9 0 0 1 18 0Z" />
+                            <circle cx="12" cy="10" r="3" />
+                        </svg>
+                    </button>
+                )}
                 <button onClick={onToggleEmojiPanel} disabled={inputLocked} className={`ui-bare-btn text-[var(--c-text)] ${isIMessage ? "chat-emoji-toggle" : ""}`} style={inputLocked ? { opacity: 0.35 } : undefined}>
                     <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="12" r="10" /><path d="M8 14s1.5 2 4 2 4-2 4-2" /><line x1="9" y1="9" x2="9.01" y2="9" /><line x1="15" y1="9" x2="15.01" y2="9" /></svg>
                 </button>
@@ -983,7 +1004,7 @@ const ChatTextInputBar = memo(forwardRef<ChatTextInputHandle, {
                         </svg>
                     </button>
                 )}
-                {!isGenerating && (
+                {!isGenerating && !isUserPeer && (
                     <button
                         className={`ui-bare-btn text-[var(--c-text)] ${isIMessage ? "chat-ai-reply-btn" : ""}`}
                         title={!inputLocked && inputText.trim() ? "发送输入框内容并触发回复" : "触发 AI 主动回复"}
@@ -1252,7 +1273,10 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
     const [messages, setMessages] = useState<ChatMessage[]>([]);
     const [transientMessages, setTransientMessages] = useState<ChatMessage[]>([]);
     const [stickerReady, setStickerReady] = useState(false);
+    const isUserPeerSession = !session.isGroup && session.peerKind === "user";
+    const [activeUserRevision, setActiveUserRevision] = useState(0);
     const [character, setCharacter] = useState<Character | null>(() => {
+        if (!session.isGroup && session.peerKind === "user") return null;
         const chars = loadCharacters();
         return chars.find(c => c.id === session.contactId) || null;
     });
@@ -1304,13 +1328,13 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
     const [showCharacterMoments, setShowCharacterMoments] = useState(false);
     const [calendarLinked, setCalendarLinked] = useState(() => isCalendarLinkedToApps());
     const [lifeState, setLifeState] = useState<CharacterLifeState | null>(() =>
-        !session.isGroup ? loadCharacterLifeState(session.contactId) : null
+        !session.isGroup && !isUserPeerSession ? loadCharacterLifeState(session.contactId) : null
     );
     const [showLifeStatusModal, setShowLifeStatusModal] = useState(false);
     const [lifeClockTick, setLifeClockTick] = useState(0);
 
     useEffect(() => {
-        if (session.isGroup) {
+        if (session.isGroup || isUserPeerSession) {
             setLifeState(null);
             return;
         }
@@ -1326,26 +1350,27 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
             window.removeEventListener(LIFE_ENGINE_UPDATED_EVENT, onLifeUpdated);
             window.removeEventListener("calendar-config-updated", onLifeUpdated);
         };
-    }, [session.contactId, session.isGroup]);
+    }, [session.contactId, session.isGroup, isUserPeerSession]);
 
     // 进入单聊时：若开启联动与自动补全且间隔 ≥ 60 分钟，后台懒加载回顾补全角色生活轨迹
     useEffect(() => {
-        if (session.isGroup || inspection || reversePhone || reverseInvitation) return;
+        if (session.isGroup || isUserPeerSession || inspection || reversePhone || reverseInvitation) return;
         void maybeAutoSyncCharacterLife(session.contactId, { fromApp: "chat", intervalMinutes: 60 }).then(res => {
             if (res.success && !res.skipped && res.state) {
                 setLifeState(res.state);
             }
         });
-    }, [session.contactId, session.isGroup, inspection, reversePhone, reverseInvitation]);
+    }, [session.contactId, session.isGroup, isUserPeerSession, inspection, reversePhone, reverseInvitation]);
 
     const effectiveLifeStatus = useMemo(() => {
         void lifeClockTick;
-        if (session.isGroup || !calendarLinked || !lifeState?.enabled) return null;
+        if (session.isGroup || isUserPeerSession || !calendarLinked || !lifeState?.enabled) return null;
         return resolveEffectiveCurrentStatus(lifeState, new Date(), { persistAutoRecovery: true }).status;
-    }, [session.isGroup, calendarLinked, lifeState, lifeClockTick]);
+    }, [session.isGroup, isUserPeerSession, calendarLinked, lifeState, lifeClockTick]);
 
     const isUnreachableBlocked = Boolean(
         !session.isGroup &&
+        !isUserPeerSession &&
         calendarLinked &&
         lifeState?.enabled &&
         lifeState.blockReplyWhenUnreachable &&
@@ -1392,6 +1417,7 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
     // Rich media input modals
     const [richModal, setRichModal] = useState<RichModalKind | null>(null);
     const [transferTarget, setTransferTarget] = useState<Character | null>(null);
+    const [transferUserTarget, setTransferUserTarget] = useState<TransferUserRecipient | null>(null);
     // Media detail modal (red packet / transfer detail view)
     const [mediaDetailMsg, setMediaDetailMsg] = useState<ChatMessage | null>(null);
     // Quote reply
@@ -1888,6 +1914,160 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
     const groupCharacters = useMemo(() => [...groupCharMap.values()], [groupCharMap]);
     const groupCharacterNames = useMemo(() => groupCharacters.map(item => item.name).filter(Boolean).join("、"), [groupCharacters]);
 
+    // ── 阶段 B2 多用户视角与群内用户成员解析 ──
+    const activeChatActor = useMemo(() => {
+        void activeUserRevision;
+        return getRoomActiveChatActor();
+    }, [activeUserRevision]);
+    const currentUserId = activeChatActor.ownerUserId || userIdentity?.id || null;
+    const currentUserEntityId = activeChatActor.ownerUserEntityId || (currentUserId ? makeRoomUserEntityId(currentUserId) : null);
+    const currentActorEntityId = activeChatActor.actorEntityId || currentUserEntityId;
+    const activeUserAccountId = useMemo(
+        () => resolveRoomEffectiveUserAccountId(currentUserId),
+        [currentUserId],
+    );
+
+    const peerUserIdentity = useMemo(() => {
+        void activeUserRevision;
+        if (!isUserPeerSession) return null;
+        const identities = loadRoomUserIdentities();
+        const candidateRawIds: string[] = [];
+        for (const eid of session.participantEntityIds || []) {
+            const parsed = parseRoomEntityId(eid);
+            if (parsed.kind === "user" && parsed.rawId) candidateRawIds.push(parsed.rawId);
+        }
+        if (session.contactId) {
+            const parsed = parseRoomEntityId(session.contactId);
+            candidateRawIds.push(parsed.kind === "user" ? parsed.rawId : session.contactId);
+        }
+        if (session.ownerUserId) {
+            const parsed = parseRoomEntityId(session.ownerUserId);
+            candidateRawIds.push(parsed.kind === "user" ? parsed.rawId : session.ownerUserId);
+        }
+        const peerRawId = candidateRawIds.find(id => id && id !== currentUserId) || candidateRawIds[0] || "";
+        return identities.find(item => item.id === peerRawId) || null;
+    }, [activeUserRevision, currentUserId, isUserPeerSession, session.contactId, session.ownerUserId, session.participantEntityIds]);
+
+    const peerUserAccountId = useMemo(
+        () => (isUserPeerSession && peerUserIdentity ? resolveRoomEffectiveUserAccountId(peerUserIdentity.id) : null),
+        [isUserPeerSession, peerUserIdentity],
+    );
+    const peerDisplayName = isUserPeerSession
+        ? (session.alias || peerUserIdentity?.name || `用户_${session.contactId.slice(-4)}`)
+        : (session.alias || character?.name || `User_${session.contactId.slice(-4)}`);
+    const effectivePeerAvatar = isUserPeerSession
+        ? (peerUserIdentity?.avatarUrl || "")
+        : effectiveCharacterAvatar;
+
+    const groupUserMap = useMemo(() => {
+        void activeUserRevision;
+        const map = new Map<string, { id: string; entityId: string; ownerUserId: string; name: string; avatarUrl?: string }>();
+        if (!session.isGroup) return map;
+        const identities = loadRoomUserIdentities();
+        const registerUser = (rawId: string) => {
+            const found = identities.find(u => u.id === rawId);
+            if (!found) return;
+            const entityId = makeRoomUserEntityId(found.id);
+            const entry = { id: found.id, entityId, ownerUserId: found.id, name: found.name, avatarUrl: found.avatarUrl };
+            map.set(entityId, entry);
+            map.set(found.id, entry);
+        };
+        for (const eid of session.participantEntityIds || []) {
+            const parsed = parseRoomEntityId(eid);
+            if (parsed.kind === "user" && parsed.rawId) {
+                registerUser(parsed.rawId);
+            } else if (parsed.kind === "alt" && parsed.rawId) {
+                const alt = findRoomChatAltAccount(parsed.rawId);
+                if (alt) {
+                    const entry = {
+                        id: alt.userIdentityId,
+                        entityId: parsed.canonicalId,
+                        ownerUserId: alt.userIdentityId,
+                        name: alt.name,
+                        avatarUrl: alt.avatarUrl,
+                    };
+                    map.set(parsed.canonicalId, entry);
+                }
+            }
+        }
+        if (session.ownerUserId) {
+            const parsed = parseRoomEntityId(session.ownerUserId);
+            registerUser(parsed.kind === "user" ? parsed.rawId : session.ownerUserId);
+        }
+        return map;
+    }, [activeUserRevision, session.isGroup, session.ownerUserId, session.participantEntityIds]);
+
+    const groupOtherUsers = useMemo<TransferUserRecipient[]>(() => {
+        if (!session.isGroup) return [];
+        const seen = new Set<string>();
+        const list: TransferUserRecipient[] = [];
+        for (const entry of groupUserMap.values()) {
+            if (!entry.ownerUserId || entry.ownerUserId === currentUserId || seen.has(entry.ownerUserId)) continue;
+            seen.add(entry.ownerUserId);
+            list.push({ id: entry.ownerUserId, name: entry.name, avatarUrl: entry.avatarUrl });
+        }
+        return list;
+    }, [currentUserId, groupUserMap, session.isGroup]);
+
+    const groupMemberCount = useMemo(() => {
+        if (!session.isGroup) return 0;
+        const charCount = session.participantIds?.length || 0;
+        const uniqueOwnerUsers = new Set<string>();
+        for (const entry of groupUserMap.values()) {
+            if (entry.ownerUserId) uniqueOwnerUsers.add(entry.ownerUserId);
+        }
+        const userCount = uniqueOwnerUsers.size > 0 ? uniqueOwnerUsers.size : (session.isSpectator ? 0 : 1);
+        return charCount + userCount;
+    }, [groupUserMap, session.isGroup, session.isSpectator, session.participantIds]);
+
+    const isSelfAuthoredMessage = useCallback((msg: ChatMessage): boolean => {
+        if (msg.role !== "user") return false;
+        if (!msg.senderEntityId) {
+            if (isUserPeerSession && currentUserId && session.ownerUserId) {
+                const parsed = parseRoomEntityId(session.ownerUserId);
+                const ownerRaw = parsed.kind === "user" ? parsed.rawId : session.ownerUserId;
+                return ownerRaw === currentUserId;
+            }
+            return true;
+        }
+        if (currentActorEntityId && msg.senderEntityId === currentActorEntityId) return true;
+        const msgOwner = resolveRoomOwnerUserEntityId(msg.senderEntityId);
+        if (msgOwner && currentUserEntityId) return msgOwner === currentUserEntityId;
+        return true;
+    }, [currentActorEntityId, currentUserEntityId, currentUserId, isUserPeerSession, session.ownerUserId]);
+
+    const getEffectiveUiRole = useCallback((msg: ChatMessage): string => {
+        const base = uiRole(msg);
+        if (base === "system") return "system";
+        if (msg.role === "user") {
+            return isSelfAuthoredMessage(msg) ? "user" : "assistant";
+        }
+        return base;
+    }, [isSelfAuthoredMessage]);
+
+    const resolveOtherUserSender = useCallback((msg: ChatMessage): { id: string; name: string; avatarUrl?: string } | null => {
+        if (msg.role !== "user" || isSelfAuthoredMessage(msg)) return null;
+        if (msg.senderEntityId) {
+            const hit = groupUserMap.get(msg.senderEntityId);
+            if (hit) return { id: hit.ownerUserId, name: hit.name, avatarUrl: hit.avatarUrl };
+            const parsed = parseRoomEntityId(msg.senderEntityId);
+            if (parsed.kind === "user") {
+                const found = loadRoomUserIdentities().find(u => u.id === parsed.rawId);
+                if (found) return { id: found.id, name: found.name, avatarUrl: found.avatarUrl };
+            } else if (parsed.kind === "alt") {
+                const alt = findRoomChatAltAccount(parsed.rawId);
+                if (alt) return { id: alt.userIdentityId, name: alt.name, avatarUrl: alt.avatarUrl };
+            }
+        }
+        if (isUserPeerSession && peerUserIdentity) {
+            return { id: peerUserIdentity.id, name: peerUserIdentity.name, avatarUrl: peerUserIdentity.avatarUrl };
+        }
+        if (msg.senderName) {
+            return { id: msg.senderEntityId || "other-user", name: msg.senderName };
+        }
+        return null;
+    }, [groupUserMap, isSelfAuthoredMessage, isUserPeerSession, peerUserIdentity]);
+
     const activeRegexes = useMemo<RegexConfig[]>(() => {
         const bindings = loadBindingConfig();
         const activeSlot = resolveBinding(bindings, session.isGroup ? undefined : session.contactId, session.isGroup ? "group_chat" : "chat");
@@ -2031,27 +2211,40 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
         };
     }, []);
 
+    const resolveRoomUserIdentity = useCallback((): UserIdentity | null => {
+        if (session.chatAccountId) {
+            return resolveChatAccountUserIdentity(session.chatAccountId, session.contactId, "chat");
+        }
+        const actorIdentity = getRoomActiveChatActor().identity;
+        return actorIdentity || resolveChatAccountUserIdentity(session.chatAccountId, session.contactId, "chat");
+    }, [session.chatAccountId, session.contactId]);
+
     useEffect(() => {
         const refreshAvatars = () => {
-            const latestCharacter = loadCharacters().find(item => item.id === session.contactId) || null;
+            const latestCharacter = isUserPeerSession
+                ? null
+                : (loadCharacters().find(item => item.id === session.contactId) || null);
             setCharacter(latestCharacter);
-            setUserIdentity(resolveChatAccountUserIdentity(session.chatAccountId, session.contactId, "chat"));
+            setUserIdentity(resolveRoomUserIdentity());
+            setActiveUserRevision(v => v + 1);
         };
         window.addEventListener(CHARACTERS_UPDATED_EVENT, refreshAvatars);
         window.addEventListener(USER_IDENTITIES_UPDATED_EVENT, refreshAvatars);
+        window.addEventListener(CHAT_ACTIVE_USER_UPDATED_EVENT, refreshAvatars);
         return () => {
             window.removeEventListener(CHARACTERS_UPDATED_EVENT, refreshAvatars);
             window.removeEventListener(USER_IDENTITIES_UPDATED_EVENT, refreshAvatars);
+            window.removeEventListener(CHAT_ACTIVE_USER_UPDATED_EVENT, refreshAvatars);
         };
-    }, [session.chatAccountId, session.contactId]);
+    }, [isUserPeerSession, resolveRoomUserIdentity, session.contactId]);
 
-    const availableShoppingGifts = useMemo(
-        () => loadDeliveredShoppingGifts(),
-        [messages],
-    );
+    const availableShoppingGifts = useMemo(() => {
+        void activeUserRevision;
+        return loadDeliveredShoppingGifts();
+    }, [messages, activeUserRevision]);
 
     useEffect(() => {
-        setUserIdentity(resolveChatAccountUserIdentity(session.chatAccountId, session.contactId, "chat"));
+        setUserIdentity(resolveRoomUserIdentity());
         setTransientMessages([]);
         setOfflineMode(!inspection && kvGet(CHAT_OFFLINE_MODE_PREFIX + session.id) === "1");
         setOfflineVisibleCount(OFFLINE_INITIAL_LOAD);
@@ -2096,7 +2289,7 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
         }
 
         // Auto-reply logic for newly added friends with a greeting
-        if (inspection) return;
+        if (inspection || isUserPeerSession) return;
         const freshSession = loadChatSessions().find(s => s.id === session.id);
         const alreadyReplied = freshSession?.autoReplied;
 
@@ -2506,11 +2699,12 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
         const txType: "red_packet" | "transfer" = targetMediaType === "red_packet" ? "red_packet" : "transfer";
         const rawAmt = Math.round(Number(targetMsg.mediaData?.amount ?? 0));
         let nextBaseMediaData = targetMsg.mediaData;
+        const senderUserAccountId = resolveRoomEffectiveUserAccountId(targetMsg.senderEntityId || currentUserId);
         if (charAccountId && (actionType === "accept_red_packet" || actionType === "accept_transfer")) {
             let settled = accountTxId ? acceptUnifiedTx(accountTxId, charAccountId) : { ok: false };
             if (!settled.ok) {
                 settled = resolvePendingTxByFallback({
-                    fromAccountId: USER_ACCOUNT_ID,
+                    fromAccountId: senderUserAccountId,
                     toAccountId: charAccountId,
                     type: txType,
                     amount: rawAmt,
@@ -2530,7 +2724,7 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
             let declined = accountTxId ? declineUnifiedTx(accountTxId, charAccountId) : { ok: false };
             if (!declined.ok) {
                 declined = resolvePendingTxByFallback({
-                    fromAccountId: USER_ACCOUNT_ID,
+                    fromAccountId: senderUserAccountId,
                     toAccountId: charAccountId,
                     type: txType,
                     amount: rawAmt,
@@ -4081,7 +4275,7 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
         onDecline,
         retryInstruction,
     }: ManagedGenerationOptions) => {
-        if (inspection || reversePhone || reverseInvitation) return;
+        if (inspection || reversePhone || reverseInvitation || isUserPeerSession) return;
         if (isGeneratingRef.current) {
             if (activeGenerationRuns.has(session.id)) return;
             // 上一轮被外部取消/顶替后收尾提前返回过，标记已是陈旧状态：复位后继续本次请求
@@ -4262,18 +4456,25 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
             return { ok: false };
         }
         const isRedPacket = mediaType === "red_packet";
-        // 私聊走真实账户统一交易账本（严格守恒：先入在途，对方领取入账/拒收或超24h自动退回）
-        if (!session.isGroup && session.contactId) {
-            const toAccountId = getCharAccountId(session.contactId);
+        const senderDisplay = userIdentity?.name || activeChatActor.identity?.name || "你";
+        // 私聊（角色单聊或用户间单聊）走真实账户统一交易账本（严格守恒：先入在途，对方领取入账/拒收或超24h自动退回）
+        if (!session.isGroup && (session.contactId || peerUserAccountId)) {
+            const toAccountId = isUserPeerSession
+                ? (peerUserAccountId || resolveRoomEffectiveUserAccountId(session.contactId))
+                : getCharAccountId(session.contactId);
+            if (!toAccountId || toAccountId === activeUserAccountId) {
+                showChatToast("无法向自己发起资金往来");
+                return { ok: false };
+            }
             const res = isRedPacket
                 ? sendRealRedPacket({
-                    fromAccountId: USER_ACCOUNT_ID,
+                    fromAccountId: activeUserAccountId,
                     toAccountId,
                     amount,
                     note: mediaData?.label,
                 })
                 : sendRealTransfer({
-                    fromAccountId: USER_ACCOUNT_ID,
+                    fromAccountId: activeUserAccountId,
                     toAccountId,
                     amount,
                     note: mediaData?.label,
@@ -4288,6 +4489,37 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                 mediaData: {
                     ...mediaData,
                     amount,
+                    senderName: mediaData?.senderName || senderDisplay,
+                    ...(isUserPeerSession ? { recipientName: mediaData?.recipientName || peerDisplayName } : {}),
+                    accountTxId: res.tx.id,
+                    walletTransactionId: res.tx.id,
+                },
+            };
+        }
+        // 群聊定向转给另一位用户：同样走统一账本在途/切换用户领取/退回机制
+        if (session.isGroup && !isRedPacket && mediaData?.recipientId?.startsWith("user:")) {
+            const toAccountId = resolveRoomEffectiveUserAccountId(mediaData.recipientId);
+            if (!toAccountId || toAccountId === activeUserAccountId) {
+                showChatToast("无法向自己转账");
+                return { ok: false };
+            }
+            const res = sendRealTransfer({
+                fromAccountId: activeUserAccountId,
+                toAccountId,
+                amount,
+                note: mediaData?.label,
+                requireAcceptance: true,
+            });
+            if (!res.ok || !res.tx) {
+                showChatToast(res.error ?? "现金余额不足");
+                return { ok: false };
+            }
+            return {
+                ok: true,
+                mediaData: {
+                    ...mediaData,
+                    amount,
+                    senderName: mediaData?.senderName || senderDisplay,
                     accountTxId: res.tx.id,
                     walletTransactionId: res.tx.id,
                 },
@@ -4308,6 +4540,7 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
             mediaData: {
                 ...mediaData,
                 amount,
+                senderName: mediaData?.senderName || senderDisplay,
                 walletTransactionId: result.transaction.id,
             },
         };
@@ -4330,7 +4563,7 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
         const data = msg.mediaData;
         if (actionType === "decline_red_packet" || actionType === "decline_transfer") {
             if (data?.accountTxId) {
-                declineUnifiedTx(data.accountTxId, USER_ACCOUNT_ID);
+                declineUnifiedTx(data.accountTxId, activeUserAccountId);
             }
             return msg;
         }
@@ -4341,9 +4574,9 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
             showChatToast("该笔超出角色当前现金校验，仅作剧情互动");
             return msg;
         }
-        // 私聊统一账本交易：领取时从在途入 user 账，确保钱守恒
+        // 私聊或群内用户定向转账的统一账本交易：领取时从在途入当前用户账，确保钱守恒
         if (data?.accountTxId) {
-            const res = acceptUnifiedTx(data.accountTxId, USER_ACCOUNT_ID);
+            const res = acceptUnifiedTx(data.accountTxId, activeUserAccountId);
             if (!res.ok) {
                 showChatToast(res.error || "该笔款项已处理或已超时退回");
                 return msg;
@@ -4386,18 +4619,21 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
         }
         cancelFollowUp(session.id);
 
+        const senderDisplayName = userIdentity?.name || activeChatActor.identity?.name || "你";
         if (mediaType === "poke") {
-            const pokeSender = userIdentity?.name || "你";
-            const pokeTarget = mediaData?.pokeTarget || character?.name || "对方";
+            const pokeSender = senderDisplayName;
+            const pokeTarget = mediaData?.pokeTarget || (isUserPeerSession ? peerDisplayName : (character?.name || "对方"));
             const sysMsg = pushChatMessage({
                 sessionId: session.id,
                 role: "user",
                 content: `${pokeSender} 拍了拍 ${pokeTarget}`,
                 mediaType: "poke",
                 mediaData: { pokeSender, pokeTarget },
+                ...(currentActorEntityId ? { senderEntityId: currentActorEntityId } : {}),
+                senderName: senderDisplayName,
             });
             setMessages(prev => [...prev, sysMsg]);
-            setPendingGenerate(true);
+            if (!isUserPeerSession) setPendingGenerate(true);
             return true;
         }
 
@@ -4411,10 +4647,12 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
             mediaType,
             mediaData: walletDebit.mediaData,
             ...(mediaUrl ? { mediaUrl } : {}),
+            ...(currentActorEntityId ? { senderEntityId: currentActorEntityId } : {}),
+            senderName: senderDisplayName,
         });
         setMessages(prev => [...prev, newMsg]);
         onUserMessageSent?.(newMsg);
-        setPendingGenerate(true);
+        if (!isUserPeerSession) setPendingGenerate(true);
         return true;
     };
 
@@ -4491,11 +4729,18 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
         });
     }, [character?.name, groupCharacters, session.contactId, session.groupName, session.id, session.isGroup, session.participantIds]);
 
-    const sendShoppingGiftMessage = (gift: ShoppingGiftCandidate, recipient?: Character): boolean => {
-        if (session.isGroup && !recipient) {
+    const sendShoppingGiftMessage = (gift: ShoppingGiftCandidate, recipient?: Character, userRecipient?: GiftUserRecipient): boolean => {
+        if (session.isGroup && !recipient && !userRecipient) {
             showChatToast("请选择收礼对象");
             return false;
         }
+        const recipientMeta = userRecipient
+            ? { recipientId: makeRoomUserEntityId(userRecipient.id), recipientName: userRecipient.name }
+            : recipient
+                ? { recipientId: recipient.id, recipientName: recipient.name }
+                : (isUserPeerSession && peerUserIdentity
+                    ? { recipientId: makeRoomUserEntityId(peerUserIdentity.id), recipientName: peerUserIdentity.name }
+                    : {});
         const sent = sendRichMessage("gift", {
             label: gift.productName,
             giftName: gift.productName,
@@ -4509,14 +4754,14 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
             giftDeliveredAt: gift.deliveredAt,
             giftSentAt: new Date().toISOString(),
             senderName: userIdentity?.name || "你",
-            ...(recipient ? { recipientId: recipient.id, recipientName: recipient.name } : {}),
+            ...recipientMeta,
         });
         if (sent) showChatToast("礼物已送出");
         return sent;
     };
 
     const triggerAIResponse = async (options?: { bypassUnreachable?: boolean }) => {
-        if (inspection || reversePhone || reverseInvitation) return;
+        if (inspection || reversePhone || reverseInvitation || isUserPeerSession) return;
         if (!session.isGroup && !options?.bypassUnreachable) {
             const block = getActiveUnreachableBlock(session.contactId);
             if (block.blocked && block.status) {
@@ -4894,7 +5139,7 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
     // 收起键盘（或关掉表情/加号面板）并安静 N 秒后自动触发回复，
     // 等价于替用户点一次「触发回复」。判定全在 hook 内部，配置关掉后与手动模式一致。
     useKeyboardDismissAutoSend(wrapperRef, {
-        active: !inspection && !reversePhone && !reverseInvitation && !offlineMode && !isMultiSelectMode,
+        active: !inspection && !reversePhone && !reverseInvitation && !offlineMode && !isMultiSelectMode && !isUserPeerSession,
         pending: pendingGenerate,
         generating: isGenerating,
         panelOpen: showEmojiPanel || showStickerPanel || showPlusMenu,
@@ -4984,6 +5229,8 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                 content: currentText,
                 mediaType: diceOnly ? "dice" : isQuoting ? "quote" : undefined,
                 mediaData: diceOnly ? { diceFace } : isQuoting ? quoteData : undefined,
+                ...(currentActorEntityId ? { senderEntityId: currentActorEntityId } : {}),
+                senderName: userIdentity?.name || activeChatActor.identity?.name || undefined,
             });
 
             setMessages(prev => [...prev, newMsg]);
@@ -4994,6 +5241,10 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                     content: formatChatDiceResultMessage(diceFace),
                 });
                 setMessages(prev => [...prev, diceAside]);
+            }
+            if (isUserPeerSession) {
+                setPendingGenerate(false);
+                return;
             }
             if (!session.isGroup) {
                 const block = getActiveUnreachableBlock(session.contactId);
@@ -6090,13 +6341,15 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
     /** Reusable context menu for user/assistant bubbles */
     const renderBubbleContextMenu = (m: ChatMessage, options?: { allowMultiSelect?: boolean }) => {
         const storedMessageId = getStoredActionMessageId(m);
+        const isSelfMsg = isSelfAuthoredMessage(m);
+        const isAiMsg = m.role === "assistant";
         const menu = (
             <div
                 onPointerDown={e => e.stopPropagation()}
                 ref={positionFloatingContextMenu}
                 style={getContextMenuInitialStyle()}
                 className="ctx-menu chat-floating-ctx-menu flex flex-col items-center gap-[6px] py-[4px] px-0"
-                data-role={m.role}>
+                data-role={getEffectiveUiRole(m)}>
                 <div className="flex">
                     <button onClick={() => {
                         const text = m.content;
@@ -6117,16 +6370,16 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                         }
                         setActiveMessageId(null);
                     }} className="ctx-menu-btn">复制</button>
-                    <button onClick={() => (m.role === "assistant" ? handleEditResponseStart(m) : handleEditMessageStart(m))} className="ctx-menu-btn">
-                        {m.role === "assistant" && (m.rawResponseText || m.editableResponseText || resolveBatchRawResponseText(m) || resolveRoundEditableResponseText(m)) ? "编辑回复" : "编辑"}
+                    <button onClick={() => (isAiMsg ? handleEditResponseStart(m) : handleEditMessageStart(m))} className="ctx-menu-btn">
+                        {isAiMsg && (m.rawResponseText || m.editableResponseText || resolveBatchRawResponseText(m) || resolveRoundEditableResponseText(m)) ? "编辑回复" : "编辑"}
                     </button>
                     {m.mediaType === "audio" && m.mediaData?.label && (
                         <button onClick={() => { setVoiceTextIds(prev => { const next = new Set(prev); if (next.has(m.id)) next.delete(m.id); else next.add(m.id); return next; }); setActiveMessageId(null); }} className="ctx-menu-btn">转文字</button>
                     )}
-                    {m.role === "user" && (
+                    {isSelfMsg && (
                         <button onClick={() => handleRetractMessage(storedMessageId)} className="ctx-menu-btn">撤回消息</button>
                     )}
-                    {m.role === "assistant" && (
+                    {isAiMsg && !isUserPeerSession && (
                         <>
                             <button onClick={() => handleRetry(storedMessageId)} className="ctx-menu-btn ctx-menu-btn-danger">重试以下</button>
                             <button onClick={() => { setInstructionRetryTargetId(storedMessageId); setInstructionRetryDraft(""); setActiveMessageId(null); }} className="ctx-menu-btn">指令重试</button>
@@ -6722,21 +6975,21 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                         <ChatUnreadPill sessionId={session.id} onBack={handleChatBack} />
                         <button className="imessage-contact-card" type="button" onClick={() => setShowSettings(true)} aria-label={session.isGroup ? "群聊设置" : "联系人详情"}>
                             <span className="imessage-contact-avatar">
-                                {effectiveCharacterAvatar ? <img src={effectiveCharacterAvatar} alt="" /> : <ChatFallbackAvatar />}
+                                {effectivePeerAvatar ? <img src={effectivePeerAvatar} alt="" /> : <ChatFallbackAvatar />}
                             </span>
                             <span className="imessage-contact-name">
-                                {session.isGroup ? (session.groupName || "群聊") : (session.alias || character?.name || `User_${session.contactId.slice(-4)}`)}
+                                {session.isGroup ? (session.groupName || "群聊") : peerDisplayName}
                                 <span className="imessage-contact-chevron" aria-hidden="true">›</span>
                             </span>
                         </button>
-                        {!session.isGroup && effectiveLifeStatus && (
+                        {!session.isGroup && !isUserPeerSession && effectiveLifeStatus && (
                             <ChatLifeStatusPill
                                 status={effectiveLifeStatus}
                                 compact
                                 onClick={() => setShowLifeStatusModal(true)}
                             />
                         )}
-                        <div className="imessage-header-call-control">
+                        {!isUserPeerSession && <div className="imessage-header-call-control">
                             <button
                                 className="imessage-header-button imessage-header-video"
                                 type="button"
@@ -6783,7 +7036,7 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                                     </button>
                                 </div>
                             )}
-                        </div>
+                        </div>}
                     </div>
                 ) : (
                     <div className="page-header-content">
@@ -6794,8 +7047,8 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                             <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                                 {offlineMode ? "线下 · " : ""}
                                 {session.isGroup
-                                    ? `${session.groupName || "群聊"}(${(session.participantIds?.length || 0) + (session.isSpectator ? 0 : 1)})`
-                                    : (session.alias || character?.name || `User_${session.contactId.slice(-4)}`)}
+                                    ? `${session.groupName || "群聊"}(${groupMemberCount})`
+                                    : peerDisplayName}
                             </span>
                             {!session.isGroup && !offlineMode && effectiveLifeStatus && !(isGenerating || isOfflineGenerating) && (
                                 <ChatLifeStatusPill
@@ -7168,9 +7421,12 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                         prevVisibleMsg = candidate;
                         break;
                     }
+                    const msgUiRole = getEffectiveUiRole(msg);
+                    const isSelfMsg = isSelfAuthoredMessage(msg);
+                    const otherUserSender = resolveOtherUserSender(msg);
                     const showTime = shouldShowTimestamp(msg.createdAt, prevVisibleMsg?.createdAt ?? null);
-                    const isConsecutive = prevVisibleMsg && !showTime && uiRole(prevVisibleMsg) === uiRole(msg) && uiRole(msg) !== "system"
-                        && (!session.isGroup || prevVisibleMsg.senderCharacterId === msg.senderCharacterId);
+                    const isConsecutive = prevVisibleMsg && !showTime && getEffectiveUiRole(prevVisibleMsg) === msgUiRole && msgUiRole !== "system"
+                        && (!session.isGroup || (prevVisibleMsg.senderCharacterId === msg.senderCharacterId && prevVisibleMsg.senderEntityId === msg.senderEntityId));
                     // Hide bubbles with no visible content (empty text, stripped music tags, etc.)
                     const visibleContent = getChatFlowVisibleContent(renderMsg, bubbleDisplayContent);
                     const isVisualMedia = isChatVisualMedia(renderMsg);
@@ -7182,7 +7438,7 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                     const isStandaloneHtmlPreview = !renderMsg.mediaType && isStandaloneHtmlPreviewContent(bubbleDisplayContent);
                     const isMediaBubble = (renderMsg.mediaType && CHAT_MEDIA_BUBBLE_TYPES.has(renderMsg.mediaType)) || isStandaloneHtmlPreview;
                     // Empty bubble: no visible content AND no visual media AND no folded panel.
-                    const isEmptyBubble = !isVisualMedia && !visibleContent && uiRole(msg) !== "system" && !hasFoldedPanel;
+                    const isEmptyBubble = !isVisualMedia && !visibleContent && msgUiRole !== "system" && !hasFoldedPanel;
                     const selectableStoredId = getSelectableStoredMessageId(msg);
                     const isMultiSelectable = isMultiSelectMode && !!selectableStoredId && !hiddenEmpty;
                     const isMultiSelected = !!selectableStoredId && selectedMessageIds.has(selectableStoredId);
@@ -7197,8 +7453,8 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                         nextVisibleMsg = candidate;
                         break;
                     }
-                    const nextIsSameSpeaker = nextVisibleMsg && uiRole(nextVisibleMsg) === uiRole(msg) && uiRole(msg) !== "system"
-                        && (!session.isGroup || nextVisibleMsg.senderCharacterId === msg.senderCharacterId);
+                    const nextIsSameSpeaker = nextVisibleMsg && getEffectiveUiRole(nextVisibleMsg) === msgUiRole && msgUiRole !== "system"
+                        && (!session.isGroup || (nextVisibleMsg.senderCharacterId === msg.senderCharacterId && nextVisibleMsg.senderEntityId === msg.senderEntityId));
                     const isTail = !nextVisibleMsg || !nextIsSameSpeaker || shouldShowTimestamp(nextVisibleMsg.createdAt, msg.createdAt);
                     const multiSelectWrapperProps = isMultiSelectable ? {
                         onClickCapture: (e: React.MouseEvent) => {
@@ -7238,7 +7494,7 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                             <div
                                 id={`message-${msg.id}`}
                                 className="chat-msg-wrapper"
-                                data-role={uiRole(msg)}
+                                data-role={msgUiRole}
                                 {...(isIMessage && isTail ? { "data-imessage-tail": "" } : {})}
                                 {...(isEmptyBubble && renderMsg.reasoningText ? { "data-reasoning-empty": "" } : {})}
                                 {...(isConsecutive ? { "data-consecutive": "" } : {})}
@@ -7346,12 +7602,12 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                                         className="chat-sys-msg mx-auto relative cursor-pointer"
                                         {...(activeMessageId === msg.id ? { "data-active": "" } : {})}
                                     >
-                                        {msg.role === "user" ? "你" : (character?.name || "对方")}撤回了一条消息
+                                        {isSelfMsg ? "你" : (otherUserSender?.name || msg.senderName || peerDisplayName)}撤回了一条消息
                                         {activeMessageId === msg.id && renderDeleteOnlyContextMenu(() => handleDeleteMessage(getStoredActionMessageId(msg)), () => startMultiSelectFromMessage(msg))}
                                     </div>
                                 ) : (
                                     <>
-                                        {msg.role !== "user" && !isEmptyBubble && (
+                                        {!isSelfMsg && !isEmptyBubble && (
                                             isSilentThought ? (
                                                 /* Silent + inner monologue: no avatar, just heart */
                                                 <div
@@ -7382,7 +7638,22 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                                                 </div>
                                             ) : (
                                                 <div className="chat-msg-avatar flex flex-col items-center gap-1 shrink-0">
-                                                    {character && !session.isGroup
+                                                    {otherUserSender ? (
+                                                        <div
+                                                            onDoubleClick={() => {
+                                                                if (!offlineMode && !isMultiSelectMode) {
+                                                                    sendRichMessage("poke", { pokeTarget: otherUserSender.name });
+                                                                }
+                                                            }}
+                                                            className="w-[40px] h-[40px] rounded-[20px] bg-[var(--c-input)] overflow-hidden cursor-pointer flex items-center justify-center"
+                                                        >
+                                                            {otherUserSender.avatarUrl ? (
+                                                                <img src={otherUserSender.avatarUrl} className="w-full h-full object-cover" alt={otherUserSender.name} />
+                                                            ) : (
+                                                                <User size={20} color="var(--c-text)" />
+                                                            )}
+                                                        </div>
+                                                    ) : character && !session.isGroup
                                                         ? renderCharacterAvatar("chat-avatar-moments-btn w-[40px] h-[40px] rounded-[20px] bg-[var(--c-input)] overflow-hidden")
                                                         : (() => {
                                                             const sender = (msg.senderCharacterId && groupCharMap.get(msg.senderCharacterId)) || character;
@@ -7400,8 +7671,11 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                                             className={`chat-msg-content-wrap flex flex-col min-w-0 max-w-[70%] ${isStandaloneHtmlPreview ? "chat-msg-content-wrap-html" : ""}`}
                                             {...(isStandaloneHtmlPreview ? { "data-html": "true" } : {})}
                                         >
-                                            {session.isGroup && msg.role !== "user" && (
-                                                <span className="chat-group-sender-name">{msg.senderName || ""}{renderGroupRoleBadge(msg.senderCharacterId)}</span>
+                                            {session.isGroup && !isSelfMsg && (
+                                                <span className="chat-group-sender-name">
+                                                    {otherUserSender ? otherUserSender.name : (msg.senderName || "")}
+                                                    {otherUserSender ? <span className="chat-role-badge">用户</span> : renderGroupRoleBadge(msg.senderCharacterId)}
+                                                </span>
                                             )}
                                             <div
                                             {...(editingMessageId !== msg.id ? {
@@ -7418,9 +7692,9 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                                                 },
                                                 onContextMenu: (e: React.MouseEvent) => { e.preventDefault(); openMessageContextMenu(msg.id, { x: e.clientX, y: e.clientY }); },
                                             } : {})}
-                                            className={`chat-bubble-role-${msg.role} ${isMediaBubble ? "chat-bubble-media" : ""} ${isStandaloneHtmlPreview ? "chat-bubble-html-preview" : ""} ${renderMsg.mediaType === "music_share" ? "chat-bubble-music-share" : ""} ${renderMsg.mediaType === "gift" || renderMsg.mediaType === "image" || isStandaloneHtmlPreview ? "rounded-none" : "rounded-md"} break-words relative cursor-pointer select-none`}
+                                            className={`chat-bubble-role-${isSelfMsg ? "user" : "assistant"} ${isMediaBubble ? "chat-bubble-media" : ""} ${isStandaloneHtmlPreview ? "chat-bubble-html-preview" : ""} ${renderMsg.mediaType === "music_share" ? "chat-bubble-music-share" : ""} ${renderMsg.mediaType === "gift" || renderMsg.mediaType === "image" || isStandaloneHtmlPreview ? "rounded-none" : "rounded-md"} break-words relative cursor-pointer select-none`}
                                             style={isStandaloneHtmlPreview ? STANDALONE_CARD_BUBBLE_STYLE : undefined}
-                                            data-ui={msg.role === "user" ? "bubble-user" : "bubble-bot"}
+                                            data-ui={isSelfMsg ? "bubble-user" : "bubble-bot"}
                                             data-msg-id={msg.id}
                                             data-media-type={renderMsg.mediaType || "text"}
                                             {...(activeMessageId === msg.id ? { "data-active": "" } : {})}
@@ -7436,9 +7710,11 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                                                 msg={renderMsg}
                                                 quoteSource={renderMsg.mediaType === "quote" ? messages.find(source => source.id === renderMsg.mediaData?.quoteMessageId) : undefined}
                                                 displayContent={msg.displayProjected ? undefined : bubbleDisplayContent}
-                                                charName={character?.name}
+                                                charName={isUserPeerSession ? peerDisplayName : (otherUserSender?.name || character?.name)}
                                                 userName={userIdentity?.name || "你"}
-                                                groupSize={session.isGroup ? (session.participantIds?.length || 0) + (session.isSpectator ? 0 : 1) : undefined}
+                                                isSelfMessage={isSelfMsg}
+                                                currentUserAccountId={activeUserAccountId}
+                                                groupSize={session.isGroup ? groupMemberCount : undefined}
                                                 onShowDetail={setMediaDetailMsg}
                                                 characterId={msg.senderCharacterId || session.contactId}
                                                 onFavoriteMedia={() => void favoriteStoredMessages([getStoredActionMessageId(msg)])}
@@ -7494,7 +7770,7 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                                                 </svg>
                                             </span>
                                         )}
-                                        {msg.role === "user" && !isEmptyBubble && (
+                                        {isSelfMsg && !isEmptyBubble && (
                                             <div className="chat-msg-avatar w-[40px] h-[40px] rounded-[20px] bg-[var(--c-page-body-bg)] shrink-0 flex items-center justify-center overflow-hidden">
                                                 {effectiveUserAvatar ? (
                                                     <img src={effectiveUserAvatar} alt="Me" className="w-full h-full object-cover rounded-[20px]" />
@@ -7512,8 +7788,8 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                             )}
                             {/* Voice message: text transcription bubble */}
                             {renderMsg.mediaType === "audio" && voiceTextIds.has(msg.id) && renderMsg.mediaData?.label && (
-                                <div className={`chat-msg-wrapper`} data-role={uiRole(msg)} style={{ marginTop: -12 }}>
-                                    {msg.role !== "user" && <div className="w-[40px] shrink-0" />}
+                                <div className={`chat-msg-wrapper`} data-role={msgUiRole} style={{ marginTop: -12 }}>
+                                    {!isSelfMsg && <div className="w-[40px] shrink-0" />}
                                     <div className="voice-msg-text-bubble">
                                         <BilingualTextBlock
                                             text={msg.displayProjected ? (renderMsg.mediaData?.label || "") : renderDisplayText(renderMsg.mediaData?.label || "", msg.role === "user" ? 1 : 2, false)}
@@ -7521,7 +7797,7 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                                             defaultExpanded={session.collapseBilingualTranslation !== false ? false : true}
                                         />
                                     </div>
-                                    {msg.role === "user" && <div className="w-[40px] shrink-0" />}
+                                    {isSelfMsg && <div className="w-[40px] shrink-0" />}
                                 </div>
                             )}
                             {/* 状态栏：一律裸渲染，不套便利贴外框（自定义模式下交给用户的渲染代码，
@@ -7728,9 +8004,10 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
             ) : (
             <ChatTextInputBar
                 ref={chatTextInputRef}
-                characterName={character?.name || "对方"}
+                characterName={isUserPeerSession ? peerDisplayName : (character?.name || "对方")}
                 characterId={session.contactId}
                 isIMessage={isIMessage}
+                isUserPeer={isUserPeerSession}
 	                stickerCharacterIds={session.isGroup ? session.participantIds : undefined}
 	                isGroup={!!session.isGroup}
 	                isSpectator={!!session.isGroup && !!session.isSpectator}
@@ -7829,7 +8106,7 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                 wrapperRef.current.parentElement
             )}
 
-            {!inspection && !session.isGroup && <ReversePhoneNotice key={session.id} characterId={session.contactId} blocked={!!reversePhone || !!reverseInvitation || showSettings || showVoiceCall || showVideoCall || forcedStoryTransition} onView={id=>setReversePhone({replayId:id})} />}
+            {!inspection && !session.isGroup && !isUserPeerSession && <ReversePhoneNotice key={session.id} characterId={session.contactId} blocked={!!reversePhone || !!reverseInvitation || showSettings || showVoiceCall || showVideoCall || forcedStoryTransition} onView={id=>setReversePhone({replayId:id})} />}
             {reversePhone && !inspection && <ReversePhoneLayer><ReversePhoneApp initialCharacterId={session.contactId} resumeSessionId={reversePhone.resumeId} autoContinue={reversePhone.autoContinue} initialReplayId={reversePhone.replayId} initialPanel={reversePhone.replayId || reversePhone.openHistory ? "history" : undefined} onClose={closeReversePhone} /></ReversePhoneLayer>}
             {activeCustomChatPlus && activeCustomChatPlus.presentation === "none" && (
                 <div className="chat-custom-app-headless" aria-hidden="true">
@@ -7926,8 +8203,9 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                     gifts={availableShoppingGifts}
                     isGroup={session.isGroup}
                     recipients={groupCharacters}
-                    onSend={(gift, recipient) => {
-                        const sent = sendShoppingGiftMessage(gift, recipient);
+                    userRecipients={groupOtherUsers}
+                    onSend={(gift, recipient, userRecipient) => {
+                        const sent = sendShoppingGiftMessage(gift, recipient, userRecipient);
                         if (sent) setRichModal(null);
                     }}
                     onClose={() => setRichModal(null)}
@@ -7947,8 +8225,15 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
             {richModal === "transfer_target" && session.isGroup && (
                 <TransferTargetModal
                     participants={groupCharacters}
+                    userParticipants={groupOtherUsers}
                     onSelect={(char) => {
+                        setTransferUserTarget(null);
                         setTransferTarget(char);
+                        setRichModal("transfer");
+                    }}
+                    onSelectUser={(user) => {
+                        setTransferTarget(null);
+                        setTransferUserTarget(user);
                         setRichModal("transfer");
                     }}
                     onClose={() => setRichModal(null)}
@@ -7958,7 +8243,18 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                 <RedPacketModal
                     mode="transfer"
                     onSend={(amount, label) => {
-                        if (session.isGroup && transferTarget) {
+                        if (session.isGroup && transferUserTarget) {
+                            const sent = sendRichMessage("transfer", {
+                                amount, label, status: "pending",
+                                senderName: userIdentity?.name || "你",
+                                recipientId: makeRoomUserEntityId(transferUserTarget.id),
+                                recipientName: transferUserTarget.name,
+                            });
+                            if (sent) {
+                                setRichModal(null);
+                                setTransferUserTarget(null);
+                            }
+                        } else if (session.isGroup && transferTarget) {
                             const sent = sendRichMessage("transfer", {
                                 amount, label, status: "pending",
                                 senderName: userIdentity?.name || "你",
@@ -7974,7 +8270,7 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                             if (sent) setRichModal(null);
                         }
                     }}
-                    onClose={() => { setRichModal(null); setTransferTarget(null); }}
+                    onClose={() => { setRichModal(null); setTransferTarget(null); setTransferUserTarget(null); }}
                 />
             )}
             {richModal === "location" && (
@@ -8015,15 +8311,21 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                     onClose={() => setRichModal(null)}
                 />
             )}
-            {richModal === "iou" && !session.isGroup && session.contactId && (
+            {richModal === "iou" && !session.isGroup && (session.contactId || peerUserAccountId) && (
                 <IouInputModal
-                    characterName={character?.name || "对方"}
+                    characterName={isUserPeerSession ? peerDisplayName : (character?.name || "对方")}
                     onSend={({ direction, amount, termDays, annualRate, repaymentMode, note }) => {
-                        const charAcctId = getCharAccountId(session.contactId);
+                        const peerAcctId = isUserPeerSession
+                            ? (peerUserAccountId || resolveRoomEffectiveUserAccountId(session.contactId))
+                            : getCharAccountId(session.contactId);
+                        if (!peerAcctId || peerAcctId === activeUserAccountId) {
+                            showChatToast("无法向自己发起借条");
+                            return;
+                        }
                         const res = proposeIou({
-                            proposerAccountId: USER_ACCOUNT_ID,
-                            lenderAccountId: direction === "lend" ? USER_ACCOUNT_ID : charAcctId,
-                            borrowerAccountId: direction === "lend" ? charAcctId : USER_ACCOUNT_ID,
+                            proposerAccountId: activeUserAccountId,
+                            lenderAccountId: direction === "lend" ? activeUserAccountId : peerAcctId,
+                            borrowerAccountId: direction === "lend" ? peerAcctId : activeUserAccountId,
                             principal: amount,
                             annualRate,
                             termDays,
@@ -8195,19 +8497,26 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                 <MediaDetailModal
                     msg={mediaDetailMsg}
                     userName={userIdentity?.name || "你"}
-                    groupSize={session.isGroup ? (session.participantIds?.length || 0) + (session.isSpectator ? 0 : 1) : undefined}
+                    isFromSelf={isSelfAuthoredMessage(mediaDetailMsg)}
+                    groupSize={session.isGroup ? groupMemberCount : undefined}
                     onAccept={(updatedMsg, sysText, actionType) => {
-                        const walletUpdatedMsg = updatedMsg.role === "assistant"
+                        const walletUpdatedMsg = !isSelfAuthoredMessage(updatedMsg)
                             ? settleIncomingMoneyMessage(updatedMsg, actionType)
                             : updatedMsg;
                         setMessages(prev => prev.map(m => m.id === walletUpdatedMsg.id ? walletUpdatedMsg : m));
                         setMediaDetailMsg(null);
                         const claimerN = userIdentity?.name || "你";
-                        const ownerN = walletUpdatedMsg.senderName || (walletUpdatedMsg.role === "assistant" ? (character?.name || "对方") : claimerN);
+                        const ownerN = walletUpdatedMsg.mediaData?.senderName
+                            || walletUpdatedMsg.senderName
+                            || (walletUpdatedMsg.role === "assistant" ? (character?.name || "对方") : peerDisplayName);
                         const sysMsg = pushChatMessage({
-                            sessionId: session.id, role: "user", content: sysText,
+                            sessionId: session.id,
+                            role: "user",
+                            content: sysText,
                             mediaType: actionType as ChatMessage["mediaType"],
-                            ...(session.isGroup ? { mediaData: { claimer: claimerN, owner: ownerN }, senderName: claimerN } : {}),
+                            ...(currentActorEntityId ? { senderEntityId: currentActorEntityId } : {}),
+                            senderName: claimerN,
+                            ...(session.isGroup ? { mediaData: { claimer: claimerN, owner: ownerN } } : {}),
                         });
                         setMessages(prev => [...prev, sysMsg]);
                     }}

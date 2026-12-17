@@ -3,9 +3,12 @@
 
 import { formatIsoDate } from "./calendar-utils";
 import { earn, pay, settleAccountLazily } from "./account-settlement";
-import { formatFuzzyAmount, generateAccountRecordId, seededInt, seededRandom } from "./account-storage";
+import { formatFuzzyAmount, generateAccountRecordId, resolveEffectiveUserAccountId, resolveStorageAccountId, seededInt, seededRandom } from "./account-storage";
 import { listSubCardsHeldBy, payByCard } from "./account-transactions";
 import { getCharAccountId, parseAccountId, USER_ACCOUNT_ID } from "./account-types";
+import { getActiveChatActor } from "./chat-scope-storage";
+import { loadUserIdentities } from "./settings-storage";
+import { dedupeEntityIds, extractRawUserId, makeCharEntityId, makeNpcEntityId, makeUserEntityId } from "./entity-id";
 import { loadCharacters } from "./character-storage";
 import { publishWorldEvent } from "./world-event-bus";
 import { sendLLMRequest } from "./chat-engine";
@@ -117,12 +120,19 @@ export function ensureShopAddresses(accountId: string = USER_ACCOUNT_ID): ShopAd
       isDefault: true,
     });
   } else {
-    initial.push(
-      buildDefaultAddressFromFacingMap({
-        recipientKind: "user",
-        recipientName: "我",
-      }),
-    );
+    const activeActor = getActiveChatActor();
+    const explicitUid = parsed.userId || activeActor.ownerUserId;
+    const ownerIdentity = explicitUid
+      ? loadUserIdentities().find(u => u.id === explicitUid) || activeActor.ownerIdentity
+      : activeActor.ownerIdentity;
+    const userAddr = buildDefaultAddressFromFacingMap({
+      recipientKind: "user",
+      recipientName: ownerIdentity?.name?.trim() || "我",
+    });
+    initial.push({
+      ...userAddr,
+      ...(explicitUid ? { recipientId: makeUserEntityId(explicitUid) } : {}),
+    });
     // 也自动带出前 3 个角色的默认地址，方便直接给 char 下单
     for (const ch of loadCharacters().slice(0, 3)) {
       initial.push(
@@ -724,6 +734,31 @@ export async function placeShopOrder(
     destAddress: input.address,
   });
   const recipientCharacterId = input.address.recipientKind === "character" ? input.address.recipientId : undefined;
+  const buyerParsed = parseAccountId(buyerAccountId);
+  const activeActor = getActiveChatActor();
+  const buyerEntityId = buyerParsed.kind === "character" && buyerParsed.characterId
+    ? makeCharEntityId(buyerParsed.characterId)
+    : (buyerParsed.userId
+        ? makeUserEntityId(buyerParsed.userId)
+        : (activeActor.ownerUserEntityId || undefined));
+  const payerParsed = parseAccountId(payerAccountId);
+  const payerEntityId = payerParsed.kind === "character" && payerParsed.characterId
+    ? makeCharEntityId(payerParsed.characterId)
+    : (payerParsed.userId
+        ? makeUserEntityId(payerParsed.userId)
+        : buyerEntityId);
+  const recipientEntityId = input.address.recipientKind === "character" && recipientCharacterId
+    ? makeCharEntityId(recipientCharacterId)
+    : input.address.recipientKind === "user"
+      ? (input.address.recipientId && input.address.recipientId !== "user"
+          ? makeUserEntityId(extractRawUserId(input.address.recipientId) || input.address.recipientId)
+          : buyerEntityId)
+      : input.address.recipientKind === "npc"
+        ? makeNpcEntityId(input.address.recipientId || input.address.recipientName || "npc")
+        : undefined;
+  const orderParticipants = dedupeEntityIds([buyerEntityId, payerEntityId, recipientEntityId]);
+  const ownerUserId = buyerParsed.kind === "user" ? buyerEntityId : undefined;
+
   const planned = buildPlannedLogisticsTimeline({
     orderId,
     createdAt: now,
@@ -741,7 +776,10 @@ export async function placeShopOrder(
   const order: ShopOrder = {
     id: orderId,
     buyerAccountId,
+    ...(ownerUserId ? { ownerUserId } : {}),
     recipientCharacterId,
+    ...(recipientEntityId ? { recipientEntityId } : {}),
+    ...(orderParticipants.length ? { participantIds: orderParticipants } : {}),
     storeId: first.storeId,
     storeName: first.storeName,
     items: input.items,
@@ -782,6 +820,20 @@ export async function placeShopOrder(
     },
     { immediate: true },
   );
+
+  // 若寄给另一位用户（送礼/代买），镜像一份到收件用户账户，双方订单视角均可见
+  if (input.address.recipientKind === "user" && recipientEntityId) {
+    const recipientUserAcctId = resolveEffectiveUserAccountId(recipientEntityId);
+    if (resolveStorageAccountId(recipientUserAcctId) !== resolveStorageAccountId(buyerAccountId)) {
+      const targetUserData = loadShopAccountData(recipientUserAcctId);
+      if (!targetUserData.orders.some(o => o.id === order.id)) {
+        saveShopAccountData(
+          { ...targetUserData, orders: [order, ...targetUserData.orders] },
+          { immediate: true },
+        );
+      }
+    }
+  }
 
   // 若寄给角色（且下单人不是该角色），镜像一份到角色账户以实现查手机实时联动
   if (recipientCharacterId && buyerAccountId !== getCharAccountId(recipientCharacterId)) {
@@ -1734,8 +1786,27 @@ export function listShopPaymentOptions(buyerAccountId: string = USER_ACCOUNT_ID)
     },
   ];
 
-  const holderId = buyerAccountId === USER_ACCOUNT_ID ? USER_ACCOUNT_ID : buyerAccountId.replace(/^char:/, "");
-  const heldCards = listSubCardsHeldBy(holderId);
+  const parsedBuyer = parseAccountId(buyerAccountId);
+  const activeActor = getActiveChatActor();
+  const holderLookupKeys: string[] = parsedBuyer.kind === "character" && parsedBuyer.characterId
+    ? [parsedBuyer.characterId]
+    : Array.from(new Set([
+        buyerAccountId,
+        ...(parsedBuyer.userId ? [makeUserEntityId(parsedBuyer.userId), parsedBuyer.userId] : []),
+        ...(activeActor.ownerUserEntityId ? [activeActor.ownerUserEntityId] : []),
+        ...(activeActor.ownerUserId ? [activeActor.ownerUserId] : []),
+        ...(resolveStorageAccountId(buyerAccountId) === USER_ACCOUNT_ID ? [USER_ACCOUNT_ID] : []),
+      ]));
+  const seenCardKeys = new Set<string>();
+  const heldCards: ReturnType<typeof listSubCardsHeldBy> = [];
+  for (const key of holderLookupKeys) {
+    for (const h of listSubCardsHeldBy(key)) {
+      const uid = `${h.ownerAccountId}:${h.card.id}`;
+      if (seenCardKeys.has(uid)) continue;
+      seenCardKeys.add(uid);
+      heldCards.push(h);
+    }
+  }
   for (const h of heldCards) {
     if (h.card.status !== "active") continue;
     const usable = Math.min(h.remainingMonthly, h.card.singleLimit);

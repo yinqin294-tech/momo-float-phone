@@ -56,6 +56,8 @@ export function normalizeVisionImagePromptLimit(value: unknown): number {
 export type ChatContact = {
     id: string; // unique contact id
     characterId: string; // links to global character in character-storage.ts
+    /** 阶段 B2 多用户隔离：该联系人归属的主用户实体 ID（"user:<id>"）；旧数据缺省回退角色默认绑定用户 */
+    ownerUserId?: string;
     nickname?: string;
     addedAt: string; // ISO date
 };
@@ -149,6 +151,8 @@ export type ChatSession = {
     ownerUserIds?: string[];
     /** 创建该会话的主用户规范实体 ID（"user:<id>"） */
     createdByUserId?: string;
+    /** 阶段 B2 多用户隔离：单聊对端类型，缺省为 "character"，用户间私聊为 "user"（contactId 为对方 "user:<id>"） */
+    peerKind?: "character" | "user";
 };
 
 export type ChatMessageStatus = "sending" | "sent" | "read" | "failed" | "rejected";
@@ -1531,16 +1535,24 @@ export function saveChatContacts(contacts: ChatContact[]) {
     dbReplaceContacts(normalized.items);
 }
 
-export function addChatContact(characterId: string): ChatContact | null {
+export function addChatContact(characterId: string, ownerUserId?: string | null): ChatContact | null {
     // 任何一条"重新加上好友"的路径都会走到这里（通过好友申请、搜索添加、
     // 后台引擎重新建联系），统一在这里解除删除状态，不会漏。
     unmarkContactRemoved(characterId);
     const contacts = loadChatContacts();
-    if (contacts.find(c => c.characterId === characterId)) return null; // already exists
+    const resolvedOwner = ownerUserId
+        ? (ownerUserId.startsWith("user:") ? ownerUserId : makeUserEntityId(ownerUserId))
+        : (getActiveUserEntityId() || undefined);
+    const exists = contacts.find(c =>
+        c.characterId === characterId
+        && (c.ownerUserId ? c.ownerUserId === resolvedOwner : true),
+    );
+    if (exists) return null; // already exists
 
     const newContact: ChatContact = {
         id: `contact_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
         characterId,
+        ...(resolvedOwner ? { ownerUserId: resolvedOwner } : {}),
         addedAt: new Date().toISOString()
     };
     saveChatContacts([...contacts, newContact]);
@@ -1584,18 +1596,25 @@ function buildNewSessionOwnershipFields(params: {
     isGroup: boolean;
     contactId: string;
     characterParticipantIds?: string[];
+    userParticipantIds?: string[];
     chatAccountId?: string;
     isSpectator?: boolean;
+    explicitOwnerUserId?: string | null;
+    peerKind?: "character" | "user";
 }): Pick<ChatSession, "entityParticipantIds" | "ownerUserIds" | "createdByUserId"> {
     const actor = getActiveChatActor();
-    // 新建会话默认的“我”：优先当前操作用户，未选定时降级回退角色默认绑定用户
-    const fallbackUid = !params.isGroup
+    // 新建会话默认的“我”：优先显式指定 / 当前操作用户，未选定时降级回退角色默认绑定用户
+    const fallbackUid = !params.isGroup && params.peerKind !== "user"
         ? resolveDefaultUserIdForCharacter(params.contactId, "chat")
         : resolveDefaultUserIdForCharacter(undefined, "group_chat");
     const altOwnerEntity = params.chatAccountId
         ? resolveOwnerUserEntityId(makeAltEntityId(params.chatAccountId))
         : null;
+    const explicitOwnerEntity = params.explicitOwnerUserId
+        ? makeUserEntityId(params.explicitOwnerUserId)
+        : null;
     const ownerUserEntity = altOwnerEntity
+        || explicitOwnerEntity
         || actor.ownerUserEntityId
         || (fallbackUid ? makeUserEntityId(fallbackUid) : null);
     const userActorEntity = params.chatAccountId
@@ -1607,25 +1626,36 @@ function buildNewSessionOwnershipFields(params: {
             const parsed = parseEntityId(id);
             return parsed.kind === "unknown" ? makeCharEntityId(id) : parsed.canonicalId;
         });
+        const selectedUserEntities = (params.userParticipantIds || []).map(id => {
+            const parsed = parseEntityId(id);
+            if (parsed.kind === "user" || parsed.kind === "alt") return parsed.canonicalId;
+            return makeUserEntityId(id);
+        });
+        const groupUsers = params.isSpectator
+            ? []
+            : (selectedUserEntities.length > 0
+                ? selectedUserEntities
+                : (userActorEntity ? [userActorEntity] : []));
         const entityParticipantIds = dedupeEntityIds([
-            ...(params.isSpectator ? [] : (userActorEntity ? [userActorEntity] : [])),
+            ...groupUsers,
             ...charEntities,
         ]);
         const ownerUserIds = dedupeEntityIds([
-            ...(ownerUserEntity ? [ownerUserEntity] : []),
             ...extractOwnerUserEntityIds(entityParticipantIds),
+            ...(params.isSpectator && ownerUserEntity ? [ownerUserEntity] : []),
         ]);
+        const creator = extractOwnerUserEntityIds(groupUsers)[0] || ownerUserEntity;
         return {
             ...(entityParticipantIds.length ? { entityParticipantIds } : {}),
             ...(ownerUserIds.length ? { ownerUserIds } : {}),
-            ...(ownerUserEntity ? { createdByUserId: ownerUserEntity } : {}),
+            ...(creator ? { createdByUserId: creator } : {}),
         };
     }
 
     const peerParsed = parseEntityId(params.contactId);
-    const peerEntity = peerParsed.kind === "unknown"
-        ? makeCharEntityId(params.contactId)
-        : peerParsed.canonicalId;
+    const peerEntity = params.peerKind === "user"
+        ? makeUserEntityId(peerParsed.rawId || params.contactId)
+        : (peerParsed.kind === "unknown" ? makeCharEntityId(params.contactId) : peerParsed.canonicalId);
     const entityParticipantIds = dedupeEntityIds([userActorEntity, peerEntity]);
     const ownerUserIds = dedupeEntityIds([
         ...(ownerUserEntity ? [ownerUserEntity] : []),
@@ -1638,20 +1668,54 @@ function buildNewSessionOwnershipFields(params: {
     };
 }
 
-export function createOrGetSession(contactId: string, chatAccountId: string | null = loadChatScope().chatAccountId): ChatSession {
+export function createOrGetSession(
+    contactId: string,
+    chatAccountId: string | null = loadChatScope().chatAccountId,
+    options?: { ownerUserId?: string | null; peerKind?: "character" | "user" },
+): ChatSession {
     const sessions = loadChatSessions();
     const normalizedAccountId = chatAccountId || undefined;
-    const existing = sessions.find(s => s.contactId === contactId && (s.chatAccountId || undefined) === normalizedAccountId);
+    const isPeerUser = options?.peerKind === "user" || contactId.startsWith("user:");
+    const normalizedContactId = isPeerUser ? makeUserEntityId(contactId) : contactId;
+
+    const actor = getActiveChatActor();
+    const targetOwnerEntity = options?.ownerUserId
+        ? makeUserEntityId(options.ownerUserId)
+        : (normalizedAccountId
+            ? resolveOwnerUserEntityId(makeAltEntityId(normalizedAccountId))
+            : actor.ownerUserEntityId);
+
+    const existing = sessions.find(s => {
+        if (s.isGroup) return false;
+        if ((s.chatAccountId || undefined) !== normalizedAccountId) return false;
+        if (isPeerUser) {
+            if (s.peerKind !== "user" && !s.contactId.startsWith("user:")) return false;
+            const own = resolveSessionOwnership(s);
+            return Boolean(
+                targetOwnerEntity
+                && own.participantIds.includes(targetOwnerEntity)
+                && own.participantIds.includes(normalizedContactId),
+            );
+        }
+        if (s.contactId !== normalizedContactId) return false;
+        if (normalizedAccountId || !targetOwnerEntity) return true;
+        // 阶段 B2：主号下不同用户对同一角色各自持有独立私聊会话；旧无 ownerUserIds 会话按默认绑定用户命中
+        const own = resolveSessionOwnership(s);
+        return own.ownerUserIds.includes(targetOwnerEntity);
+    });
     if (existing) return existing;
 
     const ownership = buildNewSessionOwnershipFields({
         isGroup: false,
-        contactId,
+        contactId: normalizedContactId,
         chatAccountId: normalizedAccountId,
+        explicitOwnerUserId: options?.ownerUserId,
+        peerKind: isPeerUser ? "user" : "character",
     });
     const newSession: ChatSession = {
         id: `sess_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-        contactId,
+        contactId: normalizedContactId,
+        ...(isPeerUser ? { peerKind: "user" as const } : {}),
         ...(normalizedAccountId ? { chatAccountId: normalizedAccountId } : {}),
         ...ownership,
         unreadCount: 0,
@@ -1664,7 +1728,11 @@ export function createOrGetSession(contactId: string, chatAccountId: string | nu
     return newSession;
 }
 
-export function createGroupSession(groupName: string, participantIds: string[], options?: { isSpectator?: boolean }): ChatSession {
+export function createGroupSession(
+    groupName: string,
+    participantIds: string[],
+    options?: { isSpectator?: boolean; userParticipantIds?: string[] },
+): ChatSession {
     const sessions = loadChatSessions();
     const isSpectator = options?.isSpectator === true;
     const chatAccountId = loadChatScope().chatAccountId || undefined;
@@ -1672,9 +1740,16 @@ export function createGroupSession(groupName: string, participantIds: string[], 
         isGroup: true,
         contactId: "",
         characterParticipantIds: participantIds,
+        userParticipantIds: options?.userParticipantIds,
         chatAccountId,
         isSpectator,
     });
+    const firstSelectedUserEntity = !isSpectator && ownership.entityParticipantIds
+        ? ownership.entityParticipantIds.find(id => {
+            const kind = parseEntityId(id).kind;
+            return kind === "user" || kind === "alt";
+        })
+        : undefined;
     const newSession: ChatSession = {
         id: `sess_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
         contactId: `group_${Date.now()}`, // synthetic contactId for group
@@ -1689,8 +1764,8 @@ export function createGroupSession(groupName: string, participantIds: string[], 
         isGroup: true,
         groupName,
         participantIds,
-        // 围观群用户不在群内，群主落在第一位成员头上
-        groupOwnerId: isSpectator ? participantIds[0] : "self",
+        // 围观群用户不在群内，群主落在第一位成员头上；多用户群优先记真实用户实体 ID
+        groupOwnerId: isSpectator ? participantIds[0] : (firstSelectedUserEntity || "self"),
         ...(isSpectator ? { isSpectator: true } : {}),
     };
     saveChatSessions([newSession, ...sessions]);

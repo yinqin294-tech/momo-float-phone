@@ -1,5 +1,9 @@
 import { loadChatMessages, loadChatSessions } from "./chat-storage";
 import { loadShoppingState } from "./shopping-storage";
+import { loadShopAccountData } from "./shop-storage";
+import { resolveEffectiveUserAccountId } from "./account-storage";
+import { getActiveChatActor } from "./chat-scope-storage";
+import { USER_ACCOUNT_ID } from "./account-types";
 import type { ShoppingOrder } from "./shopping-types";
 import type { CheckPhoneShoppingTone } from "./checkphone-config";
 
@@ -67,37 +71,74 @@ export function loadSentShoppingGiftIds(): Set<string> {
 export function loadDeliveredShoppingGifts(options: LoadShoppingGiftOptions = {}): ShoppingGiftCandidate[] {
   const nowMs = options.nowMs ?? Date.now();
   const sentIds = options.includeSent ? new Set<string>() : loadSentShoppingGiftIds();
-  const state = loadShoppingState();
+  const activeAccountId = resolveEffectiveUserAccountId(getActiveChatActor().ownerUserId);
+  const accountData = loadShopAccountData(activeAccountId);
   const gifts: ShoppingGiftCandidate[] = [];
+  const seenOrderIds = new Set<string>();
 
-  for (const order of state.orders) {
-    if (!isOrderDelivered(order, nowMs)) continue;
-    const deliveredEvent = getDeliveredEvent(order);
-
+  // 1. 优先读取当前操作用户在商城账户里的已签收/待评价/已完成订单（阶段 B4 多用户隔离）
+  for (const order of accountData.orders) {
+    if (order.status !== "signed" && order.status !== "to_review" && order.status !== "completed") continue;
+    seenOrderIds.add(order.id);
     order.items.forEach((item, itemIndex) => {
-      const quantity = parseGiftQuantity(item.quantityLabel);
+      const quantity = Math.min(50, Math.max(1, Math.round(item.quantity || 1)));
       for (let unitIndex = 1; unitIndex <= quantity; unitIndex += 1) {
-        const giftId = `${order.id}::${item.id || itemIndex}::${unitIndex}`;
+        const giftId = `${order.id}::${item.skuId || item.productId || itemIndex}::${unitIndex}`;
         if (sentIds.has(giftId)) continue;
         gifts.push({
           id: giftId,
           orderId: order.id,
-          itemId: item.id || `${itemIndex}`,
+          itemId: item.skuId || item.productId || `${itemIndex}`,
           unitIndex,
-          productName: item.title,
-          merchantLabel: item.merchantLabel || order.merchantLabel,
-          priceLabel: item.priceLabel,
-          quantityLabel: quantity > 1 ? `第 ${unitIndex}/${quantity} 件` : item.quantityLabel || "x 1",
-          subtitle: item.subtitle,
-          detail: item.detail,
-          previewIcon: item.previewIcon,
-          tone: item.tone,
-          deliveredAt: deliveredEvent?.timestamp,
-          deliveredTimeLabel: deliveredEvent?.timeLabel,
-          orderTimeLabel: order.timeLabel,
+          productName: item.productName,
+          merchantLabel: item.storeName || order.storeName || "商城",
+          priceLabel: `¥${item.unitPrice}`,
+          quantityLabel: quantity > 1 ? `第 ${unitIndex}/${quantity} 件` : `x ${quantity}`,
+          subtitle: item.skuName || "",
+          detail: item.skuName || item.productName,
+          previewIcon: item.icon || "🎁",
+          tone: "cream",
+          deliveredAt: order.updatedAt || order.createdAt,
+          deliveredTimeLabel: "已签收",
+          orderTimeLabel: order.createdAt,
         });
       }
     });
+  }
+
+  // 2. 兼容默认绑定用户的历史旧版购物订单（仅默认账户合并，非默认用户绝不串入）
+  if (activeAccountId === USER_ACCOUNT_ID) {
+    const state = loadShoppingState();
+    for (const order of state.orders) {
+      if (seenOrderIds.has(order.id)) continue;
+      if (!isOrderDelivered(order, nowMs)) continue;
+      const deliveredEvent = getDeliveredEvent(order);
+
+      order.items.forEach((item, itemIndex) => {
+        const quantity = parseGiftQuantity(item.quantityLabel);
+        for (let unitIndex = 1; unitIndex <= quantity; unitIndex += 1) {
+          const giftId = `${order.id}::${item.id || itemIndex}::${unitIndex}`;
+          if (sentIds.has(giftId)) continue;
+          gifts.push({
+            id: giftId,
+            orderId: order.id,
+            itemId: item.id || `${itemIndex}`,
+            unitIndex,
+            productName: item.title,
+            merchantLabel: item.merchantLabel || order.merchantLabel,
+            priceLabel: item.priceLabel,
+            quantityLabel: quantity > 1 ? `第 ${unitIndex}/${quantity} 件` : item.quantityLabel || "x 1",
+            subtitle: item.subtitle,
+            detail: item.detail,
+            previewIcon: item.previewIcon,
+            tone: item.tone,
+            deliveredAt: deliveredEvent?.timestamp,
+            deliveredTimeLabel: deliveredEvent?.timeLabel,
+            orderTimeLabel: order.timeLabel,
+          });
+        }
+      });
+    }
   }
 
   return gifts.sort((a, b) => {

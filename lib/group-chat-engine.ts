@@ -7,6 +7,9 @@ import { ChatSession, ChatMessage, loadChatAppSettings, createResponseBatchId, c
 import { extractTextToolDirectiveText } from "./text-tool-protocol";
 import type { ApiConfig, PresetConfig, RegexConfig } from "./settings-types";
 import { loadCharacters } from "./character-storage";
+import { loadUserIdentities } from "./settings-storage";
+import { findChatAltAccount } from "./chat-alt-account-storage";
+import { parseEntityId } from "./entity-id";
 import { videoCallActionInstruction } from "./call-action-text";
 import { buildScreenEffectPromptHint } from "./chat-screen-effects";
 import { runChatPluginTransform } from "./chat-plugin-hooks";
@@ -112,13 +115,26 @@ export function annotateGroupHistory(
 ): ChatMessage[] {
     const chars = loadCharacters();
     const charMap = new Map(chars.map(c => [c.id, c.name]));
+    const userMap = new Map(loadUserIdentities().map(u => [u.id, u.name || "用户"]));
 
     return messages.map(msg => {
         if (msg.role === "system") return msg;
 
         let senderName: string;
         if (msg.role === "user") {
-            senderName = userName;
+            // 阶段 B2 多用户群聊：每条用户消息按真实 senderId 解析发言人名字，不混淆成当前单一用户名
+            if (msg.senderId) {
+                const parsed = parseEntityId(msg.senderId);
+                if (parsed.kind === "user") {
+                    senderName = userMap.get(parsed.rawId) || msg.senderName || userName;
+                } else if (parsed.kind === "alt") {
+                    senderName = findChatAltAccount(parsed.rawId)?.nickname || msg.senderName || userName;
+                } else {
+                    senderName = msg.senderName || userName;
+                }
+            } else {
+                senderName = msg.senderName || userName;
+            }
         } else {
             // assistant message — use senderName or look up from senderCharacterId
             senderName = msg.senderName || charMap.get(msg.senderCharacterId || "") || "未知";

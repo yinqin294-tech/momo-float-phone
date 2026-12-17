@@ -15,6 +15,10 @@ import {
 } from "lucide-react";
 
 import { loadCharacters } from "@/lib/character-storage";
+import { loadUserIdentities } from "@/lib/settings-storage";
+import { getActiveChatActor } from "@/lib/chat-scope-storage";
+import { resolveEffectiveUserAccountId } from "@/lib/account-storage";
+import { makeUserEntityId } from "@/lib/entity-id";
 import {
   applyProfileToAccount,
   generateAccountProfileWithAI,
@@ -210,7 +214,28 @@ export function QuickMoneyActionModal({
   onClose: () => void;
 }) {
   const characters = useMemo(() => loadCharacters(), []);
-  const [targetCharId, setTargetCharId] = useState(characters[0]?.id || "");
+  const activeActor = useMemo(() => getActiveChatActor(), []);
+  const otherUsers = useMemo(
+    () => loadUserIdentities().filter(u => resolveEffectiveUserAccountId(u.id) !== hot.id && u.id !== activeActor.ownerUserId),
+    [hot.id, activeActor.ownerUserId],
+  );
+  const targetOptions = useMemo(() => [
+    ...otherUsers.map(u => ({
+      value: `user:${u.id}`,
+      label: `用户 · ${u.name || "未命名用户"}`,
+      isUser: true,
+      name: u.name || "用户",
+      accountId: resolveEffectiveUserAccountId(u.id),
+    })),
+    ...characters.map(c => ({
+      value: `char:${c.id}`,
+      label: `角色 · ${c.name}`,
+      isUser: false,
+      name: c.name,
+      accountId: getCharAccountId(c.id),
+    })),
+  ], [otherUsers, characters]);
+  const [selectedTarget, setSelectedTarget] = useState(targetOptions[0]?.value || "");
   const [amountText, setAmountText] = useState(mode === "red_packet" ? "200" : "100");
   const [giftName, setGiftName] = useState("鲜花礼盒");
   const [note, setNote] = useState("");
@@ -223,8 +248,9 @@ export function QuickMoneyActionModal({
   };
 
   function handleSubmit() {
-    if (!targetCharId) {
-      setError("请先选择一个接收角色。");
+    const target = targetOptions.find(opt => opt.value === selectedTarget);
+    if (!target) {
+      setError("请先选择一个接收对象。");
       return;
     }
     const amount = toPositiveInt(amountText);
@@ -232,42 +258,45 @@ export function QuickMoneyActionModal({
       setError("金额必须是正整数。");
       return;
     }
-    const toAccountId = getCharAccountId(targetCharId);
+    const toAccountId = target.accountId;
+    const fromAccountId = hot.id;
     const res =
       mode === "transfer"
         ? sendTransfer({
-            fromAccountId: USER_ACCOUNT_ID,
+            fromAccountId,
             toAccountId,
             amount,
             note: note.trim() || "钱包转账",
-            requireAcceptance: false,
+            // 用户间转账自动走“在途 -> 对方切换用户领取 -> 24h超时退回”
+            requireAcceptance: target.isUser ? true : false,
           })
         : mode === "red_packet"
           ? sendRedPacket({
-              fromAccountId: USER_ACCOUNT_ID,
+              fromAccountId,
               toAccountId,
               amount,
               note: note.trim() || "恭喜发财，大吉大利",
             })
           : sendGift({
-              fromAccountId: USER_ACCOUNT_ID,
+              fromAccountId,
               toAccountId,
               amount,
               giftName: giftName.trim() || "心意礼物",
               note: note.trim() || undefined,
-              requireAcceptance: false,
+              requireAcceptance: target.isUser ? true : false,
             });
     if (!res.ok) {
       setError(res.error || "操作失败");
       return;
     }
-    const charName = characters.find(c => c.id === targetCharId)?.name || "对方";
     onDone(
       mode === "transfer"
-        ? `已向 ${charName} 转账 ${formatCnyInt(amount)}`
+        ? target.isUser
+          ? `已向 ${target.name} 发起转账 ${formatCnyInt(amount)}（待对方切换身份领取，24h未领自动退回）`
+          : `已向 ${target.name} 转账 ${formatCnyInt(amount)}`
         : mode === "red_packet"
-          ? `已向 ${charName} 发红包 ${formatCnyInt(amount)}（24h未领自动退回）`
-          : `已向 ${charName} 送出「${giftName.trim() || "心意礼物"}」（${formatCnyInt(amount)}）`,
+          ? `已向 ${target.name} 发红包 ${formatCnyInt(amount)}（24h未领自动退回）`
+          : `已向 ${target.name} 送出「${giftName.trim() || "心意礼物"}」（${formatCnyInt(amount)}）`,
     );
     onClose();
   }
@@ -278,22 +307,22 @@ export function QuickMoneyActionModal({
       subtitle={`当前可用现金 ${formatCnyInt(hot.cash)} · 金额仅支持正整数`}
       onClose={onClose}
     >
-      {characters.length === 0 ? (
+      {targetOptions.length === 0 ? (
         <div className="rounded-2xl bg-[var(--c-card)] p-5 text-center ts-13 text-[var(--c-text)] opacity-60">
-          暂无可互动的角色，请先创建角色卡。
+          暂无可互动的用户或角色，请先创建角色卡或新增用户身份。
         </div>
       ) : (
         <div className="flex flex-col gap-3">
           <label className="flex flex-col gap-1">
-            <span className="ts-12 font-semibold text-[var(--c-text-title)]">接收对象</span>
+            <span className="ts-12 font-semibold text-[var(--c-text-title)]">接收对象（支持用户与角色）</span>
             <select
-              value={targetCharId}
-              onChange={e => setTargetCharId(e.target.value)}
+              value={selectedTarget}
+              onChange={e => setSelectedTarget(e.target.value)}
               className="w-full rounded-xl px-3 py-2.5 ts-13 bg-[var(--c-card)] text-[var(--c-text-title)] border border-[var(--c-card-border)]"
             >
-              {characters.map(c => (
-                <option key={c.id} value={c.id}>
-                  {c.name}
+              {targetOptions.map(opt => (
+                <option key={opt.value} value={opt.value}>
+                  {opt.label}
                 </option>
               ))}
             </select>
@@ -368,11 +397,36 @@ export function SubCardsModal({
   onClose: () => void;
 }) {
   const characters = useMemo(() => loadCharacters(), []);
-  const holderKey = hot.ownerKind === "user" ? USER_ACCOUNT_ID : hot.id.replace(/^char:/, "");
-  const heldCards = useMemo(() => listSubCardsHeldBy(holderKey), [holderKey, hot.updatedAt]);
+  const activeActor = useMemo(() => getActiveChatActor(), []);
+  const otherUsers = useMemo(
+    () => loadUserIdentities().filter(u => resolveEffectiveUserAccountId(u.id) !== hot.id && u.id !== activeActor.ownerUserId),
+    [hot.id, activeActor.ownerUserId],
+  );
+  const holderKeys = useMemo(() => {
+    if (hot.ownerKind !== "user") return [hot.id.replace(/^char:/, "")];
+    const keys = [hot.id];
+    if (activeActor.ownerUserEntityId && !keys.includes(activeActor.ownerUserEntityId)) keys.push(activeActor.ownerUserEntityId);
+    if (activeActor.ownerUserId && !keys.includes(activeActor.ownerUserId)) keys.push(activeActor.ownerUserId);
+    if (hot.id === USER_ACCOUNT_ID && !keys.includes(USER_ACCOUNT_ID)) keys.push(USER_ACCOUNT_ID);
+    return keys;
+  }, [hot.ownerKind, hot.id, activeActor.ownerUserEntityId, activeActor.ownerUserId]);
+  const heldCards = useMemo(() => {
+    const seen = new Set<string>();
+    const list: ReturnType<typeof listSubCardsHeldBy> = [];
+    for (const key of holderKeys) {
+      for (const item of listSubCardsHeldBy(key)) {
+        const uid = `${item.ownerAccountId}:${item.card.id}`;
+        if (seen.has(uid)) continue;
+        seen.add(uid);
+        list.push(item);
+      }
+    }
+    return list;
+  }, [holderKeys, hot.updatedAt]);
 
   const [tab, setTab] = useState<"issued" | "held">("issued");
-  const [holderType, setHolderType] = useState<"character" | "npc">("character");
+  const [holderType, setHolderType] = useState<"user" | "character" | "npc">("character");
+  const [selectedUserId, setSelectedUserId] = useState(otherUsers[0]?.id || "");
   const [selectedCharId, setSelectedCharId] = useState(characters[0]?.id || "");
   const [npcName, setNpcName] = useState("保姆");
   const [monthlyLimit, setMonthlyLimit] = useState("3000");
@@ -385,12 +439,19 @@ export function SubCardsModal({
   function handleIssue() {
     setError(null);
     const hName =
-      holderType === "character"
-        ? characters.find(c => c.id === selectedCharId)?.name || ""
-        : npcName.trim();
-    const hId = holderType === "character" ? selectedCharId : `npc_${hName}`;
+      holderType === "user"
+        ? otherUsers.find(u => u.id === selectedUserId)?.name || ""
+        : holderType === "character"
+          ? characters.find(c => c.id === selectedCharId)?.name || ""
+          : npcName.trim();
+    const hId =
+      holderType === "user"
+        ? (selectedUserId ? makeUserEntityId(selectedUserId) : "")
+        : holderType === "character"
+          ? selectedCharId
+          : `npc_${hName}`;
     if (!hName || !hId) {
-      setError("请选择持卡角色或填写持卡人称呼。");
+      setError("请选择持卡用户/角色或填写持卡人称呼。");
       return;
     }
     const res = issueSubCard({
@@ -519,7 +580,18 @@ export function SubCardsModal({
               <div className="ts-13 font-bold text-[var(--c-text-title)] flex items-center gap-1.5">
                 <Plus size={14} /> 签发新副卡
               </div>
-              <div className="grid grid-cols-2 gap-2">
+              <div className="grid grid-cols-3 gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setHolderType("user")}
+                  className="py-1.5 rounded-xl ts-12 font-semibold"
+                  style={{
+                    background: holderType === "user" ? "var(--c-icon-active)" : "var(--c-input)",
+                    color: holderType === "user" ? "#fff" : "var(--c-text)",
+                  }}
+                >
+                  给用户开卡
+                </button>
                 <button
                   type="button"
                   onClick={() => setHolderType("character")}
@@ -540,10 +612,26 @@ export function SubCardsModal({
                     color: holderType === "npc" ? "#fff" : "var(--c-text)",
                   }}
                 >
-                  给 NPC（保姆/助理）
+                  给 NPC
                 </button>
               </div>
-              {holderType === "character" ? (
+              {holderType === "user" ? (
+                otherUsers.length > 0 ? (
+                  <select
+                    value={selectedUserId}
+                    onChange={e => setSelectedUserId(e.target.value)}
+                    className="w-full rounded-xl px-3 py-2 ts-12 bg-[var(--c-input)] text-[var(--c-text-title)]"
+                  >
+                    {otherUsers.map(u => (
+                      <option key={u.id} value={u.id}>
+                        {u.name || "未命名用户"}
+                      </option>
+                    ))}
+                  </select>
+                ) : (
+                  <div className="ts-12 text-[var(--c-text)] opacity-60 px-1">暂无其他用户身份，请先在设置中新增。</div>
+                )
+              ) : holderType === "character" ? (
                 <select
                   value={selectedCharId}
                   onChange={e => setSelectedCharId(e.target.value)}

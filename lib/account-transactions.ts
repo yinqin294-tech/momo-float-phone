@@ -13,6 +13,7 @@ import {
   listAllAccountIds,
   loadAccountHot,
   loadAccountProfileCold,
+  resolveEffectiveUserAccountId,
   saveAccountHot,
   saveAccountProfileCold,
   toPositiveInt,
@@ -111,11 +112,18 @@ export function sendTransfer(params: {
     return { ok: false, error: `余额不足，当前现金 ${formatCnyInt(fromHot.cash)}。` };
   }
 
-  const nowIso = new Date().toISOString();
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
   const txId = generateAccountRecordId("tx");
   const note = (params.note || "转账").trim().slice(0, 40);
-  const needsAccept =
-    params.requireAcceptance ?? (params.fromAccountId !== USER_ACCOUNT_ID && params.toAccountId === USER_ACCOUNT_ID);
+  const fromParsed = parseAccountId(fromHot.id);
+  const toParsed = parseAccountId(toHot.id);
+  const isUserToUser = fromParsed.kind === "user" && toParsed.kind === "user";
+  // 阶段 B3：用户之间转账强制沿用红包“在途 -> 对方切换身份领取 -> 24h超时退回”机制；角色向任意用户转账默认也需领取
+  const needsAccept = isUserToUser
+    ? true
+    : (params.requireAcceptance ?? (fromParsed.kind !== "user" && toParsed.kind === "user"));
+  const expiresAt = isUserToUser ? new Date(nowMs + RED_PACKET_EXPIRE_MS).toISOString() : undefined;
   const txOwnership = buildTxOwnershipFields(fromHot.id, toHot.id);
 
   if (needsAccept) {
@@ -131,6 +139,7 @@ export function sendTransfer(params: {
       note,
       status: "pending",
       createdAt: nowIso,
+      ...(expiresAt ? { expiresAt } : {}),
       ...(params.messageId ? { messageId: params.messageId } : {}),
     };
     const outEntry: AccountLedgerEntry = {
@@ -473,10 +482,10 @@ export function acceptUnifiedTx(txId: string, receiverAccountId: string): SendTr
   if (tx.status !== "pending") return { ok: false, error: "该交易已处理或已过期。" };
 
   const nowIso = new Date().toISOString();
-  if (tx.type === "red_packet" && tx.expiresAt && tx.expiresAt <= nowIso) {
-    // 触发发起方惰性退回，防止过期红包被领取
+  if ((tx.type === "red_packet" || tx.type === "transfer") && tx.expiresAt && tx.expiresAt <= nowIso) {
+    // 触发发起方惰性退回，防止过期红包/用户间在途转账被领取
     settleAccountLazily(tx.fromAccountId);
-    return { ok: false, error: "该红包已超过 24 小时并自动退回。" };
+    return { ok: false, error: tx.type === "red_packet" ? "该红包已超过 24 小时并自动退回。" : "该笔转账已超过 24 小时并自动退回。" };
   }
 
   const senderHot = settleAccountLazily(tx.fromAccountId);
@@ -719,22 +728,25 @@ export function proposeSubCard(params: {
     { immediate: true },
   );
 
-  // 若涉及 user（user 是持卡人或主账户），确保 user 账户待办可见
-  if (params.holderType === "user" && ownerHot.id !== USER_ACCOUNT_ID) {
-    const userHot = settleAccountLazily(USER_ACCOUNT_ID);
+  // 若涉及 user（user 是持卡人或主账户），确保目标用户账户待办可见
+  const holderUserAcctId = params.holderType === "user"
+    ? resolveEffectiveUserAccountId(params.holderId)
+    : null;
+  if (params.holderType === "user" && holderUserAcctId && ownerHot.id !== holderUserAcctId) {
+    const userHot = settleAccountLazily(holderUserAcctId);
     saveAccountHot(
       { ...userHot, subCardProposals: [proposal, ...userHot.subCardProposals] },
       { immediate: true },
     );
     emitAccountNotice({
-      accountId: USER_ACCOUNT_ID,
+      accountId: holderUserAcctId,
       title: "收到副卡提议",
       message: `${ownerHot.ownerName}提议给你开通副卡（月额 ${formatCnyInt(monthlyLimit)}），待你确认`,
       kind: "info",
     });
-  } else if (ownerHot.id === USER_ACCOUNT_ID) {
+  } else if (parseAccountId(ownerHot.id).kind === "user") {
     emitAccountNotice({
-      accountId: USER_ACCOUNT_ID,
+      accountId: ownerHot.id,
       title: "副卡开通请求",
       message: `${proposal.holderName}希望开通你的副卡（月额 ${formatCnyInt(monthlyLimit)}），待你确认`,
       kind: "warning",
@@ -771,7 +783,7 @@ export function respondToSubCardProposal(
 
   const nextStatus: SubCardProposal["status"] = accept ? "accepted" : "declined";
   const affectedIds = new Set<string>([actorAccountId, proposal.ownerAccountId]);
-  if (proposal.holderType === "user") affectedIds.add(USER_ACCOUNT_ID);
+  if (proposal.holderType === "user") affectedIds.add(resolveEffectiveUserAccountId(proposal.holderId));
 
   for (const id of affectedIds) {
     const h = loadAccountHot(id);
@@ -1233,11 +1245,13 @@ export function validateAndApplyAiProposal(proposal: AiMoneyProposal): AiProposa
     if (monthlyLimit <= 0 || monthlyLimit > ceiling) {
       return { applied: false, treatedAsStoryOnly: true, reason: "副卡提议额度超出角色财务量级" };
     }
-    const userHot = ensureAccountInitialized(USER_ACCOUNT_ID);
+    const targetUserEntity = getActiveUserEntityId();
+    const targetUserAcctId = resolveEffectiveUserAccountId(targetUserEntity);
+    const userHot = ensureAccountInitialized(targetUserAcctId);
     const res = proposeSubCard({
       ownerAccountId: charHot.id,
       holderType: "user",
-      holderId: USER_ACCOUNT_ID,
+      holderId: targetUserEntity || targetUserAcctId,
       holderName: userHot.ownerName,
       monthlyLimit,
       singleLimit,
@@ -1275,13 +1289,14 @@ export function validateAndApplyAiProposal(proposal: AiMoneyProposal): AiProposa
   if (proposal.kind === "propose_iou") {
     const iouAmt = toPositiveInt(proposal.amount);
     if (iouAmt <= 0) return { applied: false, treatedAsStoryOnly: true, reason: "借条金额不合法" };
+    const targetUserAcctId = resolveEffectiveUserAccountId(getActiveUserEntityId());
     if (proposal.direction === "char_lends") {
       const lim = checkCharAiProposalLimits(charHot, iouAmt, todayIso);
       if (!lim.ok) return { applied: false, treatedAsStoryOnly: true, reason: lim.reason };
       const res = proposeIou({
         proposerAccountId: charHot.id,
         lenderAccountId: charHot.id,
-        borrowerAccountId: USER_ACCOUNT_ID,
+        borrowerAccountId: targetUserAcctId,
         principal: iouAmt,
         annualRate: proposal.annualRate ?? 0,
         termDays: proposal.termDays ?? 30,
@@ -1295,7 +1310,7 @@ export function validateAndApplyAiProposal(proposal: AiMoneyProposal): AiProposa
     } else {
       const res = proposeIou({
         proposerAccountId: charHot.id,
-        lenderAccountId: USER_ACCOUNT_ID,
+        lenderAccountId: targetUserAcctId,
         borrowerAccountId: charHot.id,
         principal: iouAmt,
         annualRate: proposal.annualRate ?? 0,

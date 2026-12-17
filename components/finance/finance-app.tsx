@@ -18,8 +18,10 @@ import {
   ACCOUNT_UPDATED_EVENT,
   computeNetAssets,
   formatCnyInt,
+  resolveEffectiveUserAccountId,
 } from "@/lib/account-storage";
-import { getCharAccountId, USER_ACCOUNT_ID, type AccountHotState } from "@/lib/account-types";
+import { getCharAccountId, parseAccountId, USER_ACCOUNT_ID, type AccountHotState } from "@/lib/account-types";
+import { ACTIVE_USER_UPDATED_EVENT, getActiveChatActor } from "@/lib/chat-scope-storage";
 import { settleFinanceLazily } from "@/lib/finance-bank-engine";
 import { FINANCE_UPDATED_EVENT } from "@/lib/finance-storage";
 import type { AccountFinanceHot } from "@/lib/finance-types";
@@ -40,7 +42,16 @@ type FinanceAppProps = {
 
 export function FinanceApp({ onClose, initialAccountId, initialTab }: FinanceAppProps) {
   const characters = useMemo(() => loadCharacters(), []);
-  const [selectedAccountId, setSelectedAccountId] = useState<string>(initialAccountId || USER_ACCOUNT_ID);
+  const [activeUserTick, setActiveUserTick] = useState(0);
+  const activeActor = useMemo(() => {
+    void activeUserTick;
+    return getActiveChatActor();
+  }, [activeUserTick]);
+  const activeUserAccountId = useMemo(
+    () => resolveEffectiveUserAccountId(activeActor.ownerUserEntityId) || USER_ACCOUNT_ID,
+    [activeActor.ownerUserEntityId],
+  );
+  const [selectedAccountId, setSelectedAccountId] = useState<string>(initialAccountId || activeUserAccountId);
   const [activeTab, setActiveTab] = useState<FinanceTab>(initialTab || "bank");
 
   useEffect(() => {
@@ -51,19 +62,34 @@ export function FinanceApp({ onClose, initialAccountId, initialTab }: FinanceApp
       setActiveTab(initialTab);
     }
   }, [initialAccountId, initialTab]);
+
+  useEffect(() => {
+    const syncActiveUser = () => {
+      setActiveUserTick(v => v + 1);
+      const nextUserAcct = resolveEffectiveUserAccountId(getActiveChatActor().ownerUserEntityId) || USER_ACCOUNT_ID;
+      setSelectedAccountId(curr => (parseAccountId(curr).kind === "user" ? nextUserAcct : curr));
+    };
+    window.addEventListener(ACTIVE_USER_UPDATED_EVENT, syncActiveUser);
+    window.addEventListener("user-identities-updated", syncActiveUser);
+    return () => {
+      window.removeEventListener(ACTIVE_USER_UPDATED_EVENT, syncActiveUser);
+      window.removeEventListener("user-identities-updated", syncActiveUser);
+    };
+  }, []);
+
   const [focusStockCode, setFocusStockCode] = useState<string | null>(null);
   const [showSettings, setShowSettings] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
 
-  const initId = initialAccountId || USER_ACCOUNT_ID;
+  const initId = initialAccountId || activeUserAccountId;
   const [hot, setHot] = useState<AccountHotState>(() => {
     const initChar = characters.find(c => getCharAccountId(c.id) === initId);
-    ensureAccountInitialized(initId, initChar?.name);
+    ensureAccountInitialized(initId, initChar?.name || activeActor.ownerIdentity?.name);
     return settleAccountLazily(initId);
   });
   const [fin, setFin] = useState<AccountFinanceHot>(() => settleFinanceLazily(initId));
 
-  const isUser = selectedAccountId === USER_ACCOUNT_ID;
+  const isUser = selectedAccountId === activeUserAccountId;
 
   const flashToast = useCallback((msg?: string) => {
     if (!msg) return;

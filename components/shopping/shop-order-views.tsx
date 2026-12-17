@@ -19,7 +19,10 @@ import {
   X,
 } from "lucide-react";
 
-import { USER_ACCOUNT_ID } from "@/lib/account-types";
+import { parseAccountId, USER_ACCOUNT_ID } from "@/lib/account-types";
+import { ACTIVE_USER_UPDATED_EVENT, getActiveUserEntityId } from "@/lib/chat-scope-storage";
+import { createCharacterObserver, evaluateRecordVisibility } from "@/lib/data-access";
+import { PRIVACY_SETTINGS_UPDATED_EVENT } from "@/lib/privacy-settings";
 import { respondToCharPayForMeRequest } from "@/lib/shop-char-life-engine";
 import {
   AFTER_SALE_REASON_LABELS,
@@ -184,7 +187,13 @@ export function ShopOrderViews({
     setVersion(v => v + 1);
     const onUpdated = () => setVersion(v => v + 1);
     window.addEventListener(SHOP_UPDATED_EVENT, onUpdated);
-    return () => window.removeEventListener(SHOP_UPDATED_EVENT, onUpdated);
+    window.addEventListener(ACTIVE_USER_UPDATED_EVENT, onUpdated);
+    window.addEventListener(PRIVACY_SETTINGS_UPDATED_EVENT, onUpdated);
+    return () => {
+      window.removeEventListener(SHOP_UPDATED_EVENT, onUpdated);
+      window.removeEventListener(ACTIVE_USER_UPDATED_EVENT, onUpdated);
+      window.removeEventListener(PRIVACY_SETTINGS_UPDATED_EVENT, onUpdated);
+    };
   }, [accountId]);
 
   const accountData = useMemo(() => {
@@ -192,7 +201,50 @@ export function ShopOrderViews({
     return loadShopAccountData(accountId);
   }, [accountId, version]);
 
-  const orders = accountData.orders;
+  const parsedAccount = useMemo(() => parseAccountId(accountId), [accountId]);
+  // 阶段 B4：角色查手机订单列表经角色观察者 + 隐私档位过滤（hidden 隐藏 / fuzzy 模糊脱敏 / full 完整）
+  const orders = useMemo(() => {
+    void version;
+    if (!readOnly || parsedAccount.kind !== "character" || !parsedAccount.characterId) {
+      return accountData.orders;
+    }
+    const observer = createCharacterObserver(parsedAccount.characterId, getActiveUserEntityId());
+    const out: ShopOrder[] = [];
+    for (const ord of accountData.orders) {
+      const decision = evaluateRecordVisibility(
+        {
+          participantIds: ord.participantIds,
+          ownerUserId: ord.ownerUserId,
+          fallbackCharacterId: parsedAccount.characterId,
+        },
+        observer,
+        { fuzzyLabel: "与某人相关的包裹订单" },
+      );
+      if (!decision.visible || decision.level === "hidden") continue;
+      if (decision.level === "fuzzy") {
+        out.push({
+          ...ord,
+          storeName: "隐私保护订单",
+          giftFromName: "某人",
+          giftNote: undefined,
+          address: {
+            ...ord.address,
+            recipientName: "某人",
+            placeName: "（隐私保护）",
+            note: undefined,
+          },
+          items: ord.items.map(it => ({
+            ...it,
+            productName: "与某人往来商品",
+            skuName: "已隐藏",
+          })),
+        });
+        continue;
+      }
+      out.push(ord);
+    }
+    return out;
+  }, [accountData.orders, readOnly, parsedAccount, version]);
   const filteredOrders = useMemo(() => {
     return orders.filter(o => {
       if (filterTab === "all") return true;
@@ -216,8 +268,8 @@ export function ShopOrderViews({
   );
 
   const pendingPayForMe = useMemo(
-    () => (accountId === USER_ACCOUNT_ID && !readOnly ? (accountData.payForMeRequests ?? []).filter(r => r.status === "pending") : []),
-    [accountId, readOnly, accountData.payForMeRequests],
+    () => (parsedAccount.kind === "user" && !readOnly ? (accountData.payForMeRequests ?? []).filter(r => r.status === "pending") : []),
+    [parsedAccount.kind, readOnly, accountData.payForMeRequests],
   );
 
   function refreshNow() {
