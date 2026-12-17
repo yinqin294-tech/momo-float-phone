@@ -7,6 +7,7 @@ import { formatFuzzyAmount, generateAccountRecordId, seededInt, seededRandom } f
 import { listSubCardsHeldBy, payByCard } from "./account-transactions";
 import { getCharAccountId, parseAccountId, USER_ACCOUNT_ID } from "./account-types";
 import { loadCharacters } from "./character-storage";
+import { publishWorldEvent } from "./world-event-bus";
 import { sendLLMRequest } from "./chat-engine";
 import type {
   CheckPhoneMessageBubble,
@@ -1024,6 +1025,24 @@ function advanceSingleOrderLazily(order: ShopOrder, now: Date): { order: ShopOrd
           eventDedupKey: `arrive:${order.id}`,
           senderName: "星速快递",
           text: `【派送通知】${receiver.detailText}（商品：${itemName}）。`,
+        });
+        const recipientChar = loadCharacters().find(c => c.id === order.recipientCharacterId);
+        const safeItemLabel = order.isGift && order.giftMystery ? "神秘包裹" : `「${itemName}」`;
+        publishWorldEvent({
+          actorId: order.recipientCharacterId,
+          actorName: recipientChar?.name || order.address.recipientName,
+          actorType: "character",
+          locationNodeId: order.address.atlasId && order.address.placeId
+            ? `map:${order.address.atlasId}:${order.address.placeId}`
+            : undefined,
+          locationName: order.address.placeName,
+          type: "parcel_arrived",
+          summary: receiver.mode === "signed_self"
+            ? `${recipientChar?.name || order.address.recipientName}签收了${safeItemLabel}`
+            : `${safeItemLabel}送达并由${receiver.holderLabel}`,
+          source: "schedule",
+          timestamp: now.toISOString(),
+          dedupeKey: `parcel_arrived:${order.id}`,
         });
       }
       changed = true;

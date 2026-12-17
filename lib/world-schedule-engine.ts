@@ -47,6 +47,7 @@ import {
   collectFinanceScheduleHintsForCharacter,
   markGlobalWorldEventEmitted,
 } from "./world-finance-bridge";
+import { collectShoppingScheduleHintsForCharacter } from "./world-shop-bridge";
 import { loadRecentWorldEvents, publishWorldEvent } from "./world-event-bus";
 import {
   enqueueWorldLlmTask,
@@ -861,11 +862,13 @@ function buildCompactBatchRollPrompt(
     const nodeTable = c.nodes.slice(0, 14).map(n => `${n.id}=${n.name}(${n.category})`).join("; ");
     const anchors = c.lifeState.pendingAnchors.slice(-2).map(a => `${a.activity}${a.location ? `@${a.location}` : ""}`).join("；");
     const financeHints = collectFinanceScheduleHintsForCharacter(c.characterId, now);
+    const shoppingHints = collectShoppingScheduleHintsForCharacter(c.characterId, now);
     return [
       `- id=${c.characterId}｜名=${c.characterName}｜人设=${c.personaBrief}`,
       `  当前块=${c.lastBlock ? `${c.lastBlock.startTime}-${c.lastBlock.endTime} ${c.lastBlock.title}@${c.previousNode.name}(${c.previousNode.id})` : "无"}｜起始=${formatHHMM(new Date(c.startFromMs))}`,
       `  心情=愉悦${mood.pleasure}/活力${mood.energy}｜待办锚点=${anchors || "无"}${c.lifeState.ongoingEvent?.status === "active" ? `｜进行中事件=${c.lifeState.ongoingEvent.title}` : ""}`,
       financeHints.length > 0 ? `  近期财务与市场参考素材（仅供参考，按情境自然采纳）：${financeHints.join("；")}` : "",
+      shoppingHints.length > 0 ? `  购物与快递参考素材（可自然安排逛街/去商场/取快递/大促囤货）：${shoppingHints.join("；")}` : "",
       `  可选地点节点=[${nodeTable}]`,
     ].filter(Boolean).join("\n");
   }).join("\n");

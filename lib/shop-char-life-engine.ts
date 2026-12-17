@@ -17,6 +17,8 @@ import {
 import { createUserPaymentRequest } from "./account-transactions";
 import { getCharAccountId, USER_ACCOUNT_ID, type AccountHotState, type WealthTierTag } from "./account-types";
 import { loadCharacters } from "./character-storage";
+import { publishWorldEvent } from "./world-event-bus";
+import { isCharacterScheduleFreeForShopping } from "./world-shop-bridge";
 import {
   appendShopSmsToCharacterPhone,
   applyShopAfterSale,
@@ -229,30 +231,117 @@ function inferIconFromCategory(categoryId: string): string {
 
 // ── 2. 日程联动：提取当前/已有日程中所有“买/购/添置/采买”事项，分流亲自去买或网购下单 ─────────────────────────────
 
-const SCHEDULE_BUY_RE = /(?:网购|下单|快递|淘宝|京东|采购|采买|添置|买点|买些|去买|买了|购买|逛街买|买礼物|挑礼物|买回|补货)/;
-const SCHEDULE_ONLINE_HINT_RE = /(?:网购|下单|快递|网上买|线上买|手机上买|加购|包邮|在家|宿舍|加班|办公室)/;
+const SCHEDULE_PICKUP_RE = /(?:取快递|拿快递|收快递|去驿站|取包裹|领快递)/;
+const SCHEDULE_BUY_RE = /(?:网购|下单|淘宝|京东|采购|采买|添置|买点|买些|去买|买了|购买|逛街|去商场|逛商场|买礼物|挑礼物|买回|补货|囤货|扫货|血拼)/;
+const SCHEDULE_OFFLINE_SHOP_RE = /(?:逛街|去商场|逛商场|百货|商业街|实体店|超市|市集)/;
+const SCHEDULE_ONLINE_HINT_RE = /(?:网购|下单|网上买|线上买|手机上买|加购|包邮|囤货|在家|宿舍|加班|办公室)/;
 
 function extractBoughtThingFromSchedule(title: string, detail?: string): string {
   const combined = `${title} ${detail || ""}`.trim();
-  const m = combined.match(/(?:网购|下单|购买|采购|采买|添置|买点|买些|去买|买了|挑|买)([^，。；！？、\s]{2,14})/);
+  const m = combined.match(/(?:网购|下单|购买|采购|采买|添置|买点|买些|去买|买了|挑|买|囤货|囤)([^，。；！？、\s]{2,14})/);
   if (m && m[1]) {
     const candidate = m[1].replace(/^(一些|点|个|件|份|盒|套)/, "").trim();
     if (candidate.length >= 2) return candidate.slice(0, 14);
   }
+  if (/逛街|商场|商业街/.test(combined)) return "商场精选好物";
+  if (/囤货/.test(combined)) return "大促囤货日用品";
   return title.replace(/[【】\[\]]/g, "").trim().slice(0, 14) || "日常采购物品";
 }
 
-async function syncCharacterSchedulePurchases(characterId: string, hot: AccountHotState, todayIso: string): Promise<void> {
+function handleCharacterScheduleParcelPickup(characterId: string, scheduleLocation?: string, now = new Date()): boolean {
+  const charAcctId = getCharAccountId(characterId);
+  const data = loadShopAccountData(charAcctId);
+  const target = data.orders.find(
+    o => o.status === "awaiting_pickup" && (o.recipientCharacterId === characterId || o.buyerAccountId === charAcctId),
+  );
+  if (!target) return false;
+
+  const ch = loadCharacters().find(c => c.id === characterId);
+  const charName = ch?.name || "对方";
+  const nowIso = now.toISOString();
+  const itemName = target.isGift && target.giftMystery
+    ? "包裹"
+    : (target.items[0]?.productName?.slice(0, 14) || "包裹");
+
+  const updatedOrder: ShopOrder = {
+    ...target,
+    status: "to_review",
+    signedAt: nowIso,
+    updatedAt: nowIso,
+    timeline: [
+      ...target.timeline,
+      {
+        id: `nd_${target.id}_signed_sched`,
+        stage: "signed",
+        at: nowIso,
+        city: target.address.cityName,
+        title: `${charName}已取件签收`,
+        detail: `${charName}按日程前往${scheduleLocation || target.pickupHolder || "快递点"}取回「${itemName}」`,
+      },
+    ],
+  };
+
+  saveShopAccountData(
+    {
+      ...data,
+      orders: data.orders.map(o => (o.id === target.id ? updatedOrder : o)),
+      recentEvents: [
+        {
+          id: generateAccountRecordId("sev"),
+          kind: "parcel_arrived",
+          orderId: target.id,
+          fact: `刚取回并签收了「${itemName}」`,
+          createdAt: nowIso,
+        },
+        ...data.recentEvents,
+      ].slice(0, 6),
+    },
+    { immediate: true },
+  );
+
+  // 若订单来自用户赠送，同步镜像状态到用户账户
+  if (target.buyerAccountId !== charAcctId) {
+    const buyerData = loadShopAccountData(target.buyerAccountId);
+    if (buyerData.orders.some(o => o.id === target.id)) {
+      saveShopAccountData(
+        {
+          ...buyerData,
+          orders: buyerData.orders.map(o => (o.id === target.id ? updatedOrder : o)),
+        },
+        { immediate: true },
+      );
+    }
+  }
+
+  publishWorldEvent({
+    actorId: characterId,
+    actorName: charName,
+    actorType: "character",
+    locationName: scheduleLocation || target.address.placeName,
+    type: "parcel_pickup",
+    summary: `${charName}取回了快递「${itemName}」`,
+    source: "schedule",
+    timestamp: nowIso,
+  });
+  return true;
+}
+
+async function syncCharacterSchedulePurchases(characterId: string, hot: AccountHotState, todayIso: string, now = new Date()): Promise<void> {
   const charAcctId = getCharAccountId(characterId);
   const data = loadShopAccountData(charAcctId);
   const syncedSet = new Set(data.syncedScheduleIds ?? []);
+  const ch = loadCharacters().find(c => c.id === characterId);
+  const charName = ch?.name || "角色";
 
-  // 读取角色所有已有日程计划，不仅限于本周，凡是已到达或当日的购买类日程均提取联动
+  // 读取角色所有已有日程计划，凡是已到达或当日的取快递/逛街/购物/囤货类日程均提取联动
   const plans = loadOwnerCalendarPlans("character", characterId);
   const allItems = plans
     .flatMap(p => p.items || [])
     .filter(item => item.date <= todayIso && !syncedSet.has(item.id))
-    .filter(item => SCHEDULE_BUY_RE.test(`${item.title} ${item.detail || ""}`));
+    .filter(item => {
+      const text = `${item.title} ${item.detail || ""}`;
+      return SCHEDULE_PICKUP_RE.test(text) || SCHEDULE_BUY_RE.test(text);
+    });
 
   if (allItems.length === 0) return;
 
@@ -262,33 +351,29 @@ async function syncCharacterSchedulePurchases(characterId: string, hot: AccountH
   // 单次惰性同步最多处理 3 条未同步日程，避免瞬时大量扣款
   for (const item of allItems.slice(0, 3)) {
     newlySynced.push(item.id);
+    const textAll = `${item.title} ${item.detail || ""} ${item.location || ""}`;
+
+    // 1) 「取快递」日程：核销待取包裹并推入世界事件，不误判为下单购物
+    if (SCHEDULE_PICKUP_RE.test(textAll)) {
+      handleCharacterScheduleParcelPickup(characterId, item.location, now);
+      continue;
+    }
+
     const productName = extractBoughtThingFromSchedule(item.title, item.detail);
     const ratio = 0.006 + seededRandom(`sched_price:${item.id}`) * 0.022;
     const estPrice = Math.max(15, Math.round(hot.estMonthlySpend * ratio));
     const latestHot = loadAccountHot(charAcctId);
     if (!latestHot || latestHot.cash < estPrice) continue;
 
-    const textAll = `${item.title} ${item.detail || ""} ${item.location || ""}`;
-    // 明确含网购/居家/办公关键词则走网购；外出实体逛街则按种子决定亲自线下买或转网购
-    const goOnline = SCHEDULE_ONLINE_HINT_RE.test(textAll)
-      ? true
-      : seededRandom(`sched_channel:${item.id}`) < 0.55;
-
-    if (!goOnline) {
-      // 亲自线下购买：直接走账户 pay 记账，不生快递单
-      pay(charAcctId, {
-        amount: estPrice,
-        title: `线下采购·${productName.slice(0, 12)}`,
-        category: "shop",
-        source: "pay",
-      });
-      continue;
-    }
-
-    // 转为线上网购：生成真实订单与物流时间线（富人日常补货可由管家/保姆代买）
-    const useProxy = Boolean(proxyInfo.proxyName) && /日用|补货|采买|食材|生活/.test(textAll);
+    // 2) 实体逛街 / 去商场 / 囤货 / 购买：均生成真实订单记录，实体逛街直接标为当场提货已签收，线上网购走物流时间线
+    const isOfflineMallShop = SCHEDULE_OFFLINE_SHOP_RE.test(textAll) && !SCHEDULE_ONLINE_HINT_RE.test(textAll);
+    const useProxy = !isOfflineMallShop && Boolean(proxyInfo.proxyName) && /日用|补货|采买|食材|生活|囤货/.test(textAll);
     const addr = resolveDefaultCharAddress(characterId, useProxy ? proxyInfo.proxyName : undefined);
-    const orderItem = buildAdHocOrderItem({ productName, unitPrice: estPrice });
+    const orderItem = buildAdHocOrderItem({
+      productName,
+      unitPrice: estPrice,
+      storeName: isOfflineMallShop ? (item.location?.trim() || "商场专柜") : undefined,
+    });
 
     const paymentChoice = useProxy && proxyInfo.subCardId && proxyInfo.subCardLabel
       ? { kind: "subcard" as const, ownerAccountId: charAcctId, cardId: proxyInfo.subCardId, cardLabel: proxyInfo.subCardLabel }
@@ -301,6 +386,7 @@ async function syncCharacterSchedulePurchases(characterId: string, hot: AccountH
       paymentChoice,
     });
     if (res.ok && res.order) {
+      const nowIso = now.toISOString();
       const refreshed = loadShopAccountData(charAcctId);
       const patched = refreshed.orders.map(o =>
         o.id === res.order!.id
@@ -309,10 +395,38 @@ async function syncCharacterSchedulePurchases(characterId: string, hot: AccountH
               orderSource: "schedule" as const,
               linkedScheduleItemId: item.id,
               ...(useProxy && proxyInfo.proxyName ? { purchasedByProxyName: proxyInfo.proxyName } : {}),
+              // 实体逛街当场拎回，直接置为已签收（无需走多日快递）
+              ...(isOfflineMallShop
+                ? {
+                  status: "signed" as const,
+                  signedAt: nowIso,
+                  timeline: [
+                    {
+                      id: `nd_${o.id}_instore`,
+                      stage: "signed" as const,
+                      at: nowIso,
+                      city: addr.cityName,
+                      title: "线下门店购入",
+                      detail: `${charName}在「${item.location || "商场"}」逛街购入「${productName}」`,
+                    },
+                  ],
+                }
+                : {}),
             }
           : o,
       );
       saveShopAccountData({ ...refreshed, orders: patched }, { immediate: true });
+      publishWorldEvent({
+        actorId: characterId,
+        actorName: charName,
+        actorType: "character",
+        locationNodeId: item.locationNodeId,
+        locationName: item.location || addr.placeName,
+        type: isOfflineMallShop ? "offline_shopping" : "online_shopping",
+        summary: `${charName}${isOfflineMallShop ? `逛街买了` : `下单购买了`}「${productName.slice(0, 12)}」`,
+        source: "schedule",
+        timestamp: nowIso,
+      });
     }
   }
 
@@ -336,12 +450,15 @@ export async function settleCharShoppingLifeLazily(characterId: string, now: Dat
   const hot = settleAccountLazily(charAcctId);
   const todayIso = formatIsoDate(now);
 
-  // A. 先提取所有未同步的日程购买事项（无论本周还是今日新日程）
-  await syncCharacterSchedulePurchases(characterId, hot, todayIso);
+  // A. 先提取所有未同步的日程购买/逛街/囤货/取快递事项（无论本周还是今日新日程）
+  await syncCharacterSchedulePurchases(characterId, hot, todayIso, now);
 
-  // B. 阶层与人设习惯性消费（每天最多检查一次，按确定性概率生成 1 单轻量订单，不调 AI）
+  // 阶段 E 规则 1：自主网购下单与大促囤货必须发生在日程有空档的时间（睡觉/开会/移动中不下单）
+  const isScheduleFree = isCharacterScheduleFreeForShopping(characterId, now);
+
+  // B. 阶层与人设习惯性消费（仅在日程空档时触发，每天最多检查一次，不调 AI）
   const shopData = loadShopAccountData(charAcctId);
-  if (shopData.lastHabitShopDate !== todayIso) {
+  if (isScheduleFree && shopData.lastHabitShopDate !== todayIso) {
     const ch = loadCharacters().find(c => c.id === characterId);
     const personaText = `${ch?.persona || ""} ${ch?.personality || ""}`;
     const shouldShopToday = seededRandom(`char_habit_p:${characterId}:${todayIso}`) < 0.28;
@@ -412,9 +529,9 @@ export async function settleCharShoppingLifeLazily(characterId: string, now: Dat
     }
   }
 
-  // B2. 阶段 D：大促领券、营销短信与按消费画像的大促囤货（联动钱包消费画像 + 金融现金流）
+  // B2. 阶段 D/E：大促领券、营销短信与按消费画像的大促囤货（严格遵守日程空档下单）
   const saleInfo = ensureSaleCouponsAndEventsForAccount(charAcctId, now);
-  if (saleInfo.activeSale) {
+  if (isScheduleFree && saleInfo.activeSale) {
     const curData = loadShopAccountData(charAcctId);
     const stockupTag = `stockup:${saleInfo.activeSale.id}`;
     if (!(curData.syncedScheduleIds ?? []).includes(stockupTag)) {

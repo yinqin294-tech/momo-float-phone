@@ -8,6 +8,7 @@ import {
   setWorldSchedulerRunning,
 } from "@/lib/world-schedule-engine";
 import { initWorldFinanceBridge } from "@/lib/world-finance-bridge";
+import { initWorldShopBridge } from "@/lib/world-shop-bridge";
 import { evaluateWorldEncountersTick } from "@/lib/world-story-encounter";
 import {
   loadWorldScheduleSettings,
@@ -30,8 +31,9 @@ export function WorldTimelineScheduler() {
     let timer: ReturnType<typeof setInterval> | null = null;
     let bootTimer: ReturnType<typeof setTimeout> | null = null;
     let disposed = false;
-    // 阶段 C：挂载世界事件总线 → 金融联动订阅与金融地标（银行/公司）同步
+    // 阶段 C & E：挂载世界事件总线 → 金融联动与购物联动订阅
     const disposeFinanceBridge = initWorldFinanceBridge();
+    const disposeShopBridge = initWorldShopBridge();
 
     const clearTickTimer = () => {
       if (timer) {
@@ -107,6 +109,7 @@ export function WorldTimelineScheduler() {
     return () => {
       disposed = true;
       disposeFinanceBridge();
+      disposeShopBridge();
       if (bootTimer) clearTimeout(bootTimer);
       clearTickTimer();
       setWorldSchedulerRunning(false);

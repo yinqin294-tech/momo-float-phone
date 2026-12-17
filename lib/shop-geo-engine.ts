@@ -13,6 +13,9 @@ import {
 } from "./facing-map-location";
 import { getPageScaleMetersPer1000, loadAllFacingAtlases, type FacingAtlas } from "./facing-map-storage";
 import { loadCharacterLifeState, resolveEffectiveCurrentStatus } from "./life-engine-storage";
+import { getCharacterWorldGroup } from "./character-world-storage";
+import { resolveEffectiveNpcConfig } from "./world-map-presence";
+import { deriveCharacterLocationFromSchedule } from "./world-timeline-query";
 import {
   loadShopConfig,
   loadShopGeo,
@@ -348,25 +351,43 @@ export function resolveCharacterDeliveryReceiver(
   const char = loadCharacters().find(c => c.id === characterId);
   const charName = char?.name || address.recipientName || "对方";
 
-  // 1. 判断此刻是否在家/在收货地址
+  // 1. 阶段 E：优先读唯一时间线「日程 + 派送时刻」派生位置判定 char 是否在收货地
   const life = loadCharacterLifeState(characterId);
-  const { status } = resolveEffectiveCurrentStatus(life, atDate);
-  const locText = `${status?.location || ""} ${status?.activity || ""}`;
+  const derived = life.enabled ? deriveCharacterLocationFromSchedule(characterId, atDate) : null;
   const addrPlace = (address.placeName || "").toLowerCase();
+  const addrNodeId = address.atlasId && address.placeId ? `map:${address.atlasId}:${address.placeId}` : "";
 
   let isAtAddress = false;
-  if (status) {
-    if (status.availability === "unreachable") {
+  if (derived && derived.status !== "unknown") {
+    if (derived.status === "moving" || derived.activityState === "sleeping" || derived.availability === "unreachable") {
+      // 移动中、熟睡或不可触达：无法本人当面签收，转代收或驿站
       isAtAddress = false;
-    } else if (/家|卧室|客厅|公寓|宿舍|宅|住处|家里|在家/.test(locText)) {
+    } else if (addrNodeId && derived.nodeId && (derived.nodeId === addrNodeId || derived.nodeId === address.placeId)) {
       isAtAddress = true;
-    } else if (addrPlace.length >= 2 && locText.toLowerCase().includes(addrPlace.slice(0, 4))) {
+    } else if (derived.activityState === "home" && (!address.note || /常住|住处|家|公寓|宿舍/.test(`${address.placeName} ${address.note}`))) {
       isAtAddress = true;
+    } else {
+      const derivedLocText = `${derived.nodeName || ""} ${derived.activity || ""}`.toLowerCase();
+      if (addrPlace.length >= 2 && derivedLocText.includes(addrPlace.slice(0, 4))) {
+        isAtAddress = true;
+      }
     }
   } else {
-    // 若未启用生活状态，按白天外出/晚间在家的常规作息做确定性判定
-    const h = atDate.getHours();
-    isAtAddress = h < 8 || h >= 19;
+    const { status } = resolveEffectiveCurrentStatus(life, atDate);
+    const locText = `${status?.location || ""} ${status?.activity || ""}`;
+    if (status) {
+      if (status.availability === "unreachable") {
+        isAtAddress = false;
+      } else if (/家|卧室|客厅|公寓|宿舍|宅|住处|家里|在家/.test(locText)) {
+        isAtAddress = true;
+      } else if (addrPlace.length >= 2 && locText.toLowerCase().includes(addrPlace.slice(0, 4))) {
+        isAtAddress = true;
+      }
+    } else {
+      // 若未启用生活状态，按白天外出/晚间在家的常规作息做确定性判定
+      const h = atDate.getHours();
+      isAtAddress = h < 8 || h >= 19;
+    }
   }
 
   if (isAtAddress) {
@@ -377,19 +398,32 @@ export function resolveCharacterDeliveryReceiver(
     };
   }
 
-  // 2. 外出不在地址：检查是否有保姆/管家（优先保姆/管家代收，否则驿站/门卫）
+  // 2. 外出不在地址：优先检查同世界关系网里的居家保姆/管家 NPC，其次检查账户副卡/固定支出，否则驿站/门卫
+  const allChars = loadCharacters();
+  const charById = new Map(allChars.map(c => [c.id, c]));
+  const worldGroup = getCharacterWorldGroup(characterId);
+  const worldMemberIds = worldGroup ? new Set(worldGroup.memberIds) : null;
+  const homeCareNpc = allChars.find(c => {
+    if (c.id === characterId) return false;
+    if (worldMemberIds && !worldMemberIds.has(c.id)) return false;
+    const cfg = resolveEffectiveNpcConfig(c, charById);
+    if (!cfg || cfg.npcKind !== "major" || cfg.relatedCharacterId !== characterId) return false;
+    return cfg.followRule === "home" || /保姆|管家|阿姨|家政/.test(cfg.relationToChar || "");
+  });
+
   const charAcctId = getCharAccountId(characterId);
   const hot = loadAccountHot(charAcctId);
   const cold = loadAccountProfileCold(charAcctId);
 
   const hasButlerOrNanny =
+    Boolean(homeCareNpc) ||
     Boolean(hot?.subCards.some(c => c.holderType === "npc" && /保姆|管家|阿姨|家政|助理/.test(c.holderName))) ||
     Boolean(cold?.recurringItems.some(i => /保姆|管家|家政|阿姨/.test(i.name) || /保姆|管家/.test(i.payer))) ||
     hot?.tierTag === "wealthy";
 
   if (hasButlerOrNanny) {
     const npcCard = hot?.subCards.find(c => c.holderType === "npc" && /保姆|管家|阿姨|家政/.test(c.holderName));
-    const roleLabel = npcCard?.holderName || (hot?.tierTag === "wealthy" ? "管家/保姆" : "保姆");
+    const roleLabel = homeCareNpc?.name || npcCard?.holderName || (hot?.tierTag === "wealthy" ? "管家/保姆" : "保姆");
     return {
       mode: "pickup_delegate",
       holderLabel: `${roleLabel}代收`,
