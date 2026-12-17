@@ -183,6 +183,9 @@ async function main() {
     },
   ];
   charStorage.saveCharacters(chars);
+  for (const c of chars) {
+    worlds.moveCharacterToWorld(c.id, world.id);
+  }
   lifeStorage.saveCharacterLifeState({ ...lifeStorage.createDefaultLifeState("char_main"), enabled: true });
   lifeStorage.saveCharacterLifeState({ ...lifeStorage.createDefaultLifeState("char_off"), enabled: false });
 
@@ -330,10 +333,54 @@ async function main() {
   assert.ok(snapClustered.singles.length + snapClustered.clusters.length <= 2, "同屏渲染槽位不得超过设置上限");
   assert.ok(snapClustered.clusters.length >= 1, "同地点多人超限时应自动聚合为簇");
 
+  // ── 校验 6：直接套用「角色」APP 原生配角标签 + 关系连线，且严格隔离不同世界的角色 ──
+  const otherWorld = worlds.createCharacterWorldGroup("平行世界·雪都");
+  const otherChar = { id: "char_other_world", name: "异世界角色", avatar: null, persona: "另一世界", createdAt: "", updatedAt: "" };
+  const taggedNpc = { id: "npc_tagged_sister", name: "林小妹", avatar: null, persona: "主角亲妹妹", tags: ["配角"], createdAt: "", updatedAt: "" };
+  charStorage.saveCharacters([...chars, otherChar, taggedNpc]);
+  worlds.moveCharacterToWorld("char_main", world.id);
+  worlds.moveCharacterToWorld("npc_tagged_sister", world.id);
+  worlds.addCharacterWorldRelation(world.id, "npc_tagged_sister", "char_main", "亲妹妹");
+  worlds.moveCharacterToWorld("char_other_world", otherWorld.id);
+  lifeStorage.saveCharacterLifeState({ ...lifeStorage.createDefaultLifeState("char_other_world"), enabled: true });
+  calStorage.replaceCharacterFutureScheduleItems("char_other_world", new Date("2026-04-12T09:00:00"), [
+    {
+      id: "other_work",
+      date: "2026-04-12",
+      weekday: "周日",
+      startTime: "09:00",
+      endTime: "12:00",
+      startAt: new Date("2026-04-12T09:00:00").toISOString(),
+      endAt: new Date("2026-04-12T12:00:00").toISOString(),
+      location: "星辰大厦",
+      locationNodeId: officeNode.id,
+      title: "在平行世界办公",
+      colorKey: "blue",
+      source: "generated",
+      blockSource: "rolling",
+      activityState: "working",
+      availability: "busy",
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    },
+  ]);
+
+  worldSettings.saveWorldScheduleSettings({ mapVisibilityMode: "all", mapMaxVisibleAvatars: 12 });
+  const snapScoped = presence.deriveMapPresenceSnapshot({
+    atlas,
+    page,
+    characters: charStorage.loadCharacters(),
+    now: workTime,
+    focusCharacterIds: ["char_main"],
+  });
+  assert.equal(snapScoped.allEntities.some(e => e.id === "char_other_world"), false, "不同世界的角色绝不可以出现在同一张地图上");
+  const sisterEntity = snapScoped.allEntities.find(e => e.id === "npc_tagged_sister");
+  assert.ok(sisterEntity && sisterEntity.kind === "major_npc" && sisterEntity.placeId === "home" && sisterEntity.relationToChar === "亲妹妹", "原生「配角」标签 + 世界关系连线应自动套用为主要 NPC 联动");
+
   // 全程零 AI 调用
   assert.equal(llmCalls, 0, "阶段 B 地图派生、固定 NPC、主要 NPC 与联动记忆必须全程零 AI 调用");
 
-  console.log("PASS world schedule stage B: road-name guard, smooth route interpolation, zero-call fixed/major NPCs, compact NPC linkage memory, visibility sharing, and avatar cap clustering.");
+  console.log("PASS world schedule stage B: road-name guard, smooth route interpolation, zero-call fixed/major NPCs, inherited tags/relations, cross-world isolation, compact NPC linkage memory, visibility sharing, and avatar cap clustering.");
 }
 
 main()

@@ -171,6 +171,15 @@ export function FacingMapApp({ character, characters, currentMeeting, initialPar
     }
     let disposed = false;
     let timer: ReturnType<typeof setInterval> | null = null;
+    // 只传入属于当前地图/世界的候选角色，严格隔离不同世界
+    const residentSet = new Set(mapResidentIds(atlas));
+    const worldMemberSet = world ? new Set(world.memberIds) : null;
+    const scopedForAtlas = characters.filter(c => {
+      const charWorld = mapCharacterResidence(c.id);
+      if (charWorld && charWorld !== atlas.worldId) return false;
+      if (residentSet.has(c.id)) return true;
+      return Boolean(worldMemberSet?.has(c.id));
+    });
 
     const computeNow = () => {
       if (disposed) return;
@@ -178,7 +187,7 @@ export function FacingMapApp({ character, characters, currentMeeting, initialPar
       const result = deriveMapPresenceSnapshot({
         atlas,
         page,
-        characters,
+        characters: scopedForAtlas,
         focusCharacterIds: [character.id],
       });
       setLivePresence(result);
@@ -197,8 +206,8 @@ export function FacingMapApp({ character, characters, currentMeeting, initialPar
       timer = setInterval(computeNow, intervalMs);
     };
 
-    // 预热角色与 NPC 头像缩略图并复用缓存
-    const thumbJobs = characters.map(c => ensureAvatarThumb(c.id, resolveWorldAvatarSource(c)));
+    // 仅预热属于当前地图/世界的角色与 NPC 头像缩略图并复用缓存
+    const thumbJobs = scopedForAtlas.map(c => ensureAvatarThumb(c.id, resolveWorldAvatarSource(c)));
     void Promise.allSettled(thumbJobs).then(() => {
       if (!disposed) computeNow();
     });

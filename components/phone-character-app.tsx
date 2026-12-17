@@ -2,7 +2,12 @@
 
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { Character, CharacterNpcConfig, CharacterNpcFollowRule, CharacterNpcKind } from "@/lib/character-types";
-import { listAllFacingMapPlaceChoices } from "@/lib/world-map-presence";
+import {
+  findInheritedWorldRelationForNpc,
+  isTaggedNpcCharacter,
+  listAllFacingMapPlaceChoices,
+  resolveEffectiveNpcConfig,
+} from "@/lib/world-map-presence";
 import {
   createCharacter,
   exportCharacterAsJson,
@@ -2953,11 +2958,25 @@ function CharArchiveView({
             </div>
           )}
 
-          {/* 世界层·阶段 B：NPC 地图与联动设定（固定 NPC / 主要 NPC，零 AI 调用） */}
-          {(isEditing || char.npcConfig?.enabled) && (() => {
-            const otherChars = loadCharacters().filter(c => c.id !== char.id && !c.npcConfig?.enabled);
+          {/* 世界层·阶段 B：NPC 地图与联动设定（自动套用配角标签与世界关系连线，可按需微调） */}
+          {(isEditing || char.npcConfig?.enabled || isTaggedNpcCharacter(char)) && (() => {
+            const allChars = loadCharacters();
+            const charsById = new Map(allChars.map(c => [c.id, c]));
+            const myWorldId = getCharacterWorldGroupId(char.id);
+            const myWorld = loadCharacterWorldGroups().find(g => g.id === myWorldId);
+            const worldMemberSet = myWorld ? new Set(myWorld.memberIds) : null;
+            const otherChars = allChars.filter(c =>
+              c.id !== char.id
+              && !c.npcConfig?.enabled
+              && !isTaggedNpcCharacter(c)
+              && (!worldMemberSet || worldMemberSet.has(c.id)),
+            );
+            const inheritedRel = findInheritedWorldRelationForNpc(char.id, charsById);
+            const effectiveNpc = resolveEffectiveNpcConfig(char, charsById);
             const mapPlaceChoices = isEditing ? listAllFacingMapPlaceChoices() : [];
-            const relatedName = otherChars.find(c => c.id === npcConfig.relatedCharacterId)?.name;
+            const effectiveRelatedId = npcConfig.relatedCharacterId || inheritedRel?.relatedCharacterId || "";
+            const effectiveRelationLabel = npcConfig.relationToChar || inheritedRel?.relationLabel || "";
+            const relatedName = allChars.find(c => c.id === effectiveRelatedId)?.name;
             const followRuleLabelMap: Record<CharacterNpcFollowRule, string> = {
               none: "仅停留在默认地点",
               work: "跟随关联角色工作地（如助理/同事）",
@@ -2981,24 +3000,27 @@ function CharArchiveView({
                   )}
                 </div>
 
-                {!isEditing && char.npcConfig?.enabled ? (
+                {!isEditing && effectiveNpc ? (
                   <div className="ts-12 flex flex-col gap-1 opacity-85">
+                    {effectiveNpc.inheritedFromWorld && (
+                      <div className="ts-11 opacity-70">已自动套用「配角/NPC 标签」与世界关系连线（可在编辑中微调）</div>
+                    )}
                     <div>
-                      类型：{char.npcConfig.npcKind === "fixed" ? "固定 NPC（按营业时间出现）" : "主要 NPC（随关联角色日程派生，零调用）"}
+                      类型：{effectiveNpc.npcKind === "fixed" ? "固定 NPC（按营业时间出现）" : "主要 NPC（随关联角色日程派生，零调用）"}
                     </div>
-                    {char.npcConfig.relationToChar && (
-                      <div>与角色关系：{relatedName ? `${relatedName}的` : ""}{char.npcConfig.relationToChar}</div>
+                    {(effectiveNpc.relationToChar || relatedName) && (
+                      <div>与角色关系：{relatedName ? `${relatedName}的` : ""}{effectiveNpc.relationToChar || "关联人物"}</div>
                     )}
-                    {char.npcConfig.npcKind === "major" && (
-                      <div>跟随规则：{followRuleLabelMap[char.npcConfig.followRule || "none"]}</div>
+                    {effectiveNpc.npcKind === "major" && (
+                      <div>跟随规则：{followRuleLabelMap[effectiveNpc.followRule || "none"]}</div>
                     )}
-                    {(char.npcConfig.defaultLocationName || char.npcConfig.defaultLocationNodeId) && (
-                      <div>默认地点：{char.npcConfig.defaultLocationName || char.npcConfig.defaultLocationNodeId}</div>
+                    {(effectiveNpc.defaultLocationName || effectiveNpc.defaultLocationNodeId) && (
+                      <div>默认地点：{effectiveNpc.defaultLocationName || effectiveNpc.defaultLocationNodeId}</div>
                     )}
-                    {char.npcConfig.businessHours && (
-                      <div>营业/在岗时间：{char.npcConfig.businessHours.start} ~ {char.npcConfig.businessHours.end}</div>
+                    {effectiveNpc.businessHours && (
+                      <div>营业/在岗时间：{effectiveNpc.businessHours.start} ~ {effectiveNpc.businessHours.end}</div>
                     )}
-                    <div>触发剧情入口：{char.npcConfig.canTriggerStory !== false ? "允许" : "关闭"}</div>
+                    <div>触发剧情入口：{effectiveNpc.canTriggerStory !== false ? "允许" : "关闭"}</div>
                   </div>
                 ) : isEditing && npcConfig.enabled ? (
                   <div className="flex flex-col gap-2.5 ts-12 mt-2">
@@ -3022,25 +3044,30 @@ function CharArchiveView({
                       ))}
                     </div>
 
+                    {inheritedRel && (
+                      <div className="ts-11 opacity-75">
+                        已从世界关系连线识别：{allChars.find(c => c.id === inheritedRel.relatedCharacterId)?.name || inheritedRel.relatedCharacterId}的「{inheritedRel.relationLabel}」（留空将自动套用）
+                      </div>
+                    )}
                     <div className="grid grid-cols-2 gap-2">
                       <label className="flex flex-col gap-1">
-                        <span className="ts-10 opacity-70">关联角色（char）</span>
+                        <span className="ts-10 opacity-70">关联角色（同世界，留空自动套用关系线）</span>
                         <select
                           className="ui-input ts-12"
                           value={npcConfig.relatedCharacterId || ""}
                           onChange={e => setNpcConfig(prev => ({ ...prev, relatedCharacterId: e.target.value }))}
                         >
-                          <option value="">无关联角色</option>
+                          <option value="">{inheritedRel ? `自动套用：${relatedName || inheritedRel.relatedCharacterId}` : "无关联角色"}</option>
                           {otherChars.map(c => (
                             <option key={c.id} value={c.id}>{c.name}</option>
                           ))}
                         </select>
                       </label>
                       <label className="flex flex-col gap-1">
-                        <span className="ts-10 opacity-70">与 char 的关系</span>
+                        <span className="ts-10 opacity-70">与 char 的关系（留空自动套用）</span>
                         <input
                           className="ui-input ts-12"
-                          placeholder="如：助理、保姆、司机、父母、朋友"
+                          placeholder={effectiveRelationLabel ? `自动套用：${effectiveRelationLabel}` : "如：助理、保姆、司机、父母、朋友"}
                           value={npcConfig.relationToChar || ""}
                           onChange={e => setNpcConfig(prev => ({ ...prev, relationToChar: e.target.value }))}
                         />

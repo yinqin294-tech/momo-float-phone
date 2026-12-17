@@ -1,8 +1,11 @@
-import type { Character, CharacterNpcConfig, CharacterNpcFollowRule } from "./character-types";
+import type { Character, CharacterNpcConfig, CharacterNpcFollowRule, CharacterNpcKind } from "./character-types";
+import { getCharacterWorldGroup, loadCharacterWorldGroups } from "./character-world-storage";
 import { timeToMinutes } from "./calendar-utils";
 import {
   loadAllFacingAtlases,
   loadFacingAtlas,
+  mapCharacterResidence,
+  mapResidentIds,
   placeOnMapPage,
   routePoint,
   type FacingAtlas,
@@ -323,6 +326,183 @@ function findWorkPlaceFallback(page: FacingMapPage): MapPlace | undefined {
   return page.places.find(p => p.category === "work");
 }
 
+/** 复用「角色」APP 已有的配角/NPC 标签区分 */
+export function isTaggedNpcCharacter(char: Pick<Character, "tags">): boolean {
+  const tags = char.tags ?? [];
+  return tags.some(t => {
+    const k = t.trim().toLowerCase();
+    return k === "配角" || k === "npc" || k === "固定npc" || k === "主要npc";
+  });
+}
+
+/** 根据「角色」APP 世界关系连线里的关系标签自动推断 NPC 类型与跟随规则 */
+export function inferNpcBehaviorFromRelationLabel(label?: string): {
+  npcKind: CharacterNpcKind;
+  followRule: CharacterNpcFollowRule;
+} {
+  const text = (label || "").trim();
+  if (/店长|店主|老板娘|服务员|咖啡师|花店|医生|护士|前台|收银|摊主|掌柜|调酒师|理发师/.test(text)) {
+    return { npcKind: "fixed", followRule: "none" };
+  }
+  if (/司机|专车|保镖|随从|护卫/.test(text)) {
+    return { npcKind: "major", followRule: "on_call" };
+  }
+  if (/助理|秘书|同事|下属|搭档|合伙|上司|老板|导师|经纪人/.test(text)) {
+    return { npcKind: "major", followRule: "work" };
+  }
+  if (/保姆|阿姨|管家|佣人|室友|同居|家人|父母|母亲|父亲|妈妈|爸爸|哥哥|弟弟|姐姐|妹妹|亲兄|亲弟|亲姐|亲妹/.test(text)) {
+    return { npcKind: "major", followRule: "home" };
+  }
+  return { npcKind: "major", followRule: "companion" };
+}
+
+/**
+ * 读取角色在「角色」APP 关系网中已有的关联主角色与关系标签，
+ * 让 NPC 直接套用现有配角标签和关系连线，无需用户重复填写。
+ */
+export function findInheritedWorldRelationForNpc(
+  npcId: string,
+  charactersById?: Map<string, Character>,
+): { relatedCharacterId: string; relationLabel: string; worldId: string } | null {
+  const group = getCharacterWorldGroup(npcId);
+  if (!group || !group.relations.length) return null;
+
+  const isMainCandidate = (targetId: string): boolean => {
+    if (targetId.startsWith("__")) return false;
+    const target = charactersById?.get(targetId);
+    if (!target) return true;
+    if (target.npcConfig?.enabled) return false;
+    if (isTaggedNpcCharacter(target)) return false;
+    return true;
+  };
+
+  // 优先匹配 from = npcId（在 npc-generator 中：from=配角, to=目标角色, label="助理/同事/妹妹"）
+  const outgoing = group.relations.filter(r => r.fromCharacterId === npcId && isMainCandidate(r.toCharacterId));
+  if (outgoing.length > 0) {
+    // 优先选开启了生活系统的关联主角色
+    const preferred = outgoing.find(r => loadCharacterLifeState(r.toCharacterId).enabled) ?? outgoing[0];
+    return {
+      relatedCharacterId: preferred.toCharacterId,
+      relationLabel: preferred.label,
+      worldId: group.id,
+    };
+  }
+
+  // 兜底匹配反向连线（to = npcId）
+  const incoming = group.relations.filter(r => r.toCharacterId === npcId && isMainCandidate(r.fromCharacterId));
+  if (incoming.length > 0) {
+    const preferred = incoming.find(r => loadCharacterLifeState(r.fromCharacterId).enabled) ?? incoming[0];
+    return {
+      relatedCharacterId: preferred.fromCharacterId,
+      relationLabel: preferred.label,
+      worldId: group.id,
+    };
+  }
+
+  return null;
+}
+
+/**
+ * 合并「角色 APP 原生配角标签 + 关系连线」与「用户手动覆盖的 npcConfig」：
+ * - 若显式设置了 npcConfig.enabled === false，尊重关闭；
+ * - 否则只要打了配角/NPC 标签或开启了 npcConfig.enabled，自动继承关系连线并推断跟随规则。
+ */
+export function resolveEffectiveNpcConfig(
+  char: Character,
+  charactersById?: Map<string, Character>,
+): (CharacterNpcConfig & { inheritedFromWorld?: boolean }) | null {
+  if (char.npcConfig && char.npcConfig.enabled === false) {
+    return null;
+  }
+  const taggedNpc = isTaggedNpcCharacter(char);
+  const explicit = char.npcConfig;
+  if (!explicit?.enabled && !taggedNpc) {
+    return null;
+  }
+
+  const inherited = findInheritedWorldRelationForNpc(char.id, charactersById);
+  const relationToChar = explicit?.relationToChar?.trim() || inherited?.relationLabel || undefined;
+  const relatedCharacterId = explicit?.relatedCharacterId?.trim() || inherited?.relatedCharacterId || undefined;
+  const inferred = inferNpcBehaviorFromRelationLabel(relationToChar);
+
+  const npcKind: CharacterNpcKind = explicit?.enabled
+    ? explicit.npcKind
+    : inferred.npcKind;
+  const followRule: CharacterNpcFollowRule = explicit?.enabled && explicit.followRule && explicit.followRule !== "none"
+    ? explicit.followRule
+    : (npcKind === "major" ? inferred.followRule : "none");
+
+  return {
+    enabled: true,
+    npcKind,
+    relatedCharacterId,
+    relationToChar,
+    followRule,
+    defaultLocationNodeId: explicit?.defaultLocationNodeId,
+    defaultLocationName: explicit?.defaultLocationName,
+    businessHours: explicit?.businessHours ?? (npcKind === "fixed" ? { start: "09:00", end: "21:00" } : undefined),
+    canTriggerStory: explicit?.canTriggerStory !== false,
+    inheritedFromWorld: !explicit?.enabled && taggedNpc,
+  };
+}
+
+/**
+ * 严格世界与地图归属过滤：
+ * 不同世界的角色除非明确绑定到当前地图，否则绝不可以出现在同一张地图上。
+ */
+export function filterCharactersForAtlas(
+  atlas: FacingAtlas,
+  characters: Character[],
+): Character[] {
+  const residentSet = new Set(mapResidentIds(atlas));
+  const worldGroup = loadCharacterWorldGroups().find(g => g.id === atlas.worldId);
+  const worldMemberSet = worldGroup ? new Set(worldGroup.memberIds) : null;
+  const charactersById = new Map(characters.map(c => [c.id, c]));
+
+  return characters.filter(char => {
+    // 1. 若该角色已明确绑定在其他世界的地图，绝对排除
+    const charResidenceWorldId = mapCharacterResidence(char.id);
+    if (charResidenceWorldId && charResidenceWorldId !== atlas.worldId) {
+      return false;
+    }
+
+    // 2. 直接在当前地图居民名单内的角色，允许出现
+    if (residentSet.has(char.id)) {
+      return true;
+    }
+
+    // 3. 配角 / NPC：必须在当前世界内，且要么是默认地点设在当前地图的固定 NPC，要么关联了当前地图居民
+    const effectiveNpc = resolveEffectiveNpcConfig(char, charactersById);
+    if (effectiveNpc) {
+      // 若存在世界组定义且该 NPC 不属于当前世界组，严禁跨世界出现
+      if (worldMemberSet && !worldMemberSet.has(char.id)) {
+        return false;
+      }
+      if (effectiveNpc.npcKind === "fixed") {
+        // 固定 NPC 若绑定了其他 atlas 的节点则排除，绑定当前 atlas 或同世界则允许
+        if (effectiveNpc.defaultLocationNodeId?.startsWith("map:")) {
+          const nodeAtlasId = effectiveNpc.defaultLocationNodeId.split(":")[1];
+          return nodeAtlasId === atlas.id;
+        }
+        return worldMemberSet ? worldMemberSet.has(char.id) : residentSet.size === 0;
+      }
+      if (effectiveNpc.relatedCharacterId) {
+        if (residentSet.size > 0) {
+          return residentSet.has(effectiveNpc.relatedCharacterId);
+        }
+        return worldMemberSet ? worldMemberSet.has(effectiveNpc.relatedCharacterId) : true;
+      }
+      return worldMemberSet ? worldMemberSet.has(char.id) : false;
+    }
+
+    // 4. 普通角色：严格要求在当前地图的居民集合（mapResidentIds）中；只有当该地图未配置任何居民时才回退同世界组
+    if (residentSet.size > 0) {
+      return false;
+    }
+    return worldMemberSet ? worldMemberSet.has(char.id) : false;
+  });
+}
+
 function deriveMajorNpcEntity(params: {
   npc: Character;
   cfg: CharacterNpcConfig;
@@ -498,12 +678,15 @@ export function deriveMapPresenceSnapshot(params: {
   const now = params.now ?? new Date();
   const settings = loadWorldScheduleSettings();
   const focusSet = new Set(params.focusCharacterIds ?? []);
-  const charactersById = new Map(params.characters.map(c => [c.id, c]));
+  // 严格按当前地图居民与所属世界过滤，不同世界的角色绝不混入同一张地图
+  const scopedCharacters = filterCharactersForAtlas(params.atlas, params.characters);
+  const charactersById = new Map(scopedCharacters.map(c => [c.id, c]));
   const allEntities: MapPresenceEntity[] = [];
   let hiddenByVisibilityCount = 0;
 
-  for (const char of params.characters) {
-    const npcCfg = char.npcConfig;
+  for (const char of scopedCharacters) {
+    // 统一套用「角色 APP 配角标签 + 关系连线」及用户可选覆写的 npcConfig
+    const npcCfg = resolveEffectiveNpcConfig(char, charactersById);
 
     // A) 固定 NPC：地点固定 + 营业时间判定（本地规则，零调用）
     if (npcCfg?.enabled && npcCfg.npcKind === "fixed") {
