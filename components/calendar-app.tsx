@@ -395,6 +395,7 @@ export function PhoneCalendarApp({
       detail: item.detail,
       moodNote: item.moodNote,
       isSuddenEvent: item.isSuddenEvent,
+      subSteps: item.subSteps,
     });
   };
 
@@ -447,6 +448,7 @@ export function PhoneCalendarApp({
         ...(editingItem.detail ? { detail: editingItem.detail } : {}),
         ...(editingItem.moodNote ? { moodNote: editingItem.moodNote } : {}),
         ...(editingItem.isSuddenEvent ? { isSuddenEvent: true } : {}),
+        ...(editingItem.subSteps?.length ? { subSteps: editingItem.subSteps } : {}),
       });
     }
     setEditingItem(null);

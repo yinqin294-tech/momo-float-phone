@@ -75,6 +75,8 @@ export function createDefaultLifeState(characterId: string): CharacterLifeState 
     pendingAnchors: [],
     ongoingEvent: null,
     recentSuddenEventTitles: [],
+    lifeImprints: [],
+    chatDeclaredSituations: [],
     placePool: [],
     dislikedPlaces: [],
     temporaryTrip: null,
@@ -128,6 +130,8 @@ export function loadCharacterLifeState(characterId: string): CharacterLifeState 
     },
     pendingAnchors: Array.isArray(saved.pendingAnchors) ? saved.pendingAnchors : [],
     recentSuddenEventTitles: Array.isArray(saved.recentSuddenEventTitles) ? saved.recentSuddenEventTitles : [],
+    lifeImprints: Array.isArray(saved.lifeImprints) ? saved.lifeImprints.slice(0, 5) : [],
+    chatDeclaredSituations: Array.isArray(saved.chatDeclaredSituations) ? saved.chatDeclaredSituations.slice(-5) : [],
     placePool: Array.isArray(saved.placePool) ? saved.placePool : [],
     dislikedPlaces: Array.isArray(saved.dislikedPlaces) ? saved.dislikedPlaces : [],
     commitments: Array.isArray(saved.commitments) ? saved.commitments : [],
@@ -759,6 +763,16 @@ export function buildCharacterLifeContextForPrompt(
     if (state.ongoingEvent && state.ongoingEvent.status === "active") {
       lines.push(`未处理完的进行中事件：${state.ongoingEvent.title}——${state.ongoingEvent.summary}（悬念/待办：${state.ongoingEvent.pendingThread}）`);
     }
+    if (state.lifeImprints && state.lifeImprints.length > 0) {
+      lines.push(`近期人生烙印（行为/态度微调，不改变核心性格）：${state.lifeImprints.map(i => i.text).join("；")}`);
+    }
+    lines.push("【聊天突发事件硬约束】普通聊天中严禁角色自行宣布新的中波折或大事件（如重病、裁员、车祸等）；只允许自然提及日常小状况，或延续上方已有的进行中事件。");
+
+    if (Array.isArray(state.lifeImprints) && state.lifeImprints.length > 0) {
+      lines.push(`经历留下的行为习惯微调（人生烙印，不违背核心人设）：${state.lifeImprints.map(i => i.text).join("；")}`);
+    }
+
+    lines.push("【聊天事件纪律】普通聊天中不要自行宣布新的重大/中等突发事件（如突然住院、裁员、车祸等），只可聊日常小状况或延续上方进行中的事件。");
 
     if (state.profile.cohabiting) {
       lines.push("生活关系：目前与用户同居，居家时段用户自然是生活环境的一部分。");

@@ -255,6 +255,8 @@ export function upsertCalendarScheduleItem(
     ...(item.moodNote ? { moodNote: item.moodNote } : {}),
     ...(item.placeTier !== undefined ? { placeTier: item.placeTier } : {}),
     ...(item.isSuddenEvent ? { isSuddenEvent: true } : {}),
+    ...(item.subSteps?.length ? { subSteps: item.subSteps } : {}),
+    ...(item.subSteps?.length ? { subSteps: item.subSteps } : {}),
     ...(item.startAt ? { startAt: item.startAt } : {}),
     ...(item.endAt ? { endAt: item.endAt } : {}),
     ...(item.locationNodeId ? { locationNodeId: item.locationNodeId } : {}),
@@ -419,6 +421,8 @@ export function normalizeGeneratedScheduleItems(
     moodNote?: string;
     placeTier?: CalendarScheduleItem["placeTier"];
     isSuddenEvent?: boolean;
+    subSteps?: CalendarScheduleItem["subSteps"];
+    subSteps?: CalendarScheduleItem["subSteps"];
     startAt?: string;
     endAt?: string;
     locationNodeId?: string;
@@ -456,6 +460,8 @@ export function normalizeGeneratedScheduleItems(
         ...(item.moodNote?.trim() ? { moodNote: item.moodNote.trim() } : {}),
         ...(item.placeTier !== undefined ? { placeTier: item.placeTier } : {}),
         ...(item.isSuddenEvent ? { isSuddenEvent: true } : {}),
+        ...(item.subSteps?.length ? { subSteps: item.subSteps } : {}),
+        ...(item.subSteps?.length ? { subSteps: item.subSteps } : {}),
         ...(item.startAt ? { startAt: item.startAt } : {}),
         ...(item.endAt ? { endAt: item.endAt } : {}),
         ...(item.locationNodeId ? { locationNodeId: item.locationNodeId } : {}),

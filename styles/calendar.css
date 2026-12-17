@@ -2150,6 +2150,47 @@
   color: var(--c-calendar-sub);
 }
 
+.calendar-life-event-preview-steps {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin-top: 4px;
+  padding-top: 7px;
+  border-top: 1px dashed var(--c-calendar-line);
+}
+
+.calendar-life-event-preview-step {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: calc(11.5px * var(--app-text-scale, 1));
+  line-height: 1.4;
+}
+
+.calendar-life-event-preview-step span {
+  font-variant-numeric: tabular-nums;
+  color: var(--c-calendar-sub);
+  flex-shrink: 0;
+  font-size: calc(10.5px * var(--app-text-scale, 1));
+}
+
+.calendar-life-event-preview-step b {
+  color: var(--c-calendar-ink);
+  font-weight: 500;
+}
+
+.calendar-life-event-preview-step small {
+  margin-left: auto;
+  color: var(--c-calendar-sub);
+  font-size: calc(10.5px * var(--app-text-scale, 1));
+}
+
+.calendar-life-event-preview-step-more {
+  font-size: calc(10.5px * var(--app-text-scale, 1));
+  color: var(--c-calendar-sub);
+  font-style: italic;
+}
+
 /* ── 记忆曲线淡化、记忆印章与成就墙 ── */
 .calendar-tl-event[data-memory-stage="fuzzy"] {
   opacity: 0.72;

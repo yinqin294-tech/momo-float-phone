@@ -28,6 +28,7 @@ export type CalendarEventDraft = {
   detail?: string;
   moodNote?: string;
   isSuddenEvent?: boolean;
+  subSteps?: import("@/lib/calendar-types").CalendarScheduleSubStep[];
 };
 
 const EMOJI_PRESETS = [
@@ -114,7 +115,42 @@ export function CalendarEventEditModal({
                   </span>
                 ) : null}
               </div>
-              {draft.detail ? <div className="calendar-life-event-preview-detail">{draft.detail}</div> : null}
+              {draft.detail ? (
+                <div className="calendar-life-event-preview-detail">{draft.detail}</div>
+              ) : draft.title ? (
+                <div className="calendar-life-event-preview-detail">
+                  {draft.title}{draft.location ? `（@${draft.location}）` : ""}
+                </div>
+              ) : null}
+              {Array.isArray(draft.subSteps) && draft.subSteps.length > 0 ? (() => {
+                const now = new Date();
+                const todayIso = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
+                const nowHHMM = `${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}`;
+                // 不预告未来：若为当天日程，仅展示已开始的子过程；历史日期展示全部
+                const visibleSteps = draft.date === todayIso
+                  ? draft.subSteps.filter(s => s.startTime <= nowHHMM)
+                  : draft.date < todayIso
+                    ? draft.subSteps
+                    : [];
+                const hiddenCount = draft.subSteps.length - visibleSteps.length;
+                if (visibleSteps.length === 0 && hiddenCount === 0) return null;
+                return (
+                  <div className="calendar-life-event-preview-steps">
+                    {visibleSteps.map((step, i) => (
+                      <div key={`${step.startTime}-${i}`} className="calendar-life-event-preview-step">
+                        <span>{step.startTime}–{step.endTime}</span>
+                        <b>{step.title}</b>
+                        {step.location ? <small>{step.location}</small> : null}
+                      </div>
+                    ))}
+                    {hiddenCount > 0 ? (
+                      <div className="calendar-life-event-preview-step-more">
+                        后续还有 {hiddenCount} 个阶段随时间自然展开
+                      </div>
+                    ) : null}
+                  </div>
+                );
+              })() : null}
               {draft.moodNote ? <div className="calendar-life-event-preview-mood">心情：{draft.moodNote}</div> : null}
             </div>
           ) : null}

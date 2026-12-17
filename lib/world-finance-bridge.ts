@@ -26,6 +26,7 @@ import {
 import type { BankProfileCold, CompanyRegistryEntry, StockItem } from "./finance-types";
 import { kvGet, kvSet, registerKvMigration } from "./kv-db";
 import { loadRecentWorldEvents, subscribeWorldEvents } from "./world-event-bus";
+import { resolveEffectiveSuddenEventConfig } from "./sudden-event-engine";
 import { loadWorldScheduleSettings } from "./world-schedule-settings";
 import type { WorldEvent } from "./world-schedule-types";
 
@@ -303,6 +304,13 @@ export function handleWorldEventForFinance(event: WorldEvent, now = new Date()):
   const settings = loadWorldScheduleSettings();
   if (!settings.financeEventLinkEnabled) {
     return { stockApplied: false, rateApplied: false, affectedCodes: [] };
+  }
+  // 个人突发事件联动开关：关闭后个人事件不再影响股价
+  if (event.actorType === "character" && event.actorId) {
+    const suddenCfg = resolveEffectiveSuddenEventConfig(event.actorId);
+    if (!suddenCfg.allowFinanceImpact) {
+      return { stockApplied: false, rateApplied: false, affectedCodes: [] };
+    }
   }
 
   const guard = loadGuardStore();

@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
-import { Activity, Clock, MapPin, RefreshCw, RotateCcw, Sparkles, TrendingUp } from "lucide-react";
+import { Activity, ChevronDown, ChevronUp, Clock, MapPin, RefreshCw, RotateCcw, Sparkles, TrendingUp, Zap } from "lucide-react";
 import { Toggle } from "../ui/form";
 import {
   getWorldTimelineDiagnostics,
@@ -9,6 +9,9 @@ import {
   WORLD_TIMELINE_UPDATED_EVENT,
 } from "@/lib/world-schedule-engine";
 import {
+  ALL_SUDDEN_EVENT_CATEGORIES,
+  DEFAULT_SUDDEN_EVENT_CONFIG,
+  getSuddenEventPresetPatch,
   loadWorldScheduleSettings,
   resetWorldScheduleSettings,
   saveWorldScheduleSettings,
@@ -16,6 +19,8 @@ import {
   WORLD_SCHEDULE_QUOTA_UPDATED_EVENT,
   WORLD_SCHEDULE_SETTINGS_UPDATED_EVENT,
 } from "@/lib/world-schedule-settings";
+import { SUDDEN_EVENT_CATEGORY_LABELS, simulateSuddenEventsOverYears } from "@/lib/sudden-event-engine";
+import type { SuddenEventCategory, SuddenEventIntensityPreset, SuddenEventTuningConfig } from "@/lib/life-engine-types";
 import { WORLD_EVENTS_UPDATED_EVENT } from "@/lib/world-event-bus";
 import type {
   WorldBlockSource,
@@ -57,6 +62,30 @@ export function WorldScheduleSettings({ onNotice }: WorldScheduleSettingsProps) 
   const [settings, setSettings] = useState<WorldScheduleSettingsType>(() => loadWorldScheduleSettings());
   const [diag, setDiag] = useState<WorldTimelineDiagnostics | null>(null);
   const [tickBusy, setTickBusy] = useState(false);
+  const [showSuddenAdvanced, setShowSuddenAdvanced] = useState(false);
+  const [simReport, setSimReport] = useState<string | null>(null);
+
+  const suddenCfg: SuddenEventTuningConfig = settings.suddenEvent ?? DEFAULT_SUDDEN_EVENT_CONFIG;
+  const updateSuddenPatch = (patch: Partial<SuddenEventTuningConfig>, markCustom = true) => {
+    const nextSudden: SuddenEventTuningConfig = {
+      ...suddenCfg,
+      ...patch,
+      ...(markCustom && patch.intensityPreset === undefined ? { intensityPreset: "custom" as SuddenEventIntensityPreset } : {}),
+    };
+    updatePatch({ suddenEvent: nextSudden });
+  };
+  const toggleBlockedCategory = (cat: SuddenEventCategory) => {
+    const set = new Set(suddenCfg.blockedCategories);
+    if (set.has(cat)) set.delete(cat);
+    else set.add(cat);
+    updateSuddenPatch({ blockedCategories: Array.from(set) }, false);
+  };
+  const handleRunSimSelfCheck = () => {
+    const res = simulateSuddenEventsOverYears(suddenCfg, 4, Date.now() % 10000);
+    setSimReport(
+      `4年仿真自检：小插曲 ${res.minorCount} 次｜中波折 ${res.mediumCount} 次｜大事件 ${res.majorCount} 次｜最长平静 ${res.maxGapDaysBetweenMediumOrMajor} 天｜最短间隔 ${res.minGapDaysBetweenMediumOrMajor} 天｜叠加冲突 ${res.overlappingMajorOrMediumCount} 次`,
+    );
+  };
 
   const refreshDiagnostics = useCallback(() => {
     setDiag(getWorldTimelineDiagnostics(new Date()));
@@ -269,12 +298,12 @@ export function WorldScheduleSettings({ onNotice }: WorldScheduleSettingsProps) 
         </div>
 
         <NumberRow
-          label="单次滚动窗口长度上限（分钟）"
-          desc="每次 AI 最多生成 30 分钟，防止提前编造过长未来"
+          label="单次事件集时长上限（分钟）"
+          desc="AI 自主决定做一件事需要多久（如吃午饭 70 分钟），拆成子步骤，同一件事不再重复调 AI"
           value={settings.windowMaxMinutes}
-          min={10}
-          max={30}
-          step={5}
+          min={30}
+          max={360}
+          step={15}
           onChange={v => updatePatch({ windowMaxMinutes: v })}
         />
         <NumberRow
@@ -558,6 +587,215 @@ export function WorldScheduleSettings({ onNotice }: WorldScheduleSettingsProps) 
             ))}
           </div>
         </div>
+      </div>
+
+      {/* 突发事件系统 v2（全部交给用户设置，代码掷骰） */}
+      <div className="app-card p-3.5 flex flex-col gap-3">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Zap size={15} style={{ color: "var(--c-accent)" }} />
+            <span className="ts-14 font-semibold">突发事件系统（代码掷骰）</span>
+          </div>
+          <button
+            type="button"
+            className="ui-btn ui-btn-outline py-1 px-2 ts-11"
+            onClick={handleRunSimSelfCheck}
+          >
+            4年仿真自检
+          </button>
+        </div>
+        <div className="ts-11" style={{ color: "var(--c-text-muted)" }}>
+          出不出事、多大分量、平稳期与动荡期成团节奏全部由代码掷骰决定，AI 只负责把事件演得贴合人设与现实，零额外调用。
+        </div>
+        {simReport ? (
+          <div className="rounded-lg px-2.5 py-2 ts-11" style={{ background: "var(--c-surface-2)", color: "var(--c-text-primary)" }}>
+            {simReport}
+          </div>
+        ) : null}
+
+        <div className="flex flex-col gap-1.5">
+          <div className="ts-13 font-medium" style={{ color: "var(--c-text-primary)" }}>整体事件强度</div>
+          <div className="grid grid-cols-4 gap-1.5">
+            {([
+              ["off", "关闭"],
+              ["calm", "平淡"],
+              ["realistic", "真实"],
+              ["dramatic", "跌宕"],
+            ] as const).map(([preset, label]) => (
+              <button
+                key={preset}
+                type="button"
+                className={`py-1.5 px-2 rounded-lg ts-12 border ${suddenCfg.intensityPreset === preset ? "font-semibold" : ""}`}
+                style={{
+                  background: suddenCfg.intensityPreset === preset ? "var(--c-accent)" : "var(--c-surface-2)",
+                  color: suddenCfg.intensityPreset === preset ? "#fff" : "var(--c-text-primary)",
+                  borderColor: suddenCfg.intensityPreset === preset ? "var(--c-accent)" : "var(--c-border)",
+                }}
+                onClick={() => updateSuddenPatch(getSuddenEventPresetPatch(preset), false)}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div className="flex flex-col gap-1.5">
+          <div className="ts-13 font-medium" style={{ color: "var(--c-text-primary)" }}>不想出现的事件类别（点击屏蔽）</div>
+          <div className="flex flex-wrap gap-1.5">
+            {ALL_SUDDEN_EVENT_CATEGORIES.map(cat => {
+              const blocked = suddenCfg.blockedCategories.includes(cat);
+              return (
+                <button
+                  key={cat}
+                  type="button"
+                  className="py-1 px-2.5 rounded-full ts-11 border"
+                  style={{
+                    background: blocked ? "rgba(239, 68, 68, 0.14)" : "var(--c-surface-2)",
+                    color: blocked ? "#dc2626" : "var(--c-text-primary)",
+                    borderColor: blocked ? "rgba(239, 68, 68, 0.4)" : "var(--c-border)",
+                  }}
+                  onClick={() => toggleBlockedCategory(cat)}
+                >
+                  {blocked ? "✕ " : ""}{SUDDEN_EVENT_CATEGORY_LABELS[cat]}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        <div className="menu-group">
+          <div className="menu-item">
+            <span className="settings-tools-menu-copy">
+              <span className="menu-label">事件允许影响关联股价与个人收入</span>
+              <span className="menu-desc">只影响角色直接关联的公司与个人收入，不影响大盘和利率</span>
+            </span>
+            <span className="menu-right">
+              <Toggle checked={suddenCfg.allowFinanceImpact} onChange={v => updateSuddenPatch({ allowFinanceImpact: v }, false)} />
+            </span>
+          </div>
+          <div className="menu-item">
+            <span className="settings-tools-menu-copy">
+              <span className="menu-label">事件允许提议触发购物</span>
+              <span className="menu-desc">如手机摔坏换新、生病买药等，仍须经购物与账户系统校验</span>
+            </span>
+            <span className="menu-right">
+              <Toggle checked={suddenCfg.allowShoppingTrigger} onChange={v => updateSuddenPatch({ allowShoppingTrigger: v }, false)} />
+            </span>
+          </div>
+          <div className="menu-item">
+            <span className="settings-tools-menu-copy">
+              <span className="menu-label">动荡期世界轻微共振（可选）</span>
+              <span className="menu-desc">动荡期时其他系统的意外概率轻微上浮（1.25x）</span>
+            </span>
+            <span className="menu-right">
+              <Toggle checked={suddenCfg.allowTurbulenceResonance} onChange={v => updateSuddenPatch({ allowTurbulenceResonance: v }, false)} />
+            </span>
+          </div>
+        </div>
+
+        <button
+          type="button"
+          className="ui-btn ui-btn-outline w-full flex items-center justify-center gap-1 py-1.5 ts-12"
+          onClick={() => setShowSuddenAdvanced(v => !v)}
+        >
+          {showSuddenAdvanced ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+          {showSuddenAdvanced ? "收起详细频率与周期参数" : "展开详细频率与周期参数"}
+        </button>
+
+        {showSuddenAdvanced ? (
+          <div className="flex flex-col gap-3 pt-1">
+            <NumberRow
+              label="小插曲频率档位（1~5）"
+              desc="1=极少，3=标准（约 6~9 天一次），5=偏多"
+              value={suddenCfg.minorFreqLevel}
+              min={1}
+              max={5}
+              step={1}
+              onChange={v => updateSuddenPatch({ minorFreqLevel: v })}
+            />
+            <NumberRow
+              label="中波折频率档位（1~5）"
+              desc="阶段性麻烦（拖尾数日），主要在动荡期集中出现"
+              value={suddenCfg.mediumFreqLevel}
+              min={1}
+              max={5}
+              step={1}
+              onChange={v => updateSuddenPatch({ mediumFreqLevel: v })}
+            />
+            <NumberRow
+              label="大事件频率档位（1~5）"
+              desc="人生节点，极罕见，发生后易推入动荡期"
+              value={suddenCfg.majorFreqLevel}
+              min={1}
+              max={5}
+              step={1}
+              onChange={v => updateSuddenPatch({ majorFreqLevel: v })}
+            />
+            <NumberRow
+              label="中波折最短间隔（天）"
+              desc="默认 21 天，避免阶段性麻烦连续轰炸"
+              value={suddenCfg.mediumMinIntervalDays}
+              min={3}
+              max={180}
+              step={3}
+              onChange={v => updateSuddenPatch({ mediumMinIntervalDays: v })}
+            />
+            <NumberRow
+              label="大事件最短间隔（天）"
+              desc="默认 270 天，保持真实人生节奏"
+              value={suddenCfg.majorMinIntervalDays}
+              min={30}
+              max={730}
+              step={15}
+              onChange={v => updateSuddenPatch({ majorMinIntervalDays: v })}
+            />
+            <NumberRow
+              label="平稳期参考最短 / 最长（最短天数）"
+              desc="默认 90 天（最长可达一年以上风平浪静）"
+              value={suddenCfg.calmPeriodMinDays}
+              min={14}
+              max={540}
+              step={10}
+              onChange={v => updateSuddenPatch({ calmPeriodMinDays: v })}
+            />
+            <NumberRow
+              label="平稳期参考最长天数"
+              desc="默认 240 天（带长尾分布）"
+              value={suddenCfg.calmPeriodMaxDays}
+              min={30}
+              max={720}
+              step={15}
+              onChange={v => updateSuddenPatch({ calmPeriodMaxDays: v })}
+            />
+            <NumberRow
+              label="动荡期参考最短天数"
+              desc="默认 7 天"
+              value={suddenCfg.turbulentPeriodMinDays}
+              min={2}
+              max={60}
+              step={1}
+              onChange={v => updateSuddenPatch({ turbulentPeriodMinDays: v })}
+            />
+            <NumberRow
+              label="动荡期参考最长天数"
+              desc="默认 21 天"
+              value={suddenCfg.turbulentPeriodMaxDays}
+              min={4}
+              max={90}
+              step={1}
+              onChange={v => updateSuddenPatch({ turbulentPeriodMaxDays: v })}
+            />
+            <NumberRow
+              label="事件因果牵连倾向（%）"
+              desc="默认 65%，越高越容易由前事牵出后事，同时保留天外飞来"
+              value={Math.round(suddenCfg.chainTendency * 100)}
+              min={0}
+              max={90}
+              step={5}
+              onChange={v => updateSuddenPatch({ chainTendency: v / 100 })}
+            />
+          </div>
+        ) : null}
       </div>
 
       <button

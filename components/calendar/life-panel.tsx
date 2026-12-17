@@ -49,6 +49,14 @@ import {
 } from "@/lib/life-engine-storage";
 import { promoteLifeEventToNativeMemory } from "@/lib/life-memory-bridge";
 import { getFacingMapContextForLifeEngine, syncCalendarLocationsToFacingMap } from "@/lib/facing-calendar-map-bridge";
+import {
+  addOrUpdateLifeImprint,
+  removeLifeImprint,
+  resolveEffectiveSuddenEventConfig,
+  ensureSuddenEventState,
+} from "@/lib/sudden-event-engine";
+import { getSuddenEventPresetPatch } from "@/lib/world-schedule-settings";
+import type { SuddenEventIntensityPreset } from "@/lib/life-engine-types";
 
 const MOOD_AXES: Array<{ key: keyof ReturnType<typeof applyMoodDecay>; label: string; neg: string; pos: string }> = [
   { key: "pleasure", label: "愉悦度", neg: "低落", pos: "舒展" },
@@ -228,6 +236,13 @@ export function CalendarLifeDrawer({
   const [msQuote, setMsQuote] = useState("");
   const [msSyncToMemory, setMsSyncToMemory] = useState(true);
   const [savingMs, setSavingMs] = useState(false);
+  const [newImprintText, setNewImprintText] = useState("");
+  const [editingImprintId, setEditingImprintId] = useState<string | null>(null);
+  const [editingImprintText, setEditingImprintText] = useState("");
+
+  const effectiveSuddenCfg = resolveEffectiveSuddenEventConfig(state.characterId);
+  const suddenState = ensureSuddenEventState(state, effectiveSuddenCfg, new Date());
+  const imprints = state.lifeImprints ?? [];
 
   const { status } = resolveEffectiveCurrentStatus(state);
   const axes = applyMoodDecay(state.mood);
@@ -916,6 +931,201 @@ export function CalendarLifeDrawer({
               </button>
             </div>
           ) : null}
+
+          {/* 3.5 突发事件单角色节律、覆盖设置与人生烙印 */}
+          <div className="calendar-life-card">
+            <div className="calendar-life-card-title">
+              <Zap size={14} />
+              突发事件与人生烙印（不改人设卡）
+            </div>
+
+            <div className="calendar-life-prune-row">
+              <span>
+                当前节律：{suddenState.regime === "turbulent" ? "⚡ 动荡期（事情易成团）" : "🌿 平稳期（安静踏实）"}
+              </span>
+              <span>天生多事度：{(suddenState.troubleProneness || 1).toFixed(2)}x</span>
+            </div>
+
+            <div className="calendar-life-segment-wrap">
+              <span className="menu-desc">调整该角色天生多事程度（0.4x 极平稳 ~ 1.8x 跌宕）</span>
+              <input
+                type="range"
+                min={0.4}
+                max={1.8}
+                step={0.05}
+                value={suddenState.troubleProneness || 1}
+                onChange={e => {
+                  const val = Number(e.target.value);
+                  commitState(cur => ({
+                    ...cur,
+                    suddenEventState: {
+                      ...ensureSuddenEventState(cur, effectiveSuddenCfg, new Date()),
+                      troubleProneness: val,
+                    },
+                  }));
+                }}
+              />
+            </div>
+
+            <button
+              type="button"
+              className="calendar-life-toggle-row"
+              data-active={state.suddenEventOverride?.useCustom ? "true" : undefined}
+              onClick={() => {
+                const nextUse = !state.suddenEventOverride?.useCustom;
+                commitState(cur => ({
+                  ...cur,
+                  suddenEventOverride: {
+                    useCustom: nextUse,
+                    config: cur.suddenEventOverride?.config ?? { ...effectiveSuddenCfg },
+                  },
+                }));
+              }}
+            >
+              <div>
+                <strong>为 {characterName} 单独覆盖突发事件强度</strong>
+                <span>开启后该角色使用独立强度档位，不跟随全局设置</span>
+              </div>
+              <span className="calendar-menstrual-pill-switch" aria-hidden="true">
+                <span className="calendar-menstrual-pill-switch-thumb" />
+              </span>
+            </button>
+
+            {state.suddenEventOverride?.useCustom ? (
+              <div className="calendar-period-care-lead-row">
+                {([
+                  ["off", "关闭"],
+                  ["calm", "平淡"],
+                  ["realistic", "真实"],
+                  ["dramatic", "跌宕"],
+                ] as Array<[SuddenEventIntensityPreset, string]>).map(([preset, label]) => (
+                  <button
+                    key={preset}
+                    type="button"
+                    className="calendar-period-care-lead"
+                    data-active={effectiveSuddenCfg.intensityPreset === preset ? "true" : undefined}
+                    onClick={() => {
+                      const patch = getSuddenEventPresetPatch(preset);
+                      commitState(cur => ({
+                        ...cur,
+                        suddenEventOverride: {
+                          useCustom: true,
+                          config: { ...(cur.suddenEventOverride?.config ?? {}), ...patch },
+                        },
+                      }));
+                    }}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            ) : null}
+
+            <div className="calendar-life-prune-row" style={{ marginTop: 4 }}>
+              <strong>人生烙印（{imprints.length} / 5）</strong>
+              <span>大事件后留下的行为/态度微调，可随时修改或删除</span>
+            </div>
+
+            {imprints.length > 0 ? (
+              <div className="calendar-life-commit-list">
+                {imprints.map(imp => (
+                  <div key={imp.id} className="calendar-life-commit-item">
+                    <div className="calendar-life-commit-copy">
+                      {editingImprintId === imp.id ? (
+                        <div className="calendar-life-inline-form">
+                          <Input
+                            value={editingImprintText}
+                            onChange={e => setEditingImprintText(e.target.value)}
+                            placeholder="≤25字行为/态度调整"
+                          />
+                          <button
+                            type="button"
+                            className="calendar-mini-btn"
+                            data-variant="primary"
+                            onClick={() => {
+                              const saved = addOrUpdateLifeImprint(state.characterId, {
+                                id: imp.id,
+                                text: editingImprintText,
+                                lockedByUser: true,
+                              });
+                              onChangeState(saved);
+                              setEditingImprintId(null);
+                              onNotice?.("已更新人生烙印");
+                            }}
+                          >
+                            保存
+                          </button>
+                        </div>
+                      ) : (
+                        <>
+                          <div className="calendar-life-commit-head">
+                            <strong>{imp.text}</strong>
+                            {imp.lockedByUser ? <em>已锁定</em> : null}
+                          </div>
+                          <div className="calendar-life-commit-friction">来源：{imp.sourceEventTitle}</div>
+                        </>
+                      )}
+                    </div>
+                    <div className="calendar-life-commit-ops">
+                      <button
+                        type="button"
+                        className="calendar-mini-btn"
+                        data-variant="ghost"
+                        onClick={() => {
+                          setEditingImprintId(imp.id);
+                          setEditingImprintText(imp.text);
+                        }}
+                      >
+                        改
+                      </button>
+                      <button
+                        type="button"
+                        className="calendar-menstrual-modal-delete"
+                        title="删除烙印"
+                        onClick={() => {
+                          onChangeState(removeLifeImprint(state.characterId, imp.id));
+                          onNotice?.("已删除人生烙印");
+                        }}
+                      >
+                        <Trash2 size={14} />
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <div className="calendar-life-empty">暂无人生烙印。大事件完结后会自动沉淀极短一句行为微调，也可在下方手动记一条。</div>
+            )}
+
+            <div className="calendar-life-inline-form">
+              <Input
+                value={newImprintText}
+                onChange={e => setNewImprintText(e.target.value)}
+                placeholder="手动记一条烙印（如：开始惜命，不再通宵硬扛）"
+                onKeyDown={e => {
+                  if (e.key === "Enter" && newImprintText.trim()) {
+                    onChangeState(addOrUpdateLifeImprint(state.characterId, { text: newImprintText, sourceEventTitle: "手动记录", lockedByUser: true }));
+                    setNewImprintText("");
+                    onNotice?.("已添加人生烙印");
+                  }
+                }}
+              />
+              <button
+                type="button"
+                className="calendar-mini-btn"
+                data-variant="primary"
+                onClick={() => {
+                  if (!newImprintText.trim()) return;
+                  onChangeState(addOrUpdateLifeImprint(state.characterId, { text: newImprintText, sourceEventTitle: "手动记录", lockedByUser: true }));
+                  setNewImprintText("");
+                  onNotice?.("已添加人生烙印");
+                }}
+              >
+                <Plus size={13} />
+                添加
+              </button>
+            </div>
+          </div>
 
           {/* 4. 现实日历、寒暑假与生活底色 */}
           <div className="calendar-life-card">

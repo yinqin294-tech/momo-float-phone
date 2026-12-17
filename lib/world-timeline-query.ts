@@ -206,6 +206,55 @@ export function deriveCharacterLocationFromSchedule(
   const availability: CalendarAvailability = active.availability
     ?? (activityState === "sleeping" ? "unreachable" : activityState === "working" ? "busy" : "available");
 
+  // 若主事件包含 subSteps（事件集），按当前时间自动落到对应子步骤，实现同一件事不重复调 AI 也能推进地图位置
+  if (Array.isArray(active.subSteps) && active.subSteps.length > 0) {
+    const nowMin = now.getHours() * 60 + now.getMinutes();
+    const matchedStep = active.subSteps.find(step => {
+      const s = timeToMinutes(step.startTime);
+      const e = timeToMinutes(step.endTime);
+      return !Number.isNaN(s) && !Number.isNaN(e) && s <= nowMin && nowMin < e;
+    });
+    if (matchedStep) {
+      const stepState = matchedStep.activityState ?? inferActivityState({
+        title: matchedStep.title,
+        location: matchedStep.location || active.location,
+        availability: active.availability,
+      });
+      if (stepState === "moving") {
+        const s = timeToMinutes(matchedStep.startTime);
+        const e = timeToMinutes(matchedStep.endTime);
+        const progress = e > s ? Math.max(0, Math.min(1, (nowMin - s) / (e - s))) : 0.5;
+        return {
+          characterId,
+          status: "moving",
+          nodeId: matchedStep.toNodeId || matchedStep.locationNodeId || active.locationNodeId,
+          nodeName: matchedStep.toLocationName || matchedStep.location || active.location || undefined,
+          fromNodeId: matchedStep.fromNodeId || active.fromNodeId,
+          fromNodeName: matchedStep.fromLocationName || active.fromLocationName,
+          toNodeId: matchedStep.toNodeId || matchedStep.locationNodeId || active.locationNodeId,
+          toNodeName: matchedStep.toLocationName || matchedStep.location || active.location || undefined,
+          progress: Number(progress.toFixed(3)),
+          activity: `${active.title} · ${matchedStep.title}`,
+          activityState: "moving",
+          availability,
+          block: active,
+          at,
+        };
+      }
+      return {
+        characterId,
+        status: "staying",
+        nodeId: matchedStep.locationNodeId || active.locationNodeId,
+        nodeName: matchedStep.location || active.location || undefined,
+        activity: `${active.title} · ${matchedStep.title}`,
+        activityState: stepState,
+        availability,
+        block: active,
+        at,
+      };
+    }
+  }
+
   if (activityState === "moving") {
     const range = resolveBlockTimeRangeMs(active);
     const progress = range && range.endMs > range.startMs

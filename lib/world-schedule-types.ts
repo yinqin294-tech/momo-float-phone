@@ -140,9 +140,53 @@ export type WorldScheduleSettings = {
   storyCooldownMinutes: number;
   /** 阶段 D：相遇与突发事件共享节奏模式（steady=平稳 / bursty=扎堆与沉寂交替 / quiet=极少打扰） */
   storyRhythmMode: WorldStoryRhythmMode;
+  /** 突发事件系统 v2 全局配置（全部交给用户设置，代码掷骰） */
+  suddenEvent: import("./life-engine-types").SuddenEventTuningConfig;
+  /** 突发事件系统 v2 全局配置 */
+  suddenEvent: SuddenEventConfig;
+  /** 突发事件系统 v2 单角色覆盖配置（key=characterId） */
+  suddenEventCharOverrides: Record<string, SuddenEventCharOverride>;
 };
 
 export type WorldStoryRhythmMode = "steady" | "bursty" | "quiet";
+
+export type SuddenEventIntensityPreset = "off" | "calm" | "realistic" | "dramatic" | "custom";
+
+export type SuddenEventConfig = {
+  /** 整体事件强度档位（off=完全关闭 / calm=平淡 / realistic=真实 / dramatic=跌宕 / custom=自定义） */
+  intensityPreset: SuddenEventIntensityPreset;
+  /** 小插曲发生频率倍率（0 ~ 3，默认 1.0） */
+  minorFreqMultiplier: number;
+  /** 中波折发生频率倍率（0 ~ 3，默认 1.0） */
+  mediumFreqMultiplier: number;
+  /** 大事件发生频率倍率（0 ~ 3，默认 1.0） */
+  majorFreqMultiplier: number;
+  /** 中波折之间最短间隔（天，默认 21） */
+  mediumMinIntervalDays: number;
+  /** 大事件之间最短间隔（天，默认 270） */
+  majorMinIntervalDays: number;
+  /** 平稳期基准时长（天，实际走非均匀长尾分布，默认 150） */
+  calmPeriodDays: number;
+  /** 动荡期基准时长（天，默认 14） */
+  turbulentPeriodDays: number;
+  /** 事件牵出下一件事的因果倾向（0 ~ 0.9，默认 0.65） */
+  chainTendency: number;
+  /** 用户屏蔽的事件类别（不会触发） */
+  blockedCategories: import("./life-engine-types").SuddenEventCategory[];
+  /** 联动开关 1：允许个人事件影响关联公司股价与个人收入 */
+  allowFinanceImpact: boolean;
+  /** 联动开关 2：允许事件提议触发购物订单 */
+  allowShoppingTrigger: boolean;
+  /** 可选开关：动荡期其他系统意外概率轻微上浮（世界共振） */
+  allowTurbulenceResonance: boolean;
+};
+
+export type SuddenEventCharOverride = {
+  /** 是否启用单角色独立覆盖 */
+  enabled: boolean;
+  /** 覆盖项（仅覆盖填写的字段） */
+  config?: Partial<SuddenEventConfig>;
+};
 
 /** 阶段 D：代码检测出的同地点/营业时段相遇候选 */
 export type WorldEncounterCandidate = {

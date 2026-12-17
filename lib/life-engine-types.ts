@@ -51,7 +51,56 @@ export type LifePendingAnchor = {
   note?: string;
 };
 
-/** 未处理完的突发事件（拖尾，下次生成优先延续） */
+export type SuddenEventTier = "minor" | "medium" | "major";
+
+export type SuddenEventCategory =
+  | "health"
+  | "family"
+  | "career"
+  | "finance"
+  | "social"
+  | "commute"
+  | "daily"
+  | "housing";
+
+export type SuddenEventIntensityPreset = "off" | "calm" | "realistic" | "dramatic" | "custom";
+
+/** 突发事件全局/单角色可调参数（全部由用户设置，代码掷骰执行） */
+export type SuddenEventTuningConfig = {
+  intensityPreset: SuddenEventIntensityPreset;
+  minorFreqLevel: number;
+  mediumFreqLevel: number;
+  majorFreqLevel: number;
+  mediumMinIntervalDays: number;
+  majorMinIntervalDays: number;
+  calmPeriodMinDays: number;
+  calmPeriodMaxDays: number;
+  turbulentPeriodMinDays: number;
+  turbulentPeriodMaxDays: number;
+  chainTendency: number;
+  blockedCategories: SuddenEventCategory[];
+  allowFinanceImpact: boolean;
+  allowShoppingTrigger: boolean;
+  allowTurbulenceResonance: boolean;
+};
+
+/** 单角色突发事件覆盖设置 */
+export type CharacterSuddenEventOverride = {
+  useCustom: boolean;
+  config?: Partial<SuddenEventTuningConfig>;
+};
+
+/** 聊天中角色当场说的状况（不经过掷骰，必须登记并织入下次日程） */
+export type ChatDeclaredIncident = {
+  id: string;
+  at: string;
+  summary: string;
+  category?: SuddenEventCategory;
+  location?: string;
+  availability?: LifeAvailability;
+};
+
+/** 未处理完的突发事件（拖尾，下次生成优先延续，必须有结束上限，不能永久挂着） */
 export type LifeOngoingEvent = {
   id: string;
   title: string;
@@ -61,6 +110,82 @@ export type LifeOngoingEvent = {
   /** 尚未解决的悬念/下一步线索 */
   pendingThread: string;
   status: "active" | "resolved";
+  /** 突发事件分量（中波折 / 大事件，兼容旧数据缺省视作 medium） */
+  tier?: SuddenEventTier;
+  category?: SuddenEventCategory;
+  /** 事件绑定的地图地点节点 ID 与展示名（保证日程、地图头像与可触达性一致） */
+  locationNodeId?: string;
+  locationName?: string;
+  /** 参与或被牵连的已有 NPC ID */
+  involvedNpcIds?: string[];
+  /** 预计自然结束的最晚时间 ISO（到期后强制引导收束，避免永远挂着） */
+  expectedEndAt?: string;
+  /** 已推进阶段数（用于自然节奏收尾） */
+  progressStage?: number;
+  /** 因果种子：若引发连锁反应供下次掷骰作因果引子 */
+  causalSeed?: string;
+  /** 事件期间对可触达性的建议（如住院期间 busy/unreachable） */
+  availability?: LifeAvailability;
+};
+
+/** 近期发生过的事件极简记录（统一汇总突发事件 + 聊天状况 + 购物延误/丢件 + 金融逾期，用于排重与防扎堆） */
+export type SuddenEventHistoryEntry = {
+  id: string;
+  at: string;
+  tier: SuddenEventTier;
+  category: SuddenEventCategory;
+  title: string;
+  source: "sudden" | "chat" | "shop" | "finance" | "story";
+};
+
+/** 聊天中角色当场口述的小状况（不经掷骰，但必须登记并织进下次日程） */
+export type ChatDeclaredSituation = {
+  id: string;
+  createdAt: string;
+  summary: string;
+  category?: SuddenEventCategory;
+  location?: string;
+  availability?: LifeAvailability;
+};
+
+/** 单角色突发事件节律状态（平稳期 / 动荡期成团状态机） */
+export type CharacterSuddenEventState = {
+  regime: "calm" | "turbulent";
+  /** 当前平稳期或动荡期的结束时间 ISO（长度非均匀分布） */
+  regimeEndsAt: string;
+  /** 天生多事程度倍率（0.3 ~ 2.0，首次由 AI 读人设推导，用户可改） */
+  troubleProneness: number;
+  troublePronenessInferred?: boolean;
+  lastRollAt?: string;
+  lastMinorAt?: string;
+  lastMediumAt?: string;
+  lastMajorAt?: string;
+  /** 上一次中/大事件遗留的因果种子（短句），动荡期按概率承接 */
+  lastCausalSeed?: string;
+  lastCausalAt?: string;
+  /** 最近发生过的 20 条跨系统事件记录（去重 + 防同类别连发 + 防跨系统叠加） */
+  /** 是否已由 AI 初评过多事程度 */
+  troublePronenessInferred?: boolean;
+  /** 上次掷骰结算时间 ISO */
+  lastRollAt?: string;
+  /** 聊天中当场口述、待织入下次日程的状况队列 */
+  chatDeclaredQueue?: ChatDeclaredIncident[];
+  /** 最近发生过的 20 条跨系统事件记录（去重 + 防同类别连发 + 防跨系统叠加） */
+  recentHistory: SuddenEventHistoryEntry[];
+};
+
+/** 人生烙印（大事件完结后留下的极短行为/态度微调，不改人设卡，上限 5 条，可查看/编辑/删除） */
+export type LifeImprintHintTag = "saving" | "health" | "cautious" | "social" | "career" | "other";
+
+export type LifeImprint = {
+  id: string;
+  /** 极短的行为/态度调整（≤ 24 字，如“开始惜命，不再通宵硬扛”） */
+  text: string;
+  sourceEventTitle: string;
+  hintTag?: LifeImprintHintTag;
+  createdAt: string;
+  updatedAt: string;
+  editedByUser?: boolean;
 };
 
 /** 地点标签库条目（纯文字，无地图坐标） */
@@ -174,6 +299,14 @@ export type CharacterLifeState = {
   ongoingEvent: LifeOngoingEvent | null;
   /** 最近发生过的突发事件标题，防止重复 */
   recentSuddenEventTitles: string[];
+  /** 突发事件节律状态机（平稳期/动荡期、三档冷却、天生多事程度、跨系统近期历史） */
+  suddenEventState?: CharacterSuddenEventState;
+  /** 单角色突发事件独立覆盖设置 */
+  suddenEventOverride?: CharacterSuddenEventOverride;
+  /** 大事件完结后留下的极短人生烙印（上限 5 条，不改人设卡，用户可编辑删除） */
+  lifeImprints?: LifeImprint[];
+  /** 聊天中角色当场口述的状况队列（待织入下次日程） */
+  chatDeclaredSituations?: ChatDeclaredSituation[];
   /** Tier 0 常去地点标签池 */
   placePool: LifePlaceTag[];
   /** 探索后不喜欢、权重归零不再主动去的地点 */

@@ -1,6 +1,13 @@
 import { formatIsoDate } from "./calendar-utils";
 import { kvGet, kvSet, registerKvMigration } from "./kv-db";
-import type { WorldDailyCallStats, WorldScheduleSettings } from "./world-schedule-types";
+import type { SuddenEventCategory } from "./life-engine-types";
+import type {
+  SuddenEventCharOverride,
+  SuddenEventConfig,
+  SuddenEventIntensityPreset,
+  WorldDailyCallStats,
+  WorldScheduleSettings,
+} from "./world-schedule-types";
 
 const WORLD_SCHEDULE_SETTINGS_KEY = "ai_phone_world_schedule_settings_v1";
 const WORLD_SCHEDULE_QUOTA_KEY = "ai_phone_world_schedule_quota_v1";
@@ -13,9 +20,77 @@ registerKvMigration(WORLD_LAST_ACTIVE_AT_KEY);
 export const WORLD_SCHEDULE_SETTINGS_UPDATED_EVENT = "world-schedule-settings-updated";
 export const WORLD_SCHEDULE_QUOTA_UPDATED_EVENT = "world-schedule-quota-updated";
 
+const VALID_SUDDEN_CATEGORIES = new Set<SuddenEventCategory>([
+  "health",
+  "family",
+  "career",
+  "finance",
+  "social",
+  "commute",
+  "daily",
+]);
+
+export const DEFAULT_SUDDEN_EVENT_CONFIG: SuddenEventConfig = {
+  intensityPreset: "realistic",
+  minorFreqMultiplier: 1.0,
+  mediumFreqMultiplier: 1.0,
+  majorFreqMultiplier: 1.0,
+  mediumMinIntervalDays: 21,
+  majorMinIntervalDays: 270,
+  calmPeriodDays: 150,
+  turbulentPeriodDays: 14,
+  chainTendency: 0.65,
+  blockedCategories: [],
+  allowFinanceImpact: true,
+  allowShoppingTrigger: true,
+  allowTurbulenceResonance: true,
+};
+
+export const SUDDEN_EVENT_PRESETS: Record<Exclude<SuddenEventIntensityPreset, "custom">, Partial<SuddenEventConfig>> = {
+  off: {
+    intensityPreset: "off",
+    minorFreqMultiplier: 0,
+    mediumFreqMultiplier: 0,
+    majorFreqMultiplier: 0,
+  },
+  calm: {
+    intensityPreset: "calm",
+    minorFreqMultiplier: 0.55,
+    mediumFreqMultiplier: 0.45,
+    majorFreqMultiplier: 0.4,
+    mediumMinIntervalDays: 35,
+    majorMinIntervalDays: 365,
+    calmPeriodDays: 240,
+    turbulentPeriodDays: 10,
+    chainTendency: 0.5,
+  },
+  realistic: {
+    intensityPreset: "realistic",
+    minorFreqMultiplier: 1.0,
+    mediumFreqMultiplier: 1.0,
+    majorFreqMultiplier: 1.0,
+    mediumMinIntervalDays: 21,
+    majorMinIntervalDays: 270,
+    calmPeriodDays: 150,
+    turbulentPeriodDays: 14,
+    chainTendency: 0.65,
+  },
+  dramatic: {
+    intensityPreset: "dramatic",
+    minorFreqMultiplier: 1.6,
+    mediumFreqMultiplier: 1.8,
+    majorFreqMultiplier: 1.8,
+    mediumMinIntervalDays: 10,
+    majorMinIntervalDays: 120,
+    calmPeriodDays: 75,
+    turbulentPeriodDays: 21,
+    chainTendency: 0.78,
+  },
+};
+
 export const DEFAULT_WORLD_SCHEDULE_SETTINGS: WorldScheduleSettings = {
   enabled: true,
-  windowMaxMinutes: 30,
+  windowMaxMinutes: 120,
   prefetchLeadMinutes: 5,
   maxBatchCharacters: 4,
   maxConcurrency: 2,
@@ -39,6 +114,8 @@ export const DEFAULT_WORLD_SCHEDULE_SETTINGS: WorldScheduleSettings = {
   storyTriggerProbability: 0.28,
   storyCooldownMinutes: 45,
   storyRhythmMode: "bursty",
+  suddenEvent: { ...DEFAULT_SUDDEN_EVENT_CONFIG },
+  suddenEventCharOverrides: {},
 };
 
 function clampInt(value: unknown, fallback: number, min: number, max: number): number {
@@ -47,11 +124,64 @@ function clampInt(value: unknown, fallback: number, min: number, max: number): n
   return Math.max(min, Math.min(max, Math.round(n)));
 }
 
+function clampFloat(value: unknown, fallback: number, min: number, max: number, digits = 2): number {
+  const n = typeof value === "number" ? value : Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  return Number(Math.max(min, Math.min(max, n)).toFixed(digits));
+}
+
+export function normalizeSuddenEventConfig(
+  raw?: Partial<SuddenEventConfig> | null,
+  base: SuddenEventConfig = DEFAULT_SUDDEN_EVENT_CONFIG,
+): SuddenEventConfig {
+  const input = raw || {};
+  const preset: SuddenEventIntensityPreset =
+    input.intensityPreset === "off"
+    || input.intensityPreset === "calm"
+    || input.intensityPreset === "realistic"
+    || input.intensityPreset === "dramatic"
+    || input.intensityPreset === "custom"
+      ? input.intensityPreset
+      : base.intensityPreset;
+
+  const blocked = Array.isArray(input.blockedCategories)
+    ? Array.from(new Set(input.blockedCategories.filter((c): c is SuddenEventCategory => VALID_SUDDEN_CATEGORIES.has(c as SuddenEventCategory))))
+    : [...base.blockedCategories];
+
+  return {
+    intensityPreset: preset,
+    minorFreqMultiplier: clampFloat(input.minorFreqMultiplier, base.minorFreqMultiplier, 0, 3, 2),
+    mediumFreqMultiplier: clampFloat(input.mediumFreqMultiplier, base.mediumFreqMultiplier, 0, 3, 2),
+    majorFreqMultiplier: clampFloat(input.majorFreqMultiplier, base.majorFreqMultiplier, 0, 3, 2),
+    mediumMinIntervalDays: clampInt(input.mediumMinIntervalDays, base.mediumMinIntervalDays, 3, 180),
+    majorMinIntervalDays: clampInt(input.majorMinIntervalDays, base.majorMinIntervalDays, 30, 730),
+    calmPeriodDays: clampInt(input.calmPeriodDays, base.calmPeriodDays, 14, 540),
+    turbulentPeriodDays: clampInt(input.turbulentPeriodDays, base.turbulentPeriodDays, 3, 60),
+    chainTendency: clampFloat(input.chainTendency, base.chainTendency, 0, 0.9, 2),
+    blockedCategories: blocked,
+    allowFinanceImpact: input.allowFinanceImpact !== undefined ? Boolean(input.allowFinanceImpact) : base.allowFinanceImpact,
+    allowShoppingTrigger: input.allowShoppingTrigger !== undefined ? Boolean(input.allowShoppingTrigger) : base.allowShoppingTrigger,
+    allowTurbulenceResonance: input.allowTurbulenceResonance !== undefined ? Boolean(input.allowTurbulenceResonance) : base.allowTurbulenceResonance,
+  };
+}
+
 export function normalizeWorldScheduleSettings(raw?: Partial<WorldScheduleSettings> | null): WorldScheduleSettings {
   const input = raw || {};
+  const normalizedSudden = normalizeSuddenEventConfig(input.suddenEvent, DEFAULT_SUDDEN_EVENT_CONFIG);
+  const rawOverrides = input.suddenEventCharOverrides && typeof input.suddenEventCharOverrides === "object"
+    ? input.suddenEventCharOverrides
+    : {};
+  const suddenEventCharOverrides: Record<string, SuddenEventCharOverride> = {};
+  for (const [cid, ov] of Object.entries(rawOverrides)) {
+    if (!cid || !ov || typeof ov !== "object") continue;
+    suddenEventCharOverrides[cid] = {
+      enabled: ov.enabled === true,
+      ...(ov.config && typeof ov.config === "object" ? { config: ov.config } : {}),
+    };
+  }
   return {
     enabled: input.enabled !== false,
-    windowMaxMinutes: clampInt(input.windowMaxMinutes, DEFAULT_WORLD_SCHEDULE_SETTINGS.windowMaxMinutes, 10, 30),
+    windowMaxMinutes: clampInt(input.windowMaxMinutes, DEFAULT_WORLD_SCHEDULE_SETTINGS.windowMaxMinutes, 15, 360),
     prefetchLeadMinutes: clampInt(input.prefetchLeadMinutes, DEFAULT_WORLD_SCHEDULE_SETTINGS.prefetchLeadMinutes, 1, 15),
     maxBatchCharacters: clampInt(input.maxBatchCharacters, DEFAULT_WORLD_SCHEDULE_SETTINGS.maxBatchCharacters, 1, 10),
     maxConcurrency: clampInt(input.maxConcurrency, DEFAULT_WORLD_SCHEDULE_SETTINGS.maxConcurrency, 1, 5),
@@ -134,7 +264,37 @@ export function normalizeWorldScheduleSettings(raw?: Partial<WorldScheduleSettin
       input.storyRhythmMode === "steady" || input.storyRhythmMode === "quiet"
         ? input.storyRhythmMode
         : "bursty",
+    suddenEvent: normalizedSudden,
+    suddenEventCharOverrides,
   };
+}
+
+/** 获取指定角色生效的突发事件配置（合并单角色独立覆盖） */
+export function getEffectiveSuddenEventConfig(
+  characterId?: string,
+  settings?: WorldScheduleSettings,
+): SuddenEventConfig {
+  const cfg = settings ?? loadWorldScheduleSettings();
+  const base = normalizeSuddenEventConfig(cfg.suddenEvent, DEFAULT_SUDDEN_EVENT_CONFIG);
+  if (!characterId) return base;
+  const ov = cfg.suddenEventCharOverrides?.[characterId];
+  if (!ov || !ov.enabled || !ov.config) return base;
+  return normalizeSuddenEventConfig(ov.config, base);
+}
+
+/** 保存单角色突发事件覆盖配置并立即生效 */
+export function saveCharacterSuddenEventOverride(
+  characterId: string,
+  override: SuddenEventCharOverride,
+): WorldScheduleSettings {
+  const cleanId = characterId.trim();
+  const cur = loadWorldScheduleSettings();
+  if (!cleanId) return cur;
+  const nextOverrides = {
+    ...cur.suddenEventCharOverrides,
+    [cleanId]: override,
+  };
+  return saveWorldScheduleSettings({ suddenEventCharOverrides: nextOverrides });
 }
 
 /** 开启或关闭某角色对你的地图位置共享（支持设置页切换与剧情/聊天触发） */

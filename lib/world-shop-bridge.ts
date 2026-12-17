@@ -6,6 +6,7 @@ import { loadCharacterLifeState } from "./life-engine-storage";
 import { getActiveShopSale } from "./shop-promo-engine";
 import { loadShopAccountData } from "./shop-storage";
 import { subscribeWorldEvents } from "./world-event-bus";
+import { resolveEffectiveSuddenEventConfig } from "./sudden-event-engine";
 import { deriveCharacterLocationFromSchedule } from "./world-timeline-query";
 
 let shopBridgeInitialized = false;
@@ -121,6 +122,11 @@ export function initWorldShopBridge(): () => void {
     if (!/逛街|商场|购物|囤货|采买|买|取快递|快递|驿站/.test(text)) return;
 
     const charId = event.actorId;
+    // 突发事件触发购物开关：关闭后突发事件不自动联动购物下单
+    if (event.type.startsWith("sudden_") || event.type === "sudden_event") {
+      const suddenCfg = resolveEffectiveSuddenEventConfig(charId);
+      if (!suddenCfg.allowShoppingTrigger) return;
+    }
     const nowMs = Date.now();
     const prevMs = lastShopSyncAtByChar.get(charId) ?? 0;
     if (nowMs - prevMs < SHOP_SYNC_COOLDOWN_MS) return;

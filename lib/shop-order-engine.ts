@@ -1372,6 +1372,15 @@ export async function triggerOrderAnomaly(params: {
       senderName: "星速快递",
       text: `【${ANOMALY_KIND_LABELS[params.kind]}】「${itemName}」：${reason}`,
     });
+    // 购物物流异常计入突发事件近期历史，避免与突发事件叠加成堆
+    void import("./sudden-event-engine")
+      .then(m => m.recordCrossSystemRecentIncident(target.recipientCharacterId!, {
+        tier: "minor",
+        category: "daily",
+        title: `快递${ANOMALY_KIND_LABELS[params.kind]}：${itemName}`,
+        source: "shop",
+      }))
+      .catch(() => {});
   }
   emitShopDomainEvent("parcel", { accountId, summary: `「${itemName}」${ANOMALY_KIND_LABELS[params.kind]}` });
   return { ok: true, order: nextOrder };

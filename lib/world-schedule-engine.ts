@@ -48,7 +48,20 @@ import {
   markGlobalWorldEventEmitted,
 } from "./world-finance-bridge";
 import { collectShoppingScheduleHintsForCharacter } from "./world-shop-bridge";
+import {
+  addOrUpdateLifeImprint,
+  recordCrossSystemRecentIncident,
+  resolveEffectiveSuddenEventConfig,
+  rollSuddenEventForSchedule,
+  type SuddenEventRollDirective,
+} from "./sudden-event-engine";
 import { loadRecentWorldEvents, publishWorldEvent } from "./world-event-bus";
+import {
+  applySuddenEventSideEffects,
+  rollSuddenEventForCharacter,
+  upsertLifeImprint,
+  type SuddenEventRollDirective,
+} from "./sudden-event-engine";
 import {
   enqueueWorldLlmTask,
   getWorldLlmQueueSnapshot,
@@ -83,8 +96,8 @@ import {
 export const WORLD_TIMELINE_UPDATED_EVENT = "world-timeline-updated";
 
 const CHAT_CHANGE_DEBOUNCE_MS = 1600;
-const FALLBACK_DEFAULT_MINUTES = 20;
-const MAX_ROLLING_WINDOW_HARD_CAP = 30;
+const FALLBACK_DEFAULT_MINUTES = 30;
+const MAX_ROLLING_WINDOW_HARD_CAP = 360;
 const MIN_BLOCK_MINUTES = 5;
 
 let schedulerRunning = false;
@@ -104,15 +117,27 @@ export type WorldRollingTickResult = {
   skippedReason?: string;
 };
 
+type RawAiSubStep = {
+  durationMinutes?: number;
+  title?: string;
+  locationNodeId?: string;
+  locationName?: string;
+  activityState?: string;
+};
+
 type RawAiTimelineBlock = {
   durationMinutes?: number;
   locationNodeId?: string;
   locationName?: string;
   activity?: string;
+  detail?: string;
+  moodNote?: string;
   activityState?: string;
   availability?: string;
   companions?: string[];
   emoji?: string;
+  isSuddenEvent?: boolean;
+  subSteps?: RawAiSubStep[];
   eventTag?: {
     type?: string;
     summary?: string;
@@ -126,6 +151,18 @@ type RawAiTimelineBlock = {
 type RawAiCharacterPlan = {
   characterId?: string;
   blocks?: RawAiTimelineBlock[];
+  ongoingEventUpdate?: {
+    action?: "none" | "start" | "continue" | "resolve";
+    title?: string;
+    summary?: string;
+    pendingThread?: string;
+    availability?: string;
+    causalSeed?: string;
+  } | null;
+  lifeImprint?: string | null;
+  moneyProposal?: { kind?: "spend"; amount?: number; title?: string; category?: string } | null;
+  phoneNotice?: { sender?: string; text?: string } | null;
+  moodDelta?: { pleasure?: number; energy?: number; stability?: number } | null;
 };
 
 type RawAiGlobalEvent = {
@@ -419,8 +456,8 @@ export function isStableRenewableBlock(
 ): { renewable: boolean; extendMinutes: number; reason?: string } {
   if (!lastBlock) return { renewable: false, extendMinutes: 0 };
 
-  // 有未消化的聊天锚点或活跃突发事件时，交由 AI 决定转折而非盲目续约
-  if (lifeState.pendingAnchors.length > 0) {
+  // 有未消化的聊天锚点、聊天口述状况或活跃突发事件时，交由 AI 决定转折而非盲目续约
+  if (lifeState.pendingAnchors.length > 0 || (lifeState.chatDeclaredSituations?.length ?? 0) > 0) {
     return { renewable: false, extendMinutes: 0, reason: "has_pending_anchor" };
   }
   if (lifeState.ongoingEvent?.status === "active") {
@@ -507,6 +544,9 @@ function makeScheduleItemsFromWindow(params: {
   emoji?: string;
   eventTag?: WorldScheduleEventTag | null;
   detail?: string;
+  moodNote?: string;
+  isSuddenEvent?: boolean;
+  subSteps?: CalendarScheduleItem["subSteps"];
 }): CalendarScheduleItem[] {
   const nowIso = new Date().toISOString();
   const segments = splitRangeByMidnight(params.startMs, params.endMs);
@@ -542,9 +582,12 @@ function makeScheduleItemsFromWindow(params: {
     activityState: params.activityState,
     companions: params.companions?.length ? params.companions.slice(0, 6) : undefined,
     eventTag: idx === 0 ? (params.eventTag ?? null) : null,
-    kind: params.eventTag ? "event" : "activity",
-    importanceTier: params.eventTag ? "notable" : "routine",
+    kind: params.isSuddenEvent || params.eventTag ? "event" : "activity",
+    importanceTier: params.isSuddenEvent || params.eventTag ? "notable" : "routine",
     detail: params.detail,
+    ...(params.moodNote ? { moodNote: params.moodNote } : {}),
+    ...(params.isSuddenEvent ? { isSuddenEvent: true } : {}),
+    ...(idx === 0 && params.subSteps?.length ? { subSteps: params.subSteps } : {}),
     createdAt: nowIso,
     updatedAt: nowIso,
   }));
@@ -643,6 +686,50 @@ export function validateAndAdjustProposedBlocks(params: {
 
     const endMs = cursorMs + durMin * 60_000;
     const eventTag = sanitizeEventTag(raw.eventTag);
+
+    // 解析并规整嵌套子步骤 subSteps（使同一主事件内部各阶段平滑推进，不额外调 AI）
+    let subSteps: CalendarScheduleItem["subSteps"];
+    if (Array.isArray(raw.subSteps) && raw.subSteps.length > 0) {
+      const builtSteps: NonNullable<CalendarScheduleItem["subSteps"]> = [];
+      let stepCursor = cursorMs;
+      let stepNode = currentNode;
+      for (const rawStep of raw.subSteps.slice(0, 8)) {
+        const sTitle = String(rawStep.title || "").trim().slice(0, 32);
+        if (!sTitle || stepCursor >= endMs) continue;
+        const leftMin = Math.max(1, Math.round((endMs - stepCursor) / 60_000));
+        const sDur = Math.max(2, Math.min(leftMin, Math.round(Number(rawStep.durationMinutes) || Math.ceil(leftMin / 2))));
+        const sEnd = Math.min(endMs, stepCursor + sDur * 60_000);
+        const sNode = resolveLocationNode(params.nodes, rawStep.locationNodeId, rawStep.locationName, targetNode);
+        const sState = normalizeActivityState(rawStep.activityState, `${sTitle} ${sNode.name}`);
+        builtSteps.push({
+          startTime: formatHHMM(new Date(stepCursor)),
+          endTime: formatHHMM(new Date(sEnd)),
+          title: sTitle,
+          location: sState === "moving" ? (findRoadNameBetweenNodes(stepNode, sNode) || undefined) : sNode.name,
+          locationNodeId: sNode.id,
+          activityState: sState,
+          ...(sState === "moving"
+            ? {
+              fromNodeId: stepNode.id,
+              toNodeId: sNode.id,
+              fromLocationName: stepNode.name,
+              toLocationName: sNode.name,
+            }
+            : {}),
+        });
+        stepCursor = sEnd;
+        stepNode = sNode;
+      }
+      if (builtSteps.length > 0) subSteps = builtSteps;
+    }
+
+    const detailText = typeof raw.detail === "string" && raw.detail.trim()
+      ? raw.detail.trim().slice(0, 180)
+      : `${title}（@${targetNode.name}）`;
+    const moodNoteText = typeof raw.moodNote === "string" && raw.moodNote.trim()
+      ? raw.moodNote.trim().slice(0, 80)
+      : undefined;
+
     const created = makeScheduleItemsFromWindow({
       startMs: cursorMs,
       endMs,
@@ -655,6 +742,10 @@ export function validateAndAdjustProposedBlocks(params: {
       companions,
       emoji: raw.emoji,
       eventTag,
+      detail: detailText,
+      moodNote: moodNoteText,
+      isSuddenEvent: Boolean(raw.isSuddenEvent),
+      subSteps,
     });
     items.push(...created);
     if (eventTag) {
@@ -842,6 +933,7 @@ type BatchRollCandidate = {
   previousNode: WorldLocationNode;
   startFromMs: number;
   lastBlock: CalendarScheduleItem | null;
+  suddenDirective?: SuddenEventRollDirective;
 };
 
 function buildCompactBatchRollPrompt(
@@ -863,10 +955,12 @@ function buildCompactBatchRollPrompt(
     const anchors = c.lifeState.pendingAnchors.slice(-2).map(a => `${a.activity}${a.location ? `@${a.location}` : ""}`).join("；");
     const financeHints = collectFinanceScheduleHintsForCharacter(c.characterId, now);
     const shoppingHints = collectShoppingScheduleHintsForCharacter(c.characterId, now);
+    const imprints = (c.lifeState.lifeImprints ?? []).map(i => i.text).join("；");
     return [
       `- id=${c.characterId}｜名=${c.characterName}｜人设=${c.personaBrief}`,
       `  当前块=${c.lastBlock ? `${c.lastBlock.startTime}-${c.lastBlock.endTime} ${c.lastBlock.title}@${c.previousNode.name}(${c.previousNode.id})` : "无"}｜起始=${formatHHMM(new Date(c.startFromMs))}`,
-      `  心情=愉悦${mood.pleasure}/活力${mood.energy}｜待办锚点=${anchors || "无"}${c.lifeState.ongoingEvent?.status === "active" ? `｜进行中事件=${c.lifeState.ongoingEvent.title}` : ""}`,
+      `  心情=愉悦${mood.pleasure}/活力${mood.energy}｜待办锚点=${anchors || "无"}${imprints ? `｜人生烙印=${imprints}` : ""}`,
+      c.suddenDirective ? `  突发事件裁定（必须严格服从代码裁定）：${c.suddenDirective.promptInstruction}` : "",
       financeHints.length > 0 ? `  近期财务与市场参考素材（仅供参考，按情境自然采纳）：${financeHints.join("；")}` : "",
       shoppingHints.length > 0 ? `  购物与快递参考素材（可自然安排逛街/去商场/取快递/大促囤货）：${shoppingHints.join("；")}` : "",
       `  可选地点节点=[${nodeTable}]`,
@@ -882,20 +976,20 @@ function buildCompactBatchRollPrompt(
     : "";
 
   return [
-    `你是世界时间线调度器。请为下列角色规划从各自起始时刻往后最多 ${windowMaxMinutes} 分钟的下一段日程（1~2 块即可）。`,
+    `你是世界时间线调度器。请为下列角色规划从各自起始时刻往后的下一件完整主事项（由你按常识自主决定自然总时长，最多 ${windowMaxMinutes} 分钟；同一件事合并成 1 块，不要切碎）。`,
     `【世界快照】时间=${todayIso} ${formatHHMM(now)}｜日历=${dayCtx.summaryText}｜城市天气=${localCity}/${weather.label}｜近期世界事件=${eventLines}`,
     `【角色状态与可用节点】\n${charSnapshots}`,
     `【硬性规则】`,
     `1. 只能从对应角色的「可选地点节点」中选择 locationNodeId，严禁编造不在列表里的地点。`,
-    `2. 每个角色所有块 durationMinutes 之和 <= ${windowMaxMinutes}（每块 5~${windowMaxMinutes} 分钟）。`,
-    `3. activityState 仅限: home | out | moving | sleeping | working | other；availability 仅限: available | busy | unreachable。`,
-    `4. 无特殊事件时 eventTag 填 null；确有显著事件时可附 {type,summary,industry?,company?,direction?,intensity:1|2|3}。`,
+    `2. 每个角色输出 1 个主事项块（总时长 10~${windowMaxMinutes} 分钟）。若该主事项包含连贯小步骤（如吃午饭=开车去10分→买午饭20分→开车回10分→吃饭30分），请放进该块的 subSteps 数组，不要拆成多条顶层日程。`,
+    `3. 每块务必填写 detail（1~2句自然生活经过）和 moodNote（简短情绪）；activityState 仅限 home|out|moving|sleeping|working|other；availability 仅限 available|busy|unreachable。`,
+    `4. 严格服从每个角色的「突发事件裁定」：未触发时不要自行编造戏剧冲突；中/大事件触发、延续或收尾时填写 ongoingEventUpdate；大事件收尾时顺带输出一句 <=20 字的 lifeImprint；若事件涉及花销可提议 moneyProposal，涉及通知短信可提议 phoneNotice（均由代码校验）。`,
     globalEventRule,
     options?.retryHint ? `【上次校验未通过，请修正】${options.retryHint}` : "",
     `只输出严格 JSON，不要解释文字，格式如下：`,
     options?.allowGlobalEvent
-      ? `{"plans":[{"characterId":"...","blocks":[{"durationMinutes":20,"locationNodeId":"...","activity":"...","activityState":"home","availability":"available","companions":[],"emoji":"☕","eventTag":null}]}],"globalEvent":null}`
-      : `{"plans":[{"characterId":"...","blocks":[{"durationMinutes":20,"locationNodeId":"...","activity":"...","activityState":"home","availability":"available","companions":[],"emoji":"☕","eventTag":null}]}]}`,
+      ? `{"plans":[{"characterId":"...","blocks":[{"durationMinutes":60,"locationNodeId":"...","activity":"吃午饭","detail":"...","moodNote":"...","activityState":"out","availability":"available","companions":[],"emoji":"🍽️","isSuddenEvent":false,"subSteps":[{"durationMinutes":10,"title":"开车前往","locationNodeId":"...","activityState":"moving"}],"eventTag":null}],"ongoingEventUpdate":null,"lifeImprint":null,"moneyProposal":null,"phoneNotice":null,"moodDelta":null}],"globalEvent":null}`
+      : `{"plans":[{"characterId":"...","blocks":[{"durationMinutes":60,"locationNodeId":"...","activity":"吃午饭","detail":"...","moodNote":"...","activityState":"out","availability":"available","companions":[],"emoji":"🍽️","isSuddenEvent":false,"subSteps":[{"durationMinutes":10,"title":"开车前往","locationNodeId":"...","activityState":"moving"}],"eventTag":null}],"ongoingEventUpdate":null,"lifeImprint":null,"moneyProposal":null,"phoneNotice":null,"moodDelta":null}]}`,
   ].filter(Boolean).join("\n");
 }
 
@@ -1016,6 +1110,93 @@ async function runBatchAiRoll(
           clearPendingAnchors: true,
           now,
         });
+
+        // 突发事件 v2 状态落地（全容错，任何字段缺失均安全跳过不崩溃）
+        if (c.suddenDirective) {
+          try {
+            const dir = c.suddenDirective;
+            const curLife = loadCharacterLifeState(c.characterId);
+            let nextOngoing = curLife.ongoingEvent;
+            const nextSuddenState = { ...dir.nextState };
+            const oeu = plan?.ongoingEventUpdate;
+
+            if (dir.action === "resolve" || oeu?.action === "resolve") {
+              if (nextOngoing) {
+                nextSuddenState.lastCausalSeed = oeu?.causalSeed?.trim().slice(0, 60) || nextOngoing.title;
+                nextSuddenState.lastCausalAt = now.toISOString();
+              }
+              nextOngoing = null;
+              if (dir.shouldEmitImprint && typeof plan?.lifeImprint === "string" && plan.lifeImprint.trim()) {
+                upsertLifeImprint(c.characterId, {
+                  text: plan.lifeImprint.trim(),
+                  sourceEventTitle: dir.ongoingEvent?.title || "人生经历",
+                }, now);
+              }
+            } else if (dir.action === "continue" && nextOngoing) {
+              nextOngoing = {
+                ...nextOngoing,
+                summary: oeu?.summary?.trim().slice(0, 180) || nextOngoing.summary,
+                pendingThread: oeu?.pendingThread?.trim().slice(0, 140) || nextOngoing.pendingThread,
+                lastUpdatedAt: now.toISOString(),
+                progressStage: (nextOngoing.progressStage ?? 0) + 1,
+              };
+            } else if (dir.action === "trigger" && (dir.tier === "medium" || dir.tier === "major")) {
+              const evTitle = (oeu?.title || checked.items[0]?.title || "突发状况").trim().slice(0, 48);
+              const evSummary = (oeu?.summary || checked.items[0]?.detail || evTitle).trim().slice(0, 180);
+              const durDays = dir.tier === "major" ? 10 : 3;
+              nextOngoing = {
+                id: `sevt_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+                title: evTitle,
+                summary: evSummary,
+                startedAt: now.toISOString(),
+                lastUpdatedAt: now.toISOString(),
+                pendingThread: (oeu?.pendingThread || "等待后续处理").trim().slice(0, 140),
+                status: "active",
+                tier: dir.tier,
+                category: dir.category,
+                locationNodeId: checked.items[0]?.locationNodeId,
+                locationName: checked.items[0]?.location || undefined,
+                expectedEndAt: new Date(now.getTime() + durDays * 86_400_000).toISOString(),
+                progressStage: 1,
+                causalSeed: oeu?.causalSeed?.trim().slice(0, 60) || evTitle,
+                availability: oeu?.availability === "unreachable" || oeu?.availability === "busy" ? oeu.availability : undefined,
+              };
+              nextSuddenState.lastCausalSeed = nextOngoing.causalSeed;
+              nextSuddenState.lastCausalAt = now.toISOString();
+            }
+
+            const nextChatQueue = dir.action === "weave_chat_situation"
+              ? (curLife.chatDeclaredSituations ?? []).slice(1)
+              : (curLife.chatDeclaredSituations ?? []);
+
+            saveCharacterLifeState({
+              ...loadCharacterLifeState(c.characterId),
+              ongoingEvent: nextOngoing,
+              suddenEventState: nextSuddenState,
+              chatDeclaredSituations: nextChatQueue,
+            });
+
+            if (dir.action === "trigger" && dir.tier && dir.category) {
+              const firstItem = checked.items[0];
+              applySuddenEventSideEffects({
+                characterId: c.characterId,
+                characterName: c.characterName,
+                tier: dir.tier,
+                category: dir.category,
+                title: plan?.ongoingEventUpdate?.title || firstItem?.title || "突发事件",
+                summary: plan?.ongoingEventUpdate?.summary || firstItem?.detail || firstItem?.title || "发生突发事件",
+                locationNode: c.nodes.find(n => n.id === firstItem?.locationNodeId),
+                moneyProposal: plan?.moneyProposal ?? null,
+                financeImpact: firstItem?.eventTag ?? null,
+                phoneNotice: plan?.phoneNotice ?? null,
+                moodDelta: plan?.moodDelta ?? null,
+                now,
+              });
+            }
+          } catch (err) {
+            console.warn("[WorldSchedule] sudden event post-process skipped:", err);
+          }
+        }
         rolledByAi += 1;
       } else {
         failedForRetry.push(c);
@@ -1110,6 +1291,22 @@ export async function rollWorldSchedulesTick(options?: {
         nodes[0],
       );
       const startFromMs = Math.max(now.getTime(), horizon.horizonEnd?.getTime() ?? now.getTime());
+      const lastRollMs = lifeState.suddenEventState?.lastRollAt
+        ? Date.parse(lifeState.suddenEventState.lastRollAt)
+        : (lifeState.lastSimulatedAt ? Date.parse(lifeState.lastSimulatedAt) : now.getTime() - 3600_000);
+      const elapsedHours = Number.isFinite(lastRollMs)
+        ? Math.max(0.25, (now.getTime() - lastRollMs) / 3600_000)
+        : 1;
+      const suddenDirective = rollSuddenEventForCharacter({
+        characterId: cid,
+        lifeState,
+        now,
+        elapsedHours,
+        currentActivityState: lastBlock ? inferActivityState(lastBlock) : undefined,
+        currentLocationName: previousNode.name,
+        financeHints: collectFinanceScheduleHintsForCharacter(cid, now),
+      });
+
       aiCandidates.push({
         characterId: cid,
         characterName: char.name,
@@ -1119,6 +1316,7 @@ export async function rollWorldSchedulesTick(options?: {
         previousNode,
         startFromMs,
         lastBlock,
+        suddenDirective,
       });
     }
 
