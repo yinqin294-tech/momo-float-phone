@@ -26,15 +26,20 @@ import { generateBriefPersonaText, isBriefPersonaStale } from "@/lib/brief-perso
 import { generateSupportingCharacters, materializeSupportingCharacter, type GeneratedSupportingCharacter } from "@/lib/npc-generator";
 import {
   addCharacterWorldRelation,
+  addCrossWorldRelation,
   addUserIdentityToCharacterWorld,
   createCharacterWorldGroup,
   deleteCharacterWorldGroup,
   deleteCharacterWorldRelation,
+  deleteCrossWorldRelation,
+  getCharacterWorldDisplayName,
   getCharacterWorldGroupId,
+  listAllRelationsForWorld,
   loadCharacterWorldGroups,
   moveCharacterToWorld,
   renameCharacterWorldGroup,
   updateCharacterWorldDescription,
+  updateCharacterWorldDisplayName,
   updateCharacterWorldUserNodePosition,
   CHARACTER_WORLD_USER_NODE_ID,
   getCharacterWorldUserIdentityId,
@@ -44,7 +49,12 @@ import {
   type CharacterWorldGroup,
 } from "@/lib/character-world-storage";
 import { WorldTabStrip, WorldCaseSheet, NewWorldSheet } from "@/components/character/world-tabs";
-import { RelationLinkDialog, RelationPairSheet } from "@/components/character/relation-dialogs";
+import {
+  CrossWorldRelationModal,
+  RelationLinkDialog,
+  RelationPairSheet,
+  type CrossWorldNodeOption,
+} from "@/components/character/relation-dialogs";
 import { loadMomentsConfig, saveMomentsConfig } from "@/lib/moments-storage";
 import type { CanvasBgItem } from "@/lib/character-types";
 import { PageShell } from "@/components/ui/page-shell";
@@ -597,7 +607,42 @@ function CharListView({
   // ── 世界卷宗：弹层与交互状态 ──
   const [showWorldEditor, setShowWorldEditor] = useState(false);
   const [showNewWorld, setShowNewWorld] = useState(false);
+  const [showCrossRelations, setShowCrossRelations] = useState(false);
   const [dropTargetWorldId, setDropTargetWorldId] = useState<string | null>(null);
+  const worldByNodeId = (() => {
+    const map = new Map<string, CharacterWorldGroup>();
+    for (const g of worldGroups) {
+      for (const mid of g.memberIds) map.set(mid, g);
+    }
+    return map;
+  })();
+  const currentCrossRelations = currentGroup ? listAllRelationsForWorld(currentGroup.id).cross : [];
+  const crossLocalNodes: CrossWorldNodeOption[] = [
+    ...worldCharacters.map(c => ({
+      id: c.id,
+      name: c.name || "未命名",
+      worldId: currentGroup?.id ?? null,
+      worldName: getCharacterWorldDisplayName(currentGroup),
+    })),
+    ...visibleUserIdentities.map(u => ({
+      id: getCharacterWorldUserNodeId(u.id),
+      name: u.name?.trim() || "用户",
+      worldId: currentGroup?.id ?? null,
+      worldName: getCharacterWorldDisplayName(currentGroup),
+      isUser: true,
+    })),
+  ];
+  const crossOtherCityNodes: CrossWorldNodeOption[] = characters
+    .filter(c => !memberSet.has(c.id))
+    .map(c => {
+      const g = worldByNodeId.get(c.id);
+      return {
+        id: c.id,
+        name: c.name || "未命名",
+        worldId: g?.id ?? null,
+        worldName: getCharacterWorldDisplayName(g),
+      };
+    });
   // 拉线：编辑模式下点照片A→照片B
   const [linkFromId, setLinkFromId] = useState<string | null>(null);
   const [linkTo, setLinkTo] = useState<{ fromId: string; toId: string } | null>(null);
@@ -649,7 +694,7 @@ function CharListView({
       : c
     ));
     moveCharacterToWorld(charId, worldId);
-    onNotice(`已归入卷宗「${targetGroup.name}」`);
+    onNotice(`已归入「${getCharacterWorldDisplayName(targetGroup)}」`);
     return true;
   }
 
@@ -1273,6 +1318,15 @@ function CharListView({
                   <IconPlus /> <span>PROPS</span>
                 </button>
               )}
+              {worldGroups.length > 1 && (
+                <button
+                  className="wt-bottom-pill-btn"
+                  onClick={() => setShowCrossRelations(true)}
+                  title="查看或建立跨城市关系连线"
+                >
+                  <span>跨城{currentCrossRelations.length > 0 ? `(${currentCrossRelations.length})` : ""}</span>
+                </button>
+              )}
               <button className="wt-bottom-pill-btn wt-bottom-pill-active" onClick={() => setShowNpcGen(true)}>
                 <IconPlus />
                 <span>NPC</span>
@@ -1649,15 +1703,39 @@ function CharListView({
       {showWorldEditor && currentGroup && (
         <WorldCaseSheet
           group={currentGroup}
+          allGroups={worldGroups}
           onRename={name => renameCharacterWorldGroup(currentGroup.id, name)}
+          onUpdateDisplayName={displayName => updateCharacterWorldDisplayName(currentGroup.id, displayName)}
           onUpdateDescription={description => updateCharacterWorldDescription(currentGroup.id, description)}
           onDelete={() => {
             deleteCharacterWorldGroup(currentGroup.id);
             setShowWorldEditor(false);
             selectWorld(DEFAULT_CHARACTER_WORLD_ID);
-            onNotice("卷宗已删除，角色并回默认世界");
+            onNotice("城市卷宗已删除，角色已并回默认城市");
           }}
           onClose={() => setShowWorldEditor(false)}
+        />
+      )}
+
+      {/* 阶段 D：跨城市关系连线弹窗 */}
+      {showCrossRelations && currentGroup && (
+        <CrossWorldRelationModal
+          currentWorld={currentGroup}
+          allWorlds={worldGroups}
+          localNodes={crossLocalNodes}
+          otherCityNodes={crossOtherCityNodes}
+          crossRelations={currentCrossRelations}
+          nameById={nameById}
+          worldByNodeId={worldByNodeId}
+          onAdd={(fromId, toId, label) => {
+            addCrossWorldRelation(fromId, toId, label);
+            onNotice("已建立跨城市关系连线");
+          }}
+          onDelete={relationId => {
+            deleteCrossWorldRelation(relationId);
+            onNotice("已剪断跨城市关系连线");
+          }}
+          onClose={() => setShowCrossRelations(false)}
         />
       )}
 
@@ -1668,7 +1746,7 @@ function CharListView({
             const group = createCharacterWorldGroup(name);
             setShowNewWorld(false);
             selectWorld(group.id);
-            onNotice(`已建立卷宗「${group.name}」`);
+            onNotice(`已建立城市「${getCharacterWorldDisplayName(group)}」`);
           }}
           onClose={() => setShowNewWorld(false)}
         />

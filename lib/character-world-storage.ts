@@ -8,11 +8,34 @@ import { extractRawUserId, makeCharEntityId, makeUserEntityId } from "./entity-i
 import { resolvePrivacyPolicy } from "./privacy-settings";
 
 const CHARACTER_WORLDS_KEY = "ai_phone_character_worlds_v1";
+const CROSS_WORLD_RELATIONS_KEY = "ai_phone_cross_world_relations_v1";
+const CITY_DISTANCES_KEY = "ai_phone_city_distances_v1";
+const WORLD_GRAPH_SETTINGS_KEY = "ai_phone_world_graph_settings_v1";
+
 export const CHARACTER_WORLDS_UPDATED_EVENT = "character-worlds-updated";
+export const WORLD_GRAPH_SETTINGS_UPDATED_EVENT = "world-graph-settings-updated";
 export const DEFAULT_CHARACTER_WORLD_ID = "world_default";
+export const DEFAULT_CHARACTER_WORLD_DISPLAY_NAME = "A 市";
 /** 关系网中的用户是特殊节点，不会被当作可聊天/可选剧情角色。 */
 export const CHARACTER_WORLD_USER_NODE_ID = "__current_user_identity__";
 export const CHARACTER_WORLD_USER_NODE_PREFIX = "__user_identity__:";
+
+export type CityDistanceLevel = "adjacent" | "cross_region" | "long_distance";
+
+export const CITY_DISTANCE_LABELS: Record<CityDistanceLevel, string> = {
+    adjacent: "邻近",
+    cross_region: "跨区域",
+    long_distance: "远程",
+};
+
+export type WorldGraphSettings = {
+    /** 可选规则（默认关）：开启后仅在关系图里有连线的角色才会出现在通讯录中 */
+    contactsRequireGraphRelation: boolean;
+};
+
+registerKvMigration(CROSS_WORLD_RELATIONS_KEY);
+registerKvMigration(CITY_DISTANCES_KEY);
+registerKvMigration(WORLD_GRAPH_SETTINGS_KEY);
 
 export function getCharacterWorldUserNodeId(identityId: string): string {
     return `${CHARACTER_WORLD_USER_NODE_PREFIX}${identityId}`;
@@ -31,11 +54,16 @@ export type CharacterWorldRelation = {
     fromCharacterId: string;
     toCharacterId: string;
     label: string;
+    /** 阶段 D：标记为跨城市关系连线 */
+    crossWorld?: boolean;
 };
 
 export type CharacterWorldGroup = {
     id: string;
+    /** 内部名称：默认世界始终保留 "默认世界"，不改内部标识 */
     name: string;
+    /** 阶段 D：对外展示名（默认世界默认显示 "A 市"，可自定义而不改变内部 id/name） */
+    displayName?: string;
     description: string;
     memberIds: string[];
     relations: CharacterWorldRelation[];
@@ -50,6 +78,17 @@ export type CharacterWorldGroup = {
     createdAt: string;
     updatedAt: string;
 };
+
+/** 获取城市的展示名称（默认世界不改内部 name，优先展示 displayName，缺省为 "A 市"）。 */
+export function getCharacterWorldDisplayName(
+    group: Pick<CharacterWorldGroup, "id" | "name" | "displayName"> | null | undefined,
+): string {
+    if (!group) return DEFAULT_CHARACTER_WORLD_DISPLAY_NAME;
+    const custom = typeof group.displayName === "string" ? group.displayName.trim() : "";
+    if (custom) return custom;
+    if (group.id === DEFAULT_CHARACTER_WORLD_ID) return DEFAULT_CHARACTER_WORLD_DISPLAY_NAME;
+    return group.name?.trim() || "未命名城市";
+}
 
 function isBrowser(): boolean {
     return typeof window !== "undefined";
@@ -69,6 +108,7 @@ function createDefaultGroup(memberIds: string[], now = new Date().toISOString())
     return {
         id: DEFAULT_CHARACTER_WORLD_ID,
         name: "默认世界",
+        displayName: DEFAULT_CHARACTER_WORLD_DISPLAY_NAME,
         description: "",
         memberIds,
         relations: [],
@@ -176,9 +216,17 @@ function normalizeGroups(groups: CharacterWorldGroup[], characters: Character[])
 
             if (relations.length !== (Array.isArray(group.relations) ? group.relations.length : 0)) changed = true;
 
+            const normalizedName = group.id === DEFAULT_CHARACTER_WORLD_ID
+                ? "默认世界"
+                : (group.name.trim() || "未命名世界");
+            const normalizedDisplayName = typeof group.displayName === "string" && group.displayName.trim()
+                ? group.displayName.trim()
+                : (group.id === DEFAULT_CHARACTER_WORLD_ID ? DEFAULT_CHARACTER_WORLD_DISPLAY_NAME : undefined);
+
             return {
                 id: group.id,
-                name: group.name.trim() || "未命名世界",
+                name: normalizedName,
+                ...(normalizedDisplayName ? { displayName: normalizedDisplayName } : {}),
                 description: typeof group.description === "string" ? group.description.trim() : "",
                 memberIds: members,
                 relations,
@@ -247,12 +295,30 @@ export function createCharacterWorldGroup(name: string): CharacterWorldGroup {
 }
 
 export function renameCharacterWorldGroup(groupId: string, name: string): void {
+    if (groupId === DEFAULT_CHARACTER_WORLD_ID) return; // 默认世界内部名不可修改
+    const trimmed = name.trim();
+    if (!trimmed) return;
     const now = new Date().toISOString();
     saveCharacterWorldGroups(loadCharacterWorldGroups().map(group =>
         group.id === groupId
-            ? { ...group, name: name.trim() || group.name, updatedAt: now }
+            ? { ...group, name: trimmed, updatedAt: now }
             : group
     ));
+}
+
+/** 修改城市对外显示名（支持默认世界修改显示名，同时保持其内部 id="world_default" 和 name="默认世界" 不变）。 */
+export function updateCharacterWorldDisplayName(groupId: string, displayName: string): void {
+    const trimmed = displayName.trim();
+    const now = new Date().toISOString();
+    saveCharacterWorldGroups(loadCharacterWorldGroups().map(group => {
+        if (group.id !== groupId) return group;
+        const nextDisplay = trimmed || (group.id === DEFAULT_CHARACTER_WORLD_ID ? DEFAULT_CHARACTER_WORLD_DISPLAY_NAME : undefined);
+        return {
+            ...group,
+            displayName: nextDisplay,
+            updatedAt: now,
+        };
+    }));
 }
 
 export function updateCharacterWorldDescription(groupId: string, description: string): void {
@@ -273,14 +339,21 @@ export function deleteCharacterWorldGroup(groupId: string): void {
     saveCharacterWorldGroups(groups
         .filter(group => group.id !== groupId)
         .map(group => group.id === DEFAULT_CHARACTER_WORLD_ID
-            ? { ...group, memberIds: [...group.memberIds, ...target.memberIds], updatedAt: now }
+            ? {
+                ...group,
+                memberIds: [...group.memberIds, ...target.memberIds],
+                relations: [...group.relations, ...target.relations],
+                updatedAt: now,
+            }
             : group
         ));
 }
 
 export function moveCharacterToWorld(characterId: string, groupId: string): void {
     const now = new Date().toISOString();
-    saveCharacterWorldGroups(loadCharacterWorldGroups().map(group => {
+    const currentGroups = loadCharacterWorldGroups();
+    const migratedToCross: CharacterWorldRelation[] = [];
+    const nextGroups = currentGroups.map(group => {
         const nextMemberIds = group.memberIds.filter(id => id !== characterId);
         const receivesMember = group.id === groupId;
         const memberIds = receivesMember ? [...nextMemberIds, characterId] : nextMemberIds;
@@ -288,15 +361,318 @@ export function moveCharacterToWorld(characterId: string, groupId: string): void
             ...memberIds,
             ...loadUserIdentities().map(identity => getCharacterWorldUserNodeId(identity.id)),
         ]);
+        const keptRelations: CharacterWorldRelation[] = [];
+        for (const relation of group.relations) {
+            if (memberSet.has(relation.fromCharacterId) && memberSet.has(relation.toCharacterId)) {
+                keptRelations.push(relation);
+            } else if (relation.fromCharacterId === characterId || relation.toCharacterId === characterId) {
+                // 阶段 D：移城时保留原本连线并转为跨城连线，不再无故剪断
+                migratedToCross.push({ ...relation, crossWorld: true });
+            }
+        }
         return {
             ...group,
             memberIds,
-            relations: group.relations.filter(relation =>
-                memberSet.has(relation.fromCharacterId) && memberSet.has(relation.toCharacterId)
-            ),
+            relations: keptRelations,
             updatedAt: receivesMember || nextMemberIds.length !== group.memberIds.length ? now : group.updatedAt,
         };
-    }));
+    });
+    if (migratedToCross.length > 0) {
+        const existingCross = loadCrossWorldRelations();
+        const existingIds = new Set(existingCross.map(r => r.id));
+        const merged = [
+            ...existingCross,
+            ...migratedToCross.filter(r => !existingIds.has(r.id)),
+        ];
+        saveCrossWorldRelations(merged);
+    }
+    saveCharacterWorldGroups(nextGroups);
+}
+
+// ── 阶段 D：跨城市关系连线存储与查询 ─────────────────────────────────────────
+
+function getValidGraphNodeIdSet(): Set<string> {
+    const set = new Set<string>();
+    for (const c of loadCharacters()) set.add(c.id);
+    for (const u of loadUserIdentities()) set.add(getCharacterWorldUserNodeId(u.id));
+    return set;
+}
+
+export function loadCrossWorldRelations(): CharacterWorldRelation[] {
+    if (!isBrowser()) return [];
+    const raw = kvGet(CROSS_WORLD_RELATIONS_KEY);
+    if (!raw) return [];
+    try {
+        const parsed = JSON.parse(raw);
+        if (!Array.isArray(parsed)) return [];
+        const validNodes = getValidGraphNodeIdSet();
+        return parsed
+            .filter((r): r is CharacterWorldRelation => (
+                Boolean(r)
+                && typeof r.id === "string"
+                && typeof r.fromCharacterId === "string"
+                && typeof r.toCharacterId === "string"
+                && typeof r.label === "string"
+                && Boolean(r.label.trim())
+                && r.fromCharacterId !== r.toCharacterId
+                && validNodes.has(r.fromCharacterId)
+                && validNodes.has(r.toCharacterId)
+            ))
+            .map(r => ({
+                ...r,
+                label: r.label.trim(),
+                crossWorld: true,
+            }));
+    } catch {
+        return [];
+    }
+}
+
+export function saveCrossWorldRelations(relations: CharacterWorldRelation[]): void {
+    if (!isBrowser()) return;
+    const validNodes = getValidGraphNodeIdSet();
+    const cleaned = relations
+        .filter(r => (
+            r
+            && typeof r.id === "string"
+            && r.fromCharacterId !== r.toCharacterId
+            && Boolean(r.label?.trim())
+            && validNodes.has(r.fromCharacterId)
+            && validNodes.has(r.toCharacterId)
+        ))
+        .map(r => ({
+            id: r.id,
+            fromCharacterId: r.fromCharacterId,
+            toCharacterId: r.toCharacterId,
+            label: r.label.trim(),
+            crossWorld: true as const,
+        }));
+    kvSet(CROSS_WORLD_RELATIONS_KEY, JSON.stringify(cleaned));
+    dispatchUpdated();
+}
+
+export function addCrossWorldRelation(
+    fromNodeId: string,
+    toNodeId: string,
+    label: string,
+): CharacterWorldRelation | null {
+    const trimmed = label.trim();
+    if (!trimmed || !fromNodeId || !toNodeId || fromNodeId === toNodeId) return null;
+    const validNodes = getValidGraphNodeIdSet();
+    if (!validNodes.has(fromNodeId) || !validNodes.has(toNodeId)) return null;
+
+    // 若双方都是同城市角色，直接复用同城关系；否则写入跨城关系表
+    const fromWorld = getCharacterWorldUserIdentityId(fromNodeId) ? null : getCharacterWorldGroupId(fromNodeId);
+    const toWorld = getCharacterWorldUserIdentityId(toNodeId) ? null : getCharacterWorldGroupId(toNodeId);
+    if (fromWorld && toWorld && fromWorld === toWorld) {
+        addCharacterWorldRelation(fromWorld, fromNodeId, toNodeId, trimmed);
+        return {
+            id: generateId("relation"),
+            fromCharacterId: fromNodeId,
+            toCharacterId: toNodeId,
+            label: trimmed,
+            crossWorld: false,
+        };
+    }
+
+    const created: CharacterWorldRelation = {
+        id: generateId("xrel"),
+        fromCharacterId: fromNodeId,
+        toCharacterId: toNodeId,
+        label: trimmed,
+        crossWorld: true,
+    };
+    saveCrossWorldRelations([...loadCrossWorldRelations(), created]);
+    return created;
+}
+
+export function deleteCrossWorldRelation(relationId: string): void {
+    const current = loadCrossWorldRelations();
+    const next = current.filter(item => item.id !== relationId);
+    if (next.length !== current.length) {
+        saveCrossWorldRelations(next);
+    }
+}
+
+export function listAllRelationsForWorld(worldId: string): {
+    local: CharacterWorldRelation[];
+    cross: CharacterWorldRelation[];
+} {
+    const groups = loadCharacterWorldGroups();
+    const target = groups.find(g => g.id === worldId);
+    const local = target?.relations ?? [];
+    if (!target) return { local: [], cross: [] };
+
+    const memberSet = new Set(target.memberIds);
+    const cross = loadCrossWorldRelations().filter(rel =>
+        memberSet.has(rel.fromCharacterId) || memberSet.has(rel.toCharacterId),
+    );
+    return { local, cross };
+}
+
+export function listAllRelationsForNode(nodeId: string): CharacterWorldRelation[] {
+    const out: CharacterWorldRelation[] = [];
+    const seen = new Set<string>();
+    for (const group of loadCharacterWorldGroups()) {
+        for (const rel of group.relations) {
+            if (rel.fromCharacterId !== nodeId && rel.toCharacterId !== nodeId) continue;
+            if (seen.has(rel.id)) continue;
+            seen.add(rel.id);
+            out.push(rel);
+        }
+    }
+    for (const rel of loadCrossWorldRelations()) {
+        if (rel.fromCharacterId !== nodeId && rel.toCharacterId !== nodeId) continue;
+        if (seen.has(rel.id)) continue;
+        seen.add(rel.id);
+        out.push(rel);
+    }
+    return out;
+}
+
+/** 判定某角色在关系图中是否存在至少一条连线（含同城连线与跨城连线）。 */
+export function hasAnyRelationInGraph(characterId: string): boolean {
+    if (!characterId) return false;
+    for (const group of loadCharacterWorldGroups()) {
+        if (group.relations.some(r => r.fromCharacterId === characterId || r.toCharacterId === characterId)) {
+            return true;
+        }
+    }
+    return loadCrossWorldRelations().some(
+        r => r.fromCharacterId === characterId || r.toCharacterId === characterId,
+    );
+}
+
+// ── 阶段 D：城市之间距离等级（邻近 / 跨区域 / 远程） ─────────────────────────
+
+function makeCityPairKey(worldIdA: string, worldIdB: string): string {
+    return worldIdA <= worldIdB ? `${worldIdA}::${worldIdB}` : `${worldIdB}::${worldIdA}`;
+}
+
+function defaultDistanceForCityPair(worldIdA: string, worldIdB: string): CityDistanceLevel {
+    const key = makeCityPairKey(worldIdA, worldIdB);
+    let h = 2166136261 >>> 0;
+    for (let i = 0; i < key.length; i += 1) {
+        h ^= key.charCodeAt(i);
+        h = Math.imul(h, 16777619) >>> 0;
+    }
+    const levels: CityDistanceLevel[] = ["adjacent", "cross_region", "long_distance"];
+    return levels[h % levels.length];
+}
+
+function loadCityDistanceMap(): Record<string, CityDistanceLevel> {
+    if (!isBrowser()) return {};
+    const raw = kvGet(CITY_DISTANCES_KEY);
+    if (!raw) return {};
+    try {
+        const parsed = JSON.parse(raw);
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+        const result: Record<string, CityDistanceLevel> = {};
+        for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+            if (v === "adjacent" || v === "cross_region" || v === "long_distance") {
+                result[k] = v;
+            }
+        }
+        return result;
+    } catch {
+        return {};
+    }
+}
+
+export function getCityDistanceLevel(worldIdA?: string | null, worldIdB?: string | null): CityDistanceLevel | "same" {
+    if (!worldIdA || !worldIdB || worldIdA === worldIdB) return "same";
+    const stored = loadCityDistanceMap()[makeCityPairKey(worldIdA, worldIdB)];
+    return stored ?? defaultDistanceForCityPair(worldIdA, worldIdB);
+}
+
+/** 转为商城物流兼容的数值距离等级（1同城 / 2邻近 / 3跨区域 / 4远程）。 */
+export function getCityDistanceShopLevel(worldIdA?: string | null, worldIdB?: string | null): 1 | 2 | 3 | 4 {
+    const level = getCityDistanceLevel(worldIdA, worldIdB);
+    if (level === "same") return 1;
+    if (level === "adjacent") return 2;
+    if (level === "cross_region") return 3;
+    return 4;
+}
+
+export function setCityDistanceLevel(worldIdA: string, worldIdB: string, level: CityDistanceLevel): void {
+    if (!isBrowser() || !worldIdA || !worldIdB || worldIdA === worldIdB) return;
+    const map = loadCityDistanceMap();
+    map[makeCityPairKey(worldIdA, worldIdB)] = level;
+    kvSet(CITY_DISTANCES_KEY, JSON.stringify(map));
+    dispatchUpdated();
+}
+
+export function listAllCityDistancePairs(): Array<{
+    worldIdA: string;
+    worldIdB: string;
+    nameA: string;
+    nameB: string;
+    level: CityDistanceLevel;
+    isCustom: boolean;
+}> {
+    const groups = loadCharacterWorldGroups();
+    const map = loadCityDistanceMap();
+    const out: Array<{
+        worldIdA: string;
+        worldIdB: string;
+        nameA: string;
+        nameB: string;
+        level: CityDistanceLevel;
+        isCustom: boolean;
+    }> = [];
+    for (let i = 0; i < groups.length; i += 1) {
+        for (let j = i + 1; j < groups.length; j += 1) {
+            const a = groups[i];
+            const b = groups[j];
+            const key = makeCityPairKey(a.id, b.id);
+            const custom = map[key];
+            out.push({
+                worldIdA: a.id,
+                worldIdB: b.id,
+                nameA: getCharacterWorldDisplayName(a),
+                nameB: getCharacterWorldDisplayName(b),
+                level: custom ?? defaultDistanceForCityPair(a.id, b.id),
+                isCustom: Boolean(custom),
+            });
+        }
+    }
+    return out;
+}
+
+// ── 阶段 D：可选规则设置（仅关系图连线角色出现在通讯录，默认关） ──────────────
+
+const DEFAULT_WORLD_GRAPH_SETTINGS: WorldGraphSettings = {
+    contactsRequireGraphRelation: false,
+};
+
+export function loadWorldGraphSettings(): WorldGraphSettings {
+    if (!isBrowser()) return DEFAULT_WORLD_GRAPH_SETTINGS;
+    const raw = kvGet(WORLD_GRAPH_SETTINGS_KEY);
+    if (!raw) return DEFAULT_WORLD_GRAPH_SETTINGS;
+    try {
+        const parsed = JSON.parse(raw) as Partial<WorldGraphSettings>;
+        return {
+            contactsRequireGraphRelation: parsed?.contactsRequireGraphRelation === true,
+        };
+    } catch {
+        return DEFAULT_WORLD_GRAPH_SETTINGS;
+    }
+}
+
+export function saveWorldGraphSettings(patch: Partial<WorldGraphSettings>): WorldGraphSettings {
+    const next: WorldGraphSettings = {
+        ...loadWorldGraphSettings(),
+        ...patch,
+    };
+    if (isBrowser()) {
+        kvSet(WORLD_GRAPH_SETTINGS_KEY, JSON.stringify(next));
+        window.dispatchEvent(new CustomEvent(WORLD_GRAPH_SETTINGS_UPDATED_EVENT, { detail: next }));
+    }
+    return next;
+}
+
+export function isContactsGraphRelationFilterEnabled(): boolean {
+    return loadWorldGraphSettings().contactsRequireGraphRelation === true;
 }
 
 export function addCharacterWorldRelation(groupId: string, fromCharacterId: string, toCharacterId: string, label: string): void {
@@ -442,8 +818,15 @@ export function formatCharacterRelationsForPrompt(characterId: string, targetUse
     const groups = loadCharacterWorldGroups();
     const group = groups.find(item => item.memberIds.includes(characterId)) ?? null;
     if (!group) return "";
+    const crossRelations = loadCrossWorldRelations().filter(
+        rel => rel.fromCharacterId === characterId || rel.toCharacterId === characterId,
+    );
     const worldDescription = group.description.trim();
-    const hasWorldSetup = groups.length > 1 || group.id !== DEFAULT_CHARACTER_WORLD_ID || group.relations.length > 0 || Boolean(worldDescription);
+    const hasWorldSetup = groups.length > 1
+        || group.id !== DEFAULT_CHARACTER_WORLD_ID
+        || group.relations.length > 0
+        || crossRelations.length > 0
+        || Boolean(worldDescription);
     if (!hasWorldSetup) return "";
 
     const characters = loadCharacters();
@@ -457,6 +840,10 @@ export function formatCharacterRelationsForPrompt(characterId: string, targetUse
     for (const identity of identities) {
         nameById.set(getCharacterWorldUserNodeId(identity.id), identity.name?.trim() || "用户");
     }
+    const worldByCharId = new Map<string, CharacterWorldGroup>();
+    for (const g of groups) {
+        for (const mid of g.memberIds) worldByCharId.set(mid, g);
+    }
     // 标注哪些同世界角色已是用户好友——供「推荐联系人」判断是否还需要发名片
     const contactIds = new Set(loadChatContacts().map(contact => contact.characterId));
     const memberNames = group.memberIds
@@ -468,32 +855,54 @@ export function formatCharacterRelationsForPrompt(characterId: string, targetUse
         .filter((name): name is string => Boolean(name));
 
     const lines: string[] = [];
-    lines.push(`当前世界观：${group.name}。`);
+    const currentCityName = getCharacterWorldDisplayName(group);
+    lines.push(`当前所在城市/世界：${currentCityName}。`);
     if (worldDescription) {
-        lines.push(`世界观描述：${worldDescription}`);
+        lines.push(`城市/世界观描述：${worldDescription}`);
     }
     if (memberNames.length > 0 && (groups.length > 1 || group.id !== DEFAULT_CHARACTER_WORLD_ID || worldDescription)) {
-        lines.push(`同世界角色：${memberNames.join("、")}。`);
+        lines.push(`同城角色：${memberNames.join("、")}。`);
     }
 
     const currentUserId = userIdentity?.id ?? null;
     const charEntity = makeCharEntityId(characterId);
-    for (const relation of group.relations) {
+    const canIncludeRelation = (relation: CharacterWorldRelation): boolean => {
         // 阶段 B1 多用户隔离：涉及其他用户节点的关系边，按那位用户对该角色的隐私设置决定是否带入粗粒度关系事实
         const fromUid = getCharacterWorldUserIdentityId(relation.fromCharacterId);
         const toUid = getCharacterWorldUserIdentityId(relation.toCharacterId);
         const otherUids = [fromUid, toUid].filter((uid): uid is string => Boolean(uid && uid !== currentUserId));
-        if (otherUids.some(uid => !resolvePrivacyPolicy(makeUserEntityId(uid), charEntity).shareCoarseRelationFacts)) {
-            continue;
-        }
+        return !otherUids.some(uid => !resolvePrivacyPolicy(makeUserEntityId(uid), charEntity).shareCoarseRelationFacts);
+    };
+
+    for (const relation of group.relations) {
+        if (!canIncludeRelation(relation)) continue;
         const fromName = nameById.get(relation.fromCharacterId);
         const toName = nameById.get(relation.toCharacterId);
         if (!fromName || !toName) continue;
         lines.push(`${fromName}是${toName}的${relation.label}。`);
     }
 
+    // 阶段 D：跨城市关系连线（标注对方城市与距离等级）
+    for (const relation of crossRelations) {
+        if (!canIncludeRelation(relation)) continue;
+        const fromName = nameById.get(relation.fromCharacterId);
+        const toName = nameById.get(relation.toCharacterId);
+        if (!fromName || !toName) continue;
+        const otherId = relation.fromCharacterId === characterId ? relation.toCharacterId : relation.fromCharacterId;
+        const otherWorld = worldByCharId.get(otherId);
+        const cityNote = otherWorld && otherWorld.id !== group.id
+            ? (() => {
+                const dist = getCityDistanceLevel(group.id, otherWorld.id);
+                const distLabel = dist === "same" ? "同城" : CITY_DISTANCE_LABELS[dist];
+                return `（跨城：对方在${getCharacterWorldDisplayName(otherWorld)}，${distLabel}）`;
+            })()
+            : "（跨城关系）";
+        lines.push(`${fromName}是${toName}的${relation.label}${cityNote}。`);
+    }
+
+    const allRelevantRelations = [...group.relations, ...crossRelations];
     const currentUserNodeId = userIdentity ? getCharacterWorldUserNodeId(userIdentity.id) : "";
-    if (currentUserNodeId && group.relations.some(relation => relation.fromCharacterId === currentUserNodeId || relation.toCharacterId === currentUserNodeId)) {
+    if (currentUserNodeId && allRelevantRelations.some(relation => relation.fromCharacterId === currentUserNodeId || relation.toCharacterId === currentUserNodeId)) {
         const identityDetails = [
             userIdentity?.gender ? `性别：${userIdentity.gender}` : "",
             userIdentity?.age ? `年龄：${userIdentity.age}` : "",
@@ -504,12 +913,11 @@ export function formatCharacterRelationsForPrompt(characterId: string, targetUse
         lines.push(`当前用户身份节点：${userName}${identityDetails ? `（${identityDetails}）` : ""}。`);
     }
 
-    // 一跳视角简介：与 viewer 拉过线的角色，附上各自的简量人设，
+    // 一跳视角简介：与 viewer 拉过线的角色（含跨城一跳），附上各自的简量人设，
     // 让 viewer 生成时「知道对方是谁」，避免对方在其口中/笔下 OOC。
-    // 没有简介的角色自然跳过（未生成时行为与旧版一致）。
     const characterById = new Map(characters.map(character => [character.id, character]));
     const counterpartIds = new Set<string>();
-    for (const relation of group.relations) {
+    for (const relation of allRelevantRelations) {
         if (relation.fromCharacterId === characterId) counterpartIds.add(relation.toCharacterId);
         else if (relation.toCharacterId === characterId) counterpartIds.add(relation.fromCharacterId);
     }

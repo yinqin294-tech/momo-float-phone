@@ -5,7 +5,7 @@ import { createPortal } from "react-dom";
 import { Check, ChevronRight, Globe2, MessageCircleMore, Plus, RotateCcw, SlidersHorizontal, UserRound } from "lucide-react";
 import { BottomSheet } from "@/components/ui/modal";
 import { loadUserIdentities } from "@/lib/settings-storage";
-import { loadCharacterWorldGroups } from "@/lib/character-world-storage";
+import { getCharacterWorldDisplayName, loadCharacterWorldGroups } from "@/lib/character-world-storage";
 import {
     ACTIVE_USER_UPDATED_EVENT,
     CHAT_SCOPE_UPDATED_EVENT,
@@ -268,18 +268,18 @@ export function ChatScopeSwitcher({ onScopeChange }: { onScopeChange?: (scope: C
 
                             <ScopeMenuRow
                                 icon={<Globe2 size={18} />}
-                                label="选择世界观"
+                                label="选择城市 / 世界"
                                 value={scope.worldId
-                                    ? worlds.find(item => item.id === scope.worldId)?.name || "已选择世界观"
-                                    : "全部世界观"}
+                                    ? getCharacterWorldDisplayName(worlds.find(item => item.id === scope.worldId))
+                                    : "全部城市"}
                                 expanded={expanded === "world"}
                                 onClick={() => setExpanded(current => current === "world" ? null : "world")}
                             />
                             {expanded === "world" && (
                                 <div className="border-t border-[var(--c-border)] bg-[var(--c-page-body-bg)] px-2 py-1">
                                 <ScopeOption
-                                    label="全部世界观"
-                                    description="显示所有世界中的内容"
+                                    label="全部城市"
+                                    description="显示所有城市中的内容"
                                     selected={!scope.worldId}
                                     onClick={() => {
                                         update({ worldId: null });
@@ -289,7 +289,7 @@ export function ChatScopeSwitcher({ onScopeChange }: { onScopeChange?: (scope: C
                                 {worlds.map(world => (
                                     <ScopeOption
                                         key={world.id}
-                                        label={world.name || "未命名世界"}
+                                        label={getCharacterWorldDisplayName(world)}
                                         description={`${world.memberIds.length} 位角色${world.description ? ` · ${world.description}` : ""}`}
                                         selected={scope.worldId === world.id}
                                         onClick={() => {

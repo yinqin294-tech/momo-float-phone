@@ -38,6 +38,16 @@ import {
     resolveEffectiveUserAccountId,
 } from "@/lib/account-storage";
 import { makeCharEntityId, makeUserEntityId } from "@/lib/entity-id";
+import {
+    CHARACTER_WORLDS_UPDATED_EVENT,
+    CITY_DISTANCE_LABELS,
+    WORLD_GRAPH_SETTINGS_UPDATED_EVENT,
+    listAllCityDistancePairs,
+    loadWorldGraphSettings,
+    saveWorldGraphSettings,
+    setCityDistanceLevel,
+    type CityDistanceLevel,
+} from "@/lib/character-world-storage";
 import { MigrationAuditPanel } from "./migration-audit-panel";
 
 const VISIBILITY_LABELS: Record<PrivacyVisibilityLevel, string> = {
@@ -89,6 +99,14 @@ export function IsolationSelfCheck({ onNotice }: IsolationSelfCheckProps) {
         void tick;
         return getActiveChatActor();
     }, [tick]);
+    const worldGraphSettings = useMemo(() => {
+        void tick;
+        return loadWorldGraphSettings();
+    }, [tick]);
+    const cityDistancePairs = useMemo(() => {
+        void tick;
+        return listAllCityDistancePairs();
+    }, [tick]);
 
     // 报告筛选器状态
     const [selectedSessionId, setSelectedSessionId] = useState<string>("");
@@ -104,11 +122,15 @@ export function IsolationSelfCheck({ onNotice }: IsolationSelfCheckProps) {
         window.addEventListener(CHAT_SCOPE_UPDATED_EVENT, bump);
         window.addEventListener(PRIVACY_SETTINGS_UPDATED_EVENT, bump);
         window.addEventListener("user-identities-updated", bump);
+        window.addEventListener(CHARACTER_WORLDS_UPDATED_EVENT, bump);
+        window.addEventListener(WORLD_GRAPH_SETTINGS_UPDATED_EVENT, bump);
         return () => {
             window.removeEventListener(ACTIVE_USER_UPDATED_EVENT, bump);
             window.removeEventListener(CHAT_SCOPE_UPDATED_EVENT, bump);
             window.removeEventListener(PRIVACY_SETTINGS_UPDATED_EVENT, bump);
             window.removeEventListener("user-identities-updated", bump);
+            window.removeEventListener(CHARACTER_WORLDS_UPDATED_EVENT, bump);
+            window.removeEventListener(WORLD_GRAPH_SETTINGS_UPDATED_EVENT, bump);
         };
     }, []);
 
@@ -496,7 +518,60 @@ export function IsolationSelfCheck({ onNotice }: IsolationSelfCheckProps) {
                 </div>
             </section>
 
-            {/* 区块 4：阶段 C 旧数据迁移、自动备份回滚与资金/查手机审计 */}
+            {/* 区块 4：阶段 D 城市距离与关系图通讯录规则 */}
+            <section className="ui-config-card flex flex-col gap-3 p-4">
+                <h3 className="m-0 ts-15 font-bold text-[var(--c-text-title)]">阶段 D · 城市距离与关系图规则</h3>
+                <label className="flex items-center justify-between gap-3 ts-12">
+                    <span className="flex flex-col gap-0.5">
+                        <span className="font-semibold text-[var(--c-text-title)]">仅关系图有连线的角色出现在通讯录（默认关）</span>
+                        <span className="ts-11 text-[var(--c-text-muted)]">开启后，未在同城或跨城关系图中建立任何连线的角色将从通讯录列表中隐藏。</span>
+                    </span>
+                    <input
+                        type="checkbox"
+                        checked={worldGraphSettings.contactsRequireGraphRelation}
+                        onChange={e => {
+                            saveWorldGraphSettings({ contactsRequireGraphRelation: e.target.checked });
+                            onNotice(e.target.checked ? "已开启：仅显示关系图中有连线的角色" : "已关闭：通讯录显示全部角色");
+                        }}
+                    />
+                </label>
+
+                <div className="flex flex-col gap-2 pt-2 border-t border-[var(--c-border)]">
+                    <span className="ts-12 font-semibold text-[var(--c-text-title)]">城市间距离等级（用于物流、情报与出行）</span>
+                    {cityDistancePairs.length === 0 ? (
+                        <p className="m-0 ts-11 text-[var(--c-text-muted)]">
+                            当前仅有一个城市。可在「角色」APP 顶部新建第二个城市后，在此处或城市卷宗弹窗中调节城市间距离等级。
+                        </p>
+                    ) : (
+                        <div className="flex flex-col gap-2">
+                            {cityDistancePairs.map(pair => (
+                                <div key={`${pair.worldIdA}::${pair.worldIdB}`} className="flex items-center justify-between gap-2 ts-12">
+                                    <span className="truncate font-medium">
+                                        {pair.nameA} ↔ {pair.nameB}
+                                    </span>
+                                    <div className="flex items-center gap-1 shrink-0">
+                                        {(["adjacent", "cross_region", "long_distance"] as CityDistanceLevel[]).map(level => (
+                                            <button
+                                                key={level}
+                                                type="button"
+                                                onClick={() => {
+                                                    setCityDistanceLevel(pair.worldIdA, pair.worldIdB, level);
+                                                    onNotice(`已将「${pair.nameA} ↔ ${pair.nameB}」距离设为：${CITY_DISTANCE_LABELS[level]}`);
+                                                }}
+                                                className={`ui-btn ts-11 py-1 px-2 ${pair.level === level ? "ui-btn-primary" : "ui-btn-outline"}`}
+                                            >
+                                                {CITY_DISTANCE_LABELS[level]}
+                                            </button>
+                                        ))}
+                                    </div>
+                                </div>
+                            ))}
+                        </div>
+                    )}
+                </div>
+            </section>
+
+            {/* 区块 5：阶段 C 旧数据迁移、自动备份回滚与资金/查手机审计 */}
             <MigrationAuditPanel
                 onNotice={onNotice}
                 onDataChanged={() => setTick(v => v + 1)}

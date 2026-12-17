@@ -1,4 +1,11 @@
-import { getCharacterWorldGroupId, loadCharacterWorldGroups } from "./character-world-storage";
+import {
+    WORLD_GRAPH_SETTINGS_UPDATED_EVENT,
+    getCharacterWorldDisplayName,
+    getCharacterWorldGroupId,
+    hasAnyRelationInGraph,
+    isContactsGraphRelationFilterEnabled,
+    loadCharacterWorldGroups,
+} from "./character-world-storage";
 import { kvGet, kvSet, registerKvMigration } from "./kv-db";
 import { loadBindingConfig, loadUserIdentities, resolveBinding, resolveUserIdentity } from "./settings-storage";
 import type { UserIdentity } from "@/components/settings/user-identity";
@@ -56,6 +63,10 @@ function ensureScopeCacheListeners(): void {
     window.addEventListener("user-identities-updated", invalidate);
     window.addEventListener("character-worlds-updated", invalidate);
     window.addEventListener("chat-alt-accounts-updated", invalidate);
+    window.addEventListener(WORLD_GRAPH_SETTINGS_UPDATED_EVENT, () => {
+        invalidate();
+        window.dispatchEvent(new CustomEvent(CHAT_SCOPE_UPDATED_EVENT, { detail: loadChatScope() }));
+    });
 }
 
 /** 供缓存层检测当前操作用户/作用域是否变更。 */
@@ -251,6 +262,9 @@ export function resolveBoundUserIdentityId(characterId?: string, appId = "chat")
 
 export function characterMatchesChatScope(characterId: string, scope = loadChatScope()): boolean {
     if (!characterId) return false;
+    if (isContactsGraphRelationFilterEnabled() && !hasAnyRelationInGraph(characterId)) {
+        return false;
+    }
     if (!scope.chatAccountId && scope.userIdentityId && resolveBoundUserIdentityId(characterId, "chat") !== scope.userIdentityId) {
         return false;
     }
@@ -277,8 +291,11 @@ export function getChatScopeLabel(scope = loadChatScope()): string {
     const identityName = scope.userIdentityId
         ? loadUserIdentities().find(identity => identity.id === scope.userIdentityId)?.name
         : "全部身份";
+    const matchedWorld = scope.worldId
+        ? loadCharacterWorldGroups().find(world => world.id === scope.worldId)
+        : null;
     const worldName = scope.worldId
-        ? loadCharacterWorldGroups().find(world => world.id === scope.worldId)?.name
-        : "全部世界观";
+        ? (matchedWorld ? getCharacterWorldDisplayName(matchedWorld) : "城市")
+        : "全部城市/世界";
     return `${accountName || "小号"} · ${identityName || "身份"} · ${worldName || "世界观"}`;
 }
