@@ -38,6 +38,7 @@ import {
     resolveEffectiveUserAccountId,
 } from "@/lib/account-storage";
 import { makeCharEntityId, makeUserEntityId } from "@/lib/entity-id";
+import { MigrationAuditPanel } from "./migration-audit-panel";
 
 const VISIBILITY_LABELS: Record<PrivacyVisibilityLevel, string> = {
     hidden: "隐藏",
@@ -494,6 +495,12 @@ export function IsolationSelfCheck({ onNotice }: IsolationSelfCheckProps) {
                     </button>
                 </div>
             </section>
+
+            {/* 区块 4：阶段 C 旧数据迁移、自动备份回滚与资金/查手机审计 */}
+            <MigrationAuditPanel
+                onNotice={onNotice}
+                onDataChanged={() => setTick(v => v + 1)}
+            />
         </div>
     );
 }

@@ -1932,21 +1932,25 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
         if (!isUserPeerSession) return null;
         const identities = loadRoomUserIdentities();
         const candidateRawIds: string[] = [];
-        for (const eid of session.participantEntityIds || []) {
+        for (const eid of session.entityParticipantIds || []) {
             const parsed = parseRoomEntityId(eid);
             if (parsed.kind === "user" && parsed.rawId) candidateRawIds.push(parsed.rawId);
+        }
+        for (const uid of session.ownerUserIds || []) {
+            const parsed = parseRoomEntityId(uid);
+            candidateRawIds.push(parsed.kind === "user" ? parsed.rawId : uid);
         }
         if (session.contactId) {
             const parsed = parseRoomEntityId(session.contactId);
             candidateRawIds.push(parsed.kind === "user" ? parsed.rawId : session.contactId);
         }
-        if (session.ownerUserId) {
-            const parsed = parseRoomEntityId(session.ownerUserId);
-            candidateRawIds.push(parsed.kind === "user" ? parsed.rawId : session.ownerUserId);
+        if (session.createdByUserId) {
+            const parsed = parseRoomEntityId(session.createdByUserId);
+            candidateRawIds.push(parsed.kind === "user" ? parsed.rawId : session.createdByUserId);
         }
         const peerRawId = candidateRawIds.find(id => id && id !== currentUserId) || candidateRawIds[0] || "";
         return identities.find(item => item.id === peerRawId) || null;
-    }, [activeUserRevision, currentUserId, isUserPeerSession, session.contactId, session.ownerUserId, session.participantEntityIds]);
+    }, [activeUserRevision, currentUserId, isUserPeerSession, session.contactId, session.createdByUserId, session.entityParticipantIds, session.ownerUserIds]);
 
     const peerUserAccountId = useMemo(
         () => (isUserPeerSession && peerUserIdentity ? resolveRoomEffectiveUserAccountId(peerUserIdentity.id) : null),
@@ -1972,7 +1976,7 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
             map.set(entityId, entry);
             map.set(found.id, entry);
         };
-        for (const eid of session.participantEntityIds || []) {
+        for (const eid of session.entityParticipantIds || []) {
             const parsed = parseRoomEntityId(eid);
             if (parsed.kind === "user" && parsed.rawId) {
                 registerUser(parsed.rawId);
@@ -1990,12 +1994,16 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                 }
             }
         }
-        if (session.ownerUserId) {
-            const parsed = parseRoomEntityId(session.ownerUserId);
-            registerUser(parsed.kind === "user" ? parsed.rawId : session.ownerUserId);
+        for (const uid of session.ownerUserIds || []) {
+            const parsed = parseRoomEntityId(uid);
+            registerUser(parsed.kind === "user" ? parsed.rawId : uid);
+        }
+        if (session.createdByUserId) {
+            const parsed = parseRoomEntityId(session.createdByUserId);
+            registerUser(parsed.kind === "user" ? parsed.rawId : session.createdByUserId);
         }
         return map;
-    }, [activeUserRevision, session.isGroup, session.ownerUserId, session.participantEntityIds]);
+    }, [activeUserRevision, session.createdByUserId, session.entityParticipantIds, session.isGroup, session.ownerUserIds]);
 
     const groupOtherUsers = useMemo<TransferUserRecipient[]>(() => {
         if (!session.isGroup) return [];
@@ -2023,9 +2031,10 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
     const isSelfAuthoredMessage = useCallback((msg: ChatMessage): boolean => {
         if (msg.role !== "user") return false;
         if (!msg.senderEntityId) {
-            if (isUserPeerSession && currentUserId && session.ownerUserId) {
-                const parsed = parseRoomEntityId(session.ownerUserId);
-                const ownerRaw = parsed.kind === "user" ? parsed.rawId : session.ownerUserId;
+            const fallbackCreator = session.createdByUserId || session.ownerUserIds?.[0];
+            if (isUserPeerSession && currentUserId && fallbackCreator) {
+                const parsed = parseRoomEntityId(fallbackCreator);
+                const ownerRaw = parsed.kind === "user" ? parsed.rawId : fallbackCreator;
                 return ownerRaw === currentUserId;
             }
             return true;
@@ -2034,7 +2043,7 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
         const msgOwner = resolveRoomOwnerUserEntityId(msg.senderEntityId);
         if (msgOwner && currentUserEntityId) return msgOwner === currentUserEntityId;
         return true;
-    }, [currentActorEntityId, currentUserEntityId, currentUserId, isUserPeerSession, session.ownerUserId]);
+    }, [currentActorEntityId, currentUserEntityId, currentUserId, isUserPeerSession, session.createdByUserId, session.ownerUserIds]);
 
     const getEffectiveUiRole = useCallback((msg: ChatMessage): string => {
         const base = uiRole(msg);
