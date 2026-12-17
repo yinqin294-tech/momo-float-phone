@@ -17,6 +17,7 @@ import type { AccountFinanceHot } from "./finance-types";
 import { settleCharShoppingLifeLazily } from "./shop-char-life-engine";
 import { buildShopEventPromptNote, buildShopOneLineStatus } from "./shop-order-engine";
 import { loadShopConfig } from "./shop-storage";
+import { buildWorldDynamicsPromptNote } from "./world-finance-bridge";
 
 const MAX_SHOP_EVENT_CHARS = 60;
 const MAX_FIN_EVENT_CHARS = 110;
@@ -244,6 +245,8 @@ export function buildAccountPromptContext(characterId?: string, characterName?: 
     const shopEvent = buildShopEventPromptNote(characterId);
     const shopEventLine = shopEvent ? truncateSmart(shopEvent, MAX_SHOP_EVENT_CHARS) : null;
     const finEventLine = buildRecentFinanceEventNote(charRes.hot, charRes.fin, userRes.fin);
+    // 阶段 C：有世界事件触发时才追加一小段「世界动态」，严格 ≤ 60 字
+    const worldDynamicsLine = buildWorldDynamicsPromptNote(characterId) || null;
 
     const hasShopContext = Boolean(shopEventLine) || /包裹|待评|大促|近购/.test(userRes.line) || /包裹|待评|大促|近购/.test(charRes.line);
     const ruleLine = hasShopContext
@@ -251,6 +254,7 @@ export function buildAccountPromptContext(characterId?: string, characterName?: 
       : null;
 
     const priorityBlocks: string[] = [];
+    if (worldDynamicsLine) priorityBlocks.push(worldDynamicsLine);
     if (shopEventLine) priorityBlocks.push(shopEventLine);
     if (finEventLine) priorityBlocks.push(finEventLine);
     if (ruleLine) priorityBlocks.push(ruleLine);

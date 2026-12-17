@@ -48,6 +48,7 @@ import {
   WORLD_SCHEDULE_SETTINGS_UPDATED_EVENT,
 } from "@/lib/world-schedule-settings";
 import { WORLD_TIMELINE_UPDATED_EVENT } from "@/lib/world-schedule-engine";
+import { syncFinanceLandmarksToAtlases } from "@/lib/world-finance-bridge";
 
 registerDynamicPrefix("ai_phone_facing_map_draft_v1:");
 type Sheet = "manage" | "transfer" | "templates" | "create" | "sources" | "generate" | "edit" | "animation" | "history" | "travel" | "invitations" | "tiles" | "scene-match" | "place-life" | null;
@@ -159,6 +160,14 @@ export function FacingMapApp({ character, characters, currentMeeting, initialPar
     let active=true;const id=atlas.id;
     void trimFacingMapSnapshots(id).then(()=>{if(active)setAtlas(current=>current?.id===id?loadFacingAtlas(id)??current:current);})
       .catch(()=>{if(active)setError("旧动向记录整理失败，下一次刷新时会重试。 ");});
+    // 阶段 C：打开本地主地图时同步金融系统主银行与角色公司标点（金融系统优先，清理重复标点）
+    if (!atlas.isForeign) {
+      void syncFinanceLandmarksToAtlases(atlas.worldId).then(res => {
+        if (active && res.updatedAtlasIds.includes(id)) {
+          setAtlas(current => (current?.id === id ? loadFacingAtlas(id) ?? current : current));
+        }
+      }).catch(() => {});
+    }
     return()=>{active=false;};
   },[atlas?.id]);
   useEffect(() => () => { if (candidate) URL.revokeObjectURL(candidate.url); }, [candidate]);

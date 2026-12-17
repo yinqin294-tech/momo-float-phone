@@ -7,6 +7,7 @@ import {
   rollWorldSchedulesTick,
   setWorldSchedulerRunning,
 } from "@/lib/world-schedule-engine";
+import { initWorldFinanceBridge } from "@/lib/world-finance-bridge";
 import {
   loadWorldScheduleSettings,
   WORLD_SCHEDULE_SETTINGS_UPDATED_EVENT,
@@ -28,6 +29,8 @@ export function WorldTimelineScheduler() {
     let timer: ReturnType<typeof setInterval> | null = null;
     let bootTimer: ReturnType<typeof setTimeout> | null = null;
     let disposed = false;
+    // 阶段 C：挂载世界事件总线 → 金融联动订阅与金融地标（银行/公司）同步
+    const disposeFinanceBridge = initWorldFinanceBridge();
 
     const clearTickTimer = () => {
       if (timer) {
@@ -96,6 +99,7 @@ export function WorldTimelineScheduler() {
 
     return () => {
       disposed = true;
+      disposeFinanceBridge();
       if (bootTimer) clearTimeout(bootTimer);
       clearTickTimer();
       setWorldSchedulerRunning(false);

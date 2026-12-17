@@ -28,6 +28,13 @@ export const DEFAULT_WORLD_SCHEDULE_SETTINGS: WorldScheduleSettings = {
   sharedLocationCharacterIds: [],
   mapMaxVisibleAvatars: 8,
   mapRefreshIntervalSec: 5,
+  financeEventLinkEnabled: true,
+  financeMaxSingleStockBias: 0.012,
+  financeMaxCumulativeStockBias: 0.03,
+  financeEventCooldownMinutes: 120,
+  financeImpactHalfLifeHours: 24,
+  globalEventCooldownMinutes: 360,
+  financeMaxRateShiftBp: 25,
 };
 
 function clampInt(value: unknown, fallback: number, min: number, max: number): number {
@@ -77,6 +84,37 @@ export function normalizeWorldScheduleSettings(raw?: Partial<WorldScheduleSettin
       DEFAULT_WORLD_SCHEDULE_SETTINGS.mapRefreshIntervalSec,
       2,
       60,
+    ),
+    financeEventLinkEnabled: input.financeEventLinkEnabled !== false,
+    financeMaxSingleStockBias: Number(
+      Math.max(0.002, Math.min(0.03, Number(input.financeMaxSingleStockBias) || DEFAULT_WORLD_SCHEDULE_SETTINGS.financeMaxSingleStockBias)).toFixed(4),
+    ),
+    financeMaxCumulativeStockBias: Number(
+      Math.max(0.005, Math.min(0.08, Number(input.financeMaxCumulativeStockBias) || DEFAULT_WORLD_SCHEDULE_SETTINGS.financeMaxCumulativeStockBias)).toFixed(4),
+    ),
+    financeEventCooldownMinutes: clampInt(
+      input.financeEventCooldownMinutes,
+      DEFAULT_WORLD_SCHEDULE_SETTINGS.financeEventCooldownMinutes,
+      10,
+      1440,
+    ),
+    financeImpactHalfLifeHours: clampInt(
+      input.financeImpactHalfLifeHours,
+      DEFAULT_WORLD_SCHEDULE_SETTINGS.financeImpactHalfLifeHours,
+      2,
+      168,
+    ),
+    globalEventCooldownMinutes: clampInt(
+      input.globalEventCooldownMinutes,
+      DEFAULT_WORLD_SCHEDULE_SETTINGS.globalEventCooldownMinutes,
+      60,
+      2880,
+    ),
+    financeMaxRateShiftBp: clampInt(
+      input.financeMaxRateShiftBp,
+      DEFAULT_WORLD_SCHEDULE_SETTINGS.financeMaxRateShiftBp,
+      5,
+      100,
     ),
   };
 }

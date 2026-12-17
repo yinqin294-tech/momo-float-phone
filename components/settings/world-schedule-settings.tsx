@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
-import { Activity, Clock, MapPin, RefreshCw, RotateCcw, Sparkles } from "lucide-react";
+import { Activity, Clock, MapPin, RefreshCw, RotateCcw, Sparkles, TrendingUp } from "lucide-react";
 import { Toggle } from "../ui/form";
 import {
   getWorldTimelineDiagnostics,
@@ -419,6 +419,78 @@ export function WorldScheduleSettings({ onNotice }: WorldScheduleSettingsProps) 
           max={60}
           step={1}
           onChange={v => updatePatch({ mapRefreshIntervalSec: v })}
+        />
+      </div>
+
+      {/* 阶段 C：世界事件与金融联动护栏 */}
+      <div className="app-card p-3.5 flex flex-col gap-3">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <TrendingUp size={15} style={{ color: "var(--c-accent)" }} />
+            <span className="ts-14 font-semibold">世界事件与金融联动</span>
+          </div>
+          <Toggle
+            checked={settings.financeEventLinkEnabled}
+            onChange={v => updatePatch({ financeEventLinkEnabled: v })}
+          />
+        </div>
+        <div className="ts-11" style={{ color: "var(--c-text-muted)" }}>
+          公司事件轻推股价趋势、全局利率事件平滑浮动银行基准利率（不动已签合约），并自动同步金融银行与角色公司至本地地图（金融系统优先去重）。
+        </div>
+
+        <NumberRow
+          label="单次股价趋势影响上限（万分比 ‱）"
+          desc="默认 120（即 ±1.2% 趋势偏移上限），按事件强度 1~3 分档限幅"
+          value={Math.round(settings.financeMaxSingleStockBias * 10000)}
+          min={20}
+          max={300}
+          step={10}
+          onChange={v => updatePatch({ financeMaxSingleStockBias: v / 10000 })}
+        />
+        <NumberRow
+          label="同公司短期累计影响上限（万分比 ‱）"
+          desc="默认 300（即 ±3.0% 累计上限），反复触发时被上限压住防反馈循环"
+          value={Math.round(settings.financeMaxCumulativeStockBias * 10000)}
+          min={50}
+          max={800}
+          step={25}
+          onChange={v => updatePatch({ financeMaxCumulativeStockBias: v / 10000 })}
+        />
+        <NumberRow
+          label="公司/行业事件冷却时间（分钟）"
+          desc="同一公司在该冷却窗口内不重复叠加股价趋势影响"
+          value={settings.financeEventCooldownMinutes}
+          min={10}
+          max={1440}
+          step={15}
+          onChange={v => updatePatch({ financeEventCooldownMinutes: v })}
+        />
+        <NumberRow
+          label="累计影响衰减半衰期（小时）"
+          desc="短期累计影响随时间指数衰减回零，默认 24 小时"
+          value={settings.financeImpactHalfLifeHours}
+          min={2}
+          max={168}
+          step={2}
+          onChange={v => updatePatch({ financeImpactHalfLifeHours: v })}
+        />
+        <NumberRow
+          label="全局宏观/利率事件冷却（分钟）"
+          desc="低频随滚动日程顺带生成（零额外调用）的最低间隔"
+          value={settings.globalEventCooldownMinutes}
+          min={60}
+          max={2880}
+          step={30}
+          onChange={v => updatePatch({ globalEventCooldownMinutes: v })}
+        />
+        <NumberRow
+          label="银行利率单次浮动上限（基点 bp）"
+          desc="默认 25bp（即 ±0.25%），只影响活期与新签合约，已签合约利率不变"
+          value={settings.financeMaxRateShiftBp}
+          min={5}
+          max={100}
+          step={5}
+          onChange={v => updatePatch({ financeMaxRateShiftBp: v })}
         />
       </div>
 

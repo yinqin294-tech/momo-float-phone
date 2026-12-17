@@ -42,6 +42,11 @@ import {
   estimateIntercityMinutesFromShopGeo,
   findRoadNameBetweenNodes,
 } from "./world-map-presence";
+import {
+  canEmitGlobalWorldEventNow,
+  collectFinanceScheduleHintsForCharacter,
+  markGlobalWorldEventEmitted,
+} from "./world-finance-bridge";
 import { loadRecentWorldEvents, publishWorldEvent } from "./world-event-bus";
 import {
   enqueueWorldLlmTask,
@@ -120,6 +125,15 @@ type RawAiTimelineBlock = {
 type RawAiCharacterPlan = {
   characterId?: string;
   blocks?: RawAiTimelineBlock[];
+};
+
+type RawAiGlobalEvent = {
+  type?: string;
+  summary?: string;
+  industry?: string;
+  company?: string;
+  direction?: string;
+  intensity?: number;
 };
 
 function formatHHMM(date: Date): string {
@@ -833,7 +847,7 @@ function buildCompactBatchRollPrompt(
   candidates: BatchRollCandidate[],
   now: Date,
   windowMaxMinutes: number,
-  retryHint?: string,
+  options?: { retryHint?: string; allowGlobalEvent?: boolean },
 ): string {
   const todayIso = formatIsoDate(now);
   const dayCtx = getRealCalendarDayContext(todayIso);
@@ -846,17 +860,23 @@ function buildCompactBatchRollPrompt(
     const mood = applyMoodDecay(c.lifeState.mood, now);
     const nodeTable = c.nodes.slice(0, 14).map(n => `${n.id}=${n.name}(${n.category})`).join("; ");
     const anchors = c.lifeState.pendingAnchors.slice(-2).map(a => `${a.activity}${a.location ? `@${a.location}` : ""}`).join("；");
+    const financeHints = collectFinanceScheduleHintsForCharacter(c.characterId, now);
     return [
       `- id=${c.characterId}｜名=${c.characterName}｜人设=${c.personaBrief}`,
       `  当前块=${c.lastBlock ? `${c.lastBlock.startTime}-${c.lastBlock.endTime} ${c.lastBlock.title}@${c.previousNode.name}(${c.previousNode.id})` : "无"}｜起始=${formatHHMM(new Date(c.startFromMs))}`,
       `  心情=愉悦${mood.pleasure}/活力${mood.energy}｜待办锚点=${anchors || "无"}${c.lifeState.ongoingEvent?.status === "active" ? `｜进行中事件=${c.lifeState.ongoingEvent.title}` : ""}`,
+      financeHints.length > 0 ? `  近期财务与市场参考素材（仅供参考，按情境自然采纳）：${financeHints.join("；")}` : "",
       `  可选地点节点=[${nodeTable}]`,
-    ].join("\n");
+    ].filter(Boolean).join("\n");
   }).join("\n");
 
   const eventLines = recentEvents.length > 0
     ? recentEvents.map(e => `${e.actorName || e.actorType}:${e.summary}`).join("；")
     : "无";
+
+  const globalEventRule = options?.allowGlobalEvent
+    ? `5. 若认为此刻适合发生一条低频宏观/行业新闻或央行动向，可顺带在顶层输出可选字段 "globalEvent":{"type":"央行利率|行业新闻","summary":"不超过24字","industry?":"...","company?":"...","direction":"up|down|neutral","intensity":1|2|3}；无需触发时填 null。`
+    : "";
 
   return [
     `你是世界时间线调度器。请为下列角色规划从各自起始时刻往后最多 ${windowMaxMinutes} 分钟的下一段日程（1~2 块即可）。`,
@@ -867,9 +887,12 @@ function buildCompactBatchRollPrompt(
     `2. 每个角色所有块 durationMinutes 之和 <= ${windowMaxMinutes}（每块 5~${windowMaxMinutes} 分钟）。`,
     `3. activityState 仅限: home | out | moving | sleeping | working | other；availability 仅限: available | busy | unreachable。`,
     `4. 无特殊事件时 eventTag 填 null；确有显著事件时可附 {type,summary,industry?,company?,direction?,intensity:1|2|3}。`,
-    retryHint ? `【上次校验未通过，请修正】${retryHint}` : "",
+    globalEventRule,
+    options?.retryHint ? `【上次校验未通过，请修正】${options.retryHint}` : "",
     `只输出严格 JSON，不要解释文字，格式如下：`,
-    `{"plans":[{"characterId":"...","blocks":[{"durationMinutes":20,"locationNodeId":"...","activity":"...","activityState":"home","availability":"available","companions":[],"emoji":"☕","eventTag":null}]}]}`,
+    options?.allowGlobalEvent
+      ? `{"plans":[{"characterId":"...","blocks":[{"durationMinutes":20,"locationNodeId":"...","activity":"...","activityState":"home","availability":"available","companions":[],"emoji":"☕","eventTag":null}]}],"globalEvent":null}`
+      : `{"plans":[{"characterId":"...","blocks":[{"durationMinutes":20,"locationNodeId":"...","activity":"...","activityState":"home","availability":"available","companions":[],"emoji":"☕","eventTag":null}]}]}`,
   ].filter(Boolean).join("\n");
 }
 
@@ -898,9 +921,11 @@ async function runBatchAiRoll(
   let rolledByAi = 0;
   let fallbackCount = 0;
 
+  let globalEventEmittedInBatch = false;
   for (let attempt = 0; attempt < 2 && remaining.length > 0; attempt += 1) {
     const retryHint = attempt === 1 ? "请返回合法 JSON，每个角色至少包含 1 个有效活动块，且 locationNodeId 必须来自可选节点。" : undefined;
-    const prompt = buildCompactBatchRollPrompt(remaining, now, windowMaxMinutes, retryHint);
+    const allowGlobalEvent = attempt === 0 && !globalEventEmittedInBatch && canEmitGlobalWorldEventNow(now);
+    const prompt = buildCompactBatchRollPrompt(remaining, now, windowMaxMinutes, { retryHint, allowGlobalEvent });
 
     let rawText = "";
     try {
@@ -937,8 +962,33 @@ async function runBatchAiRoll(
       return { rolledByAi, fallbackCount };
     }
 
-    const parsed = extractJsonObject(rawText) as { plans?: RawAiCharacterPlan[] } | null;
+    const parsed = extractJsonObject(rawText) as { plans?: RawAiCharacterPlan[]; globalEvent?: RawAiGlobalEvent | null } | null;
     const plans = Array.isArray(parsed?.plans) ? parsed!.plans : [];
+
+    // 低频顺带全局事件（央行动向、行业新闻）：不增加调用，经严格校验与强度限幅后推入总线
+    if (allowGlobalEvent && parsed?.globalEvent && !globalEventEmittedInBatch) {
+      const sanitizedGlobal = sanitizeEventTag(parsed.globalEvent);
+      if (sanitizedGlobal && sanitizedGlobal.summary) {
+        const published = publishWorldEvent({
+          actorType: sanitizedGlobal.company ? "company" : "global",
+          actorName: sanitizedGlobal.company || sanitizedGlobal.industry || "宏观动态",
+          type: sanitizedGlobal.type,
+          summary: sanitizedGlobal.summary.slice(0, 48),
+          impact: {
+            ...(sanitizedGlobal.industry ? { industry: sanitizedGlobal.industry } : {}),
+            ...(sanitizedGlobal.company ? { company: sanitizedGlobal.company } : {}),
+            direction: sanitizedGlobal.direction ?? "neutral",
+            intensity: sanitizedGlobal.intensity ?? 1,
+          },
+          source: "global",
+          timestamp: now.toISOString(),
+        });
+        if (published) {
+          markGlobalWorldEventEmitted(now);
+          globalEventEmittedInBatch = true;
+        }
+      }
+    }
     const failedForRetry: BatchRollCandidate[] = [];
 
     for (const c of remaining) {

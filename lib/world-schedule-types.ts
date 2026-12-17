@@ -118,6 +118,20 @@ export type WorldScheduleSettings = {
   mapMaxVisibleAvatars: number;
   /** 阶段 B：地图页打开时的节流刷新间隔（秒；离开地图立即停止计算） */
   mapRefreshIntervalSec: number;
+  /** 阶段 C：启用世界事件与金融系统联动 */
+  financeEventLinkEnabled: boolean;
+  /** 阶段 C：单次事件对单只股票 trendBias 的最大推幅（如 0.012 = 1.2%） */
+  financeMaxSingleStockBias: number;
+  /** 阶段 C：同一公司/行业短期累计 trendBias 影响上限（如 0.03 = 3%） */
+  financeMaxCumulativeStockBias: number;
+  /** 阶段 C：单个公司/行业金融事件冷却时间（分钟） */
+  financeEventCooldownMinutes: number;
+  /** 阶段 C：累计金融影响的衰减半衰期（小时） */
+  financeImpactHalfLifeHours: number;
+  /** 阶段 C：全局宏观/央行利率事件顺带生成的最低冷却间隔（分钟） */
+  globalEventCooldownMinutes: number;
+  /** 阶段 C：银行利率单次浮动上限（基点 bp，如 25 = 0.25%） */
+  financeMaxRateShiftBp: number;
 };
 
 export type WorldDailyCallStats = {
