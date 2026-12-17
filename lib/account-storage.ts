@@ -224,6 +224,8 @@ function compactLedgerEntry(entry: AccountLedgerEntry): AccountLedgerEntry {
     ...(entry.card ? { card: entry.card.slice(0, 16) } : {}),
     ...(entry.txId ? { txId: entry.txId.slice(0, 24) } : {}),
     ...(entry.gift ? { gift: entry.gift.slice(0, 20) } : {}),
+    ...(entry.cp ? { cp: entry.cp.slice(0, 40) } : {}),
+    ...(entry.participantIds?.length ? { participantIds: entry.participantIds.slice(0, 4) } : {}),
   };
 }
 

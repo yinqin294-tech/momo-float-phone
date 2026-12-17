@@ -1,5 +1,20 @@
 import { kvGet, kvSet, registerKvMigration } from "./kv-db";
 import type { WorldEvent, WorldEventImpact } from "./world-schedule-types";
+import {
+  dedupeEntityIds,
+  extractOwnerUserEntityIds,
+  extractRawCharId,
+  extractRawUserId,
+  makeCharEntityId,
+  makeNpcEntityId,
+  makeUserEntityId,
+  parseEntityId,
+} from "./entity-id";
+import {
+  evaluateWorldEventVisibility,
+  type DataObserver,
+  type VisibilityDecision,
+} from "./data-access";
 
 const WORLD_EVENTS_STORAGE_KEY = "ai_phone_world_events_v1";
 registerKvMigration(WORLD_EVENTS_STORAGE_KEY);
@@ -61,6 +76,24 @@ export function loadRecentWorldEvents(limit = 20): WorldEvent[] {
   return all.slice(-Math.min(limit, WORLD_EVENT_MAX_COUNT));
 }
 
+/** 带观察者参数的世界事件读取入口：按参与方与隐私档位过滤。 */
+export function loadVisibleWorldEvents(
+  observer: DataObserver,
+  limit = 20,
+): Array<{ event: WorldEvent; decision: VisibilityDecision }> {
+  if (limit <= 0) return [];
+  const all = readStoredEvents();
+  const visible: Array<{ event: WorldEvent; decision: VisibilityDecision }> = [];
+  for (let i = all.length - 1; i >= 0 && visible.length < Math.min(limit, WORLD_EVENT_MAX_COUNT); i -= 1) {
+    const event = all[i];
+    const decision = evaluateWorldEventVisibility(event, observer);
+    if (decision.visible) {
+      visible.push({ event, decision });
+    }
+  }
+  return visible.reverse();
+}
+
 export function clearWorldEvents(): void {
   writeStoredEvents([]);
 }
@@ -74,6 +107,19 @@ export function subscribeWorldEvents(listener: WorldEventListener): () => void {
   return () => {
     listeners.delete(listener);
   };
+}
+
+/** 带观察者过滤的世界事件订阅：订阅者只收到对观察者可见的事件及对应隐私判定。 */
+export function subscribeVisibleWorldEvents(
+  observer: DataObserver,
+  listener: (event: WorldEvent, decision: VisibilityDecision) => void,
+): () => void {
+  return subscribeWorldEvents((event) => {
+    const decision = evaluateWorldEventVisibility(event, observer);
+    if (decision.visible) {
+      listener(event, decision);
+    }
+  });
 }
 
 /**
@@ -105,6 +151,29 @@ export function publishWorldEvent(
   });
   if (duplicated) return null;
 
+  const rawParticipants: string[] = [...(input.participantIds ?? [])];
+  if (input.actorId) {
+    if (input.actorType === "user") {
+      const uid = extractRawUserId(input.actorId);
+      if (uid) rawParticipants.push(makeUserEntityId(uid));
+    } else if (input.actorType === "character") {
+      const cid = extractRawCharId(input.actorId);
+      if (cid) rawParticipants.push(makeCharEntityId(cid));
+    } else if (input.actorType === "npc") {
+      const parsed = parseEntityId(input.actorId);
+      rawParticipants.push(parsed.kind === "unknown" ? makeNpcEntityId(input.actorId) : parsed.canonicalId);
+    }
+  }
+  const participantIds = dedupeEntityIds(rawParticipants);
+  const ownerUserIds = dedupeEntityIds([
+    ...(input.ownerUserIds ?? []),
+    ...extractOwnerUserEntityIds(participantIds),
+  ]);
+  const visibility = input.visibility
+    ?? (participantIds.length === 0 && (input.actorType === "global" || input.actorType === "company")
+      ? "public"
+      : "participants");
+
   const event: WorldEvent = {
     id: input.id || `wevt_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
     timestamp,
@@ -118,6 +187,9 @@ export function publishWorldEvent(
     impact: clampImpact(input.impact),
     source: input.source,
     dedupeKey,
+    ...(participantIds.length ? { participantIds } : {}),
+    ...(ownerUserIds.length ? { ownerUserIds } : {}),
+    visibility,
   };
 
   writeStoredEvents([...existing, event]);

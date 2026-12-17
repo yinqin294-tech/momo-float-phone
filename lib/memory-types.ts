@@ -2,6 +2,8 @@
 
 import type { ContentAppId } from "./settings-types";
 
+export type MemoryProvenance = "direct" | "group" | "unknown";
+
 export type MemoryEntry = {
     id: string;
     characterId: string;
@@ -13,6 +15,12 @@ export type MemoryEntry = {
     createdAt: string;
     updatedAt: string;
     sourceMessageIds?: string[];
+    /** 阶段 A 多用户隔离：该记忆归属的主用户实体 ID（user:<id>）；旧记录缺失时回退到角色默认绑定用户并视为来源不明 */
+    ownerUserId?: string;
+    /** 阶段 A 多用户隔离：参与方规范实体 ID 列表 */
+    participantIds?: string[];
+    /** 阶段 A 多用户隔离：来源标记（旧长期记忆缺省时归给角色绑定用户并标记为 "unknown" 来源不明，默认不带入其他用户对话） */
+    provenance?: MemoryProvenance;
     metadata?: Record<string, unknown>;
 };
 

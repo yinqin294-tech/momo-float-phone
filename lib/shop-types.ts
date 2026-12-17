@@ -331,10 +331,16 @@ export type ShopPaymentMethod = {
 
 export type ShopOrder = {
   id: string;
-  /** 订单归属下单账户（user 或 char:<id>） */
+  /** 订单归属下单账户（user:<id> / char:<id>，兼容旧数据 "user"） */
   buyerAccountId: string;
+  /** 阶段 A 多用户隔离：下单所属主用户实体 ID（若买家为用户或其小号，则填 user:<id>） */
+  ownerUserId?: string;
   /** 若寄给某个角色，记录 characterId（用于 char 签收、查手机联动与提示词） */
   recipientCharacterId?: string;
+  /** 阶段 A 多用户隔离：收件人规范实体 ID（user:<id> / char:<id> / npc:<id>） */
+  recipientEntityId?: string;
+  /** 阶段 A 多用户隔离：参与方规范实体 ID 列表（买家 + 付款主卡人 + 收件人） */
+  participantIds?: string[];
   storeId: string;
   storeName: string;
   items: ShopOrderItem[];
@@ -404,6 +410,10 @@ export type ShopPayForMeRequest = {
   id: string;
   requesterCharacterId: string;
   requesterName: string;
+  /** 阶段 A 多用户隔离：被请求代付的主用户实体 ID（user:<id>） */
+  targetUserId?: string;
+  /** 阶段 A 多用户隔离：参与方规范实体 ID 列表 */
+  participantIds?: string[];
   productName: string;
   skuName: string;
   unitPrice: number;

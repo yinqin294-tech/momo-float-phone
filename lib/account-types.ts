@@ -3,21 +3,28 @@
 
 export type AccountOwnerKind = "user" | "character";
 
+/** 旧版单用户全局账户 ID；阶段 B/C 完成迁移前保留兼容，新多用户账户格式为 `user:<userIdentityId>`。 */
 export const USER_ACCOUNT_ID = "user";
 
-export function getUserAccountId(): string {
-  return USER_ACCOUNT_ID;
+export function getUserAccountId(userId?: string | null): string {
+  const clean = typeof userId === "string" ? userId.trim() : "";
+  if (!clean || clean === USER_ACCOUNT_ID) return USER_ACCOUNT_ID;
+  return clean.startsWith("user:") ? clean : `user:${clean}`;
 }
 
 export function getCharAccountId(characterId: string): string {
-  return `char:${characterId}`;
+  return characterId.startsWith("char:") ? characterId : `char:${characterId}`;
 }
 
-export function parseAccountId(accountId: string): { kind: AccountOwnerKind; characterId?: string } {
+export function parseAccountId(accountId: string): { kind: AccountOwnerKind; userId?: string; characterId?: string; isLegacyUser?: boolean } {
   if (accountId.startsWith("char:")) {
     return { kind: "character", characterId: accountId.slice(5) };
   }
-  return { kind: "user" };
+  if (accountId.startsWith("user:")) {
+    const userId = accountId.slice(5).trim();
+    return { kind: "user", userId: userId || undefined };
+  }
+  return { kind: "user", isLegacyUser: true };
 }
 
 export type WealthTierTag = "tight" | "modest" | "comfortable" | "affluent" | "wealthy";
@@ -171,6 +178,10 @@ export type AccountLedgerEntry = {
   txId?: string;
   /** 礼物商品名 */
   gift?: string;
+  /** 阶段 A 多用户隔离：交易对手实体 ID（user:<id> / char:<id> / npc:<id>），保持热数据紧凑 */
+  cp?: string;
+  /** 阶段 A 多用户隔离：参与方实体 ID 列表 */
+  participantIds?: string[];
 };
 
 export type SubCardHolderType = "user" | "character" | "npc";
@@ -180,9 +191,11 @@ export type SubCard = {
   /** 脱敏卡号，如 "6222 **** 8801" */
   cardNumber: string;
   holderType: SubCardHolderType;
-  /** user 为 "user"，角色为 characterId，NPC 为 slug */
+  /** 持卡人 ID：新数据对用户记真实 userId（或 user:<id>），角色为 characterId，NPC 为 slug；兼容旧数据 "user" */
   holderId: string;
   holderName: string;
+  /** 阶段 A 多用户隔离：参与方实体 ID 列表（主卡人 + 持卡人） */
+  participantIds?: string[];
   /** 月额度（正整数） */
   monthlyLimit: number;
   /** 单笔上限（正整数） */
@@ -204,6 +217,8 @@ export type SubCardProposal = {
   holderType: SubCardHolderType;
   holderId: string;
   holderName: string;
+  /** 阶段 A 多用户隔离：参与方实体 ID 列表 */
+  participantIds?: string[];
   monthlyLimit: number;
   singleLimit: number;
   note: string;
@@ -219,6 +234,12 @@ export type UnifiedTransaction = {
   id: string;
   fromAccountId: string;
   toAccountId: string;
+  /** 阶段 A 多用户隔离：发起方规范实体 ID（如 user:<id> / char:<id>） */
+  fromEntityId?: string;
+  /** 阶段 A 多用户隔离：接收方规范实体 ID（如 user:<id> / char:<id>） */
+  toEntityId?: string;
+  /** 阶段 A 多用户隔离：参与方规范实体 ID 列表 */
+  participantIds?: string[];
   fromName: string;
   toName: string;
   amount: number;
@@ -239,6 +260,10 @@ export type UserPaymentRequest = {
   id: string;
   requesterAccountId: string;
   requesterName: string;
+  /** 阶段 A 多用户隔离：目标付款用户实体 ID（user:<id>） */
+  targetUserId?: string;
+  /** 阶段 A 多用户隔离：参与方规范实体 ID 列表 */
+  participantIds?: string[];
   amount: number;
   kind: "collect" | "pay_for_me" | "gift_confirm";
   title: string;

@@ -30,6 +30,8 @@ import {
   type UnifiedTransaction,
   type UserPaymentRequest,
 } from "./account-types";
+import { getActiveUserEntityId } from "./chat-scope-storage";
+import { dedupeEntityIds, makeCharEntityId, makeUserEntityId } from "./entity-id";
 import {
   confirmIouProposal,
   depositToDemand,
@@ -48,6 +50,33 @@ const PASSWORD_LOCK_MS = 10 * 60 * 1000;
 const PASSWORD_UNLOCK_WINDOW_MS = 15 * 60 * 1000;
 
 // ── 统一交易账本：转账 / 红包 / 礼物（严格资金守恒） ─────────────────────────────
+
+/** 将账户 ID（含旧 "user" 与新 "user:<id>" / "char:<id>"）解析为规范实体 ID，供新写入交易记录参与方。 */
+function resolveTxEntityId(accountId: string): string | undefined {
+  const parsed = parseAccountId(accountId);
+  if (parsed.kind === "character" && parsed.characterId) {
+    return makeCharEntityId(parsed.characterId);
+  }
+  if (parsed.kind === "user" && parsed.userId) {
+    return makeUserEntityId(parsed.userId);
+  }
+  return getActiveUserEntityId() || undefined;
+}
+
+function buildTxOwnershipFields(fromAccountId: string, toAccountId: string): {
+  fromEntityId?: string;
+  toEntityId?: string;
+  participantIds?: string[];
+} {
+  const fromEntityId = resolveTxEntityId(fromAccountId);
+  const toEntityId = resolveTxEntityId(toAccountId);
+  const participantIds = dedupeEntityIds([fromEntityId, toEntityId]);
+  return {
+    ...(fromEntityId ? { fromEntityId } : {}),
+    ...(toEntityId ? { toEntityId } : {}),
+    ...(participantIds.length ? { participantIds } : {}),
+  };
+}
 
 export type SendTransactionResult = {
   ok: boolean;
@@ -87,12 +116,14 @@ export function sendTransfer(params: {
   const note = (params.note || "转账").trim().slice(0, 40);
   const needsAccept =
     params.requireAcceptance ?? (params.fromAccountId !== USER_ACCOUNT_ID && params.toAccountId === USER_ACCOUNT_ID);
+  const txOwnership = buildTxOwnershipFields(fromHot.id, toHot.id);
 
   if (needsAccept) {
     const tx: UnifiedTransaction = {
       id: txId,
       fromAccountId: fromHot.id,
       toAccountId: toHot.id,
+      ...txOwnership,
       fromName: fromHot.ownerName,
       toName: toHot.ownerName,
       amount,
@@ -111,6 +142,8 @@ export function sendTransfer(params: {
       n: `转账给${toHot.ownerName}（待领）`,
       src: "transfer",
       txId,
+      ...(txOwnership.toEntityId ? { cp: txOwnership.toEntityId } : {}),
+      ...(txOwnership.participantIds ? { participantIds: txOwnership.participantIds } : {}),
     };
     const savedFrom = saveAccountHot(
       {
@@ -141,6 +174,7 @@ export function sendTransfer(params: {
     id: txId,
     fromAccountId: fromHot.id,
     toAccountId: toHot.id,
+    ...txOwnership,
     fromName: fromHot.ownerName,
     toName: toHot.ownerName,
     amount,
@@ -160,6 +194,8 @@ export function sendTransfer(params: {
     n: `转账给${toHot.ownerName}${note && note !== "转账" ? `·${note}` : ""}`,
     src: "transfer",
     txId,
+    ...(txOwnership.toEntityId ? { cp: txOwnership.toEntityId } : {}),
+    ...(txOwnership.participantIds ? { participantIds: txOwnership.participantIds } : {}),
   };
   const inEntry: AccountLedgerEntry = {
     id: generateAccountRecordId("tr"),
@@ -170,6 +206,8 @@ export function sendTransfer(params: {
     n: `收到${fromHot.ownerName}转账${note && note !== "转账" ? `·${note}` : ""}`,
     src: "transfer",
     txId,
+    ...(txOwnership.fromEntityId ? { cp: txOwnership.fromEntityId } : {}),
+    ...(txOwnership.participantIds ? { participantIds: txOwnership.participantIds } : {}),
   };
   const savedFrom = saveAccountHot(
     {
@@ -218,10 +256,12 @@ export function sendRedPacket(params: {
   const txId = generateAccountRecordId("rp");
   const note = (params.note || "恭喜发财，大吉大利").trim().slice(0, 40);
 
+  const txOwnership = buildTxOwnershipFields(fromHot.id, toHot.id);
   const tx: UnifiedTransaction = {
     id: txId,
     fromAccountId: fromHot.id,
     toAccountId: toHot.id,
+    ...txOwnership,
     fromName: fromHot.ownerName,
     toName: toHot.ownerName,
     amount,
@@ -242,6 +282,8 @@ export function sendRedPacket(params: {
     n: `发红包给${toHot.ownerName}（待领）`,
     src: "red_packet",
     txId,
+    ...(txOwnership.toEntityId ? { cp: txOwnership.toEntityId } : {}),
+    ...(txOwnership.participantIds ? { participantIds: txOwnership.participantIds } : {}),
   };
 
   const savedFrom = saveAccountHot(
@@ -305,6 +347,7 @@ export function sendGift(params: {
   const note = (params.note || `送你${giftName}`).trim().slice(0, 40);
   const needsAccept =
     params.requireAcceptance ?? (params.fromAccountId !== USER_ACCOUNT_ID && params.toAccountId === USER_ACCOUNT_ID);
+  const txOwnership = buildTxOwnershipFields(fromHot.id, toHot.id);
 
   const outEntry: AccountLedgerEntry = {
     id: generateAccountRecordId("gf"),
@@ -316,6 +359,8 @@ export function sendGift(params: {
     src: "gift",
     txId,
     gift: giftName,
+    ...(txOwnership.toEntityId ? { cp: txOwnership.toEntityId } : {}),
+    ...(txOwnership.participantIds ? { participantIds: txOwnership.participantIds } : {}),
   };
 
   if (needsAccept) {
@@ -323,6 +368,7 @@ export function sendGift(params: {
       id: txId,
       fromAccountId: fromHot.id,
       toAccountId: toHot.id,
+      ...txOwnership,
       fromName: fromHot.ownerName,
       toName: toHot.ownerName,
       amount,
@@ -362,6 +408,7 @@ export function sendGift(params: {
     id: txId,
     fromAccountId: fromHot.id,
     toAccountId: toHot.id,
+    ...txOwnership,
     fromName: fromHot.ownerName,
     toName: toHot.ownerName,
     amount,
@@ -383,6 +430,8 @@ export function sendGift(params: {
     src: "gift",
     txId,
     gift: giftName,
+    ...(txOwnership.fromEntityId ? { cp: txOwnership.fromEntityId } : {}),
+    ...(txOwnership.participantIds ? { participantIds: txOwnership.participantIds } : {}),
   };
   const savedFrom = saveAccountHot(
     {
@@ -453,6 +502,8 @@ export function acceptUnifiedTx(txId: string, receiverAccountId: string): SendTr
     src: tx.type,
     txId: tx.id,
     ...(tx.giftName ? { gift: tx.giftName } : {}),
+    ...(tx.fromEntityId ? { cp: tx.fromEntityId } : {}),
+    ...(tx.participantIds?.length ? { participantIds: tx.participantIds } : {}),
   };
 
   const hasReceiverPending = receiverHot.pendingTxs.some(item => item.id === tx.id);
@@ -515,6 +566,8 @@ export function declineUnifiedTx(txId: string, receiverAccountId: string): SendT
     src: tx.type,
     txId: tx.id,
     ...(tx.giftName ? { gift: tx.giftName } : {}),
+    ...(tx.toEntityId ? { cp: tx.toEntityId } : {}),
+    ...(tx.participantIds?.length ? { participantIds: tx.participantIds } : {}),
   };
 
   const updatedSenderLedger = senderHot.ledger.map(entry => {

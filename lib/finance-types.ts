@@ -81,9 +81,13 @@ export type FinanceContract = {
   kind: ContractKind;
   /** 对手方类型 */
   counterpartyKind: CounterpartyKind;
-  /** 对手方标识：bank 为 "bank"，角色为 "char:<id>"，用户为 "user"，NPC 为 "npc:<name>" */
+  /** 对手方标识：bank 为 "bank"，角色为 "char:<id>"，用户为 "user:<id>"（兼容旧 "user"），NPC 为 "npc:<name>" */
   counterpartyId: string;
   counterpartyName: string;
+  /** 阶段 A 多用户隔离：合约归属主用户实体 ID（若本账户或对手方为用户） */
+  ownerUserId?: string;
+  /** 阶段 A 多用户隔离：参与方规范实体 ID 列表 */
+  participantIds?: string[];
   /** 借条/贷款方向：当 kind 为 iou 时，borrow 表示本账户是借款人（负债），lend 表示本账户是出借人（债权）；loan 恒为 borrow */
   direction?: "borrow" | "lend";
   /** 原始本金（正整数） */
@@ -133,6 +137,8 @@ export type IouProposal = {
   /** 借款方账户 ID */
   borrowerAccountId: string;
   borrowerName: string;
+  /** 阶段 A 多用户隔离：参与方规范实体 ID 列表 */
+  participantIds?: string[];
   principal: number;
   annualRate: number;
   termDays: number;

@@ -35,12 +35,14 @@ export type WorldScheduleEventTag = {
 export type WorldEventSource = "schedule" | "story" | "chat" | "global";
 
 /** 世界事件总线标准载荷：谁在何时何地发生了什么、带什么影响标签 */
+export type WorldEventVisibility = "public" | "participants";
+
 export type WorldEvent = {
   id: string;
   timestamp: string;
   actorId?: string;
   actorName?: string;
-  actorType: "character" | "npc" | "company" | "global";
+  actorType: "user" | "character" | "npc" | "company" | "global";
   locationNodeId?: string;
   locationName?: string;
   type: string;
@@ -48,6 +50,12 @@ export type WorldEvent = {
   impact?: WorldEventImpact;
   source: WorldEventSource;
   dedupeKey?: string;
+  /** 阶段 A 多用户隔离：参与方规范实体 ID 列表（如 ["user:id1", "char:c1"]） */
+  participantIds?: string[];
+  /** 阶段 A 多用户隔离：涉及的主用户实体 ID 列表（小号自动归一到主用户） */
+  ownerUserIds?: string[];
+  /** 可见性范围：public=世界公开事件（如天气/股价/宏观）；participants=仅参与方及按隐私允许的观察者可见 */
+  visibility?: WorldEventVisibility;
 };
 
 /** 可用地点节点（来自面对面地图标点或角色常去池兜底） */

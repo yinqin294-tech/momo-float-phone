@@ -14,7 +14,29 @@ import { emitChatPluginEvent, runChatPluginTransformSync } from "./chat-plugin-h
 import { parseAIResponse } from "./rich-message-parser";
 import { extractTextToolDirectiveText } from "./text-tool-protocol";
 import { findUserAvatarChangeIntent, inferAvatarDecisionFromReply } from "./chat-avatar-intent";
-import { loadChatScope, resolveChatAccountUserIdentity } from "./chat-scope-storage";
+import {
+    getActiveChatActor,
+    getActiveUserEntityId,
+    loadChatScope,
+    resolveChatAccountUserIdentity,
+    resolveDefaultUserIdForCharacter,
+} from "./chat-scope-storage";
+import {
+    dedupeEntityIds,
+    extractOwnerUserEntityIds,
+    makeAltEntityId,
+    makeCharEntityId,
+    makeUserEntityId,
+    parseEntityId,
+    resolveOwnerUserEntityId,
+} from "./entity-id";
+import {
+    filterSessionsForObserver,
+    gateSessionMessagesForObserver,
+    resolveSessionOwnership,
+    type DataObserver,
+    type VisibilityDecision,
+} from "./data-access";
 import { preserveChatMessagesToShortTermMemory } from "./short-term-memory-preserve";
 import type { Character } from "./character-types";
 import type { ChineseThinkingPromptLength } from "./chinese-thinking-prompt";
@@ -120,6 +142,13 @@ export type ChatSession = {
     groupMutes?: Record<string, string>; // (characterId | "self") → mute expiry ISO
     allowAdminActionsOnUser?: boolean; // characters may kick/mute the user (default off)
     isSpectator?: boolean; // 围观群：用户不在群内，只能生成/线下
+    // 阶段 A 多用户隔离：会话级真实参与方与归属主用户（新会话自动写入；旧会话读取时自动回退默认绑定用户）
+    /** 规范实体参与方列表（如 ["user:id1", "char:c1"] 或 ["alt:a1", "char:c1"]；群聊可混合 user/alt/char/npc） */
+    entityParticipantIds?: string[];
+    /** 涉及的主用户规范实体 ID 列表（小号马甲自动归属到所属主用户） */
+    ownerUserIds?: string[];
+    /** 创建该会话的主用户规范实体 ID（"user:<id>"） */
+    createdByUserId?: string;
 };
 
 export type ChatMessageStatus = "sending" | "sent" | "read" | "failed" | "rejected";
@@ -365,6 +394,15 @@ export type ChatMessage = {
     // Group chat fields
     senderCharacterId?: string; // which character sent this assistant message in a group chat
     senderName?: string; // cached display name to avoid repeated lookups
+    // 阶段 A 多用户隔离：消息级真实发送者/接收者/参与方实体 ID（新消息自动写入，不再依赖固定 "user"）
+    /** 发送者规范实体 ID（"user:<id>" / "alt:<id>" / "char:<id>" / "npc:<id>" / "system"） */
+    senderId?: string;
+    /** 若发送者是用户或其聊天小号，记录所属主用户规范实体 ID（"user:<id>"） */
+    senderOwnerUserId?: string;
+    /** 接收方规范实体 ID 列表 */
+    recipientIds?: string[];
+    /** 该消息涉及的参与方规范实体 ID 列表（默认继承自所属会话） */
+    participantIds?: string[];
 };
 
 export type MeetingInviteCardConfig = {
@@ -1541,16 +1579,81 @@ export function saveChatSessions(sessions: ChatSession[]) {
     else dbPutSessions(refreshed.items);
 }
 
+/** 为新建单聊/群聊推导规范参与方实体列表与主用户归属（小号写 alt:<id> 且同步记所属主用户）。 */
+function buildNewSessionOwnershipFields(params: {
+    isGroup: boolean;
+    contactId: string;
+    characterParticipantIds?: string[];
+    chatAccountId?: string;
+    isSpectator?: boolean;
+}): Pick<ChatSession, "entityParticipantIds" | "ownerUserIds" | "createdByUserId"> {
+    const actor = getActiveChatActor();
+    // 新建会话默认的“我”：优先当前操作用户，未选定时降级回退角色默认绑定用户
+    const fallbackUid = !params.isGroup
+        ? resolveDefaultUserIdForCharacter(params.contactId, "chat")
+        : resolveDefaultUserIdForCharacter(undefined, "group_chat");
+    const altOwnerEntity = params.chatAccountId
+        ? resolveOwnerUserEntityId(makeAltEntityId(params.chatAccountId))
+        : null;
+    const ownerUserEntity = altOwnerEntity
+        || actor.ownerUserEntityId
+        || (fallbackUid ? makeUserEntityId(fallbackUid) : null);
+    const userActorEntity = params.chatAccountId
+        ? makeAltEntityId(params.chatAccountId)
+        : ownerUserEntity;
+
+    if (params.isGroup) {
+        const charEntities = (params.characterParticipantIds || []).map(id => {
+            const parsed = parseEntityId(id);
+            return parsed.kind === "unknown" ? makeCharEntityId(id) : parsed.canonicalId;
+        });
+        const entityParticipantIds = dedupeEntityIds([
+            ...(params.isSpectator ? [] : (userActorEntity ? [userActorEntity] : [])),
+            ...charEntities,
+        ]);
+        const ownerUserIds = dedupeEntityIds([
+            ...(ownerUserEntity ? [ownerUserEntity] : []),
+            ...extractOwnerUserEntityIds(entityParticipantIds),
+        ]);
+        return {
+            ...(entityParticipantIds.length ? { entityParticipantIds } : {}),
+            ...(ownerUserIds.length ? { ownerUserIds } : {}),
+            ...(ownerUserEntity ? { createdByUserId: ownerUserEntity } : {}),
+        };
+    }
+
+    const peerParsed = parseEntityId(params.contactId);
+    const peerEntity = peerParsed.kind === "unknown"
+        ? makeCharEntityId(params.contactId)
+        : peerParsed.canonicalId;
+    const entityParticipantIds = dedupeEntityIds([userActorEntity, peerEntity]);
+    const ownerUserIds = dedupeEntityIds([
+        ...(ownerUserEntity ? [ownerUserEntity] : []),
+        ...extractOwnerUserEntityIds(entityParticipantIds),
+    ]);
+    return {
+        ...(entityParticipantIds.length ? { entityParticipantIds } : {}),
+        ...(ownerUserIds.length ? { ownerUserIds } : {}),
+        ...(ownerUserEntity ? { createdByUserId: ownerUserEntity } : {}),
+    };
+}
+
 export function createOrGetSession(contactId: string, chatAccountId: string | null = loadChatScope().chatAccountId): ChatSession {
     const sessions = loadChatSessions();
     const normalizedAccountId = chatAccountId || undefined;
     const existing = sessions.find(s => s.contactId === contactId && (s.chatAccountId || undefined) === normalizedAccountId);
     if (existing) return existing;
 
+    const ownership = buildNewSessionOwnershipFields({
+        isGroup: false,
+        contactId,
+        chatAccountId: normalizedAccountId,
+    });
     const newSession: ChatSession = {
         id: `sess_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
         contactId,
         ...(normalizedAccountId ? { chatAccountId: normalizedAccountId } : {}),
+        ...ownership,
         unreadCount: 0,
         updatedAt: new Date().toISOString(),
         isPinned: false,
@@ -1565,10 +1668,18 @@ export function createGroupSession(groupName: string, participantIds: string[], 
     const sessions = loadChatSessions();
     const isSpectator = options?.isSpectator === true;
     const chatAccountId = loadChatScope().chatAccountId || undefined;
+    const ownership = buildNewSessionOwnershipFields({
+        isGroup: true,
+        contactId: "",
+        characterParticipantIds: participantIds,
+        chatAccountId,
+        isSpectator,
+    });
     const newSession: ChatSession = {
         id: `sess_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
         contactId: `group_${Date.now()}`, // synthetic contactId for group
         ...(chatAccountId ? { chatAccountId } : {}),
+        ...ownership,
         unreadCount: 0,
         updatedAt: new Date().toISOString(),
         isPinned: false,
@@ -1584,6 +1695,25 @@ export function createGroupSession(groupName: string, participantIds: string[], 
     };
     saveChatSessions([newSession, ...sessions]);
     return newSession;
+}
+
+/** 统一观察者入口（会话级一次判定，不逐条消息评估）：读取对观察者可见的会话列表。 */
+export function loadChatSessionsForObserver(
+    observer: DataObserver,
+): Array<{ session: ChatSession; decision: VisibilityDecision }> {
+    return filterSessionsForObserver(loadChatSessions(), observer);
+}
+
+/** 统一观察者入口（会话级一次判定）：读取对观察者可见的会话消息。 */
+export function loadChatMessagesForObserver(
+    sessionId: string,
+    observer: DataObserver,
+    limit?: number,
+): { decision: VisibilityDecision | null; messages: ChatMessage[] } {
+    const session = _sessionsCache.find(item => item.id === sessionId);
+    if (!session) return { decision: null, messages: [] };
+    const rawMessages = loadChatMessages(sessionId, limit);
+    return gateSessionMessagesForObserver(session, rawMessages, observer);
 }
 
 function preserveDeletedChatMessages(
@@ -1671,10 +1801,53 @@ export function pushChatMessage(msg: Omit<ChatMessage, "id" | "createdAt" | "sta
         order: getNextMessageOrder(msg.sessionId),
         status: msg.status || "sent"
     };
+    const ownerSession = _sessionsCache.find(item => item.id === msg.sessionId);
     if (newMsg.role === "user" && !newMsg.senderName) {
-        const owner = _sessionsCache.find(item => item.id === msg.sessionId);
-        const identity = resolveChatAccountUserIdentity(owner?.chatAccountId, owner?.isGroup ? undefined : owner?.contactId, owner?.isGroup ? "group_chat" : "chat");
-        newMsg.senderName = identity?.name || owner?.userNickname || "用户";
+        const identity = resolveChatAccountUserIdentity(ownerSession?.chatAccountId, ownerSession?.isGroup ? undefined : ownerSession?.contactId, ownerSession?.isGroup ? "group_chat" : "chat");
+        newMsg.senderName = identity?.name || ownerSession?.userNickname || "用户";
+    }
+
+    // 阶段 A 多用户隔离：为新写入消息自动补齐真实 senderId / senderOwnerUserId / recipientIds / participantIds
+    if (ownerSession) {
+        const sessionOwnership = resolveSessionOwnership(ownerSession);
+        if (!newMsg.participantIds?.length && sessionOwnership.participantIds.length > 0) {
+            newMsg.participantIds = sessionOwnership.participantIds;
+        }
+        if (!newMsg.senderId) {
+            if (newMsg.role === "user") {
+                const actor = getActiveChatActor();
+                if (ownerSession.chatAccountId) {
+                    newMsg.senderId = makeAltEntityId(ownerSession.chatAccountId);
+                    newMsg.senderOwnerUserId = resolveOwnerUserEntityId(newMsg.senderId)
+                        || actor.ownerUserEntityId
+                        || sessionOwnership.ownerUserIds[0];
+                } else {
+                    const userEntity = actor.ownerUserEntityId
+                        || sessionOwnership.ownerUserIds[0]
+                        || getActiveUserEntityId();
+                    if (userEntity) {
+                        newMsg.senderId = userEntity;
+                        newMsg.senderOwnerUserId = userEntity;
+                    }
+                }
+            } else if (newMsg.role === "assistant") {
+                const charId = newMsg.senderCharacterId || (!ownerSession.isGroup ? ownerSession.contactId : "");
+                if (charId) {
+                    const parsed = parseEntityId(charId);
+                    newMsg.senderId = parsed.kind === "unknown" ? makeCharEntityId(charId) : parsed.canonicalId;
+                }
+            } else if (newMsg.role === "system") {
+                newMsg.senderId = "system";
+            }
+        } else if (!newMsg.senderOwnerUserId) {
+            const ownerEntity = resolveOwnerUserEntityId(newMsg.senderId);
+            if (ownerEntity) newMsg.senderOwnerUserId = ownerEntity;
+        }
+        if (!newMsg.recipientIds?.length && sessionOwnership.participantIds.length > 0) {
+            newMsg.recipientIds = newMsg.senderId
+                ? sessionOwnership.participantIds.filter(id => id !== newMsg.senderId)
+                : sessionOwnership.participantIds;
+        }
     }
 
     // 聊天插件织入点：消息落库前同步改写（全部消息路径都会经过这里）

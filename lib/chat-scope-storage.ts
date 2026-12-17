@@ -3,17 +3,37 @@ import { kvGet, kvSet, registerKvMigration } from "./kv-db";
 import { loadBindingConfig, loadUserIdentities, resolveBinding, resolveUserIdentity } from "./settings-storage";
 import type { UserIdentity } from "@/components/settings/user-identity";
 import { findChatAltAccount, resolveChatAltAccountIdentity } from "./chat-alt-account-storage";
+import { makeAltEntityId, makeUserEntityId } from "./entity-id";
 
 const CHAT_SCOPE_KEY = "ai_phone_chat_scope_v1";
 export const CHAT_SCOPE_UPDATED_EVENT = "chat-scope-updated";
+/** 当前操作用户切换事件（由本模块作为全 App 唯一真相源统一派发）。 */
+export const ACTIVE_USER_UPDATED_EVENT = "active-user-updated";
 
 registerKvMigration(CHAT_SCOPE_KEY);
 
 export type ChatScopeState = {
+    /** 当前操作用户的主身份 ID；null 表示回退至全局默认/首个用户身份（兼容旧状态与筛选重置）。 */
     userIdentityId: string | null;
     worldId: string | null;
-    /** null=主号；有值时聊天、好友与用户动态进入该小号的独立空间。 */
+    /** null=主号；有值时聊天、好友与用户动态进入该小号的独立空间（马甲仍归属其 userIdentityId 主用户）。 */
     chatAccountId: string | null;
+};
+
+/** 当前操作者在聊天/全 App 中的完整身份上下文。 */
+export type ActiveChatActor = {
+    /** 所属主用户裸 ID（钱包、订单、金融、隐私统一归属该用户） */
+    ownerUserId: string | null;
+    /** 所属主用户实体 ID："user:<ownerUserId>" */
+    ownerUserEntityId: string | null;
+    /** 当前聊天/群聊发言参与方实体 ID：主号为 "user:<ownerUserId>"，小号为 "alt:<chatAccountId>" */
+    actorEntityId: string | null;
+    /** 若当前使用小号马甲，则为小号 ID；主号为 null */
+    chatAccountId: string | null;
+    /** 当前生效的展示身份资料（小号时为小号人设，主号时为主用户身份） */
+    identity: UserIdentity | null;
+    /** 所属主用户的完整身份资料 */
+    ownerIdentity: UserIdentity | null;
 };
 
 export const DEFAULT_CHAT_SCOPE: ChatScopeState = {
@@ -21,6 +41,27 @@ export const DEFAULT_CHAT_SCOPE: ChatScopeState = {
     worldId: null,
     chatAccountId: null,
 };
+
+let _scopeCache: ChatScopeState | null = null;
+let _scopeRevision = 0;
+let _scopeListenersBound = false;
+
+function ensureScopeCacheListeners(): void {
+    if (_scopeListenersBound || typeof window === "undefined") return;
+    _scopeListenersBound = true;
+    const invalidate = () => {
+        _scopeCache = null;
+        _scopeRevision += 1;
+    };
+    window.addEventListener("user-identities-updated", invalidate);
+    window.addEventListener("character-worlds-updated", invalidate);
+    window.addEventListener("chat-alt-accounts-updated", invalidate);
+}
+
+/** 供缓存层检测当前操作用户/作用域是否变更。 */
+export function getChatScopeRevision(): number {
+    return _scopeRevision;
+}
 
 function normalizeScope(value: Partial<ChatScopeState> | null | undefined): ChatScopeState {
     const identities = loadUserIdentities();
@@ -42,25 +83,142 @@ function normalizeScope(value: Partial<ChatScopeState> | null | undefined): Chat
 
 export function loadChatScope(): ChatScopeState {
     if (typeof window === "undefined") return DEFAULT_CHAT_SCOPE;
+    ensureScopeCacheListeners();
+    if (_scopeCache) return _scopeCache;
     try {
         const raw = kvGet(CHAT_SCOPE_KEY);
-        return normalizeScope(raw ? JSON.parse(raw) as Partial<ChatScopeState> : null);
+        _scopeCache = normalizeScope(raw ? JSON.parse(raw) as Partial<ChatScopeState> : null);
+        return _scopeCache;
     } catch {
+        _scopeCache = DEFAULT_CHAT_SCOPE;
         return DEFAULT_CHAT_SCOPE;
     }
 }
 
 export function saveChatScope(scope: ChatScopeState): ChatScopeState {
     const normalized = normalizeScope(scope);
+    _scopeCache = normalized;
+    _scopeRevision += 1;
     if (typeof window !== "undefined") {
         kvSet(CHAT_SCOPE_KEY, JSON.stringify(normalized));
         window.dispatchEvent(new CustomEvent(CHAT_SCOPE_UPDATED_EVENT, { detail: normalized }));
+        window.dispatchEvent(new CustomEvent(ACTIVE_USER_UPDATED_EVENT, {
+            detail: {
+                scope: normalized,
+                activeUserId: getActiveUserId(normalized),
+                activeUserEntityId: getActiveUserEntityId(normalized),
+            },
+        }));
     }
     return normalized;
 }
 
 export function clearChatScope(): ChatScopeState {
     return saveChatScope(DEFAULT_CHAT_SCOPE);
+}
+
+/**
+ * 全 App 唯一「当前操作用户」主身份解析：
+ * - 若当前处于聊天小号，返回该小号所属的主用户身份；
+ * - 若已在作用域中选中用户身份，返回该身份；
+ * - 否则回退到全局默认绑定的身份 / 首个用户身份。
+ * 注意：不再受对方角色或具体 APP 覆盖影响，“我是谁”只由当前操作用户决定。
+ */
+export function getActiveUserIdentity(scope = loadChatScope()): UserIdentity | null {
+    const identities = loadUserIdentities();
+    if (identities.length === 0) return null;
+
+    if (scope.chatAccountId) {
+        const alt = findChatAltAccount(scope.chatAccountId);
+        if (alt && !alt.deletedAt) {
+            const owner = identities.find(identity => identity.id === alt.userIdentityId);
+            if (owner) return owner;
+        }
+    }
+    if (scope.userIdentityId) {
+        const selected = identities.find(identity => identity.id === scope.userIdentityId);
+        if (selected) return selected;
+    }
+    const globalDefaultId = loadBindingConfig().globalDefaults.userIdentityId;
+    if (globalDefaultId) {
+        const found = identities.find(identity => identity.id === globalDefaultId);
+        if (found) return found;
+    }
+    return identities[0];
+}
+
+/** 返回当前操作用户的主身份裸 ID（如 "identity-1"）。 */
+export function getActiveUserId(scope = loadChatScope()): string | null {
+    return getActiveUserIdentity(scope)?.id ?? null;
+}
+
+/** 返回当前操作用户的规范实体 ID（如 "user:identity-1"）。 */
+export function getActiveUserEntityId(scope = loadChatScope()): string | null {
+    const id = getActiveUserId(scope);
+    return id ? makeUserEntityId(id) : null;
+}
+
+/**
+ * 切换全局当前操作用户。
+ * - 若传入主用户 ID 与当前小号所属用户不一致，会自动切回主号，避免跨用户挂着别的小号。
+ */
+export function setActiveUserIdentity(
+    userIdentityId: string | null,
+    options?: { chatAccountId?: string | null; worldId?: string | null },
+): ChatScopeState {
+    const current = loadChatScope();
+    let nextChatAccountId = options?.chatAccountId !== undefined ? options.chatAccountId : current.chatAccountId;
+    if (nextChatAccountId) {
+        const alt = findChatAltAccount(nextChatAccountId);
+        if (!alt || alt.deletedAt || (userIdentityId && alt.userIdentityId !== userIdentityId)) {
+            nextChatAccountId = null;
+        }
+    }
+    return saveChatScope({
+        userIdentityId,
+        chatAccountId: nextChatAccountId,
+        worldId: options?.worldId !== undefined ? options.worldId : current.worldId,
+    });
+}
+
+/**
+ * 获取当前操作者在聊天/群聊中的完整行动者信息：
+ * - 主号：actorEntityId = "user:<ownerUserId>"，ownerUserEntityId = "user:<ownerUserId>"；
+ * - 小号：actorEntityId = "alt:<chatAccountId>"，ownerUserEntityId = "user:<ownerUserId>"。
+ */
+export function getActiveChatActor(scope = loadChatScope()): ActiveChatActor {
+    const ownerIdentity = getActiveUserIdentity(scope);
+    const ownerUserId = ownerIdentity?.id ?? null;
+    const ownerUserEntityId = ownerUserId ? makeUserEntityId(ownerUserId) : null;
+    const alt = scope.chatAccountId ? findChatAltAccount(scope.chatAccountId) : null;
+    if (alt && !alt.deletedAt) {
+        const altIdentity = resolveChatAltAccountIdentity(alt.id);
+        return {
+            ownerUserId,
+            ownerUserEntityId,
+            actorEntityId: makeAltEntityId(alt.id),
+            chatAccountId: alt.id,
+            identity: altIdentity || ownerIdentity,
+            ownerIdentity,
+        };
+    }
+    return {
+        ownerUserId,
+        ownerUserEntityId,
+        actorEntityId: ownerUserEntityId,
+        chatAccountId: null,
+        identity: ownerIdentity,
+        ownerIdentity,
+    };
+}
+
+/**
+ * 降级后的级联绑定入口：
+ * 仅用于「新建会话时默认的“我”」以及「阶段 A/B 缺少参与方字段的旧数据默认归属」，
+ * 不再作为全 App 当前操作用户的决定源。
+ */
+export function resolveDefaultUserIdForCharacter(characterId?: string, appId = "chat"): string | null {
+    return resolveBoundUserIdentityId(characterId, appId);
 }
 
 export function resolveChatScopeUserIdentity(characterId?: string, appId = "chat"): UserIdentity | null {
