@@ -32,7 +32,13 @@ export function ShopShareModal({
   const [error, setError] = useState<string | null>(null);
   const [sentInfo, setSentInfo] = useState<{ sessionId: string; title: string } | null>(null);
 
-  const shareContext = useMemo(() => listShopShareTargets(), []);
+  const shareContext = useMemo(() => {
+    try {
+      return listShopShareTargets();
+    } catch {
+      return { actorEntityId: null, actorLabel: "当前用户", targets: [] };
+    }
+  }, []);
   const swatch = useMemo(
     () => getProductSwatch(product.toneIdx, product.categoryId),
     [product.toneIdx, product.categoryId],

@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { Component, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 import {
   AlertCircle,
   Check,
@@ -120,6 +120,74 @@ function isBlackMarketSearchTrigger(value: string): boolean {
   return value.trim().toLowerCase().replace(/\s+/g, " ") === "black market";
 }
 
+class ShopViewErrorBoundary extends Component<
+  { resetKey?: string; onRecover?: () => void; children: ReactNode },
+  { hasError: boolean; message: string }
+> {
+  state = { hasError: false, message: "" };
+
+  static getDerivedStateFromError(error: unknown) {
+    return {
+      hasError: true,
+      message: error instanceof Error ? error.message : String(error ?? "渲染异常"),
+    };
+  }
+
+  componentDidUpdate(prevProps: { resetKey?: string }) {
+    if (prevProps.resetKey !== this.props.resetKey && this.state.hasError) {
+      this.setState({ hasError: false, message: "" });
+    }
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div
+          style={{
+            background: "#fff",
+            borderRadius: "18px",
+            padding: "24px 16px",
+            textAlign: "center",
+            display: "flex",
+            flexDirection: "column",
+            alignItems: "center",
+            gap: "10px",
+            color: "#52525b",
+            fontSize: "12.5px",
+          }}
+        >
+          <strong style={{ color: "#18181b", fontSize: "14px" }}>商品页面加载异常</strong>
+          <span style={{ color: "#71717a", wordBreak: "break-word" }}>
+            {this.state.message || "该商品数据不完整，无法展示详情。"}
+          </span>
+          {this.props.onRecover && (
+            <button
+              type="button"
+              onClick={() => {
+                this.setState({ hasError: false, message: "" });
+                this.props.onRecover?.();
+              }}
+              style={{
+                border: "none",
+                borderRadius: "12px",
+                padding: "8px 16px",
+                background: "#ff6b00",
+                color: "#fff",
+                fontSize: "12.5px",
+                fontWeight: 700,
+                cursor: "pointer",
+              }}
+            >
+              返回商城
+            </button>
+          )}
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
 export function ShoppingApp({
   onClose,
   visible = true,
@@ -141,6 +209,7 @@ export function ShoppingApp({
   const [selectedStoreId, setSelectedStoreId] = useState<string | null>(null);
   const [selectedProductId, setSelectedProductId] = useState<string | null>(null);
   const [selectedSkuId, setSelectedSkuId] = useState<string | undefined>(undefined);
+  const [fallbackProductEntry, setFallbackProductEntry] = useState<{ product: ShopProduct; store?: ShopStore } | null>(null);
   const [shareContext, setShareContext] = useState<{
     product: ShopProduct;
     sku?: ShopSku;
@@ -204,13 +273,19 @@ export function ShoppingApp({
   useEffect(() => {
     if (!launchTarget) return;
     let targetProductId = launchTarget.productId;
+    let ensuredEntry: { product: ShopProduct; store?: ShopStore } | null = null;
     if (launchTarget.snapshot) {
-      const ensured = ensureProductInShopCacheFromSnapshot(launchTarget.snapshot);
-      targetProductId = ensured.product.id;
+      try {
+        ensuredEntry = ensureProductInShopCacheFromSnapshot(launchTarget.snapshot);
+        targetProductId = ensuredEntry.product.id;
+      } catch {
+        ensuredEntry = null;
+      }
     }
     setBlackMarketOpen(false);
     setSelectedTab("home");
     setSelectedStoreId(null);
+    setFallbackProductEntry(ensuredEntry);
     setSelectedProductId(targetProductId);
     setSelectedSkuId(launchTarget.skuId || launchTarget.snapshot?.selectedSkuId);
     setVersion(v => v + 1);
@@ -291,8 +366,12 @@ export function ShoppingApp({
     [accountData.cart],
   );
 
-  const selectedProduct = selectedProductId ? cache.products[selectedProductId] ?? null : null;
-  const selectedProductStore = selectedProduct ? cache.stores[selectedProduct.storeId] : undefined;
+  const selectedProduct = selectedProductId
+    ? (cache.products[selectedProductId] ?? (fallbackProductEntry?.product.id === selectedProductId ? fallbackProductEntry.product : null))
+    : null;
+  const selectedProductStore = selectedProduct
+    ? (cache.stores[selectedProduct.storeId] ?? (fallbackProductEntry?.product.id === selectedProduct.id ? fallbackProductEntry.store : undefined))
+    : undefined;
   const selectedStore = selectedStoreId ? cache.stores[selectedStoreId] ?? null : null;
   const selectedStoreProducts = useMemo(() => {
     if (!selectedStore) return [];
@@ -479,6 +558,7 @@ export function ShoppingApp({
     if (selectedProductId) {
       setSelectedProductId(null);
       setSelectedSkuId(undefined);
+      setFallbackProductEntry(null);
       return;
     }
     if (selectedStoreId) {
@@ -496,10 +576,11 @@ export function ShoppingApp({
   function renderProductCard(product: ShopProduct) {
     const swatch = getProductSwatch(product.toneIdx, product.categoryId);
     const isFav = favoriteSet.has(product.id);
+    const safeSkus = Array.isArray(product.skus) && product.skus.length > 0 ? product.skus : undefined;
     const totalStock = getProductTotalStock(product);
     const soldOut = totalStock <= 0;
-    const minPrice = Math.min(...product.skus.map(s => getSkuFinalPrice(product, s)));
-    const minBasePrice = Math.min(...product.skus.map(s => getSkuBasePrice(product, s)));
+    const minPrice = safeSkus ? Math.min(...safeSkus.map(s => getSkuFinalPrice(product, s))) : getSkuFinalPrice(product);
+    const minBasePrice = safeSkus ? Math.min(...safeSkus.map(s => getSkuBasePrice(product, s))) : getSkuBasePrice(product);
     const hasSaleCut = minPrice < minBasePrice;
     const sales = getEffectiveProductSales(product);
     const store = cache.stores[product.storeId];
@@ -627,7 +708,7 @@ export function ShoppingApp({
 
         <div style={{ fontSize: "calc(10.5px*var(--app-text-scale,1))", color: "#a1a1aa", display: "flex", alignItems: "center", gap: "6px" }}>
           <span>{formatSalesLabel(sales)}</span>
-          <span style={{ color: "#d97706" }}>★{product.rating.toFixed(1)}</span>
+          <span style={{ color: "#d97706" }}>★{(Number.isFinite(Number(product.rating)) ? Number(product.rating) : 4.8).toFixed(1)}</span>
           <span>{product.shipFromCityName}</span>
         </div>
 
@@ -875,39 +956,48 @@ export function ShoppingApp({
       >
         {/* 1. 商品详情页 */}
         {selectedProduct ? (
-          <ShopProductDetail
-            product={selectedProduct}
-            store={selectedProductStore}
-            initialSkuId={selectedSkuId}
-            isFavorite={favoriteSet.has(selectedProduct.id)}
-            onToggleFavorite={handleToggleFavorite}
-            onAddToCart={handleAddToCart}
-            onBuyNow={(prod, sku, qty) => {
-              setCheckoutPayload({
-                mode: "checkout",
-                items: [
-                  {
-                    productId: prod.id,
-                    skuId: sku.id,
-                    storeId: prod.storeId,
-                    storeName: prod.storeName,
-                    categoryId: prod.categoryId,
-                    productName: prod.name,
-                    skuName: sku.name,
-                    icon: prod.icon,
-                    toneIdx: prod.toneIdx,
-                    unitPrice: getSkuFinalPrice(prod, sku),
-                    quantity: qty,
-                    shipFromCityId: prod.shipFromCityId,
-                    shipFromCityName: prod.shipFromCityName,
-                  },
-                ],
-              });
+          <ShopViewErrorBoundary
+            resetKey={selectedProduct.id}
+            onRecover={() => {
+              setSelectedProductId(null);
+              setSelectedSkuId(undefined);
+              setFallbackProductEntry(null);
             }}
-            onOpenStore={handleOpenStore}
-            onOpenService={(st, prod) => setServiceContext({ store: st, product: prod })}
-            onShare={(prod, sku) => setShareContext({ product: prod, sku, store: selectedProductStore })}
-          />
+          >
+            <ShopProductDetail
+              product={selectedProduct}
+              store={selectedProductStore}
+              initialSkuId={selectedSkuId}
+              isFavorite={favoriteSet.has(selectedProduct.id)}
+              onToggleFavorite={handleToggleFavorite}
+              onAddToCart={handleAddToCart}
+              onBuyNow={(prod, sku, qty) => {
+                setCheckoutPayload({
+                  mode: "checkout",
+                  items: [
+                    {
+                      productId: prod.id,
+                      skuId: sku.id,
+                      storeId: prod.storeId,
+                      storeName: prod.storeName,
+                      categoryId: prod.categoryId,
+                      productName: prod.name,
+                      skuName: sku.name,
+                      icon: prod.icon,
+                      toneIdx: prod.toneIdx,
+                      unitPrice: getSkuFinalPrice(prod, sku),
+                      quantity: qty,
+                      shipFromCityId: prod.shipFromCityId,
+                      shipFromCityName: prod.shipFromCityName,
+                    },
+                  ],
+                });
+              }}
+              onOpenStore={handleOpenStore}
+              onOpenService={(st, prod) => setServiceContext({ store: st, product: prod })}
+              onShare={(prod, sku) => setShareContext({ product: prod, sku, store: selectedProductStore })}
+            />
+          </ShopViewErrorBoundary>
         ) : selectedStore ? (
           /* 2. 店铺页 */
           <ShopStoreView
@@ -1752,15 +1842,20 @@ export function ShoppingApp({
 
       {/* 分享商品到聊天弹窗 */}
       {shareContext && (
-        <ShopShareModal
-          product={shareContext.product}
-          selectedSku={shareContext.sku}
-          store={shareContext.store}
-          onClose={() => setShareContext(null)}
-          onShared={(_sessionId, targetTitle) => {
-            showToast(`已分享给「${targetTitle}」`);
-          }}
-        />
+        <ShopViewErrorBoundary
+          resetKey={shareContext.product.id}
+          onRecover={() => setShareContext(null)}
+        >
+          <ShopShareModal
+            product={shareContext.product}
+            selectedSku={shareContext.sku}
+            store={shareContext.store}
+            onClose={() => setShareContext(null)}
+            onShared={(_sessionId, targetTitle) => {
+              showToast(`已分享给「${targetTitle}」`);
+            }}
+          />
+        </ShopViewErrorBoundary>
       )}
 
       {/* 万事通客服弹窗 */}

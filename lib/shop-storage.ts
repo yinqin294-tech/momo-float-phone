@@ -653,10 +653,13 @@ export function getCityDeliveryEstimate(shipFromCityId: string): {
   if (origin && dest && origin.id === dest.id) {
     level = 1;
   }
-  const tierCfg = loadShopConfig().logistics.distanceTiers[level] ?? DISTANCE_LEVEL_CONFIG[level];
+  const safeLevel: ShopDistanceLevel = level === 0 || level === 1 || level === 2 || level === 3 || level === 4 ? level : 2;
+  const tierCfg = loadShopConfig().logistics?.distanceTiers?.[safeLevel]
+    ?? DISTANCE_LEVEL_CONFIG[safeLevel]
+    ?? DISTANCE_LEVEL_CONFIG[2];
   return {
     destCityName: dest?.name || "本地",
-    distanceLevel: level,
+    distanceLevel: safeLevel,
     label: tierCfg.label,
     etaText: formatDistanceEtaText(tierCfg.minHours, tierCfg.maxHours),
     shippingFee: tierCfg.shippingFee,
@@ -849,7 +852,10 @@ export function loadShopCache(): ShopCacheStore {
   }
 }
 
-export function saveShopCache(next: ShopCacheStore, options?: { immediate?: boolean }): ShopCacheStore {
+export function saveShopCache(
+  next: ShopCacheStore,
+  options?: { immediate?: boolean; silent?: boolean },
+): ShopCacheStore {
   const compacted = compactShopCache(next);
   shopCacheMem = compacted;
   if (typeof window !== "undefined") {
@@ -866,7 +872,9 @@ export function saveShopCache(next: ShopCacheStore, options?: { immediate?: bool
         if (shopCacheMem) kvSet(SHOP_CACHE_KEY, JSON.stringify(shopCacheMem));
       }, WRITE_DEBOUNCE_MS);
     }
-    emitShopUpdated("cache");
+    if (!options?.silent) {
+      emitShopUpdated("cache");
+    }
   }
   return compacted;
 }
@@ -955,13 +963,16 @@ export function ensureProductInShopCacheFromSnapshot(snapshot: {
     ? Math.round(snapshot.basePrice)
     : (Number.isFinite(snapshot.price) && snapshot.price > 0 ? Math.round(snapshot.price) : 99);
 
+  const rawSkus = Array.isArray(snapshot.skus)
+    ? snapshot.skus.filter((s): s is ShopSku => Boolean(s && typeof s === "object"))
+    : [];
   const skus: ShopSku[] =
-    Array.isArray(snapshot.skus) && snapshot.skus.length > 0
-      ? snapshot.skus.map(s => ({
-          id: s.id,
-          name: s.name,
-          priceDelta: Number.isFinite(s.priceDelta) ? Math.round(s.priceDelta) : 0,
-          stock: Number.isFinite(s.stock) ? Math.max(0, Math.round(s.stock)) : 99,
+    rawSkus.length > 0
+      ? rawSkus.map((s, idx) => ({
+          id: typeof s.id === "string" && s.id ? s.id : `sku_${idx}`,
+          name: typeof s.name === "string" && s.name ? s.name : "标准款",
+          priceDelta: Number.isFinite(Number(s.priceDelta)) ? Math.round(Number(s.priceDelta)) : 0,
+          stock: Number.isFinite(Number(s.stock)) ? Math.max(0, Math.round(Number(s.stock))) : 99,
         }))
       : [
           {
@@ -1118,7 +1129,7 @@ export function getCachedProductReviews(productId: string): ShopReviewCacheEntry
   const entry = cache.reviews[productId];
   if (!entry) return null;
   entry.lastUsedAt = new Date().toISOString();
-  saveShopCache(cache);
+  saveShopCache(cache, { silent: true });
   return entry;
 }
 
@@ -1189,7 +1200,11 @@ export function registerSaleDiscountResolver(fn: SaleDiscountResolverFn): void {
 
 /** 基准价不变，展示价 = 基准价(含规格价差) × 活动折扣 */
 export function getSkuBasePrice(product: ShopProduct, sku?: ShopSku): number {
-  return Math.max(1, Math.round(product.basePrice + (sku?.priceDelta ?? 0)));
+  const base = Number(product?.basePrice);
+  const delta = Number(sku?.priceDelta ?? 0);
+  const safeBase = Number.isFinite(base) && base > 0 ? base : 1;
+  const safeDelta = Number.isFinite(delta) ? delta : 0;
+  return Math.max(1, Math.round(safeBase + safeDelta));
 }
 
 export function getSkuFinalPrice(product: ShopProduct, sku?: ShopSku): number {
@@ -1225,7 +1240,8 @@ export function formatSalesLabel(sales: number): string {
 }
 
 export function getProductTotalStock(product: ShopProduct): number {
-  return product.skus.reduce((sum, s) => sum + Math.max(0, s.stock), 0);
+  if (!product || !Array.isArray(product.skus)) return 0;
+  return product.skus.reduce((sum, s) => sum + Math.max(0, Number(s?.stock) || 0), 0);
 }
 
 /** 扣减指定规格库存（供阶段 B 下单付款成功后调用，阶段 A 已内置校验） */

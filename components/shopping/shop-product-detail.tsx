@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
   Check,
@@ -60,13 +60,26 @@ export function ShopProductDetail({
   onOpenService,
   onShare,
 }: ShopProductDetailProps) {
+  const safeSkus = useMemo<ShopSku[]>(
+    () => (Array.isArray(product.skus) && product.skus.length > 0
+      ? product.skus
+      : [{ id: "sku_default", name: "标准款", priceDelta: 0, stock: 99 }]),
+    [product.skus],
+  );
+  const safeTags = useMemo<string[]>(
+    () => (Array.isArray(product.tags) ? product.tags : []),
+    [product.tags],
+  );
+  const safeProductRating = Number.isFinite(Number(product.rating)) ? Number(product.rating) : 4.8;
+  const safeStoreRating = Number.isFinite(Number(store?.rating)) ? Number(store?.rating) : 4.8;
+
   const preferredSku = useMemo(() => {
     if (initialSkuId) {
-      const matched = product.skus.find(s => s.id === initialSkuId);
+      const matched = safeSkus.find(s => s.id === initialSkuId);
       if (matched) return matched;
     }
-    return product.skus.find(s => s.stock > 0) ?? product.skus[0];
-  }, [product.skus, initialSkuId]);
+    return safeSkus.find(s => s.stock > 0) ?? safeSkus[0];
+  }, [safeSkus, initialSkuId]);
   const [selectedSkuId, setSelectedSkuId] = useState<string>(preferredSku?.id ?? "");
   const [quantity, setQuantity] = useState(1);
   const [cartNotice, setCartNotice] = useState<{ ok: boolean; text: string } | null>(null);
@@ -77,6 +90,11 @@ export function ShopProductDetail({
   const [reviewsFromCache, setReviewsFromCache] = useState(false);
   const [reviewFilter, setReviewFilter] = useState<"all" | "positive" | "neutral" | "negative">("all");
 
+  const productRef = useRef(product);
+  const storeRef = useRef(store);
+  productRef.current = product;
+  storeRef.current = store;
+
   useEffect(() => {
     setSelectedSkuId(preferredSku?.id ?? "");
     setQuantity(1);
@@ -84,31 +102,38 @@ export function ShopProductDetail({
     setReviewFilter("all");
   }, [product.id, preferredSku?.id]);
 
-  // 点开商品详情时按需加载或生成评价并缓存
+  // 点开商品详情时按需加载或生成评价并缓存（按 product.id + store?.id 触发，避免缓存刷新引发重复拉取）
   useEffect(() => {
     let cancelled = false;
     setReviews([]);
     setReviewsError(null);
     setReviewsLoading(true);
 
-    void fetchProductReviews(product, store).then(res => {
-      if (cancelled) return;
-      setReviews(res.reviews);
-      setReviewsFromCache(res.fromCache);
-      setReviewsError(res.error ?? null);
-      setReviewsLoading(false);
-    });
+    void fetchProductReviews(productRef.current, storeRef.current)
+      .then(res => {
+        if (cancelled) return;
+        setReviews(Array.isArray(res.reviews) ? res.reviews : []);
+        setReviewsFromCache(Boolean(res.fromCache));
+        setReviewsError(res.error ?? null);
+        setReviewsLoading(false);
+      })
+      .catch(err => {
+        if (cancelled) return;
+        setReviews([]);
+        setReviewsError(err instanceof Error ? err.message : "评价加载失败");
+        setReviewsLoading(false);
+      });
 
     return () => {
       cancelled = true;
     };
-  }, [product, store]);
+  }, [product.id, store?.id]);
 
-  const activeSku = product.skus.find(s => s.id === selectedSkuId) ?? product.skus[0];
+  const activeSku = safeSkus.find(s => s.id === selectedSkuId) ?? safeSkus[0];
   const unitPrice = getSkuFinalPrice(product, activeSku);
   const skuSoldOut = !activeSku || activeSku.stock <= 0;
   const sales = useMemo(() => getEffectiveProductSales(product), [product]);
-  const deliveryEst = useMemo(() => getCityDeliveryEstimate(product.shipFromCityId), [product.shipFromCityId]);
+  const deliveryEst = useMemo(() => getCityDeliveryEstimate(product.shipFromCityId || ""), [product.shipFromCityId]);
   const swatch = useMemo(() => getProductSwatch(product.toneIdx, product.categoryId), [product.toneIdx, product.categoryId]);
 
   const filteredReviews = useMemo(
@@ -156,7 +181,7 @@ export function ShopProductDetail({
       >
         <span style={{ fontSize: "58px", lineHeight: 1 }}>{product.icon}</span>
         <div style={{ display: "flex", gap: "6px", flexWrap: "wrap", justifyContent: "center" }}>
-          {product.tags.map(tag => (
+          {safeTags.map(tag => (
             <span
               key={tag}
               style={{
@@ -255,7 +280,7 @@ export function ShopProductDetail({
             <span>{formatSalesLabel(sales)}</span>
             <span style={{ display: "inline-flex", alignItems: "center", gap: "2px", color: "#d97706", fontWeight: 700 }}>
               <Star size={12} fill="#f59e0b" color="#f59e0b" />
-              {product.rating.toFixed(1)}
+              {safeProductRating.toFixed(1)}
             </span>
           </div>
         </div>
@@ -317,7 +342,7 @@ export function ShopProductDetail({
         </div>
 
         <div style={{ display: "flex", flexWrap: "wrap", gap: "8px" }}>
-          {product.skus.map(sku => {
+          {safeSkus.map(sku => {
             const active = sku.id === activeSku?.id;
             const out = sku.stock <= 0;
             const skuPrice = getSkuFinalPrice(product, sku);
@@ -507,11 +532,11 @@ export function ShopProductDetail({
                   {store.name}
                 </strong>
                 <span style={{ fontSize: "10px", padding: "1px 6px", borderRadius: "999px", background: "#f4f4f5", color: "#52525b" }}>
-                  {STORE_TIER_LABELS[store.tier]}
+                  {STORE_TIER_LABELS[store.tier] || "品质店铺"}
                 </span>
               </div>
               <div style={{ fontSize: "calc(11px*var(--app-text-scale,1))", color: "#71717a", marginTop: "2px", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                ★{store.rating.toFixed(1)} · {store.fansLabel} · {store.styleLine}
+                ★{safeStoreRating.toFixed(1)} · {store.fansLabel || "品质好店"} · {store.styleLine || "甄选好物"}
               </div>
             </div>
           </div>
@@ -642,7 +667,8 @@ export function ShopProductDetail({
         ) : (
           <div style={{ display: "flex", flexDirection: "column", gap: "10px" }}>
             {filteredReviews.map(rev => {
-              const meta = SENTIMENT_META[rev.sentiment];
+              const meta = SENTIMENT_META[rev.sentiment] ?? SENTIMENT_META.positive;
+              const starCount = Math.max(1, Math.min(5, Math.round(Number(rev.rating) || 5)));
               return (
                 <div
                   key={rev.id}
@@ -671,7 +697,7 @@ export function ShopProductDetail({
                           color: meta.fg,
                         }}
                       >
-                        {meta.label} · {"★".repeat(rev.rating)}
+                        {meta.label} · {"★".repeat(starCount)}
                       </span>
                     </div>
                     <span style={{ fontSize: "10.5px", color: "#a1a1aa" }}>{rev.dateLabel}</span>

@@ -107,10 +107,17 @@ export function listShopShareTargets(): {
   const users = loadUserIdentities();
   const userById = new Map(users.map(u => [u.id, u]));
 
-  const visibleSessions = filterSessionsForObserver(loadChatSessions(), observer)
+  const allSessions = loadChatSessions();
+  const scopeAccount = scope.chatAccountId || undefined;
+  const visibleSessions: ChatSession[] = (
+    observer
+      ? filterSessionsForObserver(allSessions, observer)
+          .filter(entry => entry.decision.level !== "fuzzy")
+          .map(entry => entry.session)
+      : allSessions
+  )
     .filter(s => {
-      if (s.isSpectator) return false;
-      const scopeAccount = scope.chatAccountId || undefined;
+      if (!s || s.isSpectator) return false;
       if ((s.chatAccountId || undefined) !== scopeAccount) return false;
       return true;
     })
@@ -136,7 +143,8 @@ export function listShopShareTargets(): {
       continue;
     }
 
-    const isPeerUser = session.peerKind === "user" || session.contactId.startsWith("user:");
+    const contactId = String(session.contactId || "");
+    const isPeerUser = session.peerKind === "user" || contactId.startsWith("user:");
     if (isPeerUser) {
       const rawPeerId = extractRawUserId(session.contactId) || session.contactId;
       coveredPeerUserIds.add(rawPeerId);
@@ -258,8 +266,13 @@ export function shareShopProductToTarget(params: {
   let session: ChatSession | undefined;
 
   if (params.target.kind === "session" && params.target.sessionId) {
-    const visible = filterSessionsForObserver(loadChatSessions(), observer);
-    session = visible.find(s => s.id === params.target.sessionId && !s.isSpectator);
+    const allSessions = loadChatSessions();
+    const visibleSessions = observer
+      ? filterSessionsForObserver(allSessions, observer)
+          .filter(entry => entry.decision.level !== "fuzzy")
+          .map(entry => entry.session)
+      : allSessions;
+    session = visibleSessions.find(s => s.id === params.target.sessionId && !s.isSpectator);
     if (!session) {
       return { ok: false, error: "当前身份无权向该会话发送消息" };
     }

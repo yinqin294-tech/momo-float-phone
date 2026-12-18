@@ -235,7 +235,7 @@ export function getProductActiveSaleDiscount(
   }
   const cache = loadShopCache();
   const tier: ShopStoreTier = storeTier ?? cache.stores[product.storeId]?.tier ?? "mid";
-  const [minD, maxD] = sale.tierDiscountRanges[tier];
+  const [minD, maxD] = sale.tierDiscountRanges[tier] ?? sale.tierDiscountRanges.mid ?? [0.85, 0.95];
   const r = seededRandom(`sale_disc:${sale.id}:${product.id}`);
   return Number((minD + r * (maxD - minD)).toFixed(2));
 }

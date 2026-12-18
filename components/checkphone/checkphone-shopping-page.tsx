@@ -87,6 +87,7 @@ export function CheckPhoneShoppingPage({
   const [activeTab, setActiveTab] = useState<CharShopTabId>("orders");
   const [selectedProductId, setSelectedProductId] = useState<string | null>(null);
   const [selectedSkuId, setSelectedSkuId] = useState<string | undefined>(undefined);
+  const [fallbackProductEntry, setFallbackProductEntry] = useState<{ product: ShopProduct; store?: ShopStore } | null>(null);
   const [selectedStoreId, setSelectedStoreId] = useState<string | null>(null);
   const [serviceContext, setServiceContext] = useState<{ store: ShopStore; product?: ShopProduct } | null>(null);
 
@@ -124,11 +125,17 @@ export function CheckPhoneShoppingPage({
   useEffect(() => {
     if (!initialProductTarget) return;
     let targetId = initialProductTarget.productId;
+    let ensuredEntry: { product: ShopProduct; store?: ShopStore } | null = null;
     if (initialProductTarget.snapshot) {
-      const ensured = ensureProductInShopCacheFromSnapshot(initialProductTarget.snapshot);
-      targetId = ensured.product.id;
+      try {
+        ensuredEntry = ensureProductInShopCacheFromSnapshot(initialProductTarget.snapshot);
+        targetId = ensuredEntry.product.id;
+      } catch {
+        ensuredEntry = null;
+      }
     }
     setSelectedStoreId(null);
+    setFallbackProductEntry(ensuredEntry);
     setSelectedProductId(targetId);
     setSelectedSkuId(initialProductTarget.skuId || initialProductTarget.snapshot?.selectedSkuId);
     setVersion(v => v + 1);
@@ -152,8 +159,12 @@ export function CheckPhoneShoppingPage({
     [charShopData.favoriteProductIds, cache.products],
   );
 
-  const selectedProduct = selectedProductId ? cache.products[selectedProductId] ?? null : null;
-  const selectedProductStore = selectedProduct ? cache.stores[selectedProduct.storeId] : undefined;
+  const selectedProduct = selectedProductId
+    ? (cache.products[selectedProductId] ?? (fallbackProductEntry?.product.id === selectedProductId ? fallbackProductEntry.product : null))
+    : null;
+  const selectedProductStore = selectedProduct
+    ? (cache.stores[selectedProduct.storeId] ?? (fallbackProductEntry?.product.id === selectedProduct.id ? fallbackProductEntry.store : undefined))
+    : undefined;
   const selectedStore = selectedStoreId ? cache.stores[selectedStoreId] ?? null : null;
   const selectedStoreProducts = useMemo(
     () => (selectedStore ? Object.values(cache.products).filter(p => p.storeId === selectedStore.id) : []),

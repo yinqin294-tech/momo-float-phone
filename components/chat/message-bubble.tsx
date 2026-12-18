@@ -2865,7 +2865,8 @@ function ShopProductShareBubble({
 
     const swatch = getProductSwatch(snap.toneIdx, snap.categoryId);
 
-    const handleOpen = () => {
+    const handleOpen = (e: React.MouseEvent<HTMLButtonElement>) => {
+        e.stopPropagation();
         if (onOpenShopProduct) {
             onOpenShopProduct(snap);
             return;
