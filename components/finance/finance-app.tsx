@@ -191,7 +191,7 @@ export function FinanceApp({ onClose, initialAccountId, initialTab }: FinanceApp
             <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
               <button
                 type="button"
-                onClick={() => setSelectedAccountId(USER_ACCOUNT_ID)}
+                onClick={() => setSelectedAccountId(activeUserAccountId)}
                 className="px-3 py-1 rounded-full ts-11 font-semibold shrink-0 border"
                 style={{
                   background: isUser ? "var(--c-icon-active)" : "var(--c-card)",
@@ -329,7 +329,7 @@ export function FinanceApp({ onClose, initialAccountId, initialTab }: FinanceApp
       {showSettings ? (
         <FinanceApiSettingsModal
           onClose={() => setShowSettings(false)}
-          onChanged={msg => refreshState(msg)}
+          onUpdated={() => refreshState("金融设置已保存")}
         />
       ) : null}
     </PageShell>

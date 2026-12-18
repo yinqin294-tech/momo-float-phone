@@ -19,13 +19,14 @@ import {
   loadAccountFinanceHot,
   loadBankProfile,
   loadCompanyRegistry,
+  loadFinanceGlobalSettings,
   loadStockMarket,
   saveBankProfile,
   saveStockMarket,
 } from "./finance-storage";
 import type { BankProfileCold, CompanyRegistryEntry, StockItem } from "./finance-types";
 import { kvGet, kvSet, registerKvMigration } from "./kv-db";
-import { loadRecentWorldEvents, subscribeWorldEvents } from "./world-event-bus";
+import { loadRecentWorldEvents, publishWorldEvent, subscribeWorldEvents } from "./world-event-bus";
 import { resolveEffectiveSuddenEventConfig } from "./sudden-event-engine";
 import { loadWorldScheduleSettings } from "./world-schedule-settings";
 import type { WorldEvent } from "./world-schedule-types";
@@ -684,6 +685,139 @@ export function buildWorldDynamicsPromptNote(
   const full = `世界动态：${body}`;
   if (full.length <= WORLD_DYNAMICS_MAX_CHARS) return full;
   return `${full.slice(0, WORLD_DYNAMICS_MAX_CHARS - 1)}…`;
+}
+
+// ── 5.5 金融 v2 轻量世界层联动：副卡查岗候选 & 私房卡被发现剧情候选 ────────────────
+
+const SUBCARD_AUDIT_PROB: Record<"off" | "low" | "normal" | "high", number> = {
+  off: 0,
+  low: 0.16,
+  normal: 0.35,
+  high: 0.65,
+};
+
+/**
+ * 当角色刷 NPC 签发的副卡（如家族长辈额度卡、公司公务卡）发生大额或高频消费时，
+ * 作为世界事件候选提交给事件总线：受全局「副卡查岗倾向」、冷却时间与概率共同控制，绝不强行刷屏。
+ */
+export function maybePublishSubCardAuditWorldEvent(params: {
+  characterId: string;
+  characterName: string;
+  issuerNpcName: string;
+  issuerRelation: string;
+  amount: number;
+  title: string;
+  monthlyUsed: number;
+  monthlyLimit: number;
+  singleLimit: number;
+}): { published: boolean; summary?: string } {
+  const finSettings = loadFinanceGlobalSettings();
+  const baseProb = SUBCARD_AUDIT_PROB[finSettings.subCardAuditTendency] ?? 0.35;
+  if (baseProb <= 0) return { published: false };
+
+  const singleRatio = params.singleLimit > 0 ? params.amount / params.singleLimit : 0;
+  const monthlyRatio = params.monthlyLimit > 0 ? params.monthlyUsed / params.monthlyLimit : 0;
+  // 只有单笔 >= 单笔上限 65% 或本月已用 >= 75% 才进入查岗候选
+  if (singleRatio < 0.65 && monthlyRatio < 0.75) {
+    return { published: false };
+  }
+
+  const nowMs = Date.now();
+  const guard = loadGuardStore();
+  const bucketKey = `subcard_audit:${params.characterId}:${normalizeKey(params.issuerNpcName)}`;
+  const prev = guard.buckets[bucketKey];
+  // 同一持卡人+同一发卡方至少间隔 12 小时冷却
+  const cooldownMs = 12 * 3600_000;
+  if (prev && nowMs - prev.lastEventAtMs < cooldownMs) {
+    return { published: false };
+  }
+
+  const boost = monthlyRatio >= 0.9 ? 1.25 : 1;
+  const effectiveProb = Math.min(0.85, baseProb * boost);
+  if (Math.random() > effectiveProb) {
+    return { published: false };
+  }
+
+  const reasonText =
+    monthlyRatio >= 0.75
+      ? `${params.issuerRelation}本月额度已用过半(${Math.round(monthlyRatio * 100)}%)`
+      : `刷${params.issuerRelation}单笔大额消费「${params.title.slice(0, 10)}」`;
+  const summary = `${params.issuerNpcName}留意到${params.characterName}${reasonText}，可能过问消费去向`;
+
+  const evt = publishWorldEvent({
+    actorId: params.characterId,
+    actorName: params.characterName,
+    actorType: "character",
+    type: "subcard_audit",
+    summary,
+    source: "chat",
+    dedupeKey: `subcard_audit:${params.characterId}:${formatIsoDate(new Date(nowMs))}`,
+    dedupeWindowMs: 6 * 3600_000,
+    visibility: "participants",
+  });
+
+  if (evt) {
+    guard.buckets[bucketKey] = {
+      cumulative: (prev?.cumulative || 0) + 1,
+      lastEventAtMs: nowMs,
+      updatedAtMs: nowMs,
+    };
+    saveGuardStore(guard);
+    emitFinanceDomainEvent("subcard_audit", {
+      accountId: getCharAccountId(params.characterId),
+      summary,
+      extra: { issuerNpcName: params.issuerNpcName, amount: params.amount },
+    });
+    return { published: true, summary };
+  }
+  return { published: false };
+}
+
+/** 私房卡被发现/解锁时发布轻量剧情候选事件（冷却防刷，绝不泄露卡号与密码） */
+export function publishPrivateStashDiscoveredWorldEvent(params: {
+  characterId: string;
+  characterName: string;
+  cardAliasOrLabel: string;
+  discovererName?: string;
+}): { published: boolean; summary?: string } {
+  const nowMs = Date.now();
+  const guard = loadGuardStore();
+  const bucketKey = `stash_disc:${params.characterId}`;
+  const prev = guard.buckets[bucketKey];
+  if (prev && nowMs - prev.lastEventAtMs < 24 * 3600_000) {
+    return { published: false };
+  }
+
+  const who = (params.discovererName || "对方").trim().slice(0, 10);
+  const label = (params.cardAliasOrLabel || "私房卡").trim().slice(0, 12);
+  const summary = `${who}发现了${params.characterName}藏起来的「${label}」`;
+
+  const evt = publishWorldEvent({
+    actorId: params.characterId,
+    actorName: params.characterName,
+    actorType: "character",
+    type: "stash_discovered",
+    summary,
+    source: "chat",
+    dedupeKey: `stash_disc:${params.characterId}:${formatIsoDate(new Date(nowMs))}`,
+    dedupeWindowMs: 12 * 3600_000,
+    visibility: "participants",
+  });
+
+  if (evt) {
+    guard.buckets[bucketKey] = {
+      cumulative: 1,
+      lastEventAtMs: nowMs,
+      updatedAtMs: nowMs,
+    };
+    saveGuardStore(guard);
+    emitFinanceDomainEvent("stash_discovered", {
+      accountId: getCharAccountId(params.characterId),
+      summary,
+    });
+    return { published: true, summary };
+  }
+  return { published: false };
 }
 
 // ── 6. 订阅生命周期初始化（由主调度器启动挂载一次） ─────────────────────────────

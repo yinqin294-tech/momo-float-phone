@@ -36,15 +36,28 @@ import { getActiveUserEntityId } from "./chat-scope-storage";
 import { dedupeEntityIds, makeCharEntityId, makeUserEntityId } from "./entity-id";
 import {
   confirmIouProposal,
+  creditBankCardForTransfer,
+  debitBankCardForTransfer,
   depositToDemand,
   forgiveIouContract,
   proposeIou,
+  refundBankCardForTransfer,
   withdrawFromDemand,
 } from "./finance-bank-engine";
 import { reduceOwnerCompanyStake } from "./finance-company-engine";
 import { buyStock, estimateStockTrade, sellStock } from "./finance-market-engine";
-import { loadAccountFinanceHot, loadCompanyRegistry, saveAccountFinanceHot } from "./finance-storage";
-import type { FinanceContract, IouProposal } from "./finance-types";
+import {
+  computeAccountDemandTotal,
+  listNpcQuotaPoolCardsForHolder,
+  loadAccountFinanceHot,
+  loadCompanyRegistry,
+  loadFinanceGlobalSettings,
+  saveAccountFinanceHot,
+  upsertNpcQuotaPoolCard,
+} from "./finance-storage";
+import type { FinanceContract, IouProposal, NpcQuotaPoolCard } from "./finance-types";
+import { tryAutoCoverCashFromDemand } from "./account-storage";
+import { maybePublishSubCardAuditWorldEvent } from "./world-finance-bridge";
 
 const RED_PACKET_EXPIRE_MS = 24 * 60 * 60 * 1000;
 const PASSWORD_MAX_FAILS = 3;
@@ -100,32 +113,69 @@ export function sendTransfer(params: {
   note?: string;
   messageId?: string;
   requireAcceptance?: boolean;
+  /** 扣款来源：wallet=钱包零钱（超阈值禁止）；bank_card=银行卡活期 */
+  fundingSource?: "wallet" | "bank_card";
+  fromCardId?: string;
+  cardPassword?: string;
+  allowPrivateStash?: boolean;
+  skipPasswordCheck?: boolean;
 }): SendTransactionResult {
   const amount = toPositiveInt(params.amount);
   if (amount <= 0) return { ok: false, error: "转账金额必须是正整数。" };
-  if (params.fromAccountId === params.toAccountId) {
+  if (resolveStorageAccountId(params.fromAccountId) === resolveStorageAccountId(params.toAccountId)) {
     return { ok: false, error: "不能给自己转账。" };
+  }
+
+  const globalSettings = loadFinanceGlobalSettings();
+  const largeThreshold = globalSettings.largeTransferThreshold || 5000;
+  const fundingSource: "wallet" | "bank_card" = params.fundingSource ?? (params.fromCardId ? "bank_card" : "wallet");
+
+  // 大额转账强制走银行卡渠道，禁止绕过限制使用钱包零钱
+  if (amount > largeThreshold && fundingSource !== "bank_card") {
+    return {
+      ok: false,
+      error: `单笔超过 ${formatCnyInt(largeThreshold)} 的大额转账不支持钱包零钱，请切换为银行卡渠道完成。`,
+    };
   }
 
   const fromHot = settleAccountLazily(params.fromAccountId);
   const toHot = settleAccountLazily(params.toAccountId);
-  if (fromHot.cash < amount) {
-    return { ok: false, error: `余额不足，当前现金 ${formatCnyInt(fromHot.cash)}。` };
-  }
-
   const nowMs = Date.now();
   const nowIso = new Date(nowMs).toISOString();
   const txId = generateAccountRecordId("tx");
   const note = (params.note || "转账").trim().slice(0, 40);
+
+  let debitedCardId: string | undefined;
+  let debitedCardLabel: string | undefined;
+  if (fundingSource === "bank_card") {
+    const debitRes = debitBankCardForTransfer({
+      accountId: fromHot.id,
+      cardId: params.fromCardId,
+      amount,
+      cardPassword: params.cardPassword,
+      allowPrivateStash: params.allowPrivateStash,
+      skipPasswordCheck: params.skipPasswordCheck,
+      note: `转账给${toHot.ownerName}`,
+      txId,
+    });
+    if (!debitRes.ok || !debitRes.card) {
+      return { ok: false, error: debitRes.error || "银行卡扣款失败。" };
+    }
+    debitedCardId = debitRes.card.id;
+    debitedCardLabel = debitRes.cardDisplayLabel;
+  } else if (fromHot.cash < amount) {
+    return { ok: false, error: `余额不足，当前现金 ${formatCnyInt(fromHot.cash)}。` };
+  }
+
   const fromParsed = parseAccountId(fromHot.id);
   const toParsed = parseAccountId(toHot.id);
   const isUserToUser = fromParsed.kind === "user" && toParsed.kind === "user";
-  // 阶段 B3：用户之间转账强制沿用红包“在途 -> 对方切换身份领取 -> 24h超时退回”机制；角色向任意用户转账默认也需领取
   const needsAccept = isUserToUser
     ? true
     : (params.requireAcceptance ?? (fromParsed.kind !== "user" && toParsed.kind === "user"));
   const expiresAt = isUserToUser ? new Date(nowMs + RED_PACKET_EXPIRE_MS).toISOString() : undefined;
   const txOwnership = buildTxOwnershipFields(fromHot.id, toHot.id);
+  const settlementChannel: "wallet" | "bank_card" = fundingSource === "bank_card" ? "bank_card" : "wallet";
 
   if (needsAccept) {
     const tx: UnifiedTransaction = {
@@ -140,6 +190,10 @@ export function sendTransfer(params: {
       note,
       status: "pending",
       createdAt: nowIso,
+      fundingSource,
+      ...(debitedCardId ? { fromCardId: debitedCardId } : {}),
+      ...(debitedCardLabel ? { fromCardLabel: debitedCardLabel } : {}),
+      settlementChannel,
       ...(expiresAt ? { expiresAt } : {}),
       ...(params.messageId ? { messageId: params.messageId } : {}),
     };
@@ -148,9 +202,9 @@ export function sendTransfer(params: {
       t: nowIso,
       d: "out",
       a: amount,
-      c: "转账",
-      n: `转账给${toHot.ownerName}（待领）`,
-      src: "transfer",
+      c: fundingSource === "bank_card" ? "银行卡转账" : "转账",
+      n: `${fundingSource === "bank_card" ? "银行卡" : ""}转账给${toHot.ownerName}（待领）`.slice(0, 28),
+      src: fundingSource === "bank_card" ? "bank" : "transfer",
       txId,
       ...(txOwnership.toEntityId ? { cp: txOwnership.toEntityId } : {}),
       ...(txOwnership.participantIds ? { participantIds: txOwnership.participantIds } : {}),
@@ -158,7 +212,7 @@ export function sendTransfer(params: {
     const savedFrom = saveAccountHot(
       {
         ...fromHot,
-        cash: fromHot.cash - amount,
+        cash: fundingSource === "bank_card" ? fromHot.cash : fromHot.cash - amount,
         ledger: [outEntry, ...fromHot.ledger],
         pendingTxs: [tx, ...fromHot.pendingTxs],
       },
@@ -173,11 +227,26 @@ export function sendTransfer(params: {
     );
     emitAccountNotice({
       accountId: toHot.id,
-      title: "收到一笔转账",
+      title: fundingSource === "bank_card" ? "收到一笔银行卡转账" : "收到一笔转账",
       message: `${fromHot.ownerName}给你转了 ${formatCnyInt(amount)}，待领取`,
       kind: "income",
     });
     return { ok: true, tx, senderCashAfter: savedFrom.cash, receiverCashAfter: toHot.cash };
+  }
+
+  let toCardId: string | undefined;
+  let creditedToBankCard = false;
+  if (settlementChannel === "bank_card") {
+    const creditRes = creditBankCardForTransfer({
+      accountId: toHot.id,
+      amount,
+      note: `收到${fromHot.ownerName}银行卡转账`,
+      txId,
+    });
+    if (creditRes.ok && creditRes.creditedToBankCard) {
+      creditedToBankCard = true;
+      toCardId = creditRes.card?.id;
+    }
   }
 
   const tx: UnifiedTransaction = {
@@ -193,6 +262,11 @@ export function sendTransfer(params: {
     status: "completed",
     createdAt: nowIso,
     resolvedAt: nowIso,
+    fundingSource,
+    ...(debitedCardId ? { fromCardId: debitedCardId } : {}),
+    ...(debitedCardLabel ? { fromCardLabel: debitedCardLabel } : {}),
+    settlementChannel,
+    ...(toCardId ? { toCardId } : {}),
     ...(params.messageId ? { messageId: params.messageId } : {}),
   };
   const outEntry: AccountLedgerEntry = {
@@ -200,9 +274,9 @@ export function sendTransfer(params: {
     t: nowIso,
     d: "out",
     a: amount,
-    c: "转账",
-    n: `转账给${toHot.ownerName}${note && note !== "转账" ? `·${note}` : ""}`,
-    src: "transfer",
+    c: fundingSource === "bank_card" ? "银行卡转账" : "转账",
+    n: `${fundingSource === "bank_card" ? "银行卡" : ""}转账给${toHot.ownerName}${note && note !== "转账" ? `·${note}` : ""}`.slice(0, 28),
+    src: fundingSource === "bank_card" ? "bank" : "transfer",
     txId,
     ...(txOwnership.toEntityId ? { cp: txOwnership.toEntityId } : {}),
     ...(txOwnership.participantIds ? { participantIds: txOwnership.participantIds } : {}),
@@ -212,9 +286,9 @@ export function sendTransfer(params: {
     t: nowIso,
     d: "in",
     a: amount,
-    c: "转账",
-    n: `收到${fromHot.ownerName}转账${note && note !== "转账" ? `·${note}` : ""}`,
-    src: "transfer",
+    c: creditedToBankCard ? "银行卡收款" : "转账",
+    n: `收到${fromHot.ownerName}${creditedToBankCard ? "银行卡" : ""}转账${note && note !== "转账" ? `·${note}` : ""}`.slice(0, 28),
+    src: creditedToBankCard ? "bank" : "transfer",
     txId,
     ...(txOwnership.fromEntityId ? { cp: txOwnership.fromEntityId } : {}),
     ...(txOwnership.participantIds ? { participantIds: txOwnership.participantIds } : {}),
@@ -222,7 +296,7 @@ export function sendTransfer(params: {
   const savedFrom = saveAccountHot(
     {
       ...fromHot,
-      cash: fromHot.cash - amount,
+      cash: fundingSource === "bank_card" ? fromHot.cash : fromHot.cash - amount,
       ledger: [outEntry, ...fromHot.ledger],
     },
     { immediate: true },
@@ -230,7 +304,7 @@ export function sendTransfer(params: {
   const savedTo = saveAccountHot(
     {
       ...toHot,
-      cash: toHot.cash + amount,
+      cash: creditedToBankCard ? toHot.cash : toHot.cash + amount,
       ledger: [inEntry, ...toHot.ledger],
     },
     { immediate: true },
@@ -247,24 +321,48 @@ export function sendRedPacket(params: {
   amount: number;
   note?: string;
   messageId?: string;
+  fundingSource?: "wallet" | "bank_card";
+  fromCardId?: string;
+  cardPassword?: string;
+  allowPrivateStash?: boolean;
+  skipPasswordCheck?: boolean;
 }): SendTransactionResult {
   const amount = toPositiveInt(params.amount);
   if (amount <= 0) return { ok: false, error: "红包金额必须是正整数。" };
-  if (params.fromAccountId === params.toAccountId) {
+  if (resolveStorageAccountId(params.fromAccountId) === resolveStorageAccountId(params.toAccountId)) {
     return { ok: false, error: "不能给自己发红包。" };
   }
 
   const fromHot = settleAccountLazily(params.fromAccountId);
   const toHot = settleAccountLazily(params.toAccountId);
-  if (fromHot.cash < amount) {
-    return { ok: false, error: `余额不足，当前现金 ${formatCnyInt(fromHot.cash)}。` };
-  }
-
   const nowMs = Date.now();
   const nowIso = new Date(nowMs).toISOString();
   const expiresAt = new Date(nowMs + RED_PACKET_EXPIRE_MS).toISOString();
   const txId = generateAccountRecordId("rp");
   const note = (params.note || "恭喜发财，大吉大利").trim().slice(0, 40);
+  const fundingSource: "wallet" | "bank_card" = params.fundingSource ?? (params.fromCardId ? "bank_card" : "wallet");
+
+  let debitedCardId: string | undefined;
+  let debitedCardLabel: string | undefined;
+  if (fundingSource === "bank_card") {
+    const debitRes = debitBankCardForTransfer({
+      accountId: fromHot.id,
+      cardId: params.fromCardId,
+      amount,
+      cardPassword: params.cardPassword,
+      allowPrivateStash: params.allowPrivateStash,
+      skipPasswordCheck: params.skipPasswordCheck,
+      note: `发红包给${toHot.ownerName}`,
+      txId,
+    });
+    if (!debitRes.ok || !debitRes.card) {
+      return { ok: false, error: debitRes.error || "银行卡扣款失败。" };
+    }
+    debitedCardId = debitRes.card.id;
+    debitedCardLabel = debitRes.cardDisplayLabel;
+  } else if (fromHot.cash < amount) {
+    return { ok: false, error: `余额不足，当前现金 ${formatCnyInt(fromHot.cash)}。` };
+  }
 
   const txOwnership = buildTxOwnershipFields(fromHot.id, toHot.id);
   const tx: UnifiedTransaction = {
@@ -280,6 +378,10 @@ export function sendRedPacket(params: {
     status: "pending",
     createdAt: nowIso,
     expiresAt,
+    fundingSource,
+    ...(debitedCardId ? { fromCardId: debitedCardId } : {}),
+    ...(debitedCardLabel ? { fromCardLabel: debitedCardLabel } : {}),
+    settlementChannel: "wallet",
     ...(params.messageId ? { messageId: params.messageId } : {}),
   };
 
@@ -289,8 +391,8 @@ export function sendRedPacket(params: {
     d: "out",
     a: amount,
     c: "红包",
-    n: `发红包给${toHot.ownerName}（待领）`,
-    src: "red_packet",
+    n: `${fundingSource === "bank_card" ? "银行卡" : ""}发红包给${toHot.ownerName}（待领）`.slice(0, 28),
+    src: fundingSource === "bank_card" ? "bank" : "red_packet",
     txId,
     ...(txOwnership.toEntityId ? { cp: txOwnership.toEntityId } : {}),
     ...(txOwnership.participantIds ? { participantIds: txOwnership.participantIds } : {}),
@@ -299,7 +401,7 @@ export function sendRedPacket(params: {
   const savedFrom = saveAccountHot(
     {
       ...fromHot,
-      cash: fromHot.cash - amount,
+      cash: fundingSource === "bank_card" ? fromHot.cash : fromHot.cash - amount,
       ledger: [outEntry, ...fromHot.ledger],
       pendingTxs: [tx, ...fromHot.pendingTxs],
     },
@@ -368,6 +470,11 @@ export function sendGroupRedPacket(params: {
   groupName?: string;
   note?: string;
   messageId?: string;
+  fundingSource?: "wallet" | "bank_card";
+  fromCardId?: string;
+  cardPassword?: string;
+  allowPrivateStash?: boolean;
+  skipPasswordCheck?: boolean;
 }): SendTransactionResult {
   const amount = toPositiveInt(params.amount);
   const count = Math.max(1, Math.round(Number(params.count) || 1));
@@ -377,10 +484,6 @@ export function sendGroupRedPacket(params: {
   }
 
   const fromHot = settleAccountLazily(params.fromAccountId);
-  if (fromHot.cash < amount) {
-    return { ok: false, error: `余额不足，当前现金 ${formatCnyInt(fromHot.cash)}。` };
-  }
-
   const nowMs = Date.now();
   const nowIso = new Date(nowMs).toISOString();
   const expiresAt = new Date(nowMs + RED_PACKET_EXPIRE_MS).toISOString();
@@ -388,6 +491,29 @@ export function sendGroupRedPacket(params: {
   const note = (params.note || "恭喜发财，大吉大利").trim().slice(0, 40);
   const groupLabel = (params.groupName || "群聊").trim().slice(0, 20) || "群聊";
   const fromEntityId = resolveTxEntityId(fromHot.id);
+  const fundingSource: "wallet" | "bank_card" = params.fundingSource ?? (params.fromCardId ? "bank_card" : "wallet");
+
+  let debitedCardId: string | undefined;
+  let debitedCardLabel: string | undefined;
+  if (fundingSource === "bank_card") {
+    const debitRes = debitBankCardForTransfer({
+      accountId: fromHot.id,
+      cardId: params.fromCardId,
+      amount,
+      cardPassword: params.cardPassword,
+      allowPrivateStash: params.allowPrivateStash,
+      skipPasswordCheck: params.skipPasswordCheck,
+      note: `群红包·${groupLabel}`,
+      txId,
+    });
+    if (!debitRes.ok || !debitRes.card) {
+      return { ok: false, error: debitRes.error || "银行卡扣款失败。" };
+    }
+    debitedCardId = debitRes.card.id;
+    debitedCardLabel = debitRes.cardDisplayLabel;
+  } else if (fromHot.cash < amount) {
+    return { ok: false, error: `余额不足，当前现金 ${formatCnyInt(fromHot.cash)}。` };
+  }
 
   const tx: UnifiedTransaction = {
     id: txId,
@@ -402,6 +528,10 @@ export function sendGroupRedPacket(params: {
     status: "pending",
     createdAt: nowIso,
     expiresAt,
+    fundingSource,
+    ...(debitedCardId ? { fromCardId: debitedCardId } : {}),
+    ...(debitedCardLabel ? { fromCardLabel: debitedCardLabel } : {}),
+    settlementChannel: "wallet",
     isGroupPool: true,
     totalCount: count,
     claimedCount: 0,
@@ -416,8 +546,8 @@ export function sendGroupRedPacket(params: {
     d: "out",
     a: amount,
     c: "红包",
-    n: `发群红包·${groupLabel}（待领）`.slice(0, 28),
-    src: "red_packet",
+    n: `${fundingSource === "bank_card" ? "银行卡" : ""}发群红包·${groupLabel}（待领）`.slice(0, 28),
+    src: fundingSource === "bank_card" ? "bank" : "red_packet",
     txId,
     ...(fromEntityId ? { participantIds: [fromEntityId] } : {}),
   };
@@ -425,7 +555,7 @@ export function sendGroupRedPacket(params: {
   const savedFrom = saveAccountHot(
     {
       ...fromHot,
-      cash: fromHot.cash - amount,
+      cash: fundingSource === "bank_card" ? fromHot.cash : fromHot.cash - amount,
       ledger: [outEntry, ...fromHot.ledger],
       pendingTxs: [tx, ...fromHot.pendingTxs],
     },
@@ -787,22 +917,44 @@ export function acceptUnifiedTx(txId: string, receiverAccountId: string): SendTr
   if (senderTx && senderTx.status !== "pending") {
     return { ok: false, error: "该交易已处理或已过期。" };
   }
-  const updatedTx: UnifiedTransaction = { ...tx, status: "completed", resolvedAt: nowIso };
-
   const cashGain = tx.type === "gift" ? 0 : tx.amount;
+  let creditedToBankCard = false;
+  let toCardId: string | undefined;
+  if (cashGain > 0 && tx.type === "transfer" && tx.settlementChannel === "bank_card") {
+    const creditRes = creditBankCardForTransfer({
+      accountId: receiverHot.id,
+      amount: cashGain,
+      note: `收到${tx.fromName}银行卡转账`,
+      txId: tx.id,
+    });
+    if (creditRes.ok && creditRes.creditedToBankCard) {
+      creditedToBankCard = true;
+      toCardId = creditRes.card?.id;
+    }
+  }
+
+  const updatedTx: UnifiedTransaction = {
+    ...tx,
+    status: "completed",
+    resolvedAt: nowIso,
+    ...(toCardId ? { toCardId } : {}),
+  };
+
   const inEntry: AccountLedgerEntry = {
     id: generateAccountRecordId("rc"),
     t: nowIso,
     d: "in",
     a: cashGain,
-    c: tx.type === "red_packet" ? "红包" : tx.type === "gift" ? "礼物" : "转账",
+    c: tx.type === "red_packet" ? "红包" : tx.type === "gift" ? "礼物" : creditedToBankCard ? "银行卡收款" : "转账",
     n:
       tx.type === "gift"
         ? `收下${tx.fromName}礼物·${tx.giftName || "礼物"}`
         : tx.type === "red_packet"
           ? `领取${tx.fromName}红包`
-          : `领取${tx.fromName}转账`,
-    src: tx.type,
+          : creditedToBankCard
+            ? `收${tx.fromName}银行卡转账(入日常卡)`.slice(0, 28)
+            : `领取${tx.fromName}转账`,
+    src: creditedToBankCard ? "bank" : tx.type,
     txId: tx.id,
     ...(tx.giftName ? { gift: tx.giftName } : {}),
     ...(tx.fromEntityId ? { cp: tx.fromEntityId } : {}),
@@ -813,7 +965,7 @@ export function acceptUnifiedTx(txId: string, receiverAccountId: string): SendTr
   const savedReceiver = saveAccountHot(
     {
       ...receiverHot,
-      cash: receiverHot.cash + cashGain,
+      cash: creditedToBankCard ? receiverHot.cash : receiverHot.cash + cashGain,
       ledger: [inEntry, ...receiverHot.ledger],
       pendingTxs: hasReceiverPending
         ? receiverHot.pendingTxs.map(item => (item.id === tx.id ? updatedTx : item))
@@ -859,14 +1011,26 @@ export function declineUnifiedTx(txId: string, receiverAccountId: string): SendT
   }
   const updatedTx: UnifiedTransaction = { ...tx, status: "declined", resolvedAt: nowIso };
 
+  let refundedToBankCard = false;
+  if (tx.fundingSource === "bank_card") {
+    const rfRes = refundBankCardForTransfer({
+      accountId: senderHot.id,
+      cardId: tx.fromCardId,
+      amount: tx.amount,
+      title: `${tx.toName}拒收原路退回`,
+      txId: tx.id,
+    });
+    refundedToBankCard = rfRes.ok && rfRes.refundedToBankCard;
+  }
+
   const refundEntry: AccountLedgerEntry = {
     id: generateAccountRecordId("rf"),
     t: nowIso,
     d: "in",
     a: tx.amount,
     c: tx.type === "red_packet" ? "红包退回" : tx.type === "gift" ? "礼物退回" : "转账退回",
-    n: `${tx.toName}拒收·原路退回`,
-    src: tx.type,
+    n: refundedToBankCard ? `${tx.toName}拒收·退回原卡`.slice(0, 28) : `${tx.toName}拒收·原路退回`,
+    src: refundedToBankCard ? "bank" : tx.type,
     txId: tx.id,
     ...(tx.giftName ? { gift: tx.giftName } : {}),
     ...(tx.toEntityId ? { cp: tx.toEntityId } : {}),
@@ -883,7 +1047,7 @@ export function declineUnifiedTx(txId: string, receiverAccountId: string): SendT
   const savedSender = saveAccountHot(
     {
       ...senderHot,
-      cash: senderHot.cash + tx.amount,
+      cash: refundedToBankCard ? senderHot.cash : senderHot.cash + tx.amount,
       ledger: [refundEntry, ...updatedSenderLedger],
       pendingTxs: senderHot.pendingTxs.map(item => (item.id === tx.id ? updatedTx : item)),
     },
@@ -1203,8 +1367,17 @@ export function payByCard(
     const left = Math.max(0, card.monthlyLimit - card.monthlyUsed);
     return decline("CARD_MONTHLY_LIMIT", `超出本月剩余额度（仅剩 ${formatCnyInt(left)}）`);
   }
-  if (ownerHot.cash < amount) {
-    return decline("INSUFFICIENT_CASH", "主账户现金余额不足");
+  let effectiveOwnerCash = ownerHot.cash;
+  const extraCoverEntries: AccountLedgerEntry[] = [];
+  if (effectiveOwnerCash < amount) {
+    const covered = tryAutoCoverCashFromDemand(ownerHot.id, amount - effectiveOwnerCash, `副卡·${card.holderName}`);
+    if (covered.covered > 0) {
+      effectiveOwnerCash += covered.covered;
+      if (covered.ledgerEntry) extraCoverEntries.push(covered.ledgerEntry);
+    }
+  }
+  if (effectiveOwnerCash < amount) {
+    return decline("INSUFFICIENT_CASH", "主账户现金与日常活期余额不足");
   }
 
   const nowIso = new Date().toISOString();
@@ -1227,9 +1400,9 @@ export function payByCard(
   const saved = saveAccountHot(
     {
       ...ownerHot,
-      cash: ownerHot.cash - amount,
+      cash: effectiveOwnerCash - amount,
       subCards: nextSubCards,
-      ledger: [entry, ...ownerHot.ledger],
+      ledger: [entry, ...extraCoverEntries, ...ownerHot.ledger],
     },
     { immediate: true },
   );
@@ -1245,6 +1418,118 @@ export function payByCard(
     saveAccountFinanceHot({ ...ownerFin, recentEvents: nextEvents });
   }
   return { ok: true, entry, cashAfter: saved.cash };
+}
+
+/**
+ * 使用 NPC 轻量额度池副卡（家族额度卡、公司公务卡等）消费：
+ * - 不给 NPC 开账户，只校验冻结状态、单笔上限、本月剩余额度；
+ * - 消费记入持卡人流水（标注 副卡·发卡人）与额度池最近记录，不扣持卡人自己现金；
+ * - 角色大额或高频刷卡时按冷却与概率向世界事件总线提交「副卡查岗」候选。
+ */
+export function payByNpcSubCard(
+  holderAccountId: string,
+  npcCardId: string,
+  input: AccountPayInput,
+): AccountMutationResult & { auditTriggered?: boolean } {
+  const amount = toPositiveInt(input.amount);
+  if (amount <= 0) {
+    return { ok: false, code: "INVALID_AMOUNT", error: "消费金额必须是正整数。" };
+  }
+  const holderHot = settleAccountLazily(holderAccountId);
+  const poolCards = listNpcQuotaPoolCardsForHolder(holderHot.id);
+  const card = poolCards.find(c => c.id === npcCardId);
+  if (!card) {
+    return { ok: false, code: "CARD_NOT_FOUND", error: "未找到该 NPC 副卡。" };
+  }
+
+  const title = (input.title || "副卡消费").trim().slice(0, 28);
+  const decline = (code: AccountMutationResult["code"], reason: string): AccountMutationResult => {
+    emitCardDeclinedEvent({
+      ownerAccountId: `npc:${card.issuerNpcName}`,
+      ownerName: card.issuerNpcName,
+      cardId: card.id,
+      holderId: holderHot.id,
+      holderName: holderHot.ownerName,
+      amount,
+      reason,
+      title,
+    });
+    return { ok: false, code, error: reason };
+  };
+
+  if (card.status === "frozen") {
+    return decline("CARD_FROZEN", "该副卡已被发卡方冻结");
+  }
+  if (amount > card.singleLimit) {
+    return decline("CARD_SINGLE_LIMIT", `超过单笔上限 ${formatCnyInt(card.singleLimit)}`);
+  }
+  if (card.monthlyUsed + amount > card.monthlyLimit) {
+    const left = Math.max(0, card.monthlyLimit - card.monthlyUsed);
+    return decline("CARD_MONTHLY_LIMIT", `超出本月剩余额度（仅剩 ${formatCnyInt(left)}）`);
+  }
+
+  const nowIso = new Date().toISOString();
+  const nextUsed = card.monthlyUsed + amount;
+  const poolEntry = {
+    id: generateAccountRecordId("npc"),
+    t: nowIso,
+    a: amount,
+    n: title.slice(0, 24),
+    c: (input.category || "副卡消费").slice(0, 10),
+  };
+  const updatedCard: NpcQuotaPoolCard = {
+    ...card,
+    monthlyUsed: nextUsed,
+    recentEntries: [poolEntry, ...(card.recentEntries || [])].slice(0, 6),
+  };
+  upsertNpcQuotaPoolCard(updatedCard);
+
+  const ledgerEntry: AccountLedgerEntry = {
+    id: generateAccountRecordId("sc"),
+    t: nowIso,
+    d: "out",
+    a: amount,
+    c: input.category || "副卡消费",
+    n: title,
+    src: "subcard",
+    card: `副卡·${card.issuerNpcName}`.slice(0, 16),
+    ...(input.giftName ? { gift: input.giftName } : {}),
+  };
+  saveAccountHot(
+    {
+      ...holderHot,
+      ledger: [ledgerEntry, ...holderHot.ledger],
+    },
+    { immediate: true },
+  );
+
+  // 若持卡人是角色且主卡人是 NPC，检查是否触发「副卡查岗」世界事件候选
+  let auditTriggered = false;
+  const parsed = parseAccountId(holderHot.id);
+  if (parsed.kind === "character" && parsed.characterId) {
+    const auditRes = maybePublishSubCardAuditWorldEvent({
+      characterId: parsed.characterId,
+      characterName: holderHot.ownerName,
+      issuerNpcName: card.issuerNpcName,
+      issuerRelation: card.issuerRelation,
+      amount,
+      title,
+      monthlyUsed: nextUsed,
+      monthlyLimit: card.monthlyLimit,
+      singleLimit: card.singleLimit,
+    });
+    if (auditRes.published && auditRes.summary) {
+      auditTriggered = true;
+      const fin = loadAccountFinanceHot(holderHot.id);
+      const nextEvents = [
+        { kind: "subcard_audit" as const, date: nowIso.slice(0, 10), fact: auditRes.summary.slice(0, 55) },
+        ...fin.recentEvents.filter(e => e.fact !== auditRes.summary?.slice(0, 55)),
+      ].slice(0, 4);
+      saveAccountFinanceHot({ ...fin, recentEvents: nextEvents });
+    }
+  }
+
+  return { ok: true, entry: ledgerEntry, cashAfter: holderHot.cash, auditTriggered };
 }
 
 // ── AI 向 user 发起的收款/代付待确认请求（红线：绝不直接扣 user 钱） ─────────────────────────────
@@ -1694,8 +1979,54 @@ export function validateAndApplyAiProposal(proposal: AiMoneyProposal): AiProposa
     return { applied: true, treatedAsStoryOnly: false };
   }
 
-  // ── 常规现金花销与转账红包礼物提议 ──
+  // ── 常规现金花销与转账红包礼物提议（支持多用户隔离 + 大额转账自动路由日常/普通活期卡） ──
   const amount = toPositiveInt(proposal.amount);
+  const targetUserAcctId = resolveEffectiveUserAccountId(getActiveUserEntityId()) || USER_ACCOUNT_ID;
+
+  if (proposal.kind === "transfer_to_user") {
+    const largeThreshold = loadFinanceGlobalSettings().largeTransferThreshold || 5000;
+    const isLargeTransfer = amount > largeThreshold;
+    if (isLargeTransfer) {
+      const charFin = loadAccountFinanceHot(charHot.id);
+      const demandTotal = computeAccountDemandTotal(charFin);
+      const singleRatio = Math.min(1, Math.max(0.05, charHot.settings.aiMaxSingleRatio || 0.2));
+      const maxBankSingle = Math.max(largeThreshold, Math.floor((charHot.cash + demandTotal) * singleRatio));
+      if (amount <= 0 || amount > maxBankSingle) {
+        return { applied: false, treatedAsStoryOnly: true, reason: "大额转账超过角色单笔资金上限" };
+      }
+      // 角色大额转账自动路由日常卡/普通活期卡（绝不动私房卡，余额不足直接拒绝，不凭空生钱）
+      const res = sendTransfer({
+        fromAccountId: charHot.id,
+        toAccountId: targetUserAcctId,
+        amount,
+        note: proposal.note,
+        messageId: proposal.messageId,
+        requireAcceptance: true,
+        fundingSource: "bank_card",
+        allowPrivateStash: false,
+        skipPasswordCheck: true,
+      });
+      if (!res.ok) return { applied: false, treatedAsStoryOnly: true, reason: res.error };
+      recordAiDailyProposalUsage(charHot.id, amount, todayIso);
+      return { applied: true, treatedAsStoryOnly: false, tx: res.tx };
+    }
+    const check = checkCharAiProposalLimits(charHot, amount, todayIso);
+    if (!check.ok) {
+      return { applied: false, treatedAsStoryOnly: true, reason: check.reason };
+    }
+    const res = sendTransfer({
+      fromAccountId: charHot.id,
+      toAccountId: targetUserAcctId,
+      amount,
+      note: proposal.note,
+      messageId: proposal.messageId,
+      requireAcceptance: true,
+    });
+    if (!res.ok) return { applied: false, treatedAsStoryOnly: true, reason: res.error };
+    recordAiDailyProposalUsage(charHot.id, amount, todayIso);
+    return { applied: true, treatedAsStoryOnly: false, tx: res.tx };
+  }
+
   const check = checkCharAiProposalLimits(charHot, amount, todayIso);
   if (!check.ok) {
     return { applied: false, treatedAsStoryOnly: true, reason: check.reason };
@@ -1727,24 +2058,10 @@ export function validateAndApplyAiProposal(proposal: AiMoneyProposal): AiProposa
     return { applied: true, treatedAsStoryOnly: false };
   }
 
-  if (proposal.kind === "transfer_to_user") {
-    const res = sendTransfer({
-      fromAccountId: charHot.id,
-      toAccountId: USER_ACCOUNT_ID,
-      amount,
-      note: proposal.note,
-      messageId: proposal.messageId,
-      requireAcceptance: true,
-    });
-    if (!res.ok) return { applied: false, treatedAsStoryOnly: true, reason: res.error };
-    recordAiDailyProposalUsage(charHot.id, amount, todayIso);
-    return { applied: true, treatedAsStoryOnly: false, tx: res.tx };
-  }
-
   if (proposal.kind === "red_packet_to_user") {
     const res = sendRedPacket({
       fromAccountId: charHot.id,
-      toAccountId: USER_ACCOUNT_ID,
+      toAccountId: targetUserAcctId,
       amount,
       note: proposal.note,
       messageId: proposal.messageId,
@@ -1757,7 +2074,7 @@ export function validateAndApplyAiProposal(proposal: AiMoneyProposal): AiProposa
   if (proposal.kind === "gift_to_user") {
     const res = sendGift({
       fromAccountId: charHot.id,
-      toAccountId: USER_ACCOUNT_ID,
+      toAccountId: targetUserAcctId,
       amount,
       giftName: proposal.giftName,
       note: proposal.note,

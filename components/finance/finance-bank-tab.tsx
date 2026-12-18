@@ -24,6 +24,11 @@ import {
   toPositiveInt,
 } from "@/lib/account-storage";
 import type { AccountHotState } from "@/lib/account-types";
+import { loadCharacters } from "@/lib/character-storage";
+import { loadUserIdentities } from "@/lib/settings-storage";
+import { resolveEffectiveUserAccountId } from "@/lib/account-storage";
+import { getCharAccountId, USER_ACCOUNT_ID } from "@/lib/account-types";
+import { listSubCardsHeldBy, sendTransfer } from "@/lib/account-transactions";
 import {
   addBankCardToAccount,
   applyForBankLoan,
@@ -36,15 +41,31 @@ import {
   repayContract,
   setDemandAutoCoverEnabled,
   toggleTermAutoRollover,
+  unlockPrivateStashCard,
   updateBankCardPassword,
   withdrawFromDemand,
 } from "@/lib/finance-bank-engine";
 import {
+  BANK_CARD_PURPOSE_LABELS,
   computeAccountDemandTotal,
   computeAccountTermTotal,
+  getBankCardDisplayName,
+  isPrivateStashCard,
+  listNpcQuotaPoolCardsForHolder,
+  loadAccountFinanceBackups,
   loadBankProfile,
 } from "@/lib/finance-storage";
-import type { AccountFinanceHot, BankCardItem, BankCardTier, RepaymentMode } from "@/lib/finance-types";
+import {
+  reorganizeExistingAccountFinance,
+  restoreAccountFinanceFromBackup,
+} from "@/lib/finance-audit";
+import type {
+  AccountFinanceHot,
+  BankCardItem,
+  BankCardPurpose,
+  BankCardTier,
+  RepaymentMode,
+} from "@/lib/finance-types";
 
 type FinanceBankTabProps = {
   accountId: string;
@@ -90,21 +111,61 @@ export function FinanceBankTab({
     [hot.nonCash, accountId],
   );
 
-  // 活期存取操作状态
+  // 活期存取与银行卡直接转账操作状态
   const [activeCardAction, setActiveCardAction] = useState<{
     card: BankCardItem;
-    mode: "deposit" | "withdraw" | "password";
+    mode: "deposit" | "withdraw" | "password" | "transfer";
   } | null>(null);
   const [cardAmountText, setCardAmountText] = useState("1000");
   const [cardPwdInput, setCardPwdInput] = useState("");
   const [newCardPwd, setNewCardPwd] = useState("");
   const [newCardHint, setNewCardHint] = useState("");
+  const [transferTargetAcctId, setTransferTargetAcctId] = useState("");
+  const [transferNoteText, setTransferNoteText] = useState("");
   const [actionError, setActionError] = useState<string | null>(null);
 
-  // 新增银行卡（不限数量，支持黑卡/白金/标准）
+  // 私房卡解锁弹窗（角色只读页查看私房卡）
+  const [unlockTargetCard, setUnlockTargetCard] = useState<BankCardItem | null>(null);
+  const [unlockPwdInput, setUnlockPwdInput] = useState("");
+  const [unlockError, setUnlockError] = useState<string | null>(null);
+
+  // 旧账户一键重新整理确认弹窗
+  const [showReorgConfirm, setShowReorgConfirm] = useState(false);
+  const backups = useMemo(() => loadAccountFinanceBackups(accountId), [accountId, fin.updatedAt, hot.updatedAt]);
+
+  // 银行卡转账可选收款人
+  const transferRecipients = useMemo(() => {
+    const chars = loadCharacters().map(c => ({
+      accountId: getCharAccountId(c.id),
+      label: `角色 · ${c.name}`,
+      isUser: false,
+    }));
+    const users = loadUserIdentities()
+      .map(u => ({
+        accountId: resolveEffectiveUserAccountId(u.id),
+        label: `用户 · ${u.name || "未命名用户"}`,
+        isUser: true,
+      }))
+      .filter(u => u.accountId !== accountId);
+    return [...users, ...chars.filter(c => c.accountId !== accountId)];
+  }, [accountId]);
+
+  // 副卡展示（我发出的 + 我持有的（含 NPC 额度池））
+  const heldSubCards = useMemo(() => {
+    const holderKey = hot.ownerKind === "user" ? hot.id : hot.id.replace(/^char:/, "");
+    const list = listSubCardsHeldBy(holderKey);
+    if (hot.ownerKind === "user" && hot.id !== USER_ACCOUNT_ID) {
+      return list;
+    }
+    return list;
+  }, [hot.id, hot.ownerKind, hot.updatedAt]);
+  const heldNpcCards = useMemo(() => listNpcQuotaPoolCardsForHolder(accountId), [accountId, fin.updatedAt, hot.updatedAt]);
+
+  // 新增银行卡（不限数量，支持黑卡/白金/标准与用途/别名）
   const [showAddCard, setShowAddCard] = useState(false);
   const [addCardTier, setAddCardTier] = useState<BankCardTier>("standard");
-  const [addCardLabel, setAddCardLabel] = useState("备用储蓄卡");
+  const [addCardPurpose, setAddCardPurpose] = useState<BankCardPurpose>("savings");
+  const [addCardLabel, setAddCardLabel] = useState("");
   const [addCardPwd, setAddCardPwd] = useState("");
   const [addCardHint, setAddCardHint] = useState("");
   const [detailCard, setDetailCard] = useState<BankCardItem | null>(null);
@@ -181,6 +242,36 @@ export function FinanceBankTab({
       onChanged(`已取出活期 ${formatCnyInt(amount)}${intTip}`);
       return;
     }
+    if (mode === "transfer") {
+      const targetId = transferTargetAcctId || transferRecipients[0]?.accountId;
+      if (!targetId) {
+        setActionError("请先选择收款人。");
+        return;
+      }
+      const amount = toPositiveInt(cardAmountText);
+      const isStash = isPrivateStashCard(card);
+      const targetObj = transferRecipients.find(r => r.accountId === targetId);
+      const res = sendTransfer({
+        fromAccountId: accountId,
+        toAccountId: targetId,
+        amount,
+        note: transferNoteText.trim() || "银行卡转账",
+        requireAcceptance: Boolean(targetObj?.isUser),
+        fundingSource: "bank_card",
+        fromCardId: card.id,
+        allowPrivateStash: isStash,
+        cardPassword: isStash ? cardPwdInput : undefined,
+      });
+      if (!res.ok) {
+        setActionError(res.error || "银行卡转账失败");
+        return;
+      }
+      setActiveCardAction(null);
+      setCardPwdInput("");
+      setTransferNoteText("");
+      onChanged(`已通过${getBankCardDisplayName(card)}转出 ${formatCnyInt(amount)}`);
+      return;
+    }
     if (mode === "password") {
       const res = updateBankCardPassword({
         accountId,
@@ -201,7 +292,9 @@ export function FinanceBankTab({
   function handleAddCard() {
     const res = addBankCardToAccount({
       accountId,
-      cardLabel: addCardLabel,
+      alias: addCardLabel,
+      purpose: addCardPurpose,
+      visibility: addCardPurpose === "stash" ? "private" : "normal",
       password: addCardPwd,
       passwordHint: addCardHint,
       cardTier: addCardTier,
@@ -211,9 +304,38 @@ export function FinanceBankTab({
       return;
     }
     setShowAddCard(false);
+    setAddCardLabel("");
     setAddCardPwd("");
     setAddCardHint("");
-    onChanged(addCardTier === "black" ? "已办理私人银行无限黑卡" : addCardTier === "platinum" ? "已办理尊享白金卡" : "已新增储蓄卡");
+    onChanged(`已办理 ${res.card?.cardLabel || "新银行卡"}`);
+  }
+
+  function handleUnlockStashSubmit() {
+    if (!unlockTargetCard) return;
+    setUnlockError(null);
+    const res = unlockPrivateStashCard({
+      accountId,
+      cardId: unlockTargetCard.id,
+      password: unlockPwdInput,
+      discovererName: "你",
+    });
+    if (!res.ok) {
+      setUnlockError(res.error || "密码错误");
+      return;
+    }
+    setUnlockTargetCard(null);
+    setUnlockPwdInput("");
+    onChanged(`已解锁私房卡「${res.card?.alias || res.card?.cardLabel}」`);
+  }
+
+  function handleConfirmReorganize() {
+    const res = reorganizeExistingAccountFinance(accountId);
+    setShowReorgConfirm(false);
+    onChanged(
+      res.ok
+        ? `整理完成（活期守恒 ${formatCnyInt(res.demandAfter)}）：${res.summary}`
+        : `已执行整理并留存备份：${res.summary}`,
+    );
   }
 
   function handleCreateTerm() {
@@ -293,6 +415,13 @@ export function FinanceBankTab({
                 开户行：{bank.bankName} · 持有 {fin.bankCards.length} 张银行卡 · 定期 {activeTerms.length} 笔 · 贷款 {activeLoans.length} 笔
               </div>
             </div>
+            <button
+              type="button"
+              onClick={() => setShowReorgConfirm(true)}
+              className="px-2.5 py-1.5 rounded-xl bg-[var(--c-input)] ts-11 font-semibold text-[var(--c-icon-active)] shrink-0"
+            >
+              重新整理
+            </button>
           </div>
           <div className="grid grid-cols-3 gap-2">
             <div className="rounded-2xl bg-[var(--c-input)] px-2.5 py-2">
@@ -467,6 +596,40 @@ export function FinanceBankTab({
         {fin.bankCards.map(card => {
           const isBlack = card.cardTier === "black" || /黑卡|黑金|百夫长|私行|无限/.test(card.cardLabel);
           const isPlatinum = !isBlack && (card.cardTier === "platinum" || /白金|尊享|钻石/.test(card.cardLabel));
+          const isStash = isPrivateStashCard(card);
+          const isHiddenStash = readOnly && isStash && !card.discovered;
+
+          if (isHiddenStash) {
+            return (
+              <div
+                key={card.id}
+                className="rounded-2xl p-3 flex items-center justify-between gap-2 border border-dashed border-[var(--c-card-border)] bg-[var(--c-input)]"
+              >
+                <div className="min-w-0">
+                  <div className="ts-13 font-bold text-[var(--c-text-title)] flex items-center gap-1.5">
+                    <Lock size={13} className="text-[var(--c-icon-active)] shrink-0" />
+                    <span>加密私房卡（未解锁）</span>
+                  </div>
+                  <div className="ts-11 opacity-65 mt-0.5">
+                    需要独立 6 位密码查看 · 线索：{card.passwordHint || "暂无线索"}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setUnlockTargetCard(card);
+                    setUnlockPwdInput("");
+                    setUnlockError(null);
+                  }}
+                  className="px-3 py-1.5 rounded-xl ts-11 font-bold text-white shrink-0"
+                  style={{ background: "var(--c-icon-active)" }}
+                >
+                  输入密码
+                </button>
+              </div>
+            );
+          }
+
           return (
           <div
             key={card.id}
@@ -500,7 +663,16 @@ export function FinanceBankTab({
                   style={{ color: isBlack ? "#f5d08a" : "var(--c-text-title)" }}
                 >
                   {isBlack ? <Crown size={13} className="shrink-0" /> : null}
-                  <span>{card.cardLabel}</span>
+                  <span>{card.alias ? `${card.alias} · ${card.cardLabel}` : card.cardLabel}</span>
+                  {isStash ? (
+                    <span className="px-1.5 py-0.5 rounded-md ts-10 font-bold bg-amber-500/20 text-amber-600">
+                      私房卡
+                    </span>
+                  ) : card.purpose ? (
+                    <span className="px-1.5 py-0.5 rounded-md ts-10 bg-[var(--c-card)] text-[var(--c-text)] opacity-80">
+                      {BANK_CARD_PURPOSE_LABELS[card.purpose]}
+                    </span>
+                  ) : null}
                   {isBlack ? (
                     <span className="px-1.5 py-0.5 rounded-md ts-10 font-extrabold tracking-wider bg-[#f5d08a]/15 text-[#f5d08a] border border-[#f5d08a]/40">
                       BLACK
@@ -539,7 +711,7 @@ export function FinanceBankTab({
             </button>
 
             {!readOnly ? (
-              <div className="grid grid-cols-3 gap-1.5 pt-1">
+              <div className="grid grid-cols-4 gap-1.5 pt-1">
                 <button
                   type="button"
                   onClick={() => {
@@ -566,6 +738,20 @@ export function FinanceBankTab({
                 <button
                   type="button"
                   onClick={() => {
+                    setActiveCardAction({ card, mode: "transfer" });
+                    setCardAmountText(String(Math.min(5000, card.demandBalance || 1000)));
+                    setTransferTargetAcctId(transferRecipients[0]?.accountId || "");
+                    setCardPwdInput("");
+                    setTransferNoteText("");
+                    setActionError(null);
+                  }}
+                  className="py-1.5 rounded-xl bg-[var(--c-card)] ts-11 font-semibold text-[var(--c-icon-active)] flex items-center justify-center gap-1 border border-[var(--c-card-border)]"
+                >
+                  转账
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
                     setActiveCardAction({ card, mode: "password" });
                     setNewCardPwd("");
                     setNewCardHint(card.passwordHint || "");
@@ -585,8 +771,34 @@ export function FinanceBankTab({
                     ? `存入活期（可用现金 ${formatCnyInt(hot.cash)}）`
                     : activeCardAction.mode === "withdraw"
                       ? `取出活期（卡内 ${formatCnyInt(card.demandBalance)}）`
-                      : "重置 6 位银行卡密码"}
+                      : activeCardAction.mode === "transfer"
+                        ? `银行卡转账（卡内 ${formatCnyInt(card.demandBalance)}，对方默认入日常卡）`
+                        : "重置 6 位银行卡密码"}
                 </div>
+
+                {activeCardAction.mode === "transfer" ? (
+                  <div className="flex flex-col gap-1.5">
+                    <select
+                      value={transferTargetAcctId || transferRecipients[0]?.accountId || ""}
+                      onChange={e => setTransferTargetAcctId(e.target.value)}
+                      className="w-full rounded-xl px-3 py-2 ts-12 bg-[var(--c-input)] text-[var(--c-text-title)]"
+                    >
+                      {transferRecipients.map(r => (
+                        <option key={r.accountId} value={r.accountId}>
+                          {r.label}
+                        </option>
+                      ))}
+                    </select>
+                    <input
+                      type="text"
+                      value={transferNoteText}
+                      onChange={e => setTransferNoteText(e.target.value)}
+                      maxLength={30}
+                      placeholder="转账备注（可选）"
+                      className="w-full rounded-xl px-3 py-2 ts-12 bg-[var(--c-input)] text-[var(--c-text-title)]"
+                    />
+                  </div>
+                ) : null}
 
                 {activeCardAction.mode !== "password" ? (
                   <input
@@ -600,7 +812,7 @@ export function FinanceBankTab({
                   />
                 ) : null}
 
-                {activeCardAction.mode === "withdraw" ? (
+                {(activeCardAction.mode === "withdraw" || (activeCardAction.mode === "transfer" && isStash)) ? (
                   <div className="flex flex-col gap-1">
                     <input
                       type="password"
@@ -608,7 +820,7 @@ export function FinanceBankTab({
                       maxLength={6}
                       value={cardPwdInput}
                       onChange={e => setCardPwdInput(e.target.value.replace(/\D/g, "").slice(0, 6))}
-                      placeholder="输入 6 位银行卡密码"
+                      placeholder={isStash ? "动用私房卡需输入 6 位密码" : "输入 6 位银行卡密码"}
                       className="w-full rounded-xl px-3 py-2 ts-13 bg-[var(--c-input)] text-[var(--c-text-title)]"
                     />
                     {card.passwordHint ? (
@@ -745,6 +957,167 @@ export function FinanceBankTab({
                 <span className="opacity-65">密码线索</span>
                 <span className="font-semibold truncate max-w-[190px]">{detailCard.passwordHint || "未设置线索"}</span>
               </div>
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      {/* ── 副卡区（我发出的 + 我持有的，含 NPC 轻量额度池） ── */}
+      {(hot.subCards.length > 0 || heldSubCards.length > 0 || heldNpcCards.length > 0) ? (
+        <section className="rounded-3xl bg-[var(--c-card)] border border-[var(--c-card-border)] p-4 flex flex-col gap-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5 ts-14 font-bold text-[var(--c-text-title)]">
+              <CreditCard size={15} className="text-[var(--c-icon-active)]" />
+              副卡网络（发出 {hot.subCards.length} · 持有 {heldSubCards.length + heldNpcCards.length}）
+            </div>
+          </div>
+
+          {hot.subCards.length > 0 ? (
+            <div className="flex flex-col gap-1.5">
+              <div className="ts-11 font-semibold opacity-65">发出的副卡</div>
+              {hot.subCards.map(sc => (
+                <div key={sc.id} className="rounded-2xl bg-[var(--c-input)] px-3 py-2 flex flex-col gap-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="ts-12 font-bold text-[var(--c-text-title)]">
+                      {sc.holderName}
+                      {sc.roleLabel ? <span className="ts-10 font-normal opacity-70 ml-1">({sc.roleLabel})</span> : null}
+                    </span>
+                    <span className="ts-10 opacity-65">
+                      {sc.status === "frozen" ? "已冻结" : `每月${sc.resetDay}日重置`}
+                    </span>
+                  </div>
+                  <div className="ts-11 opacity-75 flex flex-wrap gap-x-3">
+                    <span>已用 {formatCnyInt(sc.monthlyUsed)} / {formatCnyInt(sc.monthlyLimit)}</span>
+                    <span>单笔上限 {formatCnyInt(sc.singleLimit)}</span>
+                  </div>
+                </div>
+              ))}
+            </div>
+          ) : null}
+
+          {(heldSubCards.length > 0 || heldNpcCards.length > 0) ? (
+            <div className="flex flex-col gap-1.5">
+              <div className="ts-11 font-semibold opacity-65">持有的副卡</div>
+              {heldSubCards.map(v => (
+                <div key={`${v.ownerAccountId}:${v.card.id}`} className="rounded-2xl bg-[var(--c-input)] px-3 py-2 flex flex-col gap-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="ts-12 font-bold text-[var(--c-text-title)]">{v.ownerName}签发的副卡</span>
+                    <span className="ts-10 opacity-65">{v.card.status === "frozen" ? "已冻结" : `每月${v.card.resetDay}日重置`}</span>
+                  </div>
+                  <div className="ts-11 opacity-75">
+                    已用 {formatCnyInt(v.card.monthlyUsed)} / {formatCnyInt(v.card.monthlyLimit)} · 单笔上限 {formatCnyInt(v.card.singleLimit)}
+                  </div>
+                </div>
+              ))}
+              {heldNpcCards.map(nc => (
+                <div key={nc.id} className="rounded-2xl bg-[var(--c-input)] px-3 py-2 flex flex-col gap-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="ts-12 font-bold text-[var(--c-text-title)]">
+                      {nc.issuerNpcName} · {nc.issuerRelation}
+                    </span>
+                    <span className="ts-10 opacity-65">{nc.status === "frozen" ? "已冻结" : `每月${nc.resetDay}日重置`}</span>
+                  </div>
+                  <div className="ts-11 opacity-75">
+                    已用 {formatCnyInt(nc.monthlyUsed)} / {formatCnyInt(nc.monthlyLimit)} · 单笔上限 {formatCnyInt(nc.singleLimit)}
+                  </div>
+                </div>
+              ))}
+            </div>
+          ) : null}
+        </section>
+      ) : null}
+
+      {/* ── 私房卡解锁弹窗 ── */}
+      {unlockTargetCard ? (
+        <div
+          className="fixed inset-0 z-[170] flex items-center justify-center px-4"
+          style={{ background: "rgba(0,0,0,0.5)" }}
+          onClick={() => setUnlockTargetCard(null)}
+        >
+          <div
+            className="w-full max-w-[330px] rounded-3xl bg-[var(--c-card)] border border-[var(--c-card-border)] p-4 flex flex-col gap-3 shadow-2xl"
+            onClick={e => e.stopPropagation()}
+          >
+            <div className="ts-15 font-bold text-[var(--c-text-title)]">解锁私房卡</div>
+            <div className="ts-12 opacity-70">
+              线索：{unlockTargetCard.passwordHint || "需输入独立 6 位数字密码"}
+            </div>
+            <input
+              type="password"
+              inputMode="numeric"
+              maxLength={6}
+              value={unlockPwdInput}
+              onChange={e => setUnlockPwdInput(e.target.value.replace(/\D/g, "").slice(0, 6))}
+              placeholder="输入 6 位数字密码"
+              className="w-full rounded-xl px-3 py-2.5 ts-14 text-center tracking-[0.3em] bg-[var(--c-input)]"
+            />
+            {unlockError ? <div className="ts-11 text-[var(--c-danger)]">{unlockError}</div> : null}
+            <div className="flex gap-2">
+              <button
+                type="button"
+                onClick={() => setUnlockTargetCard(null)}
+                className="flex-1 py-2 rounded-xl bg-[var(--c-input)] ts-12 font-semibold"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                onClick={handleUnlockStashSubmit}
+                disabled={unlockPwdInput.length !== 6}
+                className="flex-1 py-2 rounded-xl ts-12 font-bold text-white disabled:opacity-45"
+                style={{ background: "var(--c-icon-active)" }}
+              >
+                确认解锁
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      {/* ── 重新整理金融数据确认弹窗（自动备份 + 总额守恒） ── */}
+      {showReorgConfirm ? (
+        <div
+          className="fixed inset-0 z-[170] flex items-center justify-center px-4"
+          style={{ background: "rgba(0,0,0,0.5)" }}
+          onClick={() => setShowReorgConfirm(false)}
+        >
+          <div
+            className="w-full max-w-[350px] rounded-3xl bg-[var(--c-card)] border border-[var(--c-card-border)] p-4 flex flex-col gap-3 shadow-2xl"
+            onClick={e => e.stopPropagation()}
+          >
+            <div className="ts-15 font-bold text-[var(--c-text-title)]">重新整理{hot.ownerName}的金融数据</div>
+            <div className="ts-12 text-[var(--c-text)] opacity-80 leading-relaxed">
+              将按新规则修复空卡、按用途占比重分活期余额、规范卡名、回溯开卡与存单日期、补齐月度汇总。执行前会先自动备份一份，且严格保证现金（{formatCnyInt(hot.cash)}）与银行活期总额（{formatCnyInt(demandTotal)}）守恒。
+            </div>
+            {backups.length > 0 ? (
+              <button
+                type="button"
+                onClick={() => {
+                  const res = restoreAccountFinanceFromBackup(accountId, backups[0].backupId);
+                  setShowReorgConfirm(false);
+                  onChanged(res.ok ? "已回滚到最近一次整理前备份" : res.error || "恢复失败");
+                }}
+                className="py-1.5 px-3 rounded-xl bg-[var(--c-input)] ts-11 font-semibold text-[var(--c-text-title)] text-left"
+              >
+                恢复上次备份（{backups[0].createdAt.slice(0, 16).replace("T", " ")}）
+              </button>
+            ) : null}
+            <div className="flex gap-2">
+              <button
+                type="button"
+                onClick={() => setShowReorgConfirm(false)}
+                className="flex-1 py-2 rounded-xl bg-[var(--c-input)] ts-12 font-semibold"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmReorganize}
+                className="flex-1 py-2 rounded-xl ts-12 font-bold text-white"
+                style={{ background: "var(--c-icon-active)" }}
+              >
+                备份并整理
+              </button>
             </div>
           </div>
         </div>

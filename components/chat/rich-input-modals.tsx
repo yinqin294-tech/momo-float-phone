@@ -18,6 +18,13 @@ import {
     type FlattenedAtlasPlace,
 } from "@/lib/facing-map-location";
 import { getCharacterWorldGroup } from "@/lib/character-world-storage";
+import { formatCnyInt, loadAccountHot } from "@/lib/account-storage";
+import {
+    getBankCardDisplayName,
+    isPrivateStashCard,
+    loadAccountFinanceHot,
+    loadFinanceGlobalSettings,
+} from "@/lib/finance-storage";
 
 // ── Photo Input Modal ─────────────────────────────
 
@@ -97,67 +104,149 @@ export function PhotoInputModal({ onSend, onClose }: PhotoInputModalProps) {
 
 // ── Red Packet Modal ─────────────────────────────
 
+export type MoneyFundingSelection = {
+    fundingSource: "wallet" | "bank_card";
+    fromCardId?: string;
+    cardPassword?: string;
+    allowPrivateStash?: boolean;
+};
+
 interface RedPacketModalProps {
     mode: "red_packet" | "transfer";
     isGroup?: boolean;
-    onSend: (amount: number, label: string, count?: number) => void;
+    /** 当前操作用户的规范账户 ID（多用户隔离：只读该用户本人的零钱与银行卡） */
+    senderAccountId?: string;
+    onSend: (amount: number, label: string, count?: number, funding?: MoneyFundingSelection) => void;
     onClose: () => void;
 }
 
-export function RedPacketModal({ mode, isGroup, onSend, onClose }: RedPacketModalProps) {
+export function RedPacketModal({ mode, isGroup, senderAccountId, onSend, onClose }: RedPacketModalProps) {
     const [amount, setAmount] = useState("");
     const [label, setLabel] = useState("");
     const [count, setCount] = useState("1");
+    const [fundingKey, setFundingKey] = useState<string>("wallet");
+    const [stashPwd, setStashPwd] = useState("");
 
     const isRedPacket = mode === "red_packet";
     const title = isRedPacket ? "发红包" : "转账";
     const defaultLabel = isRedPacket ? "恭喜发财，大吉大利" : "";
-    // Brand-specific colors: WeChat red packet / transfer (CSS variables)
     const color = isRedPacket ? "var(--c-redpacket)" : "var(--c-transfer)";
 
+    const largeThreshold = useMemo(() => loadFinanceGlobalSettings().largeTransferThreshold || 5000, []);
+    const walletCash = useMemo(() => (senderAccountId ? (loadAccountHot(senderAccountId)?.cash ?? 0) : 0), [senderAccountId]);
+    const bankCards = useMemo(() => (senderAccountId ? loadAccountFinanceHot(senderAccountId).bankCards : []), [senderAccountId]);
+    const normalCards = useMemo(() => bankCards.filter(c => !isPrivateStashCard(c)), [bankCards]);
+    const privateCards = useMemo(() => bankCards.filter(c => isPrivateStashCard(c)), [bankCards]);
+
+    const parsedNum = Math.round(parseFloat(amount) || 0);
+    const exceedsLargeThreshold = !isRedPacket && parsedNum > largeThreshold;
+    const selectedCard = fundingKey.startsWith("card:")
+        ? bankCards.find(c => c.id === fundingKey.slice(5))
+        : undefined;
+    const isSelectedPrivate = Boolean(selectedCard && isPrivateStashCard(selectedCard));
+
+    // 大额转账超阈值时自动引导切至可用普通银行卡（绝不自动推荐私房卡）
+    useEffect(() => {
+        if (exceedsLargeThreshold && fundingKey === "wallet" && normalCards.length > 0) {
+            setFundingKey(`card:${normalCards[0].id}`);
+        }
+    }, [exceedsLargeThreshold, fundingKey, normalCards]);
+
+    const canSubmit = parsedNum > 0
+        && !(exceedsLargeThreshold && fundingKey === "wallet")
+        && (!isSelectedPrivate || stashPwd.replace(/\D/g, "").length === 6);
+
     const handleSend = () => {
-        const num = parseFloat(amount);
-        if (!num || num <= 0) return;
+        if (!canSubmit) return;
         const cnt = isRedPacket ? (isGroup ? Math.max(1, parseInt(count, 10) || 1) : 1) : undefined;
-        onSend(num, label.trim() || defaultLabel, cnt);
+        const funding: MoneyFundingSelection = selectedCard
+            ? {
+                fundingSource: "bank_card",
+                fromCardId: selectedCard.id,
+                ...(isSelectedPrivate ? { allowPrivateStash: true, cardPassword: stashPwd.replace(/\D/g, "") } : {}),
+            }
+            : { fundingSource: "wallet" };
+        onSend(parsedNum, label.trim() || defaultLabel, cnt, funding);
     };
 
     return (
         <div className="modal-overlay" onClick={onClose}>
             <div
                 onClick={e => e.stopPropagation()}
-                className="w-[300px] bg-[var(--c-card)] rounded-2xl overflow-hidden"
+                className="w-[316px] max-w-[92vw] bg-[var(--c-card)] rounded-2xl overflow-hidden"
             >
-                {/* Brand-colored header -- kept as inline style */}
                 <div
-                    className="p-5 flex flex-col items-center gap-2"
+                    className="p-4 flex flex-col items-center gap-1.5"
                     style={{ background: color }}
                 >
-                    <div className="ts-28">{isRedPacket ? "🧧" : "💰"}</div>
+                    <div className="ts-26">{isRedPacket ? "🧧" : "💰"}</div>
                     <div className="text-white ts-16 font-semibold">{title}</div>
                 </div>
-                <div className="p-5 flex flex-col gap-3.5">
+                <div className="p-4 flex flex-col gap-3">
                     <div>
-                        <div className="ts-12 text-[var(--c-icon)] mb-1.5">金额</div>
+                        <div className="ts-12 text-[var(--c-icon)] mb-1">金额</div>
                         <div className="flex items-center gap-2">
-                            <span
-                                className="ts-24 font-bold"
-                                style={{ color }}
-                            >¥</span>
+                            <span className="ts-24 font-bold" style={{ color }}>¥</span>
                             <input
                                 value={amount}
                                 onChange={e => setAmount(e.target.value.replace(/[^0-9.]/g, ""))}
-                                placeholder="0.00"
+                                placeholder="0"
                                 type="text"
                                 inputMode="decimal"
-                                className="flex-1 py-2 border-none ts-28 font-bold outline-none text-center bg-transparent"
+                                className="flex-1 py-1.5 border-none ts-26 font-bold outline-none text-center bg-transparent"
                                 style={{ borderBottom: `2px solid ${color}` }}
-                                        />
+                            />
                         </div>
                     </div>
+
+                    {senderAccountId && (
+                        <div className="flex flex-col gap-1.5">
+                            <div className="ts-12 text-[var(--c-icon)]">资金来源</div>
+                            <select
+                                value={fundingKey}
+                                onChange={e => {
+                                    setFundingKey(e.target.value);
+                                    setStashPwd("");
+                                }}
+                                className="ui-input w-full ts-12"
+                            >
+                                <option value="wallet" disabled={exceedsLargeThreshold}>
+                                    钱包零钱（余额 {formatCnyInt(walletCash)}）{exceedsLargeThreshold ? " - 超限不可用" : ""}
+                                </option>
+                                {normalCards.map(c => (
+                                    <option key={c.id} value={`card:${c.id}`}>
+                                        {getBankCardDisplayName(c)} · {formatCnyInt(c.demandBalance)}
+                                    </option>
+                                ))}
+                                {privateCards.map(c => (
+                                    <option key={c.id} value={`card:${c.id}`}>
+                                        🔒 私房卡·{getBankCardDisplayName(c)} · {formatCnyInt(c.demandBalance)}
+                                    </option>
+                                ))}
+                            </select>
+                            {exceedsLargeThreshold && (
+                                <div className="ts-11 text-[var(--c-danger)] leading-snug">
+                                    单笔超过 {formatCnyInt(largeThreshold)} 须走银行卡渠道
+                                    {normalCards.length === 0 ? "（当前暂无普通银行卡，请先在银行开通）" : "，已为您切换银行卡。"}
+                                </div>
+                            )}
+                            {isSelectedPrivate && (
+                                <input
+                                    type="password"
+                                    inputMode="numeric"
+                                    maxLength={6}
+                                    value={stashPwd}
+                                    onChange={e => setStashPwd(e.target.value.replace(/\D/g, "").slice(0, 6))}
+                                    placeholder="动用私房卡需输入 6 位卡密码"
+                                    className="ui-input w-full ts-12"
+                                />
+                            )}
+                        </div>
+                    )}
+
                     {isRedPacket && isGroup && (
                         <div>
-                            <div className="ts-12 text-[var(--c-icon)] mb-1.5">个数</div>
+                            <div className="ts-12 text-[var(--c-icon)] mb-1">个数</div>
                             <input
                                 value={count}
                                 onChange={e => setCount(e.target.value.replace(/[^0-9]/g, ""))}
@@ -169,7 +258,7 @@ export function RedPacketModal({ mode, isGroup, onSend, onClose }: RedPacketModa
                         </div>
                     )}
                     <div>
-                        <div className="ts-12 text-[var(--c-icon)] mb-1.5">
+                        <div className="ts-12 text-[var(--c-icon)] mb-1">
                             {isRedPacket ? "留言" : "备注"}
                         </div>
                         <input
@@ -186,11 +275,11 @@ export function RedPacketModal({ mode, isGroup, onSend, onClose }: RedPacketModa
                         >取消</button>
                         <button
                             onClick={handleSend}
-                            disabled={!parseFloat(amount)}
+                            disabled={!canSubmit}
                             className="flex-1 py-2.5 rounded-lg border-none text-white ts-14 font-semibold"
                             style={{
-                                background: parseFloat(amount) ? color : "var(--c-icon)",
-                                cursor: parseFloat(amount) ? "pointer" : "default",
+                                background: canSubmit ? color : "var(--c-icon)",
+                                cursor: canSubmit ? "pointer" : "default",
                             }}
                         >{isRedPacket ? "塞入红包" : "确认转账"}</button>
                     </div>

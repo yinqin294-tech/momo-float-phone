@@ -587,14 +587,22 @@ export async function generateAccountProfileWithAI(
         ? "6. 必须结合角色人设与记忆生成一个有意义的 6 位数字钱包密码（password）以及一条自然贴合人设/记忆的密码线索（passwordHint，例如「和我们的纪念日有关」或「我最珍视的那个日子」）。"
         : "6. 用户本人钱包默认不设密码（password 留空，或按人设可留空），但可以给主银行卡生成卡类标签与 6 位银行卡密码。",
       "7. finance 金融画像字段（同时适用于角色与用户）：",
-      "   - demandDeposit：活期银行卡存款（非负整数）",
-      "   - bankCards：1~2 张银行卡（cardLabel 如「私人黑金储蓄卡」「标准借记卡」，password 为 6 位数字，passwordHint 为线索）",
+      "   - demandDeposit：活期银行卡存款总额（非负整数；单卡余额由代码按占比分配，AI 绝不要写单卡 balance）",
+      "   - cardPlan：卡组合数组（普通人 1~2 张，富裕/富豪 2~5 张；每张必须有存在理由）：",
+      "     * purpose：daily(日常主卡，必须有1张) | savings(储蓄卡) | stash(私房卡，可选) | corporate(公务/对公卡) | investment(投资关联卡)",
+      "     * weight：占活期总额的权重（如 50/30/20，代码按此分配余额）",
+      "     * alias：简短个性化别名（可选，≤8字，如「家用卡」「私房钱」，不要写长句）",
+      "     * tierHint：standard | platinum | black；visibility：normal | private（私房卡用 private）",
+      "     * passwordHint：密码线索（不要写明文密码）",
+      "   - subCardNetwork：结合社会关系判断副卡网（没有合理关系就留空数组，绝不硬塞；也不要预设给玩家/用户）：",
+      "     * issued：发出给谁的副卡（保姆/司机/助理/家人等，{holderName, holderType:'npc'|'character', roleLabel, monthlyLimit, singleLimit}）",
+      "     * heldFrom：自己持有的他人副卡（家族长辈额度卡、公司公务卡、配偶卡等，{issuerName, relation, monthlyLimit, singleLimit}）",
       "   - termDeposits：0~2 笔初始定期存款（principal 金额，days 存期如 90/180/365）",
       "   - loans：0~1 笔初始银行贷款（如确实有经营贷/周转贷才填，principal 金额，termDays 期限，note 事由；没有则 []）",
       "   - investmentStyle：投资风格（none 不炒股 | conservative 保守 | aggressive 激进 | insider 消息灵通）",
       "   - companies：若人物名下有公司/工作室/店铺/集团，给出 0~2 条（name 名称，industry 行业，scale 规模 individual|micro|medium|large|group，ownerStake 持股比例 0.1~1.0，valuation 估值整数元）；没有则 []。",
       "8. 只返回严格合法的 JSON，不要附加任何解释或 markdown。",
-      'JSON 结构：{"tierDescription":"一句话阶层描述","tierTag":"tight|modest|comfortable|affluent|wealthy","initialCash":25000,"nonCash":[{"name":"名称","kind":"property|vehicle|collection|other","value":1200000}],"housing":"own|rent|family|dorm|none","mealMode":"self_buy|home_cook|canteen|dine_out","mealPrices":{"low":20,"mid":45,"high":120},"birthday":"MM-DD或空","password":"6位数字或空","passwordHint":"线索或空","recurringItems":[{"name":"条目名","direction":"in|out","minAmount":1000,"maxAmount":1500,"period":"daily|weekly|monthly|yearly","minCount":1,"maxCount":1,"category":"分类","payer":"self或npc","isEssentialBill":true,"billKind":"rent|water|electricity|utility|property|tuition|loan|other"}],"finance":{"demandDeposit":50000,"bankCards":[{"cardLabel":"标准储蓄卡","password":"6位数字","passwordHint":"线索"}],"termDeposits":[{"principal":100000,"days":180}],"loans":[],"investmentStyle":"conservative","companies":[{"name":"公司名","industry":"行业","scale":"medium","ownerStake":0.8,"valuation":5000000}]}}',
+      'JSON 结构：{"tierDescription":"一句话阶层描述","tierTag":"tight|modest|comfortable|affluent|wealthy","initialCash":25000,"nonCash":[{"name":"名称","kind":"property|vehicle|collection|other","value":1200000}],"housing":"own|rent|family|dorm|none","mealMode":"self_buy|home_cook|canteen|dine_out","mealPrices":{"low":20,"mid":45,"high":120},"birthday":"MM-DD或空","password":"6位数字或空","passwordHint":"线索或空","recurringItems":[{"name":"条目名","direction":"in|out","minAmount":1000,"maxAmount":1500,"period":"daily|weekly|monthly|yearly","minCount":1,"maxCount":1,"category":"分类","payer":"self或npc","isEssentialBill":true,"billKind":"rent|water|electricity|utility|property|tuition|loan|other"}],"finance":{"demandDeposit":50000,"cardPlan":[{"purpose":"daily","weight":60,"alias":"日常主卡","tierHint":"standard","visibility":"normal","passwordHint":"线索"},{"purpose":"savings","weight":40,"alias":"备用储蓄","tierHint":"standard","visibility":"normal"}],"subCardNetwork":{"issued":[],"heldFrom":[]},"termDeposits":[{"principal":100000,"days":180}],"loans":[],"investmentStyle":"conservative","companies":[]}}',
     ].join("\n");
 
     const rawText = await sendLLMRequest(
@@ -622,7 +630,9 @@ export async function generateAccountProfileWithAI(
         console.warn("[AccountProfile] finance seed hook error:", seedErr);
       }
     }
-    return { ok: true, ...applied, fallbackUsed: false };
+    const finalHot = loadAccountHot(accountId) ?? applied.hot;
+    const finalCold = loadAccountProfileCold(accountId) ?? applied.cold;
+    return { ok: true, hot: finalHot, cold: finalCold, fallbackUsed: false };
   } catch (err) {
     const fallback = buildDefaultAccountProfile(accountId, ownerName);
     const applied = applyProfileToAccount(fallback, { resetCashToProfile: options?.resetCashToProfile ?? true });

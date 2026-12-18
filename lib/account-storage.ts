@@ -101,10 +101,19 @@ export type FinanceDemandAutoCoverFn = (
 
 export type FinanceLazySettlerFn = (accountId: string, now?: Date) => void;
 
+export type BankCardTransferRefundFn = (params: {
+  accountId: string;
+  cardId?: string;
+  amount: number;
+  title: string;
+  txId: string;
+}) => { ok: boolean; refundedToBankCard: boolean; cardLabel?: string };
+
 let financeRefResolver: FinanceRefValueResolver | null = null;
 let financeExtraResolver: FinanceAccountExtraAssetsResolver | null = null;
 let financeDemandAutoCover: FinanceDemandAutoCoverFn | null = null;
 let financeLazySettler: FinanceLazySettlerFn | null = null;
+let bankCardTransferRefundHook: BankCardTransferRefundFn | null = null;
 const activeFinanceSettleIds = new Set<string>();
 
 export function registerFinanceValuators(
@@ -134,6 +143,27 @@ export function tryAutoCoverCashFromDemand(
 
 export function registerFinanceLazySettler(fn: FinanceLazySettlerFn): void {
   financeLazySettler = fn;
+}
+
+export function registerBankCardTransferRefundHook(fn: BankCardTransferRefundFn): void {
+  bankCardTransferRefundHook = fn;
+}
+
+export function tryRefundBankCardTransfer(params: {
+  accountId: string;
+  cardId?: string;
+  amount: number;
+  title: string;
+  txId: string;
+}): { ok: boolean; refundedToBankCard: boolean; cardLabel?: string } {
+  if (!bankCardTransferRefundHook || params.amount <= 0) {
+    return { ok: false, refundedToBankCard: false };
+  }
+  try {
+    return bankCardTransferRefundHook(params);
+  } catch {
+    return { ok: false, refundedToBankCard: false };
+  }
 }
 
 export function triggerFinanceLazySettlement(accountId: string, now?: Date): void {

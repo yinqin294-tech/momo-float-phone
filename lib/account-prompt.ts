@@ -62,24 +62,11 @@ function findRecentLargeEntry(hot: AccountHotState): string | null {
   return null;
 }
 
-function buildSubCardBrief(hot: AccountHotState): string | null {
-  const activeIssued = hot.subCards.filter(c => c.status === "active");
-  if (activeIssued.length > 0) {
-    const used = activeIssued.reduce((s, c) => s + c.monthlyUsed, 0);
-    const latestSubEntry = hot.ledger.find(e => e.src === "subcard");
-    if (latestSubEntry) {
-      return `副卡近用${formatFuzzyAmount(latestSubEntry.a)}(${latestSubEntry.n.slice(0, 6)})`;
-    }
-    return used > 0 ? `副卡本月用${formatFuzzyAmount(used)}` : `开有${activeIssued.length}张副卡`;
-  }
-  const holderKey = hot.ownerKind === "user"
-    ? (hot.id === USER_ACCOUNT_ID ? USER_ACCOUNT_ID : hot.id)
-    : hot.id.replace(/^char:/, "");
-  const held = listSubCardsHeldBy(holderKey);
-  if (held.length > 0) {
-    return `持${held[0].ownerName.slice(0, 4)}副卡`;
-  }
-  return null;
+// 一行状态不报卡数、卡号、单卡余额等卡片细节；仅在事件段出现副卡动态/查岗/私房卡发现时追加一小段
+function sanitizePromptSecrets(text: string): string {
+  return text
+    .replace(/\b62\d{2}[\s*\d]{6,16}\b/g, "****")
+    .replace(/(?:密码|pin)[：:\s]*\d{4,6}/gi, "密码****");
 }
 
 function buildFinanceBriefParts(accountId: string, fin: AccountFinanceHot): string[] {
@@ -177,12 +164,13 @@ function buildRecentFinanceEventNote(
   }
   const recent = [...charFin.recentEvents.slice(0, 2), ...userFin.recentEvents.slice(0, 1)];
   for (const ev of recent) {
-    if (!facts.some(f => f.includes(ev.fact))) {
-      facts.push(ev.fact);
+    const safeFact = sanitizePromptSecrets(ev.fact);
+    if (safeFact && !facts.some(f => f.includes(safeFact))) {
+      facts.push(safeFact);
     }
   }
   if (facts.length === 0) return null;
-  return truncateSmart(`金融与副卡动态(已知事实)：${facts.join("；")}`, MAX_FIN_EVENT_CHARS);
+  return truncateSmart(sanitizePromptSecrets(`金融与副卡动态(已知事实)：${facts.join("；")}`), MAX_FIN_EVENT_CHARS);
 }
 
 function buildOneAccountLine(
@@ -215,8 +203,7 @@ function buildOneAccountLine(
   const big = findRecentLargeEntry(hot);
   if (big) parts.push(big);
 
-  const cardBrief = buildSubCardBrief(hot);
-  if (cardBrief) parts.push(cardBrief);
+  // 一行状态不报卡细节（副卡/查岗/私房卡动态统一放在事件段按需追加）
 
   const shopBrief = buildShopOneLineStatus(accountId);
   if (shopBrief) parts.push(shopBrief);
@@ -307,7 +294,7 @@ export function buildAccountPromptContext(
       truncateSmart(charRes.line, perLineBudget),
       truncateSmart(userRes.line, perLineBudget),
     ];
-    return truncateSmart(finalLines.join("\n"), totalBudget);
+    return truncateSmart(sanitizePromptSecrets(finalLines.join("\n")), totalBudget);
   } catch {
     return "";
   }

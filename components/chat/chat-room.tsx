@@ -11,7 +11,7 @@ import { translateReasoningText } from "@/lib/reasoning-translate";
 import { resolveChineseThinkingPrompt, withChineseThinkingPrompt } from "@/lib/chinese-thinking-prompt";
 import { MessageBubble, MediaDetailModal, prewarmStickerCache, BilingualTextBlock, isStandaloneHtmlPreviewContent, normalizeTextBubbleContent } from "./message-bubble";
 import { GeneratedImageErrorDialog } from "./generated-image-error-dialog";
-import { PhotoInputModal, TextPhotoModal, VoiceRecordModal, RedPacketModal, LocationInputModal, SystemInstructionModal, IouInputModal, type LocationSendPayload } from "./rich-input-modals";
+import { PhotoInputModal, TextPhotoModal, VoiceRecordModal, RedPacketModal, LocationInputModal, SystemInstructionModal, IouInputModal, type LocationSendPayload, type MoneyFundingSelection } from "./rich-input-modals";
 import { proposeIou } from "@/lib/finance-bank-engine";
 import { resolveOrAutoPlaceLocationForChat } from "@/lib/facing-map-location";
 import dynamic from "next/dynamic";
@@ -4557,6 +4557,7 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
     const debitOutgoingMoneyMessage = (
         mediaType: ChatMessage["mediaType"],
         mediaData: ChatMessage["mediaData"],
+        funding?: MoneyFundingSelection,
     ): { ok: boolean; mediaData?: ChatMessage["mediaData"] } => {
         if (mediaType !== "red_packet" && mediaType !== "transfer") return { ok: true, mediaData };
         const amount = Math.round(getMoneyMediaAmount(mediaData));
@@ -4566,6 +4567,15 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
         }
         const isRedPacket = mediaType === "red_packet";
         const senderDisplay = userIdentity?.name || activeChatActor.identity?.name || "你";
+        const fundingParams = funding
+            ? {
+                fundingSource: funding.fundingSource,
+                fromCardId: funding.fromCardId,
+                cardPassword: funding.cardPassword,
+                allowPrivateStash: funding.allowPrivateStash,
+            }
+            : {};
+
         // 私聊（角色单聊或用户间单聊）走真实账户统一交易账本（严格守恒：先入在途，对方领取入账/拒收或超24h自动退回）
         if (!session.isGroup && (session.contactId || peerUserAccountId)) {
             const toAccountId = isUserPeerSession
@@ -4581,6 +4591,7 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                     toAccountId,
                     amount,
                     note: mediaData?.label,
+                    ...fundingParams,
                 })
                 : sendRealTransfer({
                     fromAccountId: activeUserAccountId,
@@ -4588,9 +4599,10 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                     amount,
                     note: mediaData?.label,
                     requireAcceptance: true,
+                    ...fundingParams,
                 });
             if (!res.ok || !res.tx) {
-                showChatToast(res.error ?? "现金余额不足");
+                showChatToast(res.error ?? "余额不足");
                 return { ok: false };
             }
             return {
@@ -4605,7 +4617,7 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                 },
             };
         }
-        // 群聊拼手气红包：改走统一在途账本（正整数精确分份，24h 未领完余额自动退回发送者，保证钱守恒）
+        // 群聊拼手气红包：改走统一在途账本（支持钱包零钱或名下银行卡）
         if (session.isGroup && isRedPacket) {
             const count = Math.max(1, Math.round(Number(mediaData?.count) || 1));
             const res = sendRealGroupRedPacket({
@@ -4615,9 +4627,10 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                 groupId: session.id,
                 groupName: session.groupName || "群聊",
                 note: mediaData?.label,
+                ...fundingParams,
             });
             if (!res.ok || !res.tx) {
-                showChatToast(res.error ?? "现金余额不足");
+                showChatToast(res.error ?? "余额不足");
                 return { ok: false };
             }
             return {
@@ -4632,9 +4645,11 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                 },
             };
         }
-        // 群聊定向转给另一位用户：同样走统一账本在途/切换用户领取/退回机制
-        if (session.isGroup && !isRedPacket && mediaData?.recipientId?.startsWith("user:")) {
-            const toAccountId = resolveRoomEffectiveUserAccountId(mediaData.recipientId);
+        // 群聊定向转账（支持转给另一位用户或群内角色，均走统一账本与银行卡/大额阈值规则）
+        if (session.isGroup && !isRedPacket && mediaData?.recipientId) {
+            const toAccountId = mediaData.recipientId.startsWith("user:")
+                ? resolveRoomEffectiveUserAccountId(mediaData.recipientId)
+                : getCharAccountId(mediaData.recipientId);
             if (!toAccountId || toAccountId === activeUserAccountId) {
                 showChatToast("无法向自己转账");
                 return { ok: false };
@@ -4645,9 +4660,10 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                 amount,
                 note: mediaData?.label,
                 requireAcceptance: true,
+                ...fundingParams,
             });
             if (!res.ok || !res.tx) {
-                showChatToast(res.error ?? "现金余额不足");
+                showChatToast(res.error ?? "余额不足");
                 return { ok: false };
             }
             return {
@@ -4752,7 +4768,7 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
         return { ...msg, mediaData: updatedData };
     };
 
-    const sendRichMessage = (mediaType: ChatMessage["mediaType"], mediaData: ChatMessage["mediaData"], content: string = "", mediaUrl?: string): boolean => {
+    const sendRichMessage = (mediaType: ChatMessage["mediaType"], mediaData: ChatMessage["mediaData"], content: string = "", mediaUrl?: string, funding?: MoneyFundingSelection): boolean => {
         if (!ensureGroupSpeakPermission()) return false;
         if (isGenerating) {
             showChatToast("请先等待对方回复");
@@ -4778,7 +4794,7 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
             return true;
         }
 
-        const walletDebit = debitOutgoingMoneyMessage(mediaType, mediaData);
+        const walletDebit = debitOutgoingMoneyMessage(mediaType, mediaData, funding);
         if (!walletDebit.ok) return false;
 
         const newMsg = pushChatMessage({
@@ -8356,8 +8372,9 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                 <RedPacketModal
                     mode="red_packet"
                     isGroup={session.isGroup}
-                    onSend={(amount, label, count) => {
-                        const sent = sendRichMessage("red_packet", { amount, label, status: "pending", count: count || 1 });
+                    senderAccountId={activeUserAccountId}
+                    onSend={(amount, label, count, funding) => {
+                        const sent = sendRichMessage("red_packet", { amount, label, status: "pending", count: count || 1 }, "", undefined, funding);
                         if (sent) setRichModal(null);
                     }}
                     onClose={() => setRichModal(null)}
@@ -8383,14 +8400,15 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
             {richModal === "transfer" && (
                 <RedPacketModal
                     mode="transfer"
-                    onSend={(amount, label) => {
+                    senderAccountId={activeUserAccountId}
+                    onSend={(amount, label, _count, funding) => {
                         if (session.isGroup && transferUserTarget) {
                             const sent = sendRichMessage("transfer", {
                                 amount, label, status: "pending",
                                 senderName: userIdentity?.name || "你",
                                 recipientId: makeRoomUserEntityId(transferUserTarget.id),
                                 recipientName: transferUserTarget.name,
-                            });
+                            }, "", undefined, funding);
                             if (sent) {
                                 setRichModal(null);
                                 setTransferUserTarget(null);
@@ -8401,13 +8419,13 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                                 senderName: userIdentity?.name || "你",
                                 recipientId: transferTarget.id,
                                 recipientName: transferTarget.name,
-                            });
+                            }, "", undefined, funding);
                             if (sent) {
                                 setRichModal(null);
                                 setTransferTarget(null);
                             }
                         } else {
-                            const sent = sendRichMessage("transfer", { amount, label, status: "pending" });
+                            const sent = sendRichMessage("transfer", { amount, label, status: "pending" }, "", undefined, funding);
                             if (sent) setRichModal(null);
                         }
                     }}

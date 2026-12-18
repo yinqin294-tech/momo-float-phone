@@ -207,6 +207,10 @@ export type SubCard = {
   /** 上次重置月份 YYYY-MM */
   lastResetMonth: string;
   status: "active" | "frozen";
+  /** 可选：持卡人与主卡人的关系/用途标签（如 "保姆采买"、"助理公务"、"配偶"） */
+  roleLabel?: string;
+  /** 可选：关联的主卡银行卡 ID（若不填默认优先扣现金并可按规则从日常卡自动补扣） */
+  linkedBankCardId?: string;
   createdAt: string;
 };
 
@@ -263,6 +267,16 @@ export type UnifiedTransaction = {
   remainingAmount?: number;
   /** 群红包已领取记录（严格幂等防重领，key 为领取方规范存储账户 ID，value 为该人领到的整数金额） */
   claimedMap?: Record<string, number>;
+  /** 资金扣款来源：wallet=钱包零钱（默认兼容旧数据）；bank_card=银行卡活期 */
+  fundingSource?: "wallet" | "bank_card";
+  /** 扣款银行卡 ID（fundingSource=bank_card 时记录，供拒收/24h超时原路退卡） */
+  fromCardId?: string;
+  /** 扣款银行卡展示名（卡名/别名+尾号，绝不含完整卡号或密码） */
+  fromCardLabel?: string;
+  /** 收款落点渠道：bank_card=优先入账对方日常卡（无卡回退零钱）；wallet=入账钱包零钱 */
+  settlementChannel?: "wallet" | "bank_card";
+  /** 实际入账银行卡 ID（入日常卡时回填） */
+  toCardId?: string;
 };
 
 /** AI 向 user 发起的待确认付费/收款请求（绝不自动扣 user 现金） */

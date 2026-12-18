@@ -20,8 +20,12 @@ import {
 } from "./account-storage";
 import { parseAccountId, type NonCashAsset } from "./account-types";
 import type {
+  AccountFinanceBackupSnapshot,
   AccountFinanceHot,
   BankCardItem,
+  BankCardPurpose,
+  BankCardSeriesConfig,
+  BankCardTier,
   BankProfileCold,
   CompanyRegistryEntry,
   CompanyRegistryState,
@@ -29,6 +33,8 @@ import type {
   FinanceApiBindConfig,
   FinanceContract,
   FinanceEventKind,
+  FinanceGlobalSettings,
+  NpcQuotaPoolCard,
   StockItem,
   StockMarketState,
 } from "./finance-types";
@@ -38,6 +44,9 @@ export const FIN_COMPANY_KEY = "fin:co";
 export const FIN_MARKET_KEY = "fin:mkt";
 export const FIN_BANK_PROFILE_KEY = "fin:bankprof";
 export const FIN_API_BIND_KEY = "fin:api_bind";
+export const FIN_SETTINGS_KEY = "fin:settings";
+export const FIN_NPC_SUBCARDS_KEY = "fin:npc_subcards";
+export const FIN_BACKUP_PREFIX = "fin_backup:";
 export const FIN_SMS_DEDUP_PREFIX = "fin_sms:";
 
 export const FINANCE_UPDATED_EVENT = "finance-system-updated";
@@ -46,6 +55,7 @@ export const FINANCE_EVENT_DISPATCH = "finance-domain-event";
 export const FIN_HOT_TARGET_BYTES = 6144; // 6KB
 export const FIN_CO_TARGET_BYTES = 20480; // 20KB
 export const FIN_MKT_TARGET_BYTES = 10240; // 10KB
+export const MAX_NPC_QUOTA_POOL_CARDS = 40;
 
 export const MAX_COMPANIES = 60;
 export const MAX_STOCK_POOL = 20;
@@ -58,6 +68,7 @@ const WRITE_DEBOUNCE_MS = 600;
 
 registerDynamicPrefix(FIN_ACCOUNT_PREFIX);
 registerDynamicPrefix(FIN_SMS_DEDUP_PREFIX);
+registerDynamicPrefix(FIN_BACKUP_PREFIX);
 
 // ── 内存缓存与 600ms 防抖队列 ─────────────────────────────
 
@@ -66,8 +77,25 @@ const finHotTimers = new Map<string, ReturnType<typeof setTimeout>>();
 let bankProfileCache: BankProfileCold | null = null;
 let companyRegistryCache: CompanyRegistryState | null = null;
 let stockMarketCache: StockMarketState | null = null;
+let financeSettingsCache: FinanceGlobalSettings | null = null;
+let npcQuotaPoolCache: NpcQuotaPoolCard[] | null = null;
 let coTimer: ReturnType<typeof setTimeout> | null = null;
 let mktTimer: ReturnType<typeof setTimeout> | null = null;
+
+export function invalidateAccountFinanceCache(accountId?: string): void {
+  if (accountId) {
+    const storageId = resolveStorageAccountId(accountId);
+    const t = finHotTimers.get(storageId);
+    if (t) clearTimeout(t);
+    finHotTimers.delete(storageId);
+    finHotCache.delete(storageId);
+  } else {
+    for (const t of finHotTimers.values()) clearTimeout(t);
+    finHotTimers.clear();
+    finHotCache.clear();
+  }
+  npcQuotaPoolCache = null;
+}
 
 function utf8Bytes(str: string): number {
   if (typeof TextEncoder !== "undefined") {
@@ -145,11 +173,289 @@ export function resolveFinanceApiConfig(characterId?: string): ApiConfig | undef
   return bound ?? configs.find(c => c.apiKey?.trim() || c.baseUrl?.trim()) ?? configs[0];
 }
 
+// ── v2 全局金融设置（fin:settings）与银行卡命名规范 ─────────────────────────────
+
+export const DEFAULT_FINANCE_GLOBAL_SETTINGS: FinanceGlobalSettings = {
+  richCardTendency: "normal",
+  largeTransferThreshold: 5000,
+  enableSubCardNetwork: true,
+  enablePrivateStashCard: true,
+  historySummaryMonths: 4,
+  subCardAuditTendency: "normal",
+  auditFailureStrategy: "regenerate",
+  updatedAt: new Date().toISOString(),
+};
+
+export function loadFinanceGlobalSettings(): FinanceGlobalSettings {
+  if (financeSettingsCache) return financeSettingsCache;
+  if (typeof window === "undefined") return DEFAULT_FINANCE_GLOBAL_SETTINGS;
+  const raw = kvGet(FIN_SETTINGS_KEY);
+  if (!raw) {
+    financeSettingsCache = { ...DEFAULT_FINANCE_GLOBAL_SETTINGS };
+    return financeSettingsCache;
+  }
+  try {
+    const parsed = JSON.parse(raw) as Partial<FinanceGlobalSettings>;
+    const normalized: FinanceGlobalSettings = {
+      richCardTendency:
+        parsed.richCardTendency === "few" || parsed.richCardTendency === "many"
+          ? parsed.richCardTendency
+          : "normal",
+      largeTransferThreshold: Math.round(clampNumber(parsed.largeTransferThreshold, 500, 100_000, 5000)),
+      enableSubCardNetwork: parsed.enableSubCardNetwork !== false,
+      enablePrivateStashCard: parsed.enablePrivateStashCard !== false,
+      historySummaryMonths: Math.round(clampNumber(parsed.historySummaryMonths, 3, 6, 4)),
+      subCardAuditTendency:
+        parsed.subCardAuditTendency === "off" ||
+        parsed.subCardAuditTendency === "low" ||
+        parsed.subCardAuditTendency === "high"
+          ? parsed.subCardAuditTendency
+          : "normal",
+      auditFailureStrategy: parsed.auditFailureStrategy === "fallback" ? "fallback" : "regenerate",
+      updatedAt: parsed.updatedAt || new Date().toISOString(),
+    };
+    financeSettingsCache = normalized;
+    return normalized;
+  } catch {
+    financeSettingsCache = { ...DEFAULT_FINANCE_GLOBAL_SETTINGS };
+    return financeSettingsCache;
+  }
+}
+
+export function saveFinanceGlobalSettings(patch: Partial<FinanceGlobalSettings>): FinanceGlobalSettings {
+  const cur = loadFinanceGlobalSettings();
+  const next: FinanceGlobalSettings = {
+    richCardTendency:
+      patch.richCardTendency === "few" || patch.richCardTendency === "normal" || patch.richCardTendency === "many"
+        ? patch.richCardTendency
+        : cur.richCardTendency,
+    largeTransferThreshold: Math.round(
+      clampNumber(patch.largeTransferThreshold ?? cur.largeTransferThreshold, 500, 100_000, 5000),
+    ),
+    enableSubCardNetwork:
+      patch.enableSubCardNetwork !== undefined ? Boolean(patch.enableSubCardNetwork) : cur.enableSubCardNetwork,
+    enablePrivateStashCard:
+      patch.enablePrivateStashCard !== undefined ? Boolean(patch.enablePrivateStashCard) : cur.enablePrivateStashCard,
+    historySummaryMonths: Math.round(
+      clampNumber(patch.historySummaryMonths ?? cur.historySummaryMonths, 3, 6, 4),
+    ),
+    subCardAuditTendency:
+      patch.subCardAuditTendency === "off" ||
+      patch.subCardAuditTendency === "low" ||
+      patch.subCardAuditTendency === "normal" ||
+      patch.subCardAuditTendency === "high"
+        ? patch.subCardAuditTendency
+        : cur.subCardAuditTendency,
+    auditFailureStrategy:
+      patch.auditFailureStrategy === "fallback" || patch.auditFailureStrategy === "regenerate"
+        ? patch.auditFailureStrategy
+        : cur.auditFailureStrategy,
+    updatedAt: new Date().toISOString(),
+  };
+  financeSettingsCache = next;
+  if (typeof window !== "undefined") {
+    kvSet(FIN_SETTINGS_KEY, JSON.stringify(next));
+    emitFinanceUpdated();
+  }
+  return next;
+}
+
+export const BANK_CARD_PURPOSE_LABELS: Record<BankCardPurpose, string> = {
+  daily: "日常卡",
+  savings: "储蓄卡",
+  stash: "私房卡",
+  corporate: "公务卡",
+  investment: "投资卡",
+};
+
+export function buildBankSeriesFromName(bankName: string): BankCardSeriesConfig {
+  const clean = (bankName || "星海联合商业银行")
+    .replace(/(?:联合|商业|股份|私人|国际|都市|国民)?银行.*$/, "")
+    .trim();
+  const prefix = (clean || "星海").slice(0, 4);
+  return {
+    standard: `${prefix}借记`,
+    platinum: `${prefix}白金`,
+    black: `${prefix}黑金`,
+    corporate: `${prefix}对公`,
+  };
+}
+
+/** 正式卡名由银行产品系列 + 用途组成，杜绝 AI 写戏剧化长句 */
+export function buildOfficialBankCardLabel(
+  bank: Pick<BankProfileCold, "bankName" | "cardSeries">,
+  tier: BankCardTier,
+  purpose: BankCardPurpose,
+): string {
+  const series = bank.cardSeries || buildBankSeriesFromName(bank.bankName);
+  const seriesName =
+    purpose === "corporate"
+      ? (series.corporate || `${buildBankSeriesFromName(bank.bankName).corporate}`)
+      : tier === "black"
+        ? series.black
+        : tier === "platinum"
+          ? series.platinum
+          : series.standard;
+  const purposeLabel = purpose === "stash" ? "储蓄卡" : BANK_CARD_PURPOSE_LABELS[purpose] || "储蓄卡";
+  return `${seriesName}·${purposeLabel}`.slice(0, 16);
+}
+
+export function isPrivateStashCard(card: Pick<BankCardItem, "purpose" | "visibility">): boolean {
+  return card.visibility === "private" || card.purpose === "stash";
+}
+
+export function getBankCardDisplayName(card: Pick<BankCardItem, "cardLabel" | "alias" | "cardNumber">): string {
+  const tail = card.cardNumber.slice(-4);
+  if (card.alias?.trim()) {
+    return `${card.alias.trim()}（${card.cardLabel}·${tail}）`;
+  }
+  return `${card.cardLabel}（尾号${tail}）`;
+}
+
+export function findDailyBankCardIndex(cards: BankCardItem[]): number {
+  if (cards.length === 0) return -1;
+  const dailyIdx = cards.findIndex(c => c.purpose === "daily" && !isPrivateStashCard(c));
+  if (dailyIdx >= 0) return dailyIdx;
+  const primaryNormalIdx = cards.findIndex(c => c.isPrimary && !isPrivateStashCard(c));
+  if (primaryNormalIdx >= 0) return primaryNormalIdx;
+  const normalIdx = cards.findIndex(c => !isPrivateStashCard(c));
+  return normalIdx >= 0 ? normalIdx : 0;
+}
+
+// ── NPC 轻量副卡额度池（fin:npc_subcards，绝不给 NPC 开账户） ─────────────────────────────
+
+export function loadNpcQuotaPoolCards(): NpcQuotaPoolCard[] {
+  if (npcQuotaPoolCache) return npcQuotaPoolCache;
+  if (typeof window === "undefined") return [];
+  const raw = kvGet(FIN_NPC_SUBCARDS_KEY);
+  if (!raw) {
+    npcQuotaPoolCache = [];
+    return [];
+  }
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (Array.isArray(parsed)) {
+      npcQuotaPoolCache = parsed.slice(0, MAX_NPC_QUOTA_POOL_CARDS) as NpcQuotaPoolCard[];
+      return npcQuotaPoolCache;
+    }
+  } catch {
+    // ignore
+  }
+  npcQuotaPoolCache = [];
+  return [];
+}
+
+export function saveNpcQuotaPoolCards(cards: NpcQuotaPoolCard[]): NpcQuotaPoolCard[] {
+  const normalized = cards.slice(0, MAX_NPC_QUOTA_POOL_CARDS).map(c => ({
+    ...c,
+    issuerNpcName: (c.issuerNpcName || "家族").trim().slice(0, 14),
+    issuerRelation: (c.issuerRelation || "家族额度卡").trim().slice(0, 14),
+    holderName: (c.holderName || "持卡人").trim().slice(0, 14),
+    monthlyLimit: Math.max(100, Math.round(c.monthlyLimit || 5000)),
+    singleLimit: Math.max(50, Math.min(Math.round(c.monthlyLimit || 5000), Math.round(c.singleLimit || 2000))),
+    monthlyUsed: Math.max(0, Math.round(c.monthlyUsed || 0)),
+    resetDay: Math.min(28, Math.max(1, Math.round(c.resetDay || 1))),
+    status: c.status === "frozen" ? ("frozen" as const) : ("active" as const),
+    recentEntries: (c.recentEntries || []).slice(0, 6).map(e => ({
+      id: e.id.slice(0, 22),
+      t: e.t,
+      a: Math.max(1, Math.round(e.a)),
+      n: (e.n || "副卡消费").slice(0, 24),
+      c: (e.c || "消费").slice(0, 10),
+    })),
+  }));
+  npcQuotaPoolCache = normalized;
+  if (typeof window !== "undefined") {
+    kvSet(FIN_NPC_SUBCARDS_KEY, JSON.stringify(normalized));
+    emitFinanceUpdated();
+  }
+  return normalized;
+}
+
+export function resetNpcQuotaPoolCardsIfCrossedMonth(todayIso: string): NpcQuotaPoolCard[] {
+  const cards = loadNpcQuotaPoolCards();
+  if (cards.length === 0) return cards;
+  const ym = todayIso.slice(0, 7);
+  const day = Number(todayIso.slice(8, 10)) || 1;
+  let changed = false;
+  const next = cards.map(c => {
+    if (c.lastResetMonth !== ym && day >= Math.min(28, Math.max(1, c.resetDay))) {
+      changed = true;
+      return { ...c, monthlyUsed: 0, lastResetMonth: ym };
+    }
+    return c;
+  });
+  return changed ? saveNpcQuotaPoolCards(next) : cards;
+}
+
+export function listNpcQuotaPoolCardsForHolder(holderAccountId: string): NpcQuotaPoolCard[] {
+  const storageId = resolveStorageAccountId(holderAccountId);
+  const cards = resetNpcQuotaPoolCardsIfCrossedMonth(formatIsoDate(new Date()));
+  return cards.filter(c => resolveStorageAccountId(c.holderAccountId) === storageId || c.holderAccountId === holderAccountId);
+}
+
+export function upsertNpcQuotaPoolCard(card: NpcQuotaPoolCard): NpcQuotaPoolCard[] {
+  const all = loadNpcQuotaPoolCards();
+  const idx = all.findIndex(c => c.id === card.id);
+  const next = idx >= 0 ? all.map((c, i) => (i === idx ? card : c)) : [card, ...all];
+  return saveNpcQuotaPoolCards(next);
+}
+
+export function removeNpcQuotaPoolCard(cardId: string): NpcQuotaPoolCard[] {
+  const all = loadNpcQuotaPoolCards();
+  return saveNpcQuotaPoolCards(all.filter(c => c.id !== cardId));
+}
+
+export function replaceNpcQuotaPoolCardsForHolder(
+  holderAccountId: string,
+  newCards: NpcQuotaPoolCard[],
+): NpcQuotaPoolCard[] {
+  const storageId = resolveStorageAccountId(holderAccountId);
+  const others = loadNpcQuotaPoolCards().filter(
+    c => resolveStorageAccountId(c.holderAccountId) !== storageId && c.holderAccountId !== holderAccountId,
+  );
+  return saveNpcQuotaPoolCards([...newCards, ...others]);
+}
+
+// ── 旧账户整理备份读写（fin_backup:<storageId>） ─────────────────────────────
+
+export function saveAccountFinanceBackup(snapshot: AccountFinanceBackupSnapshot): void {
+  if (typeof window === "undefined") return;
+  const storageId = resolveStorageAccountId(snapshot.accountId);
+  const key = `${FIN_BACKUP_PREFIX}${storageId}`;
+  let list: AccountFinanceBackupSnapshot[] = [];
+  try {
+    const raw = kvGet(key);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) list = parsed as AccountFinanceBackupSnapshot[];
+    }
+  } catch {
+    list = [];
+  }
+  const next = [snapshot, ...list].slice(0, 2);
+  kvSet(key, JSON.stringify(next));
+}
+
+export function loadAccountFinanceBackups(accountId: string): AccountFinanceBackupSnapshot[] {
+  if (typeof window === "undefined") return [];
+  const storageId = resolveStorageAccountId(accountId);
+  const raw = kvGet(`${FIN_BACKUP_PREFIX}${storageId}`);
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as AccountFinanceBackupSnapshot[]) : [];
+  } catch {
+    return [];
+  }
+}
+
 // ── 阶段 A.1：银行画像（fin:bankprof，冷数据，全局一份） ─────────────────────────────
 
 export function buildDefaultBankProfile(): BankProfileCold {
+  const bankName = "星海联合商业银行";
   return {
-    bankName: "星海联合商业银行",
+    bankName,
     demandAnnualRate: 0.0035,
     termTiers: [
       { id: "term_3m", label: "3个月定期", days: 90, annualRate: 0.016 },
@@ -163,6 +469,7 @@ export function buildDefaultBankProfile(): BankProfileCold {
     loanQuotaMultiplierRange: [0.35, 0.75],
     managerName: "林致远",
     managerTone: "专业稳重、分寸感极强，既懂私人银行资产配置，也会温和提醒现金流风险。",
+    cardSeries: buildBankSeriesFromName(bankName),
     generatedBy: "default",
     updatedAt: new Date().toISOString(),
   };
@@ -220,6 +527,15 @@ export function saveBankProfile(profile: BankProfileCold): BankProfileCold {
     ],
     managerName: (profile.managerName || "林致远").trim().slice(0, 12),
     managerTone: (profile.managerTone || "专业稳重、温和得体").trim().slice(0, 80),
+    cardSeries: (() => {
+      const baseSeries = buildBankSeriesFromName(profile.bankName || "星海联合商业银行");
+      return {
+        standard: (profile.cardSeries?.standard || baseSeries.standard).trim().slice(0, 10),
+        platinum: (profile.cardSeries?.platinum || baseSeries.platinum).trim().slice(0, 10),
+        black: (profile.cardSeries?.black || baseSeries.black).trim().slice(0, 10),
+        corporate: (profile.cardSeries?.corporate || baseSeries.corporate).trim().slice(0, 10),
+      };
+    })(),
     generatedBy: profile.generatedBy || "default",
     updatedAt: new Date().toISOString(),
   };
@@ -484,26 +800,52 @@ export function saveStockMarket(state: StockMarketState, options?: { immediate?:
 
 // ── 每个账户的金融热数据（fin:<id>，≤ 6KB） ─────────────────────────────
 
-export function buildInitialBankCard(accountId: string, initialDemandBalance = 0, password?: string, passwordHint?: string): BankCardItem {
+export function buildInitialBankCard(
+  accountId: string,
+  initialDemandBalance = 0,
+  password?: string,
+  passwordHint?: string,
+  options?: {
+    purpose?: BankCardPurpose;
+    visibility?: "normal" | "private";
+    alias?: string;
+    cardTier?: BankCardTier;
+    createdAtIso?: string;
+    index?: number;
+  },
+): BankCardItem {
   const bank = loadBankProfile();
-  const tail = String(seededInt(`${accountId}:card_tail`, 1001, 9998));
+  const idx = options?.index ?? 1;
+  const purpose: BankCardPurpose = options?.purpose ?? "daily";
+  const visibility = options?.visibility ?? (purpose === "stash" ? "private" : "normal");
+  const tail = String(seededInt(`${accountId}:card_tail:${idx}`, 1001, 9998));
   const pwd = password && /^\d{6}$/.test(password)
     ? password
-    : String(seededInt(`${accountId}:card_pwd`, 100000, 999999));
-  const cardTier =
-    initialDemandBalance >= 500_000 ? ("black" as const) : initialDemandBalance >= 50_000 ? ("platinum" as const) : ("standard" as const);
+    : String(seededInt(`${accountId}:card_pwd:${idx}`, 100000, 999999));
+  const cardTier: BankCardTier =
+    options?.cardTier ??
+    (initialDemandBalance >= 500_000 ? "black" : initialDemandBalance >= 50_000 ? "platinum" : "standard");
+  // 默认回溯到过去 1~4 年内，避免新账户开卡日永远是今天
+  const fallbackDaysAgo = seededInt(`${accountId}:card_age:${idx}`, 180, 1460);
+  const createdAt =
+    options?.createdAtIso ||
+    new Date(Date.now() - fallbackDaysAgo * 86_400_000).toISOString();
   return {
-    id: `card_${accountId.replace(/[^a-zA-Z0-9]/g, "_")}_1`,
+    id: `card_${accountId.replace(/[^a-zA-Z0-9]/g, "_")}_${idx}`,
     bankName: bank.bankName,
     cardNumber: cardTier === "black" ? `6228 88** **** ${tail}` : `6228 **** ${tail}`,
-    cardLabel: cardTier === "black" ? "私人银行无限黑卡" : cardTier === "platinum" ? "尊享白金储蓄卡" : "标准储蓄借记卡",
+    cardLabel: buildOfficialBankCardLabel(bank, cardTier, purpose),
+    ...(options?.alias?.trim() ? { alias: options.alias.trim().slice(0, 10) } : {}),
+    purpose,
+    visibility,
+    ...(visibility === "private" ? { discovered: false } : {}),
     cardTier,
     demandBalance: toNonNegativeInt(initialDemandBalance),
     unsettledInterest: 0,
     password: pwd,
     passwordHint: passwordHint || "与生日或幸运数字有关",
-    isPrimary: true,
-    createdAt: new Date().toISOString(),
+    isPrimary: purpose === "daily" || idx === 1,
+    createdAt,
   };
 }
 

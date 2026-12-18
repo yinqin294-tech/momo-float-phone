@@ -15,6 +15,7 @@ import { jsonrepair } from "jsonrepair";
 import { formatIsoDate, parseIsoDate } from "./calendar-utils";
 import { registerFinanceProfileSeedHook } from "./account-profile-engine";
 import { earn, pay, settleAccountLazily } from "./account-settlement";
+import { loadCharacters } from "./character-storage";
 import {
   computeNonCashTotal,
   computeTotalAssets,
@@ -22,15 +23,26 @@ import {
   generateAccountRecordId,
   loadAccountHot,
   loadAccountProfileCold,
+  registerBankCardTransferRefundHook,
   registerDemandAutoCover,
   registerFinanceLazySettler,
   resolveNonCashAssetValue,
   saveAccountHot,
+  saveAccountProfileCold,
   seededInt,
   toNonNegativeInt,
   toPositiveInt,
 } from "./account-storage";
-import { USER_ACCOUNT_ID, type AccountLedgerEntry } from "./account-types";
+import { getCharAccountId, parseAccountId, USER_ACCOUNT_ID, type AccountLedgerEntry, type SubCard } from "./account-types";
+import {
+  auditAndRepairAccountFinance,
+  computeHistoricalCardCreatedAt,
+  distributeDemandByWeights,
+  getTargetCardCountRange,
+  inferOwnerAgeYears,
+  synthesizeHistoricalMonthlySummaries,
+  synthesizeRecentTemplateLedger,
+} from "./finance-audit";
 import { registerCompanyEntry } from "./finance-company-engine";
 import { runCharacterDailyStockRebalance, settleStockMarketLazily } from "./finance-market-engine";
 import {
@@ -40,12 +52,19 @@ import {
   appendFinanceSmsToCharacterPhone,
   buildDefaultBankProfile,
   buildInitialBankCard,
+  buildOfficialBankCardLabel,
   clampNumber,
   computeAccountDemandTotal,
   computeAccountLiabilities,
   emitFinanceDomainEvent,
+  findDailyBankCardIndex,
+  getBankCardDisplayName,
+  isPrivateStashCard,
+  listNpcQuotaPoolCardsForHolder,
   loadAccountFinanceHot,
   loadBankProfile,
+  loadFinanceGlobalSettings,
+  replaceNpcQuotaPoolCardsForHolder,
   resolveFinanceApiConfig,
   saveAccountFinanceHot,
   saveBankProfile,
@@ -54,6 +73,9 @@ import {
 import type {
   AccountFinanceHot,
   BankCardItem,
+  BankCardPurpose,
+  BankCardTier,
+  BankCardVisibility,
   BankProfileCold,
   CompanyScale,
   CreditImpression,
@@ -61,8 +83,10 @@ import type {
   FinancePromptEventNote,
   InvestmentStyle,
   IouProposal,
+  NpcQuotaPoolCard,
   RepaymentMode,
 } from "./finance-types";
+import { publishPrivateStashDiscoveredWorldEvent } from "./world-finance-bridge";
 
 const MAX_FINANCE_BACKFILL_DAYS = 120;
 
@@ -178,10 +202,13 @@ export function updateBankCardPassword(params: {
 
 export function addBankCardToAccount(params: {
   accountId: string;
-  cardLabel: string;
+  cardLabel?: string;
+  alias?: string;
+  purpose?: BankCardPurpose;
+  visibility?: BankCardVisibility;
   password: string;
   passwordHint?: string;
-  cardTier?: "standard" | "platinum" | "black";
+  cardTier?: BankCardTier;
 }): { ok: boolean; card?: BankCardItem; error?: string } {
   const fin = loadAccountFinanceHot(params.accountId);
   const cleanPwd = params.password.replace(/\D/g, "");
@@ -189,20 +216,29 @@ export function addBankCardToAccount(params: {
     return { ok: false, error: "银行卡密码需为 6 位数字。" };
   }
   const bank = loadBankProfile();
-  const label = (params.cardLabel || "储蓄借记卡").trim().slice(0, 16);
-  const inferredTier =
+  const purpose: BankCardPurpose = params.purpose ?? (fin.bankCards.length === 0 ? "daily" : "savings");
+  const visibility: BankCardVisibility = params.visibility ?? (purpose === "stash" ? "private" : "normal");
+  const rawLabel = (params.cardLabel || "").trim();
+  const inferredTier: BankCardTier =
     params.cardTier ??
-    (/黑卡|黑金|百夫长|私行|无限/.test(label)
+    (/黑卡|黑金|百夫长|私行|无限/.test(rawLabel)
       ? "black"
-      : /白金|尊享|钻石|金卡/.test(label)
+      : /白金|尊享|钻石|金卡/.test(rawLabel)
         ? "platinum"
         : "standard");
+  const officialLabel = buildOfficialBankCardLabel(bank, inferredTier, purpose);
+  const alias = (params.alias || (rawLabel && rawLabel !== officialLabel ? rawLabel : "")).trim().slice(0, 10) || undefined;
   const tail = String(seededInt(`${params.accountId}:card:${Date.now()}:${fin.bankCards.length}`, 1001, 9998));
   const card: BankCardItem = {
     id: generateAccountRecordId("card"),
     bankName: bank.bankName,
     cardNumber: inferredTier === "black" ? `6228 88** **** ${tail}` : `6228 **** ${tail}`,
-    cardLabel: label || (inferredTier === "black" ? "私人银行无限黑卡" : inferredTier === "platinum" ? "尊享白金卡" : "标准储蓄借记卡"),
+    cardLabel: officialLabel,
+    ...(alias ? { alias } : {}),
+    purpose,
+    visibility,
+    ...(visibility === "private" ? { discovered: false } : {}),
+    isStoryNewCard: true,
     cardTier: inferredTier,
     demandBalance: 0,
     unsettledInterest: 0,
@@ -213,6 +249,44 @@ export function addBankCardToAccount(params: {
   };
   saveAccountFinanceHot({ ...fin, bankCards: [...fin.bankCards, card] }, { immediate: true });
   return { ok: true, card };
+}
+
+/** 解锁/发现角色的私房卡（验证 6 位密码后标记已发现并触发剧情候选事件，密码绝不进提示词） */
+export function unlockPrivateStashCard(params: {
+  accountId: string;
+  cardId: string;
+  password: string;
+  discovererName?: string;
+}): { ok: boolean; card?: BankCardItem; error?: string } {
+  const fin = loadAccountFinanceHot(params.accountId);
+  const idx = fin.bankCards.findIndex(c => c.id === params.cardId);
+  if (idx < 0) return { ok: false, error: "未找到该银行卡。" };
+  const target = fin.bankCards[idx];
+  if (target.password.trim() !== params.password.trim()) {
+    return { ok: false, error: "私房卡 6 位密码不正确。" };
+  }
+  const wasDiscovered = Boolean(target.discovered);
+  const updated: BankCardItem = { ...target, discovered: true };
+  const nextCards = fin.bankCards.map((c, i) => (i === idx ? updated : c));
+  const parsed = parseAccountId(params.accountId);
+  let nextEvents = [...fin.recentEvents];
+  if (!wasDiscovered && parsed.kind === "character" && parsed.characterId) {
+    const hot = loadAccountHot(params.accountId);
+    const label = updated.alias || updated.cardLabel;
+    nextEvents = pushPromptEvent(nextEvents, {
+      kind: "stash_discovered",
+      date: formatIsoDate(new Date()),
+      fact: `藏起来的私房卡「${label.slice(0, 10)}」被发现了`,
+    });
+    publishPrivateStashDiscoveredWorldEvent({
+      characterId: parsed.characterId,
+      characterName: hot?.ownerName || "角色",
+      cardAliasOrLabel: label,
+      discovererName: params.discovererName,
+    });
+  }
+  saveAccountFinanceHot({ ...fin, bankCards: nextCards, recentEvents: nextEvents }, { immediate: true });
+  return { ok: true, card: updated };
 }
 
 export function setDemandAutoCoverEnabled(accountId: string, enabled: boolean): AccountFinanceHot {
@@ -336,19 +410,195 @@ export function withdrawFromDemand(params: {
   };
 }
 
+// ── 银行卡真实转账原子接口（扣款、日常卡入账、原路退卡 + 查手机动账短信） ─────────────────────────────
+
+/** 从指定银行卡（或自动路由日常卡/普通活期卡）扣款用于转账/红包 */
+export function debitBankCardForTransfer(params: {
+  accountId: string;
+  cardId?: string;
+  amount: number;
+  cardPassword?: string;
+  allowPrivateStash?: boolean;
+  skipPasswordCheck?: boolean;
+  note: string;
+  txId: string;
+}): {
+  ok: boolean;
+  error?: string;
+  card?: BankCardItem;
+  cardDisplayLabel?: string;
+  demandTotalAfter?: number;
+} {
+  const amount = toPositiveInt(params.amount);
+  if (amount <= 0) return { ok: false, error: "扣款金额必须是正整数。" };
+
+  const fin = settleFinanceLazily(params.accountId);
+  const cards = [...fin.bankCards];
+  if (cards.length === 0) return { ok: false, error: "当前账户尚未开通银行卡。" };
+
+  let targetIdx = -1;
+  if (params.cardId) {
+    targetIdx = cards.findIndex(c => c.id === params.cardId);
+    if (targetIdx < 0) return { ok: false, error: "未找到所选银行卡。" };
+  } else {
+    // 未指定卡时优先路由日常卡，再回退其他非私房活期卡（余额够者优先）
+    const dailyIdx = findDailyBankCardIndex(cards);
+    if (dailyIdx >= 0 && !isPrivateStashCard(cards[dailyIdx]) && cards[dailyIdx].demandBalance >= amount) {
+      targetIdx = dailyIdx;
+    } else {
+      targetIdx = cards.findIndex(c => !isPrivateStashCard(c) && c.demandBalance >= amount);
+      if (targetIdx < 0) targetIdx = dailyIdx >= 0 ? dailyIdx : 0;
+    }
+  }
+
+  const card = cards[targetIdx];
+  if (isPrivateStashCard(card)) {
+    if (!params.allowPrivateStash) {
+      return { ok: false, error: "私房卡受保护，不参与自动扣款或默认渠道，需本人手动选择并验证密码。" };
+    }
+    if (!params.skipPasswordCheck) {
+      if (!params.cardPassword || card.password.trim() !== params.cardPassword.trim()) {
+        return { ok: false, error: "动用私房卡需要输入正确的 6 位卡片密码。" };
+      }
+    }
+  }
+
+  if (card.demandBalance < amount) {
+    return {
+      ok: false,
+      error: `${getBankCardDisplayName(card)} 余额不足（当前 ${formatCnyInt(card.demandBalance)}）。`,
+    };
+  }
+
+  const updatedCard: BankCardItem = {
+    ...card,
+    demandBalance: card.demandBalance - amount,
+  };
+  cards[targetIdx] = updatedCard;
+  const savedFin = saveAccountFinanceHot({ ...fin, bankCards: cards }, { immediate: true });
+
+  const tail = card.cardNumber.slice(-4);
+  void appendFinanceSmsToCharacterPhone({
+    accountId: params.accountId,
+    eventDedupKey: `card_out:${params.txId}`,
+    senderName: card.bankName,
+    text: `【${card.bankName}】您尾号${tail}的${card.cardLabel}支取${formatCnyInt(amount)}（${params.note.slice(0, 14)}），当前活期余额${formatCnyInt(updatedCard.demandBalance)}。`,
+  });
+
+  return {
+    ok: true,
+    card: updatedCard,
+    cardDisplayLabel: getBankCardDisplayName(updatedCard),
+    demandTotalAfter: computeAccountDemandTotal(savedFin),
+  };
+}
+
+/** 银行渠道转账收款：默认入账对方日常卡（无卡则回退钱包零钱） */
+export function creditBankCardForTransfer(params: {
+  accountId: string;
+  amount: number;
+  note: string;
+  txId: string;
+  preferredCardId?: string;
+}): {
+  ok: boolean;
+  creditedToBankCard: boolean;
+  card?: BankCardItem;
+  cardDisplayLabel?: string;
+} {
+  const amount = toPositiveInt(params.amount);
+  if (amount <= 0) return { ok: false, creditedToBankCard: false };
+
+  const fin = settleFinanceLazily(params.accountId);
+  if (fin.bankCards.length === 0) {
+    return { ok: true, creditedToBankCard: false };
+  }
+  const cards = [...fin.bankCards];
+  let targetIdx = params.preferredCardId ? cards.findIndex(c => c.id === params.preferredCardId) : -1;
+  if (targetIdx < 0) {
+    targetIdx = findDailyBankCardIndex(cards);
+  }
+  if (targetIdx < 0) {
+    return { ok: true, creditedToBankCard: false };
+  }
+
+  const card = cards[targetIdx];
+  const updatedCard: BankCardItem = {
+    ...card,
+    demandBalance: card.demandBalance + amount,
+  };
+  cards[targetIdx] = updatedCard;
+  saveAccountFinanceHot({ ...fin, bankCards: cards }, { immediate: true });
+
+  const tail = card.cardNumber.slice(-4);
+  void appendFinanceSmsToCharacterPhone({
+    accountId: params.accountId,
+    eventDedupKey: `card_in:${params.txId}`,
+    senderName: card.bankName,
+    text: `【${card.bankName}】您尾号${tail}的${card.cardLabel}入账${formatCnyInt(amount)}（${params.note.slice(0, 14)}），当前活期余额${formatCnyInt(updatedCard.demandBalance)}。`,
+  });
+
+  return {
+    ok: true,
+    creditedToBankCard: true,
+    card: updatedCard,
+    cardDisplayLabel: getBankCardDisplayName(updatedCard),
+  };
+}
+
+/** 银行卡转账拒收/24h超时原路退回原卡（原卡不存在则退回日常卡） */
+export function refundBankCardForTransfer(params: {
+  accountId: string;
+  cardId?: string;
+  amount: number;
+  title: string;
+  txId: string;
+}): { ok: boolean; refundedToBankCard: boolean; cardLabel?: string } {
+  const res = creditBankCardForTransfer({
+    accountId: params.accountId,
+    amount: params.amount,
+    note: params.title,
+    txId: `rf_${params.txId}`,
+    preferredCardId: params.cardId,
+  });
+  return {
+    ok: res.ok,
+    refundedToBankCard: res.creditedToBankCard,
+    cardLabel: res.cardDisplayLabel,
+  };
+}
+
+registerBankCardTransferRefundHook(refundBankCardForTransfer);
+
+// 自动补扣：严格只从日常卡与普通活期卡取，私房卡永不参与自动补扣
 registerDemandAutoCover((accountId, shortfall, reason) => {
   const fin = loadAccountFinanceHot(accountId);
   if (!fin.settings.autoCoverFromDemand) return { covered: 0 };
-  const totalDemand = computeAccountDemandTotal(fin);
-  if (totalDemand < shortfall) return { covered: 0 };
+
+  const eligibleIndices: number[] = [];
+  const dailyIdx = findDailyBankCardIndex(fin.bankCards);
+  if (dailyIdx >= 0 && !isPrivateStashCard(fin.bankCards[dailyIdx])) {
+    eligibleIndices.push(dailyIdx);
+  }
+  fin.bankCards.forEach((card, idx) => {
+    if (idx !== dailyIdx && !isPrivateStashCard(card)) {
+      eligibleIndices.push(idx);
+    }
+  });
+
+  const eligibleTotal = eligibleIndices.reduce((s, idx) => s + toNonNegativeInt(fin.bankCards[idx].demandBalance), 0);
+  if (eligibleTotal < shortfall) return { covered: 0 };
 
   let remainingToCover = shortfall;
-  const nextCards = fin.bankCards.map(card => {
-    if (remainingToCover <= 0 || card.demandBalance <= 0) return card;
+  const nextCards = fin.bankCards.map(c => ({ ...c }));
+  for (const idx of eligibleIndices) {
+    if (remainingToCover <= 0) break;
+    const card = nextCards[idx];
+    if (card.demandBalance <= 0) continue;
     const deduct = Math.min(card.demandBalance, remainingToCover);
     remainingToCover -= deduct;
-    return { ...card, demandBalance: card.demandBalance - deduct };
-  });
+    nextCards[idx] = { ...card, demandBalance: card.demandBalance - deduct };
+  }
 
   if (remainingToCover > 0) return { covered: 0 };
 
@@ -359,7 +609,7 @@ registerDemandAutoCover((accountId, shortfall, reason) => {
     d: "in",
     a: shortfall,
     c: "活期补扣",
-    n: `银行卡活期自动补扣（${reason.slice(0, 12)}）`,
+    n: `日常活期卡自动补扣（${reason.slice(0, 10)}）`,
     src: "bank",
   };
   return { covered: shortfall, ledgerEntry };
@@ -1421,11 +1671,12 @@ export function settleFinanceLazily(accountId: string, now: Date = new Date()): 
       const maturityInterest = Math.max(1, Math.round(ct.principal * (ct.annualRate / 365) * termDays));
       const maturityDate = ct.endDate;
 
+      const dailyCardIdx = Math.max(0, findDailyBankCardIndex(nextCards));
       if (ct.autoRollover) {
-        // 自动续存：利息转入活期卡，本金按原档期起算下一期
-        nextCards[0] = {
-          ...nextCards[0],
-          demandBalance: nextCards[0].demandBalance + maturityInterest,
+        // 自动续存：利息转入日常卡，本金按原档期起算下一期
+        nextCards[dailyCardIdx] = {
+          ...nextCards[dailyCardIdx],
+          demandBalance: nextCards[dailyCardIdx].demandBalance + maturityInterest,
         };
         const nextEnd = addDaysIso(maturityDate, termDays);
         ct = {
@@ -1438,14 +1689,14 @@ export function settleFinanceLazily(accountId: string, now: Date = new Date()): 
         nextEvents = pushPromptEvent(nextEvents, {
           kind: "contract",
           date: maturityDate,
-          fact: `一笔定期存单到期已自动续存，结息已入活期卡`,
+          fact: `一笔定期存单到期已自动续存，结息已入日常卡`,
         });
       } else {
-        // 默认到期本息转入活期
+        // 默认到期本息转入日常卡
         const payout = ct.principal + maturityInterest;
-        nextCards[0] = {
-          ...nextCards[0],
-          demandBalance: nextCards[0].demandBalance + payout,
+        nextCards[dailyCardIdx] = {
+          ...nextCards[dailyCardIdx],
+          demandBalance: nextCards[dailyCardIdx].demandBalance + payout,
         };
         ct = {
           ...ct,
@@ -1769,10 +2020,13 @@ registerFinanceProfileSeedHook((accountId, ownerName, rawJson, profile) => {
       ? (rawJson.finance as Record<string, unknown>)
       : {};
   const bank = loadBankProfile();
+  const globalSettings = loadFinanceGlobalSettings();
   const todayIso = formatIsoDate(new Date());
+  const currentYm = todayIso.slice(0, 7);
   let fin = loadAccountFinanceHot(accountId);
+  const ageYears = inferOwnerAgeYears(accountId);
 
-  // 1. 银行卡与 6 位密码（同时支持 char 与 user）
+  // 1. 银行卡组合：AI 仅给用途/占比/别名，代码按占比分配活期余额、组装正式卡名并回溯开卡日期
   const demandDeposit = toNonNegativeInt(
     finRaw.demandDeposit,
     profile.tierTag === "wealthy"
@@ -1783,61 +2037,153 @@ registerFinanceProfileSeedHook((accountId, ownerName, rawJson, profile) => {
           ? 35_000
           : 5_000,
   );
-  const rawCards = Array.isArray(finRaw.bankCards) ? finRaw.bankCards : [];
-  const nextCards: BankCardItem[] = [];
-  for (let i = 0; i < rawCards.length; i += 1) {
-    const item = rawCards[i];
+
+  const validPurposes = new Set<BankCardPurpose>(["daily", "savings", "stash", "corporate", "investment"]);
+  const rawPlan = Array.isArray(finRaw.cardPlan)
+    ? finRaw.cardPlan
+    : Array.isArray(finRaw.bankCards)
+      ? finRaw.bankCards
+      : [];
+
+  type DraftCardSpec = {
+    purpose: BankCardPurpose;
+    weight: number;
+    alias?: string;
+    tier: BankCardTier;
+    visibility: BankCardVisibility;
+    password: string;
+    passwordHint: string;
+  };
+
+  const range = getTargetCardCountRange(profile.tierTag);
+  const draftSpecs: DraftCardSpec[] = [];
+  for (let i = 0; i < rawPlan.length && draftSpecs.length < range.max; i += 1) {
+    const item = rawPlan[i];
     if (!item || typeof item !== "object") continue;
     const obj = item as Record<string, unknown>;
+    const rawPurpose = String(obj.purpose || "").trim().toLowerCase() as BankCardPurpose;
+    const purpose: BankCardPurpose = validPurposes.has(rawPurpose)
+      ? rawPurpose
+      : i === 0
+        ? "daily"
+        : i === 1
+          ? "savings"
+          : "investment";
+    if (purpose === "stash" && !globalSettings.enablePrivateStashCard) continue;
+    const visibility: BankCardVisibility =
+      obj.visibility === "private" || purpose === "stash" ? "private" : "normal";
+    if (visibility === "private" && !globalSettings.enablePrivateStashCard) continue;
+
+    const rawTier = String(obj.tierHint || obj.cardTier || "").trim().toLowerCase();
+    const tier: BankCardTier =
+      rawTier === "black"
+        ? "black"
+        : rawTier === "platinum"
+          ? "platinum"
+          : rawTier === "standard"
+            ? "standard"
+            : profile.tierTag === "wealthy"
+              ? (purpose === "daily" ? "black" : "platinum")
+              : profile.tierTag === "affluent"
+                ? "platinum"
+                : "standard";
+    const weight = Math.max(5, Math.min(100, Number(obj.weight) || (purpose === "daily" ? 50 : 25)));
+    const rawAlias = String(obj.alias || "").trim().replace(/[，。！？“”""]/g, "").slice(0, 10);
     const rawPwd = String(obj.password ?? "").replace(/\D/g, "");
     const pwd =
       rawPwd.length === 6
         ? rawPwd
-        : profile.password && /^\d{6}$/.test(profile.password)
-          ? profile.password
-          : String(seededInt(`${accountId}:card_pwd:${i}`, 100000, 999999));
-    const tail = String(seededInt(`${accountId}:card_tail:${i}`, 1001, 9998));
-    const cardBal = i === 0 ? demandDeposit : toNonNegativeInt(obj.balance, 0);
-    const defaultLabel =
-      i === 0 && (profile.tierTag === "wealthy" || cardBal >= 500_000)
-        ? "私人银行无限黑卡"
-        : i === 0 && (profile.tierTag === "affluent" || cardBal >= 50_000)
-          ? "尊享白金储蓄卡"
-          : i === 0
-            ? "主储蓄借记卡"
-            : "备用储蓄卡";
-    const cardLabel = String(obj.cardLabel || defaultLabel).trim().slice(0, 16);
-    const cardTier = /黑卡|黑金|百夫长|私行|无限/.test(cardLabel)
-      ? ("black" as const)
-      : /白金|尊享|钻石|金卡/.test(cardLabel)
-        ? ("platinum" as const)
-        : ("standard" as const);
-    nextCards.push({
-      id: `card_${accountId.replace(/[^a-zA-Z0-9]/g, "_")}_${i + 1}`,
-      bankName: bank.bankName,
-      cardNumber: cardTier === "black" ? `6228 88** **** ${tail}` : `6228 **** ${tail}`,
-      cardLabel,
-      cardTier,
-      demandBalance: cardBal,
-      unsettledInterest: 0,
+        : visibility === "private"
+          ? String(seededInt(`${accountId}:stash_pwd:${i}`, 100000, 999999))
+          : profile.password && /^\d{6}$/.test(profile.password)
+            ? profile.password
+            : String(seededInt(`${accountId}:card_pwd:${i}`, 100000, 999999));
+
+    draftSpecs.push({
+      purpose,
+      weight,
+      ...(rawAlias ? { alias: rawAlias } : {}),
+      tier,
+      visibility,
       password: pwd,
       passwordHint: String(obj.passwordHint || profile.passwordHint || "与重要纪念日或生日有关").trim().slice(0, 32),
-      isPrimary: i === 0,
-      createdAt: new Date().toISOString(),
     });
   }
-  if (nextCards.length === 0) {
-    nextCards.push(
-      buildInitialBankCard(
-        accountId,
-        demandDeposit,
-        profile.password && /^\d{6}$/.test(profile.password) ? profile.password : undefined,
-        profile.passwordHint,
-      ),
-    );
+
+  // 确保至少有一张 daily 日常卡
+  if (!draftSpecs.some(s => s.purpose === "daily")) {
+    draftSpecs.unshift({
+      purpose: "daily",
+      weight: 50,
+      tier: profile.tierTag === "wealthy" ? "black" : profile.tierTag === "affluent" ? "platinum" : "standard",
+      visibility: "normal",
+      password:
+        profile.password && /^\d{6}$/.test(profile.password)
+          ? profile.password
+          : String(seededInt(`${accountId}:card_pwd:0`, 100000, 999999)),
+      passwordHint: profile.passwordHint || "与生日或幸运数字有关",
+    });
   }
 
-  // 2. 初始定期存单（最多 2 笔）
+  // 富裕/富豪阶层若卡数低于下限且活期足够，按用途补齐
+  const fillPurposes: BankCardPurpose[] = ["savings", "investment", "corporate", "stash"];
+  for (const fp of fillPurposes) {
+    if (draftSpecs.length >= range.min) break;
+    if (fp === "stash" && !globalSettings.enablePrivateStashCard) continue;
+    if (draftSpecs.some(s => s.purpose === fp)) continue;
+    draftSpecs.push({
+      purpose: fp,
+      weight: fp === "savings" ? 28 : fp === "stash" ? 12 : 20,
+      ...(fp === "stash" ? { alias: "私房钱" } : {}),
+      tier: profile.tierTag === "wealthy" ? "platinum" : "standard",
+      visibility: fp === "stash" ? "private" : "normal",
+      password: String(seededInt(`${accountId}:card_pwd:${fp}`, 100000, 999999)),
+      passwordHint: fp === "stash" ? "只有自己知道的秘密数字" : (profile.passwordHint || "与生日有关"),
+    });
+  }
+
+  const finalSpecs = draftSpecs.slice(0, range.max);
+  const balances = distributeDemandByWeights(
+    demandDeposit,
+    finalSpecs.map(s => s.weight),
+    profile.tierTag,
+  );
+
+  const usedTails = new Set<string>();
+  const nextCards: BankCardItem[] = finalSpecs.map((spec, idx) => {
+    let tailNum = seededInt(`${accountId}:card_tail:${idx}`, 1001, 9998);
+    while (usedTails.has(String(tailNum))) {
+      tailNum = ((tailNum + 137) % 8997) + 1001;
+    }
+    const tail = String(tailNum);
+    usedTails.add(tail);
+    const createdAt = computeHistoricalCardCreatedAt({
+      accountId,
+      tierTag: profile.tierTag,
+      purpose: spec.purpose,
+      index: idx + 1,
+      ageYears,
+    });
+    return {
+      id: `card_${accountId.replace(/[^a-zA-Z0-9]/g, "_")}_${idx + 1}`,
+      bankName: bank.bankName,
+      cardNumber: spec.tier === "black" ? `6228 88** **** ${tail}` : `6228 **** ${tail}`,
+      cardLabel: buildOfficialBankCardLabel(bank, spec.tier, spec.purpose),
+      ...(spec.alias ? { alias: spec.alias } : {}),
+      purpose: spec.purpose,
+      visibility: spec.visibility,
+      ...(spec.visibility === "private" ? { discovered: false } : {}),
+      cardTier: spec.tier,
+      demandBalance: balances[idx] ?? 0,
+      unsettledInterest: 0,
+      password: spec.password,
+      passwordHint: spec.passwordHint,
+      isPrimary: spec.purpose === "daily" && idx === finalSpecs.findIndex(s => s.purpose === "daily"),
+      createdAt,
+    };
+  });
+
+  // 2. 初始定期存单（最多 2 笔，起息日回溯到过去并计算对应天数累计利息）
   const nextContracts: FinanceContract[] = fin.contracts.filter(c => c.kind === "demand");
   const rawTerms = Array.isArray(finRaw.termDeposits) ? finRaw.termDeposits : [];
   for (let i = 0; i < rawTerms.length && i < 2; i += 1) {
@@ -1851,6 +2197,12 @@ registerFinanceProfileSeedHook((accountId, ownerName, rawJson, profile) => {
       bank.termTiers.find(t => Math.abs(t.days - days) <= 45) ||
       bank.termTiers[1] ||
       bank.termTiers[0];
+    const termDays = tier?.days || 180;
+    const annualRate = tier?.annualRate || 0.021;
+    const backDays = seededInt(`${accountId}:term_hist:${i}`, Math.max(15, Math.round(termDays * 0.15)), Math.max(25, Math.round(termDays * 0.8)));
+    const startDate = addDaysIso(todayIso, -backDays);
+    const endDate = addDaysIso(startDate, termDays);
+    const accruedInterest = Math.max(1, Math.round(p * (annualRate / 365) * backDays));
     nextContracts.push({
       id: generateAccountRecordId("term"),
       kind: "term",
@@ -1859,12 +2211,12 @@ registerFinanceProfileSeedHook((accountId, ownerName, rawJson, profile) => {
       counterpartyName: bank.bankName,
       principal: p,
       remainingPrincipal: p,
-      annualRate: tier?.annualRate || 0.021,
-      startDate: todayIso,
-      endDate: addDaysIso(todayIso, tier?.days || 180),
+      annualRate,
+      startDate,
+      endDate,
       repaymentMode: "lump_sum",
       status: "active",
-      accruedInterest: 0,
+      accruedInterest,
       overdueDays: 0,
       penaltyInterest: 0,
       autoRollover: true,
@@ -1874,7 +2226,7 @@ registerFinanceProfileSeedHook((accountId, ownerName, rawJson, profile) => {
     });
   }
 
-  // 3. 初始贷款合约（经代码额度校验，最多 1 笔）
+  // 3. 初始历史贷款合约（经代码额度校验，最多 1 笔，起借日回溯到过去）
   const rawLoans = Array.isArray(finRaw.loans) ? finRaw.loans : [];
   if (rawLoans.length > 0 && typeof rawLoans[0] === "object" && rawLoans[0]) {
     const lObj = rawLoans[0] as Record<string, unknown>;
@@ -1882,7 +2234,12 @@ registerFinanceProfileSeedHook((accountId, ownerName, rawJson, profile) => {
     const maxSafeLoan = Math.max(20_000, Math.round((profile.initialCash + demandDeposit + computeNonCashTotal(profile.nonCash)) * 0.45));
     const clampedP = Math.min(rawLoanP, maxSafeLoan);
     if (clampedP >= 1000) {
-      const lDays = Math.max(30, Math.min(720, Number(lObj.termDays) || 180));
+      const lDays = Math.max(60, Math.min(720, Number(lObj.termDays) || 365));
+      const backDays = seededInt(`${accountId}:loan_hist`, 20, Math.max(30, Math.round(lDays * 0.45)));
+      const startDate = addDaysIso(todayIso, -backDays);
+      const endDate = addDaysIso(startDate, lDays);
+      const rate = bank.creditLoanRateRange[0];
+      const accruedInterest = Math.round(clampedP * (rate / 365) * Math.min(30, backDays));
       nextContracts.push({
         id: generateAccountRecordId("loan"),
         kind: "loan",
@@ -1892,12 +2249,12 @@ registerFinanceProfileSeedHook((accountId, ownerName, rawJson, profile) => {
         direction: "borrow",
         principal: clampedP,
         remainingPrincipal: clampedP,
-        annualRate: bank.creditLoanRateRange[0],
-        startDate: todayIso,
-        endDate: addDaysIso(todayIso, lDays),
-        repaymentMode: "lump_sum",
+        annualRate: rate,
+        startDate,
+        endDate,
+        repaymentMode: "monthly",
         status: "active",
-        accruedInterest: 0,
+        accruedInterest,
         overdueDays: 0,
         penaltyInterest: 0,
         note: String(lObj.note || "经营周转贷款").trim().slice(0, 24),
@@ -1945,6 +2302,173 @@ registerFinanceProfileSeedHook((accountId, ownerName, rawJson, profile) => {
     });
   }
 
+  // 6. 副卡网生成落地（受全局开关控制；绝不未经人设明确说明就预设给 user；NPC 仅用轻量额度池）
+  const hot = loadAccountHot(accountId);
+  if (hot) {
+    let nextSubCards: SubCard[] = [...hot.subCards];
+    let nextNpcCards: NpcQuotaPoolCard[] = listNpcQuotaPoolCardsForHolder(accountId);
+    const totalAssetsEst = Math.max(
+      20_000,
+      hot.cash + demandDeposit + computeNonCashTotal(profile.nonCash),
+    );
+    const maxIssuedMonthly = Math.max(5_000, Math.round(totalAssetsEst * 0.2));
+
+    if (globalSettings.enableSubCardNetwork && finRaw.subCardNetwork && typeof finRaw.subCardNetwork === "object") {
+      const net = finRaw.subCardNetwork as Record<string, unknown>;
+      const allChars = loadCharacters();
+
+      // 6a. 我发出的副卡（给保姆/司机/助理/家人/同世界角色）
+      const rawIssued = Array.isArray(net.issued) ? net.issued : [];
+      for (let i = 0; i < rawIssued.length && nextSubCards.length < 6; i += 1) {
+        const it = rawIssued[i];
+        if (!it || typeof it !== "object") continue;
+        const obj = it as Record<string, unknown>;
+        const holderName = String(obj.holderName || "").trim().slice(0, 14);
+        const rawType = String(obj.holderType || "npc").trim().toLowerCase();
+        // 红线：给用户（玩家）的副卡不在生成时预设，必须由聊天提议接受后产生
+        if (!holderName || rawType === "user" || /^用户|玩家|我$/.test(holderName)) continue;
+
+        const matchedChar = allChars.find(c => c.name === holderName && getCharAccountId(c.id) !== accountId);
+        const holderType = matchedChar ? ("character" as const) : ("npc" as const);
+        const holderId = matchedChar ? matchedChar.id : `npc_${holderName}`;
+        if (nextSubCards.some(c => c.holderId === holderId || c.holderName === holderName)) continue;
+
+        const monthlyLimit = Math.min(
+          maxIssuedMonthly,
+          Math.max(1000, toPositiveInt(obj.monthlyLimit) || Math.round(hot.estMonthlySpend * 0.4)),
+        );
+        const singleLimit = Math.min(
+          monthlyLimit,
+          Math.max(300, toPositiveInt(obj.singleLimit) || Math.round(monthlyLimit * 0.35)),
+        );
+        const roleLabel = String(obj.roleLabel || obj.relation || "日常副卡").trim().slice(0, 12);
+        const tail = String(seededInt(`${accountId}:sub_iss:${holderName}:${i}`, 1001, 9998));
+        nextSubCards.push({
+          id: generateAccountRecordId("sc"),
+          cardNumber: `6222 **** ${tail}`,
+          holderType,
+          holderId,
+          holderName,
+          roleLabel,
+          monthlyLimit,
+          singleLimit,
+          monthlyUsed: 0,
+          resetDay: seededInt(`${accountId}:sub_rst:${i}`, 1, 20),
+          lastResetMonth: currentYm,
+          status: "active",
+          createdAt: computeHistoricalCardCreatedAt({
+            accountId,
+            tierTag: profile.tierTag,
+            purpose: "savings",
+            index: 10 + i,
+            ageYears,
+          }),
+        });
+      }
+
+      // 6b. 我持有的 NPC 轻量额度池副卡（家族额度卡、公司公务卡、长辈/配偶卡等，不给 NPC 开账户）
+      const rawHeld = Array.isArray(net.heldFrom) ? net.heldFrom : [];
+      const builtNpcCards: NpcQuotaPoolCard[] = [];
+      for (let i = 0; i < rawHeld.length && builtNpcCards.length < 3; i += 1) {
+        const it = rawHeld[i];
+        if (!it || typeof it !== "object") continue;
+        const obj = it as Record<string, unknown>;
+        const issuerName = String(obj.issuerName || "").trim().slice(0, 14);
+        if (!issuerName || issuerName === ownerName) continue;
+        const relation = String(obj.relation || "家族额度卡").trim().slice(0, 14);
+        const defaultLimit = profile.tierTag === "wealthy" ? 200_000 : profile.tierTag === "affluent" ? 50_000 : 15_000;
+        const monthlyLimit = Math.max(2000, Math.min(2_000_000, toPositiveInt(obj.monthlyLimit) || defaultLimit));
+        const singleLimit = Math.min(monthlyLimit, Math.max(500, toPositiveInt(obj.singleLimit) || Math.round(monthlyLimit * 0.4)));
+        const tail = String(seededInt(`${accountId}:npc_sub:${issuerName}:${i}`, 1001, 9998));
+        builtNpcCards.push({
+          id: generateAccountRecordId("npcc"),
+          cardNumber: `6225 **** ${tail}`,
+          issuerNpcName: issuerName,
+          issuerRelation: relation,
+          holderAccountId: accountId,
+          holderName: ownerName,
+          monthlyLimit,
+          singleLimit,
+          monthlyUsed: 0,
+          resetDay: 1,
+          lastResetMonth: currentYm,
+          status: "active",
+          createdAt: computeHistoricalCardCreatedAt({
+            accountId,
+            tierTag: profile.tierTag,
+            purpose: "corporate",
+            index: 20 + i,
+            ageYears,
+          }),
+          recentEntries: [],
+        });
+      }
+      if (builtNpcCards.length > 0) {
+        nextNpcCards = builtNpcCards;
+        replaceNpcQuotaPoolCardsForHolder(accountId, builtNpcCards);
+      }
+    }
+
+    // 将周期条目自动绑定到匹配的副卡（如保姆采买/司机用车/助理公务）
+    const cold = loadAccountProfileCold(accountId);
+    if (cold && nextSubCards.length > 0) {
+      let recurringChanged = false;
+      const linkedRecurring = cold.recurringItems.map(item => {
+        if (item.direction !== "out") return item;
+        if (item.payer && item.payer !== "self" && nextSubCards.some(c => c.id === item.payer)) return item;
+        const matched = nextSubCards.find(sc => {
+          const kw = `${sc.holderName} ${sc.roleLabel || ""}`;
+          return (
+            (/保姆|阿姨|家政/.test(kw) && /保姆|阿姨|家政|采买|买菜/.test(item.name)) ||
+            (/司机/.test(kw) && /司机|油|车|养护/.test(item.name)) ||
+            (/助理|秘书/.test(kw) && /助理|秘书|公务|差旅|办公/.test(item.name)) ||
+            (/管家/.test(kw) && /管家|物业|宅|家政/.test(item.name))
+          );
+        });
+        if (matched) {
+          recurringChanged = true;
+          return { ...item, payer: matched.id };
+        }
+        return item;
+      });
+      if (recurringChanged) {
+        saveAccountProfileCold({ ...cold, recurringItems: linkedRecurring });
+      }
+    }
+
+    // 7. 历史感合成：过去 3~6 个月月度汇总 + 少量近期符合阶层的本地模板流水（零 AI 调用）
+    const nextSummaries =
+      hot.monthlySummaries.length < 3
+        ? synthesizeHistoricalMonthlySummaries(hot, loadAccountProfileCold(accountId))
+        : hot.monthlySummaries;
+    let nextLedger = [...hot.ledger];
+    if (nextLedger.length <= 2) {
+      const synth = synthesizeRecentTemplateLedger({
+        hot,
+        cold: loadAccountProfileCold(accountId),
+        subCards: nextSubCards,
+        npcCards: nextNpcCards,
+      });
+      nextLedger = [...synth.entries, ...nextLedger].sort((a, b) => b.t.localeCompare(a.t));
+      nextSubCards = synth.updatedSubCards;
+      if (synth.updatedNpcCards.length > 0) {
+        replaceNpcQuotaPoolCardsForHolder(accountId, synth.updatedNpcCards);
+      }
+    }
+
+    saveAccountHot(
+      {
+        ...hot,
+        subCards: nextSubCards,
+        monthlySummaries: nextSummaries,
+        ledger: nextLedger,
+      },
+      { immediate: true },
+    );
+  }
+
   syncAccountNonCashReferences(accountId);
+  // 8. 生成后一致性审计与代码自动修复
+  auditAndRepairAccountFinance(accountId, { autoRepair: true });
 });
 

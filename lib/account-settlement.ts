@@ -19,6 +19,7 @@ import {
   toPositiveInt,
   triggerFinanceLazySettlement,
   tryAutoCoverCashFromDemand,
+  tryRefundBankCardTransfer,
 } from "./account-storage";
 import type {
   AccountEarnInput,
@@ -559,19 +560,33 @@ export function settleAccountLazily(accountId: string, now: Date = new Date()): 
         ? Math.max(0, Math.round(tx.remainingAmount ?? 0))
         : tx.amount;
       if (refundAmount > 0) {
-        refundCash += refundAmount;
         const isTransfer = tx.type === "transfer";
+        const refundTitle = tx.isGroupPool
+          ? `群红包余额超时退回·${tx.toName}`.slice(0, 28)
+          : isTransfer
+            ? `转账超时退回·${tx.toName}`.slice(0, 28)
+            : `红包超时退回·${tx.toName}`.slice(0, 28);
+        let refundedToCard = false;
+        if (tx.fundingSource === "bank_card") {
+          const cardRef = tryRefundBankCardTransfer({
+            accountId: hot.id,
+            cardId: tx.fromCardId,
+            amount: refundAmount,
+            title: refundTitle,
+            txId: tx.id,
+          });
+          refundedToCard = cardRef.ok && cardRef.refundedToBankCard;
+        }
+        if (!refundedToCard) {
+          refundCash += refundAmount;
+        }
         refundEntries.push({
           id: generateAccountRecordId("rf"),
           t: nowIso,
           d: "in",
           a: refundAmount,
           c: isTransfer ? "转账退回" : "红包退回",
-          n: tx.isGroupPool
-            ? `群红包余额超时退回·${tx.toName}`.slice(0, 28)
-            : isTransfer
-              ? `转账超时退回·${tx.toName}`.slice(0, 28)
-              : `红包超时退回·${tx.toName}`.slice(0, 28),
+          n: refundedToCard ? `${refundTitle}(退原卡)`.slice(0, 28) : refundTitle,
           src: isTransfer ? "transfer" : "red_packet",
           txId: tx.id,
           ...(tx.toEntityId ? { cp: tx.toEntityId } : {}),
@@ -667,11 +682,18 @@ export function settleAccountLazily(accountId: string, now: Date = new Date()): 
               st.overdueDays = Math.max(1, diffDaysIso(dueDate, todayIso));
               st.alert = "overdue";
             } else if (linkedCard) {
-              const canUseCard = linkedCard.status === "active"
+              const withinCardLimits = linkedCard.status === "active"
                 && amt <= linkedCard.singleLimit
-                && linkedCard.monthlyUsed + amt <= linkedCard.monthlyLimit
-                && cash >= amt;
-              if (canUseCard) {
+                && linkedCard.monthlyUsed + amt <= linkedCard.monthlyLimit;
+              if (withinCardLimits && cash < amt) {
+                // 副卡周期开销若主卡现金不足，允许从主卡日常/普通活期卡自动补扣（绝不碰私房卡）
+                const covered = tryAutoCoverCashFromDemand(accountId, amt - cash, `副卡·${linkedCard.holderName}`);
+                if (covered.covered > 0) {
+                  cash += covered.covered;
+                  if (covered.ledgerEntry) generatedEntries.push(covered.ledgerEntry);
+                }
+              }
+              if (withinCardLimits && cash >= amt) {
                 cash -= amt;
                 subCards[cardIdx] = { ...linkedCard, monthlyUsed: linkedCard.monthlyUsed + amt };
                 generatedEntries.push({
@@ -682,7 +704,7 @@ export function settleAccountLazily(accountId: string, now: Date = new Date()): 
                   c: item.category,
                   n: item.name,
                   src: "subcard",
-                  card: `副卡·${linkedCard.holderName}`,
+                  card: `副卡·${linkedCard.holderName}`.slice(0, 16),
                 });
               } else if (item.isEssentialBill) {
                 st.overdueAmount += amt;

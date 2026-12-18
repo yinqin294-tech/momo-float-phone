@@ -12,10 +12,18 @@ import {
   loadBankProfile,
   loadCompanyRegistry,
   loadFinanceApiBind,
+  loadFinanceGlobalSettings,
   loadStockMarket,
   saveFinanceApiBind,
+  saveFinanceGlobalSettings,
 } from "@/lib/finance-storage";
-import type { CompanyScale, FinanceApiBindConfig } from "@/lib/finance-types";
+import type {
+  AuditFailureStrategy,
+  CompanyScale,
+  FinanceApiBindConfig,
+  RichCardCountTendency,
+  SubCardAuditTendency,
+} from "@/lib/finance-types";
 
 type FinanceApiSettingsModalProps = {
   onClose: () => void;
@@ -47,6 +55,16 @@ export function FinanceApiSettingsModal({ onClose, onUpdated }: FinanceApiSettin
   const [listingMinScale, setListingMinScale] = useState<CompanyScale>(
     initialRegistry.listingMinScale || "large",
   );
+
+  // 金融 v2 可调规则
+  const initialGlobal = useMemo(() => loadFinanceGlobalSettings(), []);
+  const [richCardTendency, setRichCardTendency] = useState<RichCardCountTendency>(initialGlobal.richCardTendency);
+  const [largeTransferThreshold, setLargeTransferThreshold] = useState<string>(String(initialGlobal.largeTransferThreshold));
+  const [enableSubCardNetwork, setEnableSubCardNetwork] = useState<boolean>(initialGlobal.enableSubCardNetwork);
+  const [enablePrivateStashCard, setEnablePrivateStashCard] = useState<boolean>(initialGlobal.enablePrivateStashCard);
+  const [historySummaryMonths, setHistorySummaryMonths] = useState<string>(String(initialGlobal.historySummaryMonths));
+  const [subCardAuditTendency, setSubCardAuditTendency] = useState<SubCardAuditTendency>(initialGlobal.subCardAuditTendency);
+  const [auditFailureStrategy, setAuditFailureStrategy] = useState<AuditFailureStrategy>(initialGlobal.auditFailureStrategy);
 
   const [generatingBank, setGeneratingBank] = useState(false);
   const [statusNote, setStatusNote] = useState<string | null>(null);
@@ -89,6 +107,15 @@ export function FinanceApiSettingsModal({ onClose, onUpdated }: FinanceApiSettin
       dailyTradeLimitPerStock: parsedLimit,
     });
     updateListingMinScale(listingMinScale);
+    saveFinanceGlobalSettings({
+      richCardTendency,
+      largeTransferThreshold: Math.max(500, Math.min(100_000, parseInt(largeTransferThreshold, 10) || 5000)),
+      enableSubCardNetwork,
+      enablePrivateStashCard,
+      historySummaryMonths: Math.max(3, Math.min(6, parseInt(historySummaryMonths, 10) || 4)),
+      subCardAuditTendency,
+      auditFailureStrategy,
+    });
     onUpdated?.();
     onClose();
   }
@@ -285,6 +312,136 @@ export function FinanceApiSettingsModal({ onClose, onUpdated }: FinanceApiSettin
                 ))}
               </div>
             </label>
+          </div>
+
+          {/* 4. 金融 v2：银行卡、大额转账、副卡网、历史感与审计规则 */}
+          <div className="rounded-2xl bg-[var(--c-input)] p-3.5 flex flex-col gap-3">
+            <div className="ts-13 font-bold text-[var(--c-text-title)]">卡片、大额渠道与生成规则</div>
+
+            <div className="flex flex-col gap-1">
+              <span className="ts-11 text-[var(--c-text)] opacity-70">富人银行卡数量倾向</span>
+              <div className="grid grid-cols-3 gap-1.5">
+                {([
+                  ["few", "少 (2~3张)"],
+                  ["normal", "正常 (3~5张)"],
+                  ["many", "多 (4~6张)"],
+                ] as const).map(([key, label]) => (
+                  <button
+                    key={key}
+                    type="button"
+                    onClick={() => setRichCardTendency(key)}
+                    className="py-1.5 rounded-xl ts-11 font-semibold border"
+                    style={{
+                      background: richCardTendency === key ? "var(--c-icon-active)" : "var(--c-card)",
+                      color: richCardTendency === key ? "#fff" : "var(--c-text-title)",
+                      borderColor: richCardTendency === key ? "transparent" : "var(--c-card-border)",
+                    }}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2.5">
+              <label className="flex flex-col gap-1">
+                <span className="ts-11 text-[var(--c-text)] opacity-70">大额转账阈值 (¥)</span>
+                <input
+                  type="number"
+                  min={500}
+                  max={100000}
+                  step={500}
+                  value={largeTransferThreshold}
+                  onChange={e => setLargeTransferThreshold(e.target.value)}
+                  className="w-full rounded-xl px-3 py-2 ts-13 bg-[var(--c-card)] text-[var(--c-text-title)] border border-[var(--c-card-border)] outline-none"
+                />
+              </label>
+              <label className="flex flex-col gap-1">
+                <span className="ts-11 text-[var(--c-text)] opacity-70">历史月度汇总 (月)</span>
+                <input
+                  type="number"
+                  min={3}
+                  max={6}
+                  step={1}
+                  value={historySummaryMonths}
+                  onChange={e => setHistorySummaryMonths(e.target.value)}
+                  className="w-full rounded-xl px-3 py-2 ts-13 bg-[var(--c-card)] text-[var(--c-text-title)] border border-[var(--c-card-border)] outline-none"
+                />
+              </label>
+            </div>
+            <div className="ts-10 opacity-60 -mt-1.5">
+              单笔转账超过大额阈值时，聊天面板自动禁止零钱并引导切换银行卡渠道。
+            </div>
+
+            <label className="flex items-center justify-between gap-2">
+              <span className="ts-12 text-[var(--c-text-title)]">生成画像时启用副卡网（保姆/家族/公务卡）</span>
+              <input
+                type="checkbox"
+                checked={enableSubCardNetwork}
+                onChange={e => setEnableSubCardNetwork(e.target.checked)}
+                className="w-4 h-4 accent-[var(--c-icon-active)]"
+              />
+            </label>
+
+            <label className="flex items-center justify-between gap-2">
+              <span className="ts-12 text-[var(--c-text-title)]">允许生成私房卡（独立密码/剧情线索发现）</span>
+              <input
+                type="checkbox"
+                checked={enablePrivateStashCard}
+                onChange={e => setEnablePrivateStashCard(e.target.checked)}
+                className="w-4 h-4 accent-[var(--c-icon-active)]"
+              />
+            </label>
+
+            <div className="flex flex-col gap-1">
+              <span className="ts-11 text-[var(--c-text)] opacity-70">副卡查岗世界事件触发倾向</span>
+              <div className="grid grid-cols-4 gap-1.5">
+                {([
+                  ["off", "关闭"],
+                  ["low", "低"],
+                  ["normal", "正常"],
+                  ["high", "高"],
+                ] as const).map(([key, label]) => (
+                  <button
+                    key={key}
+                    type="button"
+                    onClick={() => setSubCardAuditTendency(key)}
+                    className="py-1.5 rounded-xl ts-11 font-semibold border"
+                    style={{
+                      background: subCardAuditTendency === key ? "var(--c-icon-active)" : "var(--c-card)",
+                      color: subCardAuditTendency === key ? "#fff" : "var(--c-text-title)",
+                      borderColor: subCardAuditTendency === key ? "transparent" : "var(--c-card-border)",
+                    }}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="flex flex-col gap-1">
+              <span className="ts-11 text-[var(--c-text)] opacity-70">一致性审计修复后仍失败的处理方式</span>
+              <div className="grid grid-cols-2 gap-1.5">
+                {([
+                  ["regenerate", "重生成一次"],
+                  ["fallback", "直接用默认画像"],
+                ] as const).map(([key, label]) => (
+                  <button
+                    key={key}
+                    type="button"
+                    onClick={() => setAuditFailureStrategy(key)}
+                    className="py-1.5 rounded-xl ts-11 font-semibold border"
+                    style={{
+                      background: auditFailureStrategy === key ? "var(--c-icon-active)" : "var(--c-card)",
+                      color: auditFailureStrategy === key ? "#fff" : "var(--c-text-title)",
+                      borderColor: auditFailureStrategy === key ? "transparent" : "var(--c-card-border)",
+                    }}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            </div>
           </div>
         </div>
 

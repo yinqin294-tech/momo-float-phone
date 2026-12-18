@@ -39,6 +39,7 @@ import {
   issueSubCard,
   listSubCardsHeldBy,
   payByCard,
+  payByNpcSubCard,
   removeSubCard,
   sendGift,
   sendRedPacket,
@@ -47,6 +48,18 @@ import {
   setUserSelfPasswordFree,
   updateSubCard,
 } from "@/lib/account-transactions";
+import {
+  getBankCardDisplayName,
+  isPrivateStashCard,
+  listNpcQuotaPoolCardsForHolder,
+  loadAccountFinanceBackups,
+  loadAccountFinanceHot,
+  loadFinanceGlobalSettings,
+} from "@/lib/finance-storage";
+import {
+  reorganizeExistingAccountFinance,
+  restoreAccountFinanceFromBackup,
+} from "@/lib/finance-audit";
 import {
   getCharAccountId,
   USER_ACCOUNT_ID,
@@ -239,7 +252,18 @@ export function QuickMoneyActionModal({
   const [amountText, setAmountText] = useState(mode === "red_packet" ? "200" : "100");
   const [giftName, setGiftName] = useState("鲜花礼盒");
   const [note, setNote] = useState("");
+  const [fundingKey, setFundingKey] = useState<string>("wallet");
+  const [stashPwd, setStashPwd] = useState("");
   const [error, setError] = useState<string | null>(null);
+
+  const largeThreshold = useMemo(() => loadFinanceGlobalSettings().largeTransferThreshold || 5000, []);
+  const bankCards = useMemo(() => loadAccountFinanceHot(hot.id).bankCards, [hot.id, hot.updatedAt]);
+  const normalCards = useMemo(() => bankCards.filter(c => !isPrivateStashCard(c)), [bankCards]);
+  const privateCards = useMemo(() => bankCards.filter(c => isPrivateStashCard(c)), [bankCards]);
+  const parsedAmount = toPositiveInt(amountText);
+  const exceedsLarge = mode === "transfer" && parsedAmount > largeThreshold;
+  const selectedCard = fundingKey.startsWith("card:") ? bankCards.find(c => c.id === fundingKey.slice(5)) : undefined;
+  const isSelectedPrivate = Boolean(selectedCard && isPrivateStashCard(selectedCard));
 
   const titleMap = {
     transfer: "发起转账",
@@ -258,8 +282,24 @@ export function QuickMoneyActionModal({
       setError("金额必须是正整数。");
       return;
     }
+    if (mode === "transfer" && amount > largeThreshold && !selectedCard) {
+      if (normalCards.length > 0) {
+        setFundingKey(`card:${normalCards[0].id}`);
+        setError(`单笔超过 ${formatCnyInt(largeThreshold)} 须走银行卡渠道，已为您切换银行卡，请再次点击确认。`);
+      } else {
+        setError(`单笔超过 ${formatCnyInt(largeThreshold)} 须走银行卡渠道，请先在银行开通银行卡。`);
+      }
+      return;
+    }
     const toAccountId = target.accountId;
     const fromAccountId = hot.id;
+    const cardFunding = selectedCard
+      ? {
+          fundingSource: "bank_card" as const,
+          fromCardId: selectedCard.id,
+          ...(isSelectedPrivate ? { allowPrivateStash: true, cardPassword: stashPwd.replace(/\D/g, "") } : {}),
+        }
+      : { fundingSource: "wallet" as const };
     const res =
       mode === "transfer"
         ? sendTransfer({
@@ -267,8 +307,8 @@ export function QuickMoneyActionModal({
             toAccountId,
             amount,
             note: note.trim() || "钱包转账",
-            // 用户间转账自动走“在途 -> 对方切换用户领取 -> 24h超时退回”
             requireAcceptance: target.isUser ? true : false,
+            ...cardFunding,
           })
         : mode === "red_packet"
           ? sendRedPacket({
@@ -276,6 +316,7 @@ export function QuickMoneyActionModal({
               toAccountId,
               amount,
               note: note.trim() || "恭喜发财，大吉大利",
+              ...cardFunding,
             })
           : sendGift({
               fromAccountId,
@@ -354,6 +395,50 @@ export function QuickMoneyActionModal({
             />
           </label>
 
+          {mode !== "gift" ? (
+            <div className="flex flex-col gap-1.5">
+              <span className="ts-12 font-semibold text-[var(--c-text-title)]">资金来源</span>
+              <select
+                value={fundingKey}
+                onChange={e => {
+                  setFundingKey(e.target.value);
+                  setStashPwd("");
+                }}
+                className="w-full rounded-xl px-3 py-2.5 ts-12 bg-[var(--c-card)] text-[var(--c-text-title)] border border-[var(--c-card-border)]"
+              >
+                <option value="wallet" disabled={exceedsLarge}>
+                  钱包零钱（{formatCnyInt(hot.cash)}）{exceedsLarge ? " - 超限不可用" : ""}
+                </option>
+                {normalCards.map(c => (
+                  <option key={c.id} value={`card:${c.id}`}>
+                    {getBankCardDisplayName(c)} · {formatCnyInt(c.demandBalance)}
+                  </option>
+                ))}
+                {privateCards.map(c => (
+                  <option key={c.id} value={`card:${c.id}`}>
+                    🔒 私房卡·{getBankCardDisplayName(c)} · {formatCnyInt(c.demandBalance)}
+                  </option>
+                ))}
+              </select>
+              {exceedsLarge ? (
+                <div className="ts-11 text-[var(--c-danger)]">
+                  单笔超过 {formatCnyInt(largeThreshold)} 须走银行卡渠道，对方收款默认入日常卡。
+                </div>
+              ) : null}
+              {isSelectedPrivate ? (
+                <input
+                  type="password"
+                  inputMode="numeric"
+                  maxLength={6}
+                  value={stashPwd}
+                  onChange={e => setStashPwd(e.target.value.replace(/\D/g, "").slice(0, 6))}
+                  placeholder="动用私房卡需输入 6 位密码"
+                  className="w-full rounded-xl px-3 py-2 ts-12 bg-[var(--c-card)] border border-[var(--c-card-border)]"
+                />
+              ) : null}
+            </div>
+          ) : null}
+
           <label className="flex flex-col gap-1">
             <span className="ts-12 font-semibold text-[var(--c-text-title)]">备注 / 留言（可选）</span>
             <input
@@ -423,6 +508,7 @@ export function SubCardsModal({
     }
     return list;
   }, [holderKeys, hot.updatedAt]);
+  const heldNpcCards = useMemo(() => listNpcQuotaPoolCardsForHolder(hot.id), [hot.id, hot.updatedAt]);
 
   const [tab, setTab] = useState<"issued" | "held">("issued");
   const [holderType, setHolderType] = useState<"user" | "character" | "npc">("character");
@@ -512,7 +598,7 @@ export function SubCardsModal({
             color: tab === "held" ? "#fff" : "var(--c-text-title)",
           }}
         >
-          我持有的副卡（{heldCards.length}）
+          我持有的副卡（{heldCards.length + heldNpcCards.length}）
         </button>
       </div>
 
@@ -687,7 +773,103 @@ export function SubCardsModal({
         </div>
       ) : (
         <div className="flex flex-col gap-3">
-          {heldCards.length === 0 ? (
+          {heldNpcCards.map(nc => {
+            const cardKey = `npc:${nc.id}`;
+            const paying = activePayCardKey === cardKey;
+            const remaining = Math.max(0, nc.monthlyLimit - nc.monthlyUsed);
+            return (
+              <div key={cardKey} className="rounded-2xl bg-[var(--c-card)] p-3.5 flex flex-col gap-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="ts-14 font-bold text-[var(--c-text-title)]">
+                    {nc.issuerNpcName} · {nc.issuerRelation}
+                  </span>
+                  <span className="ts-11 opacity-65">{nc.cardNumber}</span>
+                </div>
+                <div className="ts-12 text-[var(--c-text)] opacity-80 flex flex-wrap gap-x-4 gap-y-1">
+                  <span>本月剩余 {formatCnyInt(remaining)} / {formatCnyInt(nc.monthlyLimit)}</span>
+                  <span>单笔上限 {formatCnyInt(nc.singleLimit)}</span>
+                  <span>每月 {nc.resetDay} 日重置</span>
+                  <span>状态：{nc.status === "frozen" ? "已冻结" : "正常"}</span>
+                </div>
+                {!readOnly ? (
+                  paying ? (
+                    <div className="flex flex-col gap-2 pt-1">
+                      <div className="grid grid-cols-2 gap-2">
+                        <input
+                          type="number"
+                          min={1}
+                          value={payAmount}
+                          onChange={e => setPayAmount(e.target.value)}
+                          placeholder="消费金额"
+                          className="rounded-xl px-2.5 py-2 ts-12 bg-[var(--c-input)] text-[var(--c-text-title)]"
+                        />
+                        <input
+                          type="text"
+                          value={payTitle}
+                          onChange={e => setPayTitle(e.target.value)}
+                          placeholder="用途说明"
+                          className="rounded-xl px-2.5 py-2 ts-12 bg-[var(--c-input)] text-[var(--c-text-title)]"
+                        />
+                      </div>
+                      <div className="flex gap-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setError(null);
+                            const amt = toPositiveInt(payAmount);
+                            const res = payByNpcSubCard(hot.id, nc.id, {
+                              amount: amt,
+                              title: payTitle.trim() || "副卡消费",
+                              category: "副卡消费",
+                            });
+                            if (!res.ok) {
+                              setError(res.error || "刷卡被拒");
+                              return;
+                            }
+                            setActivePayCardKey(null);
+                            onChanged(`已刷${nc.issuerRelation} ${formatCnyInt(amt)}`);
+                          }}
+                          className="flex-1 py-2 rounded-xl ts-12 font-semibold text-white"
+                          style={{ background: "var(--c-icon-active)" }}
+                        >
+                          确认刷卡
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setActivePayCardKey(null)}
+                          className="px-3 py-2 rounded-xl ts-12 bg-[var(--c-input)]"
+                        >
+                          取消
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setActivePayCardKey(cardKey)}
+                      className="self-start px-3 py-1.5 rounded-xl ts-11 font-semibold text-white"
+                      style={{ background: "var(--c-icon-active)" }}
+                    >
+                      用此副卡消费
+                    </button>
+                  )
+                ) : null}
+                {(nc.recentEntries?.length || 0) > 0 ? (
+                  <div className="pt-2 border-t border-[var(--c-card-border)] flex flex-col gap-1.5">
+                    <div className="ts-11 opacity-60">本卡最近流水</div>
+                    {nc.recentEntries!.slice(0, 5).map(item => (
+                      <div key={item.id} className="flex items-center justify-between ts-12">
+                        <span className="truncate">{item.n}</span>
+                        <span className="font-semibold text-[var(--c-danger)]">-{formatCnyInt(item.a)}</span>
+                      </div>
+                    ))}
+                  </div>
+                ) : null}
+              </div>
+            );
+          })}
+
+          {heldCards.length === 0 && heldNpcCards.length === 0 ? (
             <div className="rounded-2xl bg-[var(--c-card)] p-5 text-center ts-12 text-[var(--c-text)] opacity-60">
               当前未持有他人签发的副卡
             </div>
@@ -1125,6 +1307,42 @@ export function AccountSettingsAndProfileModal({
             <RefreshCw size={15} className={regenerating ? "animate-spin" : ""} />
             {regenerating ? "AI 正在读取人设生成画像..." : "让 AI 按当前人设重新生成财务画像"}
           </button>
+
+          <div className="rounded-2xl bg-[var(--c-card)] p-3 flex flex-col gap-2 border border-[var(--c-card-border)]">
+            <div className="ts-12 font-bold text-[var(--c-text-title)]">重新整理该账户金融数据（不重调 AI）</div>
+            <div className="ts-11 opacity-70 leading-snug">
+              按新规则修复空卡、按用途重分活期、回溯开卡/存单日期并补齐月度汇总。执行前自动备份，且现金与活期总额严格守恒。
+            </div>
+            <div className="flex gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  if (typeof window !== "undefined" && !window.confirm(`确认备份并重新整理「${hot.ownerName}」的金融数据？现金与活期总额将严格守恒。`)) {
+                    return;
+                  }
+                  const res = reorganizeExistingAccountFinance(hot.id);
+                  setFeedback(res.summary);
+                  onChanged(res.ok ? "已完成金融数据整理（总额守恒）" : "已整理并留存备份");
+                }}
+                className="flex-1 py-2 rounded-xl ts-12 font-semibold bg-[var(--c-input)] text-[var(--c-icon-active)]"
+              >
+                备份并重新整理
+              </button>
+              {loadAccountFinanceBackups(hot.id).length > 0 ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const res = restoreAccountFinanceFromBackup(hot.id);
+                    setFeedback(res.ok ? "已回滚到最近一次整理前备份" : res.error || "恢复失败");
+                    if (res.ok) onChanged("已恢复整理前备份");
+                  }}
+                  className="px-3 py-2 rounded-xl ts-12 font-semibold bg-[var(--c-input)] text-[var(--c-text)]"
+                >
+                  恢复备份
+                </button>
+              ) : null}
+            </div>
+          </div>
 
           <div className="rounded-2xl bg-[var(--c-card)] p-4 flex flex-col gap-3">
             <label className="flex flex-col gap-1">

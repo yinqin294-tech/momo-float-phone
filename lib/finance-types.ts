@@ -1,7 +1,25 @@
 // lib/finance-types.ts
 // 金融系统完整类型定义（阶段 0 引用估值 + 阶段 A 银行与借条 + 阶段 B 公司注册表 + 阶段 C 股票市场 + 独立 API 绑定）
 
-export type FinanceEventKind = "contract" | "overdue" | "price" | "listed";
+export type FinanceEventKind =
+  | "contract"
+  | "overdue"
+  | "price"
+  | "listed"
+  | "subcard_audit"
+  | "stash_discovered"
+  | "card_transfer";
+
+export type BankCardSeriesConfig = {
+  standard: string;
+  platinum: string;
+  black: string;
+  corporate: string;
+};
+
+export type BankCardPurpose = "daily" | "savings" | "stash" | "corporate" | "investment";
+
+export type BankCardVisibility = "normal" | "private";
 
 export type CreditImpression = "good" | "normal" | "bad";
 
@@ -37,20 +55,32 @@ export type BankProfileCold = {
   managerName: string;
   /** 客户经理说话语气描述 */
   managerTone: string;
+  /** 银行卡片产品系列（用于代码组装规范正式卡名，避免 AI 写长句） */
+  cardSeries?: BankCardSeriesConfig;
   generatedBy: "ai" | "default" | "manual";
   updatedAt: string;
 };
 
 export type BankCardTier = "standard" | "platinum" | "black";
 
-/** 银行卡（不限数量，支持普通储蓄卡/白金卡/无限黑卡，主卡承载活期存款，带独立 6 位数字密码） */
+/** 银行卡（活期余额直接归属每张卡，银行活期总额恒为各卡之和；支持普通卡与私房卡可见级别） */
 export type BankCardItem = {
   id: string;
   bankName: string;
   /** 脱敏或展示卡号，如 "6228 **** 9012" */
   cardNumber: string;
-  /** 卡类别标签，如 "私人银行无限黑卡" / "尊享白金卡" / "标准储蓄借记卡" */
+  /** 正式卡名：由银行产品系列 + 用途组成，如 "星海私行黑金·日常卡" */
   cardLabel: string;
+  /** 简短个性化别名（可选，≤10 字，如 "家用卡"、"私房钱"） */
+  alias?: string;
+  /** 卡片用途：daily=日常主结算卡 / savings=储蓄卡 / stash=私房卡 / corporate=公务对公卡 / investment=投资关联卡 */
+  purpose?: BankCardPurpose;
+  /** 可见级别：normal=账户查看密码即可看到；private=私房卡，需额外密码/线索解锁 */
+  visibility?: BankCardVisibility;
+  /** 角色私房卡是否已被发现/解锁（仅对 private 卡片生效） */
+  discovered?: boolean;
+  /** 是否为剧情/用户手动新开的空卡（允许余额为 0，不受富人空卡审计拦截） */
+  isStoryNewCard?: boolean;
   /** 卡面等级：standard=标准卡，platinum=白金卡，black=黑卡 */
   cardTier?: BankCardTier;
   /** 该卡上的活期存款余额（整数元） */
@@ -309,4 +339,89 @@ export type FinanceApiBindConfig = {
   apiConfigId?: string;
   /** 可选覆盖模型名（留空则使用该 API 配置的默认模型） */
   modelOverride?: string;
+};
+
+// ── v2 新增：NPC 轻量副卡额度池、全局金融规则设置、一致性审计与备份 ─────────────────────────────
+
+export type NpcQuotaPoolLedgerItem = {
+  id: string;
+  t: string;
+  a: number;
+  n: string;
+  c: string;
+};
+
+/** NPC 签发的轻量额度池副卡（绝不为 NPC 开完整账户，只存额度/已用/重置日/状态与最近消费） */
+export type NpcQuotaPoolCard = {
+  id: string;
+  /** 脱敏卡号 */
+  cardNumber: string;
+  /** 发卡 NPC 称呼（如 "父亲"、"集团财务部"、"家族信托"） */
+  issuerNpcName: string;
+  /** 发卡关系（如 "家族额度卡"、"公司公务卡"、"配偶卡"） */
+  issuerRelation: string;
+  /** 持卡人规范账户 ID（如 "char:<id>" 或 "user" / "user:<id>"） */
+  holderAccountId: string;
+  holderName: string;
+  /** 月额度（正整数） */
+  monthlyLimit: number;
+  /** 单笔上限（正整数） */
+  singleLimit: number;
+  /** 本月已用（非负整数） */
+  monthlyUsed: number;
+  /** 每月重置日（1~28） */
+  resetDay: number;
+  /** 上次重置月份 YYYY-MM */
+  lastResetMonth: string;
+  status: "active" | "frozen";
+  createdAt: string;
+  /** 最近消费记录（最多 6 条，保持体积紧凑） */
+  recentEntries?: NpcQuotaPoolLedgerItem[];
+};
+
+export type RichCardCountTendency = "few" | "normal" | "many";
+export type SubCardAuditTendency = "off" | "low" | "normal" | "high";
+export type AuditFailureStrategy = "regenerate" | "fallback";
+
+/** 金融系统 v2 全局可调配置：存在 fin:settings */
+export type FinanceGlobalSettings = {
+  /** 富人卡数量倾向：few=少 / normal=正常 / many=多 */
+  richCardTendency: RichCardCountTendency;
+  /** 大额转账阈值（元）：超过此金额强制走银行卡渠道，默认 5000 */
+  largeTransferThreshold: number;
+  /** 是否在画像生成时启用副卡网生成 */
+  enableSubCardNetwork: boolean;
+  /** 是否允许在生成时出现私房卡 */
+  enablePrivateStashCard: boolean;
+  /** 历史月度汇总合成月数（3~6，默认 4） */
+  historySummaryMonths: number;
+  /** 副卡查岗世界事件触发倾向 */
+  subCardAuditTendency: SubCardAuditTendency;
+  /** 一致性审计修复后仍失败时的行为 */
+  auditFailureStrategy: AuditFailureStrategy;
+  updatedAt: string;
+};
+
+export type FinanceAuditIssue = {
+  code: string;
+  severity: "warn" | "error";
+  message: string;
+};
+
+export type FinanceAuditReport = {
+  ok: boolean;
+  issues: FinanceAuditIssue[];
+  repaired: boolean;
+  repairsApplied: string[];
+};
+
+export type AccountFinanceBackupSnapshot = {
+  backupId: string;
+  accountId: string;
+  createdAt: string;
+  reason: string;
+  hotJson: string | null;
+  coldJson: string | null;
+  finJson: string | null;
+  npcCardsJson: string;
 };

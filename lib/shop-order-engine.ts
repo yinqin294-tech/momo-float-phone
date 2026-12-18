@@ -4,7 +4,7 @@
 import { formatIsoDate } from "./calendar-utils";
 import { earn, pay, settleAccountLazily } from "./account-settlement";
 import { formatFuzzyAmount, generateAccountRecordId, resolveEffectiveUserAccountId, resolveStorageAccountId, seededInt, seededRandom } from "./account-storage";
-import { listSubCardsHeldBy, payByCard } from "./account-transactions";
+import { listSubCardsHeldBy, payByCard, payByNpcSubCard } from "./account-transactions";
 import { getCharAccountId, parseAccountId, USER_ACCOUNT_ID } from "./account-types";
 import { getActiveChatActor } from "./chat-scope-storage";
 import { loadUserIdentities } from "./settings-storage";
@@ -689,13 +689,22 @@ export async function placeShopOrder(
   let subCardLabel: string | undefined;
 
   if (input.paymentChoice.kind === "subcard") {
-    const payRes = payByCard(input.paymentChoice.ownerAccountId, input.paymentChoice.cardId, {
-      amount: preview.paidAmount,
-      title: `购物·${itemSummaryTitle}`,
-      category: "shop",
-      source: "subcard",
-      ...(input.isGift ? { giftName: first.productName.slice(0, 16) } : {}),
-    });
+    const isNpcPool = input.paymentChoice.ownerAccountId.startsWith("npc:");
+    const payRes = isNpcPool
+      ? payByNpcSubCard(buyerAccountId, input.paymentChoice.cardId, {
+          amount: preview.paidAmount,
+          title: `购物·${itemSummaryTitle}`,
+          category: "shop",
+          source: "subcard",
+          ...(input.isGift ? { giftName: first.productName.slice(0, 16) } : {}),
+        })
+      : payByCard(input.paymentChoice.ownerAccountId, input.paymentChoice.cardId, {
+          amount: preview.paidAmount,
+          title: `购物·${itemSummaryTitle}`,
+          category: "shop",
+          source: "subcard",
+          ...(input.isGift ? { giftName: first.productName.slice(0, 16) } : {}),
+        });
     if (!payRes.ok) {
       return { ok: false, error: payRes.error || "副卡扣款失败，下单未完成。" };
     }
