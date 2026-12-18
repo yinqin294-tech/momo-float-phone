@@ -1,6 +1,6 @@
 import { loadCharacters } from "./character-storage";
 import { loadChatContacts } from "./chat-storage";
-import { kvGet, kvSet, registerKvMigration } from "./kv-db";
+import { isKvHydrated, kvGet, kvSet, registerKvMigration } from "./kv-db";
 import type { Character } from "./character-types";
 import type { MomentComment, MomentLike, MomentPost } from "./moments-types";
 import { loadUserIdentities, resolveUserIdentity } from "./settings-storage";
@@ -262,16 +262,42 @@ function normalizeGroups(groups: CharacterWorldGroup[], characters: Character[])
 
 export function loadCharacterWorldGroups(): CharacterWorldGroup[] {
     const characters = loadCharacters();
-    const { groups, changed } = normalizeGroups(parseGroups(kvGet(CHARACTER_WORLDS_KEY)), characters);
-    if (changed && isBrowser()) {
+    const raw = kvGet(CHARACTER_WORLDS_KEY);
+    // 水合闸门：IndexedDB 尚未水合完成前，kvGet 可能返回 null 或字符表尚未就绪，
+    // 绝不允许把默认的单城市「A 市」回写覆盖掉持久化中的真实城市划分与关系连线。
+    if (!isKvHydrated()) {
+        return normalizeGroups(parseGroups(raw), characters).groups;
+    }
+    // 损坏保护：若原存储非空但 JSON 异常解析为空，不盲目回写覆盖原数据，仅返回默认兜底。
+    let parsedRaw: CharacterWorldGroup[] = [];
+    let rawCorrupted = false;
+    if (raw) {
+        try {
+            const parsed = JSON.parse(raw);
+            if (Array.isArray(parsed)) {
+                parsedRaw = parsed;
+            } else {
+                rawCorrupted = true;
+            }
+        } catch {
+            rawCorrupted = true;
+            console.warn("[CharacterWorld] 存储数据解析失败，跳过自动回写以免覆盖原城市数据");
+        }
+    }
+    const { groups, changed } = normalizeGroups(parsedRaw, characters);
+    if (changed && !rawCorrupted && isBrowser()) {
         kvSet(CHARACTER_WORLDS_KEY, JSON.stringify(groups));
     }
     return groups;
 }
 
 export function saveCharacterWorldGroups(groups: CharacterWorldGroup[]): void {
-    const { groups: normalized } = normalizeGroups(groups, loadCharacters());
     if (!isBrowser()) return;
+    if (!isKvHydrated()) {
+        console.warn("[CharacterWorld] KV 未水合完成，跳过 saveCharacterWorldGroups 写入以避免覆盖持久化城市数据");
+        return;
+    }
+    const { groups: normalized } = normalizeGroups(groups, loadCharacters());
     kvSet(CHARACTER_WORLDS_KEY, JSON.stringify(normalized));
     dispatchUpdated();
 }
@@ -430,6 +456,10 @@ export function loadCrossWorldRelations(): CharacterWorldRelation[] {
 
 export function saveCrossWorldRelations(relations: CharacterWorldRelation[]): void {
     if (!isBrowser()) return;
+    if (!isKvHydrated()) {
+        console.warn("[CharacterWorld] KV 未水合完成，跳过 saveCrossWorldRelations 写入以避免覆盖跨城关系");
+        return;
+    }
     const validNodes = getValidGraphNodeIdSet();
     const cleaned = relations
         .filter(r => (

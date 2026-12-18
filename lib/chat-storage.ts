@@ -7,7 +7,7 @@ import {
     dbPutMessages, dbPutSessions, dbPutContacts, dbDeleteSession,
     dbReplaceContacts, dbReplaceSessions, dbBulkPutMessages,
 } from "./chat-db";
-import { resolveUserIdentity } from "./settings-storage";
+import { loadUserIdentities, resolveUserIdentity } from "./settings-storage";
 import { loadCharacters, saveCharacters } from "./character-storage";
 import { kvGet, kvSet, registerKvMigration } from "./kv-db";
 import { emitChatPluginEvent, runChatPluginTransformSync } from "./chat-plugin-hooks";
@@ -24,6 +24,7 @@ import {
 import {
     dedupeEntityIds,
     extractOwnerUserEntityIds,
+    extractRawUserId,
     makeAltEntityId,
     makeCharEntityId,
     makeUserEntityId,
@@ -1017,7 +1018,7 @@ function isPreferredContact(candidate: ChatContact, current: ChatContact): boole
 
 function normalizeChatContacts(contacts: ChatContact[]): NormalizedList<ChatContact> {
     const normalized: ChatContact[] = [];
-    const indexByCharacter = new Map<string, number>();
+    const indexByScopedCharacter = new Map<string, number>();
     let changed = false;
 
     for (const contact of contacts) {
@@ -1026,10 +1027,22 @@ function normalizeChatContacts(contacts: ChatContact[]): NormalizedList<ChatCont
             changed = true;
             continue;
         }
-        const item = characterId === contact.characterId ? contact : { ...contact, characterId };
-        const existingIndex = indexByCharacter.get(characterId);
+        const normalizedOwner = contact.ownerUserId?.trim()
+            ? (contact.ownerUserId.trim().startsWith("user:")
+                ? contact.ownerUserId.trim()
+                : makeUserEntityId(contact.ownerUserId.trim()))
+            : undefined;
+        const item = characterId === contact.characterId && normalizedOwner === contact.ownerUserId
+            ? contact
+            : {
+                ...contact,
+                characterId,
+                ...(normalizedOwner ? { ownerUserId: normalizedOwner } : {}),
+            };
+        const scopedKey = `${normalizedOwner || "__legacy__"}::${characterId}`;
+        const existingIndex = indexByScopedCharacter.get(scopedKey);
         if (existingIndex === undefined) {
-            indexByCharacter.set(characterId, normalized.length);
+            indexByScopedCharacter.set(scopedKey, normalized.length);
             normalized.push(item);
             if (item !== contact) changed = true;
             continue;
@@ -1102,7 +1115,18 @@ function normalizeChatSessions(sessions: ChatSession[]): NormalizedSessionList {
             continue;
         }
 
-        const scopedContactKey = `${session.chatAccountId || "main"}::${session.contactId}`;
+        let scopedContactKey: string;
+        if (session.chatAccountId) {
+            scopedContactKey = `${session.chatAccountId}::${session.contactId}`;
+        } else if (session.peerKind === "user" || session.contactId.startsWith("user:")) {
+            const own = resolveSessionOwnership(session);
+            const pairKey = [...own.participantIds].sort().join(",") || session.contactId;
+            scopedContactKey = `user_dm::${pairKey}`;
+        } else {
+            const own = resolveSessionOwnership(session);
+            const ownerKey = [...own.ownerUserIds].sort().join(",") || "__default__";
+            scopedContactKey = `main::${session.contactId}::${ownerKey}`;
+        }
         const existingIndex = privateIndexByContact.get(scopedContactKey);
         if (existingIndex === undefined) {
             privateIndexByContact.set(scopedContactKey, normalized.length);
@@ -1543,10 +1567,16 @@ export function addChatContact(characterId: string, ownerUserId?: string | null)
     const resolvedOwner = ownerUserId
         ? (ownerUserId.startsWith("user:") ? ownerUserId : makeUserEntityId(ownerUserId))
         : (getActiveUserEntityId() || undefined);
-    const exists = contacts.find(c =>
-        c.characterId === characterId
-        && (c.ownerUserId ? c.ownerUserId === resolvedOwner : true),
-    );
+    const defaultUid = resolveDefaultUserIdForCharacter(characterId, "chat");
+    const defaultOwner = defaultUid ? makeUserEntityId(defaultUid) : undefined;
+    const exists = contacts.find(c => {
+        if (c.characterId !== characterId) return false;
+        const contactOwner = c.ownerUserId
+            ? (c.ownerUserId.startsWith("user:") ? c.ownerUserId : makeUserEntityId(c.ownerUserId))
+            : defaultOwner;
+        if (!resolvedOwner || !contactOwner) return true;
+        return contactOwner === resolvedOwner;
+    });
     if (exists) return null; // already exists
 
     const newContact: ChatContact = {
@@ -1728,6 +1758,245 @@ export function createOrGetSession(
     return newSession;
 }
 
+/** 解析一条会话的目标归属主用户实体 ID（优先会话自身 ownerUserIds，单聊缺省时回退角色默认绑定用户）。 */
+export function resolveSessionTargetOwnerEntityId(session: ChatSession): string | null {
+    const own = resolveSessionOwnership(session);
+    if (own.ownerUserIds.length > 0) return own.ownerUserIds[0];
+    if (!session.isGroup && session.peerKind !== "user" && !session.contactId.startsWith("user:")) {
+        const defaultUid = resolveDefaultUserIdForCharacter(session.contactId, "chat");
+        if (defaultUid) return makeUserEntityId(defaultUid);
+    }
+    return null;
+}
+
+/**
+ * 供后台/角色主动发消息链路定位或创建私聊会话：
+ * 绝不读取全局当前操作用户（activeActor），防止角色后台发消息串到正在操作的另一用户列表。
+ * 优先级：显式指定 ownerUserId > 角色默认绑定用户对应主号会话 > 已有唯一/最近活跃主号会话 > 按默认绑定用户新建。
+ */
+export function findOrCreateCharacterSessionForOwner(
+    characterId: string,
+    options?: {
+        ownerUserId?: string | null;
+        preferExistingSession?: boolean;
+        ensureContact?: boolean;
+    },
+): ChatSession {
+    const sessions = loadChatSessions();
+    const explicitOwner = options?.ownerUserId
+        ? makeUserEntityId(options.ownerUserId)
+        : null;
+    const defaultUid = resolveDefaultUserIdForCharacter(characterId, "chat");
+    const defaultOwner = defaultUid ? makeUserEntityId(defaultUid) : null;
+    const desiredOwner = explicitOwner || defaultOwner;
+
+    const mainPrivateSessions = sessions
+        .filter(s => (
+            !s.isGroup
+            && !s.chatAccountId
+            && s.peerKind !== "user"
+            && !s.contactId.startsWith("user:")
+            && s.contactId === characterId
+        ))
+        .sort((a, b) => getSessionActivityTime(b) - getSessionActivityTime(a));
+
+    let matched: ChatSession | undefined;
+    if (desiredOwner) {
+        matched = mainPrivateSessions.find(s => resolveSessionOwnership(s).ownerUserIds.includes(desiredOwner));
+    }
+    if (!matched && !explicitOwner && options?.preferExistingSession !== false && mainPrivateSessions.length > 0) {
+        // 若未找到按默认绑定匹配的会话但已有主号历史私聊（例如未配默认绑定），复用最近活跃的原会话，绝不新建串户会话
+        matched = mainPrivateSessions[0];
+    }
+
+    if (matched) {
+        if (options?.ensureContact) {
+            const matchedOwner = resolveSessionTargetOwnerEntityId(matched) || desiredOwner;
+            if (matchedOwner) addChatContact(characterId, matchedOwner);
+        }
+        return matched;
+    }
+
+    if (options?.ensureContact && desiredOwner) {
+        addChatContact(characterId, desiredOwner);
+    }
+    return createOrGetSession(characterId, null, desiredOwner ? { ownerUserId: desiredOwner } : undefined);
+}
+
+export type ReassignPrivateSessionOwnerResult = {
+    ok: boolean;
+    error?: string;
+    mode: "merged" | "reassigned" | "unchanged";
+    targetSessionId: string;
+    movedMessages: number;
+    updatedMessages: number;
+};
+
+/**
+ * 底层会话归属修正原语（供隔离自检串户一键修复与手动改归属调用）：
+ * 将一条主号角色私聊的归属修改为 targetOwnerUserId；
+ * 若目标用户下已存在同角色主号私聊且 mergeIntoExisting !== false，则把消息合并进目标会话并按时间重排。
+ */
+export function reassignPrivateSessionOwnerInStorage(
+    sessionId: string,
+    targetOwnerUserId: string,
+    options?: {
+        mergeIntoExisting?: boolean;
+        updateUserMessagesOwner?: boolean;
+    },
+): ReassignPrivateSessionOwnerResult {
+    const sourceSession = _sessionsCache.find(s => s.id === sessionId);
+    if (!sourceSession) {
+        return { ok: false, error: "未找到指定会话", mode: "unchanged", targetSessionId: sessionId, movedMessages: 0, updatedMessages: 0 };
+    }
+    if (sourceSession.isGroup || sourceSession.chatAccountId || sourceSession.peerKind === "user" || sourceSession.contactId.startsWith("user:")) {
+        return { ok: false, error: "仅支持修正主号角色单聊会话", mode: "unchanged", targetSessionId: sessionId, movedMessages: 0, updatedMessages: 0 };
+    }
+    const rawTargetUid = extractRawUserId(targetOwnerUserId) || targetOwnerUserId.trim();
+    if (!rawTargetUid) {
+        return { ok: false, error: "目标用户无效", mode: "unchanged", targetSessionId: sessionId, movedMessages: 0, updatedMessages: 0 };
+    }
+    const targetOwnerEntity = makeUserEntityId(rawTargetUid);
+    const charEntity = makeCharEntityId(sourceSession.contactId);
+    const targetParticipants = dedupeEntityIds([targetOwnerEntity, charEntity]);
+    const updateUserMsgs = options?.updateUserMessagesOwner !== false;
+    const shouldMerge = options?.mergeIntoExisting !== false;
+
+    const currentOwnership = resolveSessionOwnership(sourceSession);
+    const existingTarget = _sessionsCache.find(s => (
+        s.id !== sourceSession.id
+        && !s.isGroup
+        && !s.chatAccountId
+        && s.peerKind !== "user"
+        && !s.contactId.startsWith("user:")
+        && s.contactId === sourceSession.contactId
+        && resolveSessionOwnership(s).ownerUserIds.includes(targetOwnerEntity)
+    ));
+
+    if (!existingTarget && currentOwnership.ownerUserIds.length === 1 && currentOwnership.ownerUserIds[0] === targetOwnerEntity && !currentOwnership.isLegacyFallback) {
+        return { ok: true, mode: "unchanged", targetSessionId: sourceSession.id, movedMessages: 0, updatedMessages: 0 };
+    }
+
+    // 确保目标用户下有该角色联系人
+    addChatContact(sourceSession.contactId, targetOwnerEntity);
+
+    const targetIdentity = loadUserIdentities().find(u => u.id === rawTargetUid);
+
+    if (existingTarget && shouldMerge) {
+        const moved: ChatMessage[] = [];
+        let updatedMessages = 0;
+        for (const msg of _messagesCache) {
+            if (msg.sessionId !== sourceSession.id) continue;
+            msg.sessionId = existingTarget.id;
+            msg.participantIds = targetParticipants;
+            if (msg.role === "user" && updateUserMsgs) {
+                msg.senderId = targetOwnerEntity;
+                msg.senderOwnerUserId = targetOwnerEntity;
+                msg.senderEntityId = targetOwnerEntity;
+                if (targetIdentity?.name) msg.senderName = targetIdentity.name;
+            }
+            if (msg.senderId) {
+                msg.recipientIds = targetParticipants.filter(id => id !== msg.senderId);
+            } else {
+                msg.recipientIds = targetParticipants;
+            }
+            moved.push(msg);
+            updatedMessages += 1;
+        }
+
+        // 合并后按时间重排目标会话全部消息顺序，避免新旧消息乱序
+        const targetMessages = _messagesCache
+            .filter(m => m.sessionId === existingTarget.id)
+            .sort((a, b) => {
+                const ta = parseIsoTime(a.createdAt);
+                const tb = parseIsoTime(b.createdAt);
+                if (ta !== tb) return ta - tb;
+                return (a.order ?? 0) - (b.order ?? 0);
+            });
+        const reordered: ChatMessage[] = [];
+        targetMessages.forEach((m, index) => {
+            const nextOrder = index + 1;
+            if (m.order !== nextOrder) {
+                m.order = nextOrder;
+                reordered.push(m);
+            }
+        });
+        const dirtyById = new Map<string, ChatMessage>();
+        for (const m of moved) dirtyById.set(m.id, m);
+        for (const m of reordered) dirtyById.set(m.id, m);
+        if (dirtyById.size > 0) {
+            dbPutMessages(Array.from(dirtyById.values()));
+        }
+
+        // 确保目标会话拥有显式规范归属，并移除被合并的源会话
+        const nextSessions = _sessionsCache
+            .filter(s => s.id !== sourceSession.id)
+            .map(s => s.id === existingTarget.id
+                ? {
+                    ...s,
+                    entityParticipantIds: targetParticipants,
+                    ownerUserIds: [targetOwnerEntity],
+                    createdByUserId: s.createdByUserId || targetOwnerEntity,
+                }
+                : s);
+        const refreshed = refreshSessionPreviewMetadata(nextSessions);
+        _sessionsCache = refreshed.items;
+        dbReplaceSessions(refreshed.items);
+
+        if (typeof window !== "undefined") {
+            window.dispatchEvent(new CustomEvent("chat-messages-updated", { detail: { sessionId: existingTarget.id } }));
+        }
+        return {
+            ok: true,
+            mode: "merged",
+            targetSessionId: existingTarget.id,
+            movedMessages: moved.length,
+            updatedMessages,
+        };
+    }
+
+    // 原地修改归属
+    const dirtyMsgs: ChatMessage[] = [];
+    for (const msg of _messagesCache) {
+        if (msg.sessionId !== sourceSession.id) continue;
+        msg.participantIds = targetParticipants;
+        if (msg.role === "user" && updateUserMsgs) {
+            msg.senderId = targetOwnerEntity;
+            msg.senderOwnerUserId = targetOwnerEntity;
+            msg.senderEntityId = targetOwnerEntity;
+            if (targetIdentity?.name) msg.senderName = targetIdentity.name;
+        }
+        msg.recipientIds = msg.senderId
+            ? targetParticipants.filter(id => id !== msg.senderId)
+            : targetParticipants;
+        dirtyMsgs.push(msg);
+    }
+    if (dirtyMsgs.length > 0) {
+        dbPutMessages(dirtyMsgs);
+    }
+
+    const updatedSessions = _sessionsCache.map(s => s.id === sourceSession.id
+        ? {
+            ...s,
+            entityParticipantIds: targetParticipants,
+            ownerUserIds: [targetOwnerEntity],
+            createdByUserId: targetOwnerEntity,
+        }
+        : s);
+    saveChatSessions(updatedSessions);
+
+    if (typeof window !== "undefined") {
+        window.dispatchEvent(new CustomEvent("chat-messages-updated", { detail: { sessionId: sourceSession.id } }));
+    }
+    return {
+        ok: true,
+        mode: "reassigned",
+        targetSessionId: sourceSession.id,
+        movedMessages: 0,
+        updatedMessages: dirtyMsgs.length,
+    };
+}
+
 export function createGroupSession(
     groupName: string,
     participantIds: string[],
@@ -1877,14 +2146,24 @@ export function pushChatMessage(msg: Omit<ChatMessage, "id" | "createdAt" | "sta
         status: msg.status || "sent"
     };
     const ownerSession = _sessionsCache.find(item => item.id === msg.sessionId);
+    const ownerSessionOwnership = ownerSession ? resolveSessionOwnership(ownerSession) : null;
     if (newMsg.role === "user" && !newMsg.senderName) {
-        const identity = resolveChatAccountUserIdentity(ownerSession?.chatAccountId, ownerSession?.isGroup ? undefined : ownerSession?.contactId, ownerSession?.isGroup ? "group_chat" : "chat");
-        newMsg.senderName = identity?.name || ownerSession?.userNickname || "用户";
+        let resolvedSenderName: string | undefined;
+        if (ownerSession && !ownerSession.isGroup && !ownerSession.chatAccountId && ownerSessionOwnership?.ownerUserIds[0]) {
+            const rawOwnerUid = extractRawUserId(ownerSessionOwnership.ownerUserIds[0]);
+            const matchedIdentity = rawOwnerUid ? loadUserIdentities().find(u => u.id === rawOwnerUid) : undefined;
+            resolvedSenderName = matchedIdentity?.name;
+        }
+        if (!resolvedSenderName) {
+            const identity = resolveChatAccountUserIdentity(ownerSession?.chatAccountId, ownerSession?.isGroup ? undefined : ownerSession?.contactId, ownerSession?.isGroup ? "group_chat" : "chat");
+            resolvedSenderName = identity?.name;
+        }
+        newMsg.senderName = resolvedSenderName || ownerSession?.userNickname || "用户";
     }
 
     // 阶段 A 多用户隔离：为新写入消息自动补齐真实 senderId / senderOwnerUserId / recipientIds / participantIds
-    if (ownerSession) {
-        const sessionOwnership = resolveSessionOwnership(ownerSession);
+    if (ownerSession && ownerSessionOwnership) {
+        const sessionOwnership = ownerSessionOwnership;
         if (!newMsg.participantIds?.length && sessionOwnership.participantIds.length > 0) {
             newMsg.participantIds = sessionOwnership.participantIds;
         }
@@ -1894,12 +2173,13 @@ export function pushChatMessage(msg: Omit<ChatMessage, "id" | "createdAt" | "sta
                 if (ownerSession.chatAccountId) {
                     newMsg.senderId = makeAltEntityId(ownerSession.chatAccountId);
                     newMsg.senderOwnerUserId = resolveOwnerUserEntityId(newMsg.senderId)
-                        || actor.ownerUserEntityId
-                        || sessionOwnership.ownerUserIds[0];
-                } else {
-                    const userEntity = actor.ownerUserEntityId
                         || sessionOwnership.ownerUserIds[0]
-                        || getActiveUserEntityId();
+                        || actor.ownerUserEntityId;
+                } else {
+                    // 主号单聊优先归属会话所有者，防止后台动作在切换当前操作用户时串写 senderId；群聊保留当前操作用户优先
+                    const userEntity = !ownerSession.isGroup
+                        ? (sessionOwnership.ownerUserIds[0] || actor.ownerUserEntityId || getActiveUserEntityId())
+                        : (actor.ownerUserEntityId || sessionOwnership.ownerUserIds[0] || getActiveUserEntityId());
                     if (userEntity) {
                         newMsg.senderId = userEntity;
                         newMsg.senderOwnerUserId = userEntity;

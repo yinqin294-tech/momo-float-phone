@@ -5,10 +5,8 @@ import { loadApiConfigs, resolveAuxiliaryApiConfig, resolveUserIdentity } from "
 import { loadCharacters } from "../character-storage";
 import { MacroEngine } from "../macro-engine";
 import {
-  addChatContact,
   CHAT_REQUEST_REPLY_EVENT,
-  createOrGetSession,
-  loadChatContacts,
+  findOrCreateCharacterSessionForOwner,
   pushChatMessage,
   reindexSessionMessageOrdersByTime,
   type ChatMessage,
@@ -100,10 +98,7 @@ function notifyChatUpdated(sessionId: string): void {
 }
 
 function ensureSession(characterId: string) {
-  if (!loadChatContacts().some(contact => contact.characterId === characterId)) {
-    addChatContact(characterId);
-  }
-  return createOrGetSession(characterId);
+  return findOrCreateCharacterSessionForOwner(characterId, { ensureContact: true });
 }
 
 async function runChatAction(

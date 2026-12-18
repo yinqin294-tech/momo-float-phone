@@ -1,9 +1,9 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { Check, Copy, RefreshCw, ShieldCheck, Trash2, UserRound } from "lucide-react";
+import { ArrowRightLeft, Check, Copy, RefreshCw, ShieldCheck, Trash2, UserRound, Wrench } from "lucide-react";
 import { loadCharacters } from "@/lib/character-storage";
-import { loadChatSessions, type ChatSession } from "@/lib/chat-storage";
+import { loadChatMessages, loadChatSessions, type ChatSession } from "@/lib/chat-storage";
 import { loadUserIdentities } from "@/lib/settings-storage";
 import {
     ACTIVE_USER_UPDATED_EVENT,
@@ -37,7 +37,12 @@ import {
     loadAccountHot,
     resolveEffectiveUserAccountId,
 } from "@/lib/account-storage";
-import { makeCharEntityId, makeUserEntityId } from "@/lib/entity-id";
+import { extractRawUserId, makeCharEntityId, makeUserEntityId } from "@/lib/entity-id";
+import {
+    fixMisattributedPrivateSessions,
+    reassignPrivateSessionOwner,
+    scanMisattributedPrivateSessions,
+} from "@/lib/multi-user-migration";
 import {
     CHARACTER_WORLDS_UPDATED_EVENT,
     CITY_DISTANCE_LABELS,
@@ -116,6 +121,24 @@ export function IsolationSelfCheck({ onNotice }: IsolationSelfCheckProps) {
     const [overrideUserId, setOverrideUserId] = useState<string>("");
     const [overrideCharId, setOverrideCharId] = useState<string>("");
     const [memStats, setMemStats] = useState<MemoryAuditStats | null>(null);
+    const [manualSessionId, setManualSessionId] = useState<string>("");
+    const [manualTargetUserId, setManualTargetUserId] = useState<string>("");
+    const [manualMergeExisting, setManualMergeExisting] = useState<boolean>(true);
+    const [manualUpdateUserMsgs, setManualUpdateUserMsgs] = useState<boolean>(true);
+
+    const misattributedCandidates = useMemo(() => {
+        void tick;
+        return scanMisattributedPrivateSessions();
+    }, [tick]);
+
+    const mainCharPrivateSessions = useMemo(() => {
+        return sessions.filter(s => (
+            !s.isGroup
+            && !s.chatAccountId
+            && s.peerKind !== "user"
+            && !s.contactId.startsWith("user:")
+        ));
+    }, [sessions]);
 
     useEffect(() => {
         const bump = () => setTick(v => v + 1);
@@ -125,6 +148,7 @@ export function IsolationSelfCheck({ onNotice }: IsolationSelfCheckProps) {
         window.addEventListener("user-identities-updated", bump);
         window.addEventListener(CHARACTER_WORLDS_UPDATED_EVENT, bump);
         window.addEventListener(WORLD_GRAPH_SETTINGS_UPDATED_EVENT, bump);
+        window.addEventListener("chat-messages-updated", bump);
         return () => {
             window.removeEventListener(ACTIVE_USER_UPDATED_EVENT, bump);
             window.removeEventListener(CHAT_SCOPE_UPDATED_EVENT, bump);
@@ -132,8 +156,23 @@ export function IsolationSelfCheck({ onNotice }: IsolationSelfCheckProps) {
             window.removeEventListener("user-identities-updated", bump);
             window.removeEventListener(CHARACTER_WORLDS_UPDATED_EVENT, bump);
             window.removeEventListener(WORLD_GRAPH_SETTINGS_UPDATED_EVENT, bump);
+            window.removeEventListener("chat-messages-updated", bump);
         };
     }, []);
+
+    useEffect(() => {
+        if (!manualSessionId && mainCharPrivateSessions[0]) {
+            setManualSessionId(mainCharPrivateSessions[0].id);
+        } else if (manualSessionId && !mainCharPrivateSessions.some(s => s.id === manualSessionId)) {
+            setManualSessionId(mainCharPrivateSessions[0]?.id || "");
+        }
+    }, [manualSessionId, mainCharPrivateSessions]);
+
+    useEffect(() => {
+        if (!manualTargetUserId && identities[0]) {
+            setManualTargetUserId(identities[0].id);
+        }
+    }, [manualTargetUserId, identities]);
 
     useEffect(() => {
         if (!selectedSessionId && sessions[0]) setSelectedSessionId(sessions[0].id);
@@ -574,6 +613,202 @@ export function IsolationSelfCheck({ onNotice }: IsolationSelfCheckProps) {
 
             {/* 区块 5：阶段 E 情报系统（黑客小弟查人） */}
             <IntelSettingsPanel onNotice={onNotice} />
+
+            {/* 区块 5.5：串户私聊会话检测与一键/手动归属修正 */}
+            <section className="ui-config-card flex flex-col gap-3 p-4">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <div className="flex items-center gap-2">
+                        <Wrench size={16} className="text-[var(--c-accent)]" />
+                        <h3 className="m-0 ts-15 font-bold text-[var(--c-text-title)]">串户私聊检测与归属修正</h3>
+                    </div>
+                    <div className="flex items-center gap-2">
+                        <button
+                            type="button"
+                            className="ui-btn ui-btn-outline ts-12 py-1 px-2.5"
+                            onClick={() => setTick(v => v + 1)}
+                        >
+                            <RefreshCw size={13} /> 重新扫描
+                        </button>
+                        {misattributedCandidates.some(c => c.canAutoFix) && (
+                            <button
+                                type="button"
+                                className="ui-btn ui-btn-primary ts-12 py-1 px-2.5"
+                                onClick={() => {
+                                    const res = fixMisattributedPrivateSessions();
+                                    setTick(v => v + 1);
+                                    onNotice(
+                                        `已完成安全修正：修正 ${res.fixedCount} 个会话（合并 ${res.mergedCount} / 改归属 ${res.reassignedCount}，迁移 ${res.movedMessages} 条消息）`,
+                                    );
+                                }}
+                            >
+                                一键修正安全项（{misattributedCandidates.filter(c => c.canAutoFix).length}）
+                            </button>
+                        )}
+                    </div>
+                </div>
+
+                <p className="m-0 ts-12 text-[var(--c-text-muted)]">
+                    检测主号角色单聊中「归属用户与角色默认绑定用户不一致」的串户会话。仅含角色主动消息的会话支持一键安全合并回原用户；若曾误点进去发过消息，也可在下方手动指定改回正确用户。
+                </p>
+
+                {misattributedCandidates.length === 0 ? (
+                    <div className="rounded-xl border border-[var(--c-border)] bg-[var(--c-bg-soft)] px-3 py-2.5 ts-12 text-[var(--c-text-muted)]">
+                        未发现与角色默认绑定用户不一致的主号单聊会话。
+                    </div>
+                ) : (
+                    <div className="flex flex-col gap-2">
+                        {misattributedCandidates.map(item => (
+                            <div
+                                key={item.sessionId}
+                                className="rounded-xl border border-[var(--c-border)] bg-[var(--c-bg-soft)] p-3 flex flex-col gap-2"
+                            >
+                                <div className="flex items-center justify-between gap-2 flex-wrap">
+                                    <div className="flex items-center gap-2 flex-wrap ts-12">
+                                        <span className="font-bold text-[var(--c-text-title)]">{item.characterName}</span>
+                                        <span className="text-[var(--c-text-muted)]">
+                                            当前归属：<strong className="text-[var(--c-text-title)]">{item.currentOwnerName}</strong>
+                                            {" → "}
+                                            期望归属：<strong className="text-[var(--c-accent)]">{item.expectedOwnerName}</strong>
+                                        </span>
+                                        <span
+                                            className={`px-2 py-0.5 rounded-full ts-11 font-medium ${
+                                                item.canAutoFix
+                                                    ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
+                                                    : "bg-amber-500/15 text-amber-700 dark:text-amber-300"
+                                            }`}
+                                        >
+                                            {item.canAutoFix ? "仅含角色消息 · 可安全修正" : `含 ${item.wrongOwnerUserMessages} 条用户发言 · 建议核对`}
+                                        </span>
+                                    </div>
+                                    <button
+                                        type="button"
+                                        className={`ui-btn ts-11 py-1 px-2.5 ${item.canAutoFix ? "ui-btn-primary" : "ui-btn-outline"}`}
+                                        onClick={() => {
+                                            const res = fixMisattributedPrivateSessions([item.sessionId]);
+                                            setTick(v => v + 1);
+                                            const detail = res.details[0];
+                                            if (detail?.mode === "merged") {
+                                                onNotice(`已将「${item.characterName}」串户会话合并回「${item.expectedOwnerName}」（迁移 ${detail.movedMessages} 条消息并按时间重排）`);
+                                            } else if (detail?.mode === "reassigned") {
+                                                onNotice(`已将「${item.characterName}」会话归属修正为「${item.expectedOwnerName}」`);
+                                            } else {
+                                                onNotice(detail?.error || "该会话未发生变更");
+                                            }
+                                        }}
+                                    >
+                                        {item.existingTargetSessionId ? "合并回原会话" : "改回期望用户"}
+                                    </button>
+                                </div>
+                                <div className="ts-11 text-[var(--c-text-muted)] flex items-center gap-3 flex-wrap">
+                                    <span>共 {item.totalMessages} 条消息（角色 {item.assistantMessages} / 用户 {item.wrongOwnerUserMessages}）</span>
+                                    <span>{item.existingTargetSessionId ? "将合并到目标用户已有原会话" : "将直接把该会话归属改为目标用户"}</span>
+                                    {item.lastMessagePreview && (
+                                        <span className="truncate max-w-[260px]">末条预览：{item.lastMessagePreview}</span>
+                                    )}
+                                </div>
+                            </div>
+                        ))}
+                    </div>
+                )}
+
+                {/* 手动指定任意主号单聊改归属 */}
+                <div className="flex flex-col gap-2.5 pt-3 border-t border-[var(--c-border)]">
+                    <div className="flex items-center gap-1.5 ts-13 font-semibold text-[var(--c-text-title)]">
+                        <ArrowRightLeft size={14} />
+                        <span>手动指定单聊会话改归属</span>
+                    </div>
+                    <p className="m-0 ts-11 text-[var(--c-text-muted)]">
+                        即使之前误点进串户会话发过消息，也可以在这里任选一条主号角色单聊会话，手动指定改归属或合并回正确用户。
+                    </p>
+                    {mainCharPrivateSessions.length === 0 || identities.length === 0 ? (
+                        <p className="m-0 ts-11 text-[var(--c-text-muted)]">暂无可调整的主号角色单聊会话或用户身份。</p>
+                    ) : (
+                        <div className="flex flex-col gap-2">
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                                <label className="flex flex-col gap-1 ts-12">
+                                    <span className="text-[var(--c-text-muted)]">选择要修正的主号单聊会话</span>
+                                    <select
+                                        className="ui-input ts-12"
+                                        value={manualSessionId}
+                                        onChange={e => setManualSessionId(e.target.value)}
+                                    >
+                                        {mainCharPrivateSessions.map(s => {
+                                            const own = resolveSessionOwnership(s);
+                                            const rawOwner = own.ownerUserIds[0] ? extractRawUserId(own.ownerUserIds[0]) : null;
+                                            const ownerLabel = rawOwner ? (userNameById.get(rawOwner) || rawOwner) : "未指定";
+                                            const msgCount = loadChatMessages(s.id).length;
+                                            return (
+                                                <option key={s.id} value={s.id}>
+                                                    {charNameById.get(s.contactId) || s.contactId} · 归属:{ownerLabel} · {msgCount}条
+                                                </option>
+                                            );
+                                        })}
+                                    </select>
+                                </label>
+                                <label className="flex flex-col gap-1 ts-12">
+                                    <span className="text-[var(--c-text-muted)]">改为归属哪个用户</span>
+                                    <select
+                                        className="ui-input ts-12"
+                                        value={manualTargetUserId}
+                                        onChange={e => setManualTargetUserId(e.target.value)}
+                                    >
+                                        {identities.map(u => (
+                                            <option key={u.id} value={u.id}>
+                                                {u.name || u.id}
+                                            </option>
+                                        ))}
+                                    </select>
+                                </label>
+                            </div>
+                            <div className="flex flex-col gap-1.5 ts-12">
+                                <label className="flex items-center gap-2">
+                                    <input
+                                        type="checkbox"
+                                        checked={manualMergeExisting}
+                                        onChange={e => setManualMergeExisting(e.target.checked)}
+                                    />
+                                    <span>若目标用户已有同角色会话，自动合并消息并按时间重排</span>
+                                </label>
+                                <label className="flex items-center gap-2">
+                                    <input
+                                        type="checkbox"
+                                        checked={manualUpdateUserMsgs}
+                                        onChange={e => setManualUpdateUserMsgs(e.target.checked)}
+                                    />
+                                    <span>同步将该会话中原有的用户发言归属改为目标用户</span>
+                                </label>
+                            </div>
+                            <div className="flex justify-end">
+                                <button
+                                    type="button"
+                                    className="ui-btn ui-btn-primary ts-12 py-1.5 px-3"
+                                    disabled={!manualSessionId || !manualTargetUserId}
+                                    onClick={() => {
+                                        if (!manualSessionId || !manualTargetUserId) return;
+                                        const res = reassignPrivateSessionOwner(manualSessionId, manualTargetUserId, {
+                                            mergeIntoExisting: manualMergeExisting,
+                                            updateUserMessagesOwner: manualUpdateUserMsgs,
+                                        });
+                                        setTick(v => v + 1);
+                                        const targetName = userNameById.get(manualTargetUserId) || manualTargetUserId;
+                                        if (!res.ok) {
+                                            onNotice(`修正失败：${res.error || "未知原因"}`);
+                                        } else if (res.mode === "merged") {
+                                            onNotice(`已将该会话合并进「${targetName}」的原会话（迁移 ${res.movedMessages} 条消息并按时间重排）`);
+                                        } else if (res.mode === "reassigned") {
+                                            onNotice(`已将该会话归属修改为「${targetName}」（同步更新 ${res.updatedMessages} 条消息归属）`);
+                                        } else {
+                                            onNotice(`该会话本就归属「${targetName}」，无需修改`);
+                                        }
+                                    }}
+                                >
+                                    执行归属修正
+                                </button>
+                            </div>
+                        </div>
+                    )}
+                </div>
+            </section>
 
             {/* 区块 6：阶段 C 旧数据迁移、自动备份回滚与资金/查手机审计 */}
             <MigrationAuditPanel

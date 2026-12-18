@@ -38,9 +38,19 @@ import {
     loadPresets,
     loadWorldBooks,
     loadRegexes,
+    loadUserIdentities,
     resolveUserIdentity,
 } from "./settings-storage";
-import { getActiveChatActor, getActiveUserEntityId, resolveChatAccountUserIdentity } from "./chat-scope-storage";
+import {
+    getActiveChatActor,
+    getActiveUserEntityId,
+    resolveChatAccountUserIdentity,
+    resolveDefaultUserIdForCharacter,
+} from "./chat-scope-storage";
+import {
+    extractRawUserId as extractSessionRawUserId,
+    makeUserEntityId as makeSessionUserEntityId,
+} from "./entity-id";
 import { resolveSessionOwnership } from "./data-access";
 import { buildChineseThinkingPrompt, resolveChineseThinkingPrompt, withChineseThinkingPrompt } from "./chinese-thinking-prompt";
 import { assemblePromptPayload, applyOutputRegex, type LLMMessage, type LLMContentPart } from "./llm-prompt-assembler";
@@ -1941,15 +1951,27 @@ export async function buildChatPromptMessages(
 
     const activeActor = getActiveChatActor();
     const sessionOwnership = resolveSessionOwnership(session);
+    const defaultBoundUid = !session.isGroup
+        ? resolveDefaultUserIdForCharacter(character.id, resolvedAppId === "offline" ? "offline" : "chat")
+        : null;
+    const defaultBoundUserEntityId = defaultBoundUid ? makeSessionUserEntityId(defaultBoundUid) : null;
+    const sessionOwnerEntityId = sessionOwnership.ownerUserIds[0] || null;
+    // 单聊（含后台追问/重连/定时唤醒/经期关心）严格以会话归属用户为准，防止切换当前操作用户后串户；
+    // 群聊或尚无归属时再回退当前操作用户 / 默认绑定用户。
     const targetUserEntityId = session.chatAccountId
-        ? (sessionOwnership.ownerUserIds[0] || activeActor.ownerUserEntityId)
-        : (activeActor.ownerUserEntityId || sessionOwnership.ownerUserIds[0] || getActiveUserEntityId());
-    // 阶段 B1：单聊中“我是谁”优先由当前操作用户决定（小号仍取小号人设），不再由对方角色的级联绑定覆盖
+        ? (sessionOwnerEntityId || activeActor.ownerUserEntityId)
+        : (!session.isGroup
+            ? (sessionOwnerEntityId || defaultBoundUserEntityId || activeActor.ownerUserEntityId || getActiveUserEntityId())
+            : (activeActor.ownerUserEntityId || sessionOwnerEntityId || getActiveUserEntityId()));
+    const targetRawUserId = targetUserEntityId ? extractSessionRawUserId(targetUserEntityId) : null;
+    const targetSessionIdentity = targetRawUserId
+        ? (loadUserIdentities().find(item => item.id === targetRawUserId) ?? null)
+        : null;
     const userIdentity = resolvedAppId === "chat"
         ? (session.chatAccountId
             ? resolveChatAccountUserIdentity(session.chatAccountId, character.id, resolvedAppId)
-            : (activeActor.ownerIdentity || resolveChatAccountUserIdentity(session.chatAccountId, character.id, resolvedAppId)))
-        : (activeActor.ownerIdentity || resolveUserIdentity(character.id, resolvedAppId));
+            : (targetSessionIdentity || activeActor.ownerIdentity || resolveChatAccountUserIdentity(session.chatAccountId, character.id, resolvedAppId)))
+        : (targetSessionIdentity || activeActor.ownerIdentity || resolveUserIdentity(character.id, resolvedAppId));
     const attachedImages = config.enableImageRecognition === true ? options?.attachedImages : undefined;
     const historyForPrompt: ChatMessage[] = attachedImages?.length
         ? [

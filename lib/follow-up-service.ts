@@ -50,7 +50,11 @@ import {
 } from "./shop-char-life-engine";
 import { acceptUnifiedTx, declineUnifiedTx, resolvePendingTxByFallback, validateAndApplyAiProposal } from "./account-transactions";
 import { earn as earnRealAccount } from "./account-settlement";
+import { resolveEffectiveUserAccountId } from "./account-storage";
 import { getCharAccountId, USER_ACCOUNT_ID } from "./account-types";
+import { resolveSessionOwnership } from "./data-access";
+import { resolveDefaultUserIdForCharacter } from "./chat-scope-storage";
+import { makeUserEntityId } from "./entity-id";
 import {
     createPendingChatGeneratedImageData,
     generateAndApplyChatGeneratedImage,
@@ -476,13 +480,18 @@ function pollMenstrualPeriodCare(now: number) {
 
     const selectedIds = new Set(config.periodCareCharacterIds);
     const sessions = loadChatSessions()
-        .filter(session => !session.isGroup && selectedIds.has(session.contactId))
+        .filter(session => !session.isGroup && !session.chatAccountId && selectedIds.has(session.contactId))
         .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
     const latestSessionByCharacter = new Map<string, (typeof sessions)[number]>();
-    for (const session of sessions) {
-        if (!latestSessionByCharacter.has(session.contactId)) {
-            latestSessionByCharacter.set(session.contactId, session);
-        }
+    for (const characterId of selectedIds) {
+        const candidates = sessions.filter(s => s.contactId === characterId);
+        if (candidates.length === 0) continue;
+        const defaultUid = resolveDefaultUserIdForCharacter(characterId, "chat");
+        const expectedOwner = defaultUid ? makeUserEntityId(defaultUid) : null;
+        const ownerMatched = expectedOwner
+            ? candidates.find(s => resolveSessionOwnership(s).ownerUserIds.includes(expectedOwner))
+            : undefined;
+        latestSessionByCharacter.set(characterId, ownerMatched || candidates[0]);
     }
 
     for (const characterId of selectedIds) {
@@ -944,14 +953,27 @@ export function handleFollowUpMediaAction(
         rawResponseText = `[${charName}退回了${userName}的转账]`;
     }
 
-    // 同步结算真实账户在途交易（支持 accountTxId + 兜底匹配，防止后台领取后仍显示未收并在 24h 后自动退回）
+    // 同步结算真实账户在途交易（支持 accountTxId + 按会话归属用户账户兜底匹配，防止后台领取串扣默认用户）
     const charAccountId = sess && !sess.isGroup && sess.contactId ? getCharAccountId(sess.contactId) : null;
+    const sessionOwnerEntity = sess ? resolveSessionOwnership(sess).ownerUserIds[0] : undefined;
+    const fallbackUserAccountId = sessionOwnerEntity
+        ? resolveEffectiveUserAccountId(sessionOwnerEntity)
+        : USER_ACCOUNT_ID;
     const accountTxId = targetMsg.mediaData?.accountTxId || targetMsg.mediaData?.walletTransactionId;
     const txType: "red_packet" | "transfer" = targetMediaType === "red_packet" ? "red_packet" : "transfer";
     const amt = Math.round(Number(targetMsg.mediaData?.amount ?? 0));
     if (charAccountId && (actionType === "accept_red_packet" || actionType === "accept_transfer")) {
         let settled = accountTxId ? acceptUnifiedTx(accountTxId, charAccountId) : { ok: false };
         if (!settled.ok) {
+            settled = resolvePendingTxByFallback({
+                fromAccountId: fallbackUserAccountId,
+                toAccountId: charAccountId,
+                type: txType,
+                amount: amt,
+                accept: true,
+            });
+        }
+        if (!settled.ok && fallbackUserAccountId !== USER_ACCOUNT_ID) {
             settled = resolvePendingTxByFallback({
                 fromAccountId: USER_ACCOUNT_ID,
                 toAccountId: charAccountId,
@@ -971,6 +993,15 @@ export function handleFollowUpMediaAction(
     } else if (charAccountId && (actionType === "decline_red_packet" || actionType === "decline_transfer")) {
         let declined = accountTxId ? declineUnifiedTx(accountTxId, charAccountId) : { ok: false };
         if (!declined.ok) {
+            declined = resolvePendingTxByFallback({
+                fromAccountId: fallbackUserAccountId,
+                toAccountId: charAccountId,
+                type: txType,
+                amount: amt,
+                accept: false,
+            });
+        }
+        if (!declined.ok && fallbackUserAccountId !== USER_ACCOUNT_ID) {
             resolvePendingTxByFallback({
                 fromAccountId: USER_ACCOUNT_ID,
                 toAccountId: charAccountId,

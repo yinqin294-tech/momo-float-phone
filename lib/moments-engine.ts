@@ -33,8 +33,8 @@ import {
     loadPresets,
     loadWorldBooks,
     loadRegexes,
+    resolveUserIdentity,
 } from "./settings-storage";
-import { resolveChatScopeUserIdentity } from "./chat-scope-storage";
 import type { PresetConfig, ApiConfig } from "./settings-types";
 import { loadMemoryConfig, incrementEventCounter } from "./memory-storage";
 import { retrieveCoreMemoriesForPrompt, retrieveMemoriesForPrompt } from "./memory-service";
@@ -215,8 +215,8 @@ async function resolveAssemblerInput(
         .map(id => allRegexes.find(r => r.id === id))
         .filter(Boolean) as typeof allRegexes;
 
-    // 6. Resolve user identity via binding cascade
-    const userIdentity = resolveChatScopeUserIdentity(characterId, "chat");
+    // 6. Resolve user identity via character default binding (do not let active chat actor hijack background moments)
+    const userIdentity = resolveUserIdentity(characterId, "chat");
 
     // 7. Load long-term memories (NPC doesn't share the character's memory)
     let coreMemories = "";

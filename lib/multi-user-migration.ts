@@ -15,10 +15,12 @@ import { loadUserIdentities } from "./settings-storage";
 import {
     loadChatMessages,
     loadChatSessions,
+    reassignPrivateSessionOwnerInStorage,
     saveChatSessions,
     updateChatMessage,
     type ChatMessage,
     type ChatSession,
+    type ReassignPrivateSessionOwnerResult,
 } from "./chat-storage";
 import {
     ACTIVE_USER_UPDATED_EVENT,
@@ -1443,4 +1445,184 @@ export function formatMigrationAuditReport(
     }
 
     return lines.join("\n");
+}
+
+// ── 9. 存量串户私聊检测、一键安全修正与手动指定改归属 ───────────────────────
+
+export type MisattributedSessionCandidate = {
+    sessionId: string;
+    contactId: string;
+    characterName: string;
+    currentOwnerUserId: string;
+    currentOwnerName: string;
+    expectedOwnerUserId: string;
+    expectedOwnerName: string;
+    totalMessages: number;
+    assistantMessages: number;
+    wrongOwnerUserMessages: number;
+    /** true=会话内不含错误用户的真实主动发言，可一键安全合并/修正回原用户 */
+    canAutoFix: boolean;
+    /** 若目标用户下已存在同角色主号会话，记录合并目标 ID */
+    existingTargetSessionId: string | null;
+    lastMessagePreview?: string;
+    updatedAt: string;
+};
+
+export type MisattributedSessionFixResult = {
+    fixedCount: number;
+    mergedCount: number;
+    reassignedCount: number;
+    movedMessages: number;
+    skippedCount: number;
+    details: Array<{
+        sessionId: string;
+        characterName: string;
+        mode: "merged" | "reassigned" | "unchanged" | "failed";
+        movedMessages: number;
+        error?: string;
+    }>;
+};
+
+/**
+ * 扫描主号角色单聊会话：找出当前归属用户与角色默认绑定用户不一致的疑似串户会话。
+ * - 不含错误用户真实发言（wrongOwnerUserMessages === 0）标记 canAutoFix=true，可一键安全修正；
+ * - 含用户发言的也会列出并标明数量，供用户核对后手动修正。
+ */
+export function scanMisattributedPrivateSessions(): MisattributedSessionCandidate[] {
+    const sessions = loadChatSessions();
+    const characters = loadCharacters();
+    const charNameById = new Map(characters.map(c => [c.id, c.name || c.id]));
+    const userNameById = new Map(loadUserIdentities().map(u => [u.id, u.name || u.id]));
+
+    const mainPrivateSessions = sessions.filter(s => (
+        !s.isGroup
+        && !s.chatAccountId
+        && s.peerKind !== "user"
+        && !s.contactId.startsWith("user:")
+    ));
+
+    const results: MisattributedSessionCandidate[] = [];
+
+    for (const session of mainPrivateSessions) {
+        const defaultUid = resolveDefaultUserIdForCharacter(session.contactId, "chat");
+        if (!defaultUid) continue;
+        const expectedOwnerEntity = makeUserEntityId(defaultUid);
+        const own = resolveSessionOwnership(session);
+        const currentOwnerEntity = own.ownerUserIds[0] || "";
+        if (!currentOwnerEntity || currentOwnerEntity === expectedOwnerEntity) continue;
+
+        const msgs = loadChatMessages(session.id);
+        let assistantMessages = 0;
+        let wrongOwnerUserMessages = 0;
+        for (const m of msgs) {
+            if (m.role === "assistant") assistantMessages += 1;
+            else if (m.role === "user") wrongOwnerUserMessages += 1;
+        }
+
+        const existingTarget = mainPrivateSessions.find(other => (
+            other.id !== session.id
+            && other.contactId === session.contactId
+            && resolveSessionOwnership(other).ownerUserIds.includes(expectedOwnerEntity)
+        ));
+
+        const currentRawUid = extractRawUserId(currentOwnerEntity) || currentOwnerEntity;
+        results.push({
+            sessionId: session.id,
+            contactId: session.contactId,
+            characterName: charNameById.get(session.contactId) || session.contactId,
+            currentOwnerUserId: currentOwnerEntity,
+            currentOwnerName: userNameById.get(currentRawUid) || currentRawUid,
+            expectedOwnerUserId: expectedOwnerEntity,
+            expectedOwnerName: userNameById.get(defaultUid) || defaultUid,
+            totalMessages: msgs.length,
+            assistantMessages,
+            wrongOwnerUserMessages,
+            canAutoFix: wrongOwnerUserMessages === 0,
+            existingTargetSessionId: existingTarget?.id || null,
+            lastMessagePreview: session.lastMessagePreview,
+            updatedAt: session.updatedAt,
+        });
+    }
+
+    results.sort((a, b) => {
+        if (a.canAutoFix !== b.canAutoFix) return a.canAutoFix ? -1 : 1;
+        return (b.updatedAt || "").localeCompare(a.updatedAt || "");
+    });
+    return results;
+}
+
+/**
+ * 批量修正串户会话：
+ * - 不传 sessionIds 时，仅自动修正 canAutoFix=true（不含错误用户真实发言）的候选；
+ * - 显式传 sessionIds 时，按指定列表修正（可用于单条确认修正）。
+ */
+export function fixMisattributedPrivateSessions(
+    sessionIds?: string[],
+    options?: { mergeIntoExisting?: boolean; updateUserMessagesOwner?: boolean },
+): MisattributedSessionFixResult {
+    const candidates = scanMisattributedPrivateSessions();
+    const idSet = sessionIds ? new Set(sessionIds) : null;
+    const targets = idSet
+        ? candidates.filter(item => idSet.has(item.sessionId))
+        : candidates.filter(item => item.canAutoFix);
+
+    const details: MisattributedSessionFixResult["details"] = [];
+    let fixedCount = 0;
+    let mergedCount = 0;
+    let reassignedCount = 0;
+    let movedMessages = 0;
+    let skippedCount = 0;
+
+    for (const item of targets) {
+        const res = reassignPrivateSessionOwnerInStorage(item.sessionId, item.expectedOwnerUserId, {
+            mergeIntoExisting: options?.mergeIntoExisting ?? true,
+            updateUserMessagesOwner: options?.updateUserMessagesOwner ?? true,
+        });
+        if (!res.ok) {
+            skippedCount += 1;
+            details.push({
+                sessionId: item.sessionId,
+                characterName: item.characterName,
+                mode: "failed",
+                movedMessages: 0,
+                error: res.error,
+            });
+            continue;
+        }
+        if (res.mode === "unchanged") {
+            skippedCount += 1;
+        } else {
+            fixedCount += 1;
+            if (res.mode === "merged") mergedCount += 1;
+            if (res.mode === "reassigned") reassignedCount += 1;
+            movedMessages += res.movedMessages;
+        }
+        details.push({
+            sessionId: item.sessionId,
+            characterName: item.characterName,
+            mode: res.mode,
+            movedMessages: res.movedMessages,
+        });
+    }
+
+    return {
+        fixedCount,
+        mergedCount,
+        reassignedCount,
+        movedMessages,
+        skippedCount,
+        details,
+    };
+}
+
+/**
+ * 手动将任意主号角色单聊会话的归属修改为指定用户（支持用户曾误点入发过消息的场景）。
+ * 若目标用户下已存在同角色会话且 mergeIntoExisting !== false，则自动合并消息并按时间重排。
+ */
+export function reassignPrivateSessionOwner(
+    sessionId: string,
+    targetUserId: string,
+    options?: { mergeIntoExisting?: boolean; updateUserMessagesOwner?: boolean },
+): ReassignPrivateSessionOwnerResult {
+    return reassignPrivateSessionOwnerInStorage(sessionId, targetUserId, options);
 }

@@ -12,7 +12,7 @@ import {
     getVisiblePosts,
     loadMomentsConfig,
 } from "./moments-storage";
-import { loadChatContacts, loadChatSessions, loadChatMessages, createOrGetSession, addChatContact } from "./chat-storage";
+import { loadChatContacts, loadChatSessions, loadChatMessages, findOrCreateCharacterSessionForOwner } from "./chat-storage";
 import { parseAndSaveResponse } from "./follow-up-service";
 import { loadCharacters } from "./character-storage";
 import { clearRequestsForCharacter, dispatchFriendRequestUpdated } from "./friend-request-storage";
@@ -272,14 +272,17 @@ function resolveActorContext(action: ActionTag, context: ActionContext): ActionC
 
 // ── Action Handlers ──
 
-function ensureCharacterChatContact(characterId: string): void {
-    const exists = loadChatContacts().some(contact => contact.characterId === characterId);
-    if (exists) return;
+function ensureCharacterChatSession(characterId: string) {
+    const hadAnyContact = loadChatContacts().some(contact => contact.characterId === characterId);
     const characterExists = loadCharacters().some(character => character.id === characterId);
-    if (!characterExists) return;
-    addChatContact(characterId);
-    clearRequestsForCharacter(characterId);
-    dispatchFriendRequestUpdated();
+    const session = findOrCreateCharacterSessionForOwner(characterId, {
+        ensureContact: characterExists,
+    });
+    if (!hadAnyContact && characterExists) {
+        clearRequestsForCharacter(characterId);
+        dispatchFriendRequestUpdated();
+    }
+    return session;
 }
 
 function resolveActionCharacterName(action: ActionTag, context: ActionContext): string {
@@ -405,8 +408,7 @@ function dispatchMomentsReply(action: ActionTag, context: ActionContext): void {
 async function dispatchChatMessage(action: ActionTag, context: ActionContext): Promise<void> {
     if (!action.content) return;
 
-    ensureCharacterChatContact(context.characterId);
-    const session = createOrGetSession(context.characterId);
+    const session = ensureCharacterChatSession(context.characterId);
     // 统一后台保存流程：分条、拍一拍、状态栏、生图、横幅+系统弹窗全与聊天一致
     await parseAndSaveResponse(action.content, session.id, 0, undefined, loadChatMessages(session.id));
 
@@ -419,8 +421,7 @@ async function dispatchChatMessage(action: ActionTag, context: ActionContext): P
 async function dispatchPrivateMessage(action: ActionTag, context: ActionContext): Promise<void> {
     if (!action.content) return;
 
-    ensureCharacterChatContact(context.characterId);
-    const session = createOrGetSession(context.characterId);
+    const session = ensureCharacterChatSession(context.characterId);
     await parseAndSaveResponse(action.content, session.id, 0, undefined, loadChatMessages(session.id));
 
     console.log(`[ActionParser] Sent private message from "${action.actor}" via ${context.sourceEngine} engine`);

@@ -8,9 +8,7 @@ import { buildProviderRequest, toLlmRequestMessages } from "./llm-provider-adapt
 import {
     CHAT_MESSAGES_DELETED_EVENT,
     CHAT_MESSAGE_PUSHED_EVENT,
-    createOrGetSession,
-    addChatContact,
-    loadChatContacts,
+    findOrCreateCharacterSessionForOwner,
     type ChatMessage,
     loadChatMessages,
 } from "./chat-storage";
@@ -58,10 +56,7 @@ let syncing = false;
 let debounceTimer: number | null = null;
 
 function ensureSessionFor(characterId: string) {
-    if (!loadChatContacts().some(contact => contact.characterId === characterId)) {
-        addChatContact(characterId);
-    }
-    return createOrGetSession(characterId);
+    return findOrCreateCharacterSessionForOwner(characterId, { ensureContact: true });
 }
 
 function toServerRule(rule: BridgeRule): (ServerBridgeRule & { actions: BridgeRule["actions"] }) | null {
