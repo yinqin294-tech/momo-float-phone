@@ -172,6 +172,7 @@ import {
 } from "@/lib/entity-id";
 import type { TransferUserRecipient } from "./transfer-target-modal";
 import type { GiftUserRecipient } from "./gift-picker-modal";
+import { applyAiIntelProposal } from "@/lib/intel-engine";
 
 // Call messages are stored with user/assistant role for correct prompt alternation,
 // but should render as centered system notifications in the UI.
@@ -3663,6 +3664,17 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                         companyNameOrId: prop.companyNameOrId,
                         reduceRatio: prop.reduceRatio,
                     });
+                } else if (prop.kind === "intel_commission") {
+                    const intelRes = applyAiIntelProposal({
+                        clientCharacterId: session.contactId,
+                        targetName: prop.targetName,
+                        channelHint: prop.channelHint,
+                        gradeHint: prop.gradeHint,
+                        executorHint: prop.executorHint,
+                    });
+                    if (intelRes.ok && intelRes.commission) {
+                        showChatToast(`🕵️ ${character?.name || "对方"}已委托${intelRes.commission.executorName}调查「${intelRes.commission.targetName}」（预计 ${intelRes.commission.durationHours}h）`);
+                    }
                 }
             }
         }

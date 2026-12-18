@@ -5,12 +5,15 @@ import { jsonrepair } from "jsonrepair";
 import { loadCharacters } from "./character-storage";
 import { formatIsoDate } from "./calendar-utils";
 import { loadMemoryEntries } from "./memory-storage";
-import { resolveUserIdentity } from "./settings-storage";
+import { loadUserIdentities, resolveUserIdentity } from "./settings-storage";
+import type { UserIdentity } from "@/components/settings/user-identity";
+import { getActiveChatActor } from "./chat-scope-storage";
 import { resolveFinanceApiConfig } from "./finance-storage";
 import {
   ACCOUNT_MAX_NON_CASH,
   computeNonCashTotal,
   generateAccountRecordId,
+  getDefaultBoundUserIdForAccountAlias,
   loadAccountHot,
   loadAccountProfileCold,
   readLegacyWalletCashForMigration,
@@ -20,6 +23,29 @@ import {
   toNonNegativeInt,
   toPositiveInt,
 } from "./account-storage";
+
+/** 按具体账户 ID 解析对应的用户身份（多用户隔离：不再无脑读旧全局默认用户）。 */
+function resolveUserIdentityForAccount(accountId: string): UserIdentity | null {
+  const parsed = parseAccountId(accountId);
+  if (parsed.kind !== "user") return null;
+  const identities = loadUserIdentities();
+  if (parsed.userId) {
+    const matched = identities.find(item => item.id === parsed.userId);
+    if (matched) return matched;
+  }
+  const activeActor = getActiveChatActor();
+  const defaultAliasId = getDefaultBoundUserIdForAccountAlias();
+  if (parsed.isLegacyUser) {
+    if (activeActor.ownerIdentity && (!defaultAliasId || activeActor.ownerUserId === defaultAliasId)) {
+      return activeActor.ownerIdentity;
+    }
+    if (defaultAliasId) {
+      const aliasIdentity = identities.find(item => item.id === defaultAliasId);
+      if (aliasIdentity) return aliasIdentity;
+    }
+  }
+  return activeActor.ownerIdentity ?? resolveUserIdentity();
+}
 import {
   parseAccountId,
   type AccountHotState,
@@ -92,7 +118,8 @@ export function buildDefaultAccountProfile(accountId: string, ownerName: string)
   const parsed = parseAccountId(accountId);
   const now = new Date().toISOString();
   const isUser = parsed.kind === "user";
-  const legacyCash = isUser ? readLegacyWalletCashForMigration() : null;
+  // 仅旧固定 "user" 别名账户继承旧版钱包余额，其他独立用户身份不串入默认用户余额
+  const legacyCash = isUser && parsed.isLegacyUser ? readLegacyWalletCashForMigration() : null;
   const initialCash = legacyCash ?? (isUser ? 12000 : seededInt(`${accountId}:init_cash`, 8000, 26000));
 
   const recurringItems: RecurringItem[] = [
@@ -471,7 +498,7 @@ export function ensureAccountInitialized(accountId: string, ownerNameHint?: stri
     if (parsed.kind === "character" && parsed.characterId) {
       resolvedName = loadCharacters().find(c => c.id === parsed.characterId)?.name || "角色";
     } else {
-      resolvedName = resolveUserIdentity()?.name?.trim() || "我";
+      resolvedName = resolveUserIdentityForAccount(accountId)?.name?.trim() || "我";
     }
   }
   const cold = loadAccountProfileCold(accountId) ?? buildDefaultAccountProfile(accountId, resolvedName);
@@ -522,7 +549,7 @@ export async function generateAccountProfileWithAI(
   const character = parsed.kind === "character" && parsed.characterId
     ? loadCharacters().find(c => c.id === parsed.characterId)
     : undefined;
-  const userIdentity = parsed.kind === "user" ? resolveUserIdentity() : null;
+  const userIdentity = parsed.kind === "user" ? resolveUserIdentityForAccount(accountId) : null;
   const ownerName = character?.name || userIdentity?.name?.trim() || (parsed.kind === "user" ? "我" : "角色");
 
   const memoryDigest = parsed.kind === "character" && parsed.characterId
@@ -659,7 +686,7 @@ export async function generateSpendingProfileWithAI(
   const character = parsed.kind === "character" && parsed.characterId
     ? loadCharacters().find(c => c.id === parsed.characterId)
     : undefined;
-  const userIdentity = parsed.kind === "user" ? resolveUserIdentity() : null;
+  const userIdentity = parsed.kind === "user" ? resolveUserIdentityForAccount(accountId) : null;
   const memoryDigest = parsed.kind === "character" && parsed.characterId
     ? await buildCharacterMemoryDigest(parsed.characterId)
     : "";

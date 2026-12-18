@@ -25,6 +25,7 @@ import { settleCharShoppingLifeLazily } from "./shop-char-life-engine";
 import { buildShopEventPromptNote, buildShopOneLineStatus } from "./shop-order-engine";
 import { loadShopConfig } from "./shop-storage";
 import { buildWorldDynamicsPromptNote } from "./world-finance-bridge";
+import { buildIntelPromptNote } from "./intel-engine";
 
 const MAX_SHOP_EVENT_CHARS = 60;
 const MAX_FIN_EVENT_CHARS = 110;
@@ -281,6 +282,9 @@ export function buildAccountPromptContext(
     );
     // 阶段 C：有世界事件触发时才追加一小段「世界动态」，严格 ≤ 60 字
     const worldDynamicsLine = buildWorldDynamicsPromptNote(characterId) || null;
+    // 阶段 E：有情报委托/档案/风声时才追加一小段（严格 ≤ 110 字）
+    const intelRaw = buildIntelPromptNote(characterId, targetUserEntity);
+    const intelLine = intelRaw ? truncateSmart(intelRaw, 110) : null;
 
     const hasShopContext = Boolean(shopEventLine) || /包裹|待评|大促|近购/.test(userRes.line) || /包裹|待评|大促|近购/.test(charRes.line);
     const ruleLine = hasShopContext
@@ -289,6 +293,7 @@ export function buildAccountPromptContext(
 
     const priorityBlocks: string[] = [];
     if (worldDynamicsLine) priorityBlocks.push(worldDynamicsLine);
+    if (intelLine) priorityBlocks.push(intelLine);
     if (shopEventLine) priorityBlocks.push(shopEventLine);
     if (finEventLine) priorityBlocks.push(finEventLine);
     if (ruleLine) priorityBlocks.push(ruleLine);

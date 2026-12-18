@@ -49,6 +49,7 @@ import {
     type CityDistanceLevel,
 } from "@/lib/character-world-storage";
 import { MigrationAuditPanel } from "./migration-audit-panel";
+import { IntelSettingsPanel } from "./intel-settings-panel";
 
 const VISIBILITY_LABELS: Record<PrivacyVisibilityLevel, string> = {
     hidden: "隐藏",
@@ -571,7 +572,10 @@ export function IsolationSelfCheck({ onNotice }: IsolationSelfCheckProps) {
                 </div>
             </section>
 
-            {/* 区块 5：阶段 C 旧数据迁移、自动备份回滚与资金/查手机审计 */}
+            {/* 区块 5：阶段 E 情报系统（黑客小弟查人） */}
+            <IntelSettingsPanel onNotice={onNotice} />
+
+            {/* 区块 6：阶段 C 旧数据迁移、自动备份回滚与资金/查手机审计 */}
             <MigrationAuditPanel
                 onNotice={onNotice}
                 onDataChanged={() => setTick(v => v + 1)}

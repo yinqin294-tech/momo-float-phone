@@ -120,6 +120,13 @@ export type ParsedAccountProposal =
         kind: "shop_refund";
         keyword?: string;
         reason?: string;
+    }
+    | {
+        kind: "intel_commission";
+        targetName: string;
+        channelHint?: string;
+        gradeHint?: string;
+        executorHint?: string;
     };
 
 export interface ParsedAIResponse {
@@ -884,6 +891,7 @@ const SHOP_PROPOSAL_GIFT_RE = /[\[【]\s*(?:网购送礼|送礼网购)\s*[：:]\
 const SHOP_PROPOSAL_PAY_FOR_ME_RE = /[\[【]\s*(?:帮我付|求代付|代付一下)\s*[：:]\s*([^\]】\n]{1,100})\s*[\]】]/g;
 const SHOP_PROPOSAL_CANCEL_RE = /[\[【]\s*(?:取消订单|取消网购)\s*[：:]\s*([^\]】\n]{1,60})\s*[\]】]/g;
 const SHOP_PROPOSAL_REFUND_RE = /[\[【]\s*(?:申请退款|网购退款)\s*[：:]\s*([^\]】\n]{1,100})\s*[\]】]/g;
+const INTEL_PROPOSAL_COMMISSION_RE = /[\[【]\s*(?:委托调查|找人查|情报委托|查一下)\s*[：:]\s*([^\]】\n]{1,100})\s*[\]】]/g;
 
 function parseAccountProposalControls(rawText: string): ParsedAccountProposal[] {
     const proposals: ParsedAccountProposal[] = [];
@@ -1000,6 +1008,19 @@ function parseAccountProposalControls(rawText: string): ParsedAccountProposal[] 
         proposals.push({ kind: "shop_refund", keyword, reason });
     }
 
+    for (const match of rawText.matchAll(INTEL_PROPOSAL_COMMISSION_RE)) {
+        const segs = match[1].split(/[：:|｜]/).map(s => s.trim()).filter(Boolean);
+        const targetName = segs[0] || "";
+        if (!targetName) continue;
+        proposals.push({
+            kind: "intel_commission",
+            targetName,
+            channelHint: segs[1] || undefined,
+            gradeHint: segs[2] || undefined,
+            executorHint: segs[3] || undefined,
+        });
+    }
+
     return proposals;
 }
 
@@ -1086,6 +1107,7 @@ export function parseAIResponse(rawText: string, previousState: StateValue[]): P
         .replace(SHOP_PROPOSAL_PAY_FOR_ME_RE, "")
         .replace(SHOP_PROPOSAL_CANCEL_RE, "")
         .replace(SHOP_PROPOSAL_REFUND_RE, "")
+        .replace(INTEL_PROPOSAL_COMMISSION_RE, "")
         .trim();
     actionCleaned = stripCalendarReminderControls(actionCleaned).trim();
     // 模型只返回控制标记时也保留一条自然可见的答复；否则没有消息落库，

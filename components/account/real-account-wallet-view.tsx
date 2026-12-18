@@ -184,7 +184,7 @@ export function RealAccountWalletView({
   const netAssetsInfo = useMemo(() => computeNetAssets(hot), [hot]);
   const nonCashTotal = useMemo(() => computeNonCashTotal(hot.nonCash, hot.id), [hot.nonCash, hot.id]);
   const heldSubCards = useMemo(
-    () => listSubCardsHeldBy(hot.ownerKind === "user" ? USER_ACCOUNT_ID : hot.id.replace(/^char:/, "")),
+    () => listSubCardsHeldBy(hot.ownerKind === "user" ? hot.id : hot.id.replace(/^char:/, "")),
     [hot.id, hot.ownerKind, hot.updatedAt],
   );
 
