@@ -9,6 +9,7 @@ import {
   generateAccountRecordId,
   loadAccountHot,
   loadAccountProfileCold,
+  resolveEffectiveUserAccountId,
   saveAccountHot,
   seededInt,
   seededRandom,
@@ -814,8 +815,10 @@ export async function executeCharGiftToUserProposal(params: {
   productName: string;
   amount?: number;
   giftNote?: string;
+  targetUserAccountId?: string;
 }): Promise<{ ok: boolean; order?: ShopOrder; reason?: string }> {
   const charAcctId = getCharAccountId(params.characterId);
+  const targetUserAcctId = resolveEffectiveUserAccountId(params.targetUserAccountId || undefined);
   const hot = settleAccountLazily(charAcctId);
   const ch = loadCharacters().find(c => c.id === params.characterId);
   const charName = ch?.name || hot.ownerName || "对方";
@@ -834,7 +837,7 @@ export async function executeCharGiftToUserProposal(params: {
   const quota = checkCharShopProposalQuota(hot, amt, todayIso);
   if (!quota.ok) return { ok: false, reason: quota.reason };
 
-  const userAddrs = ensureShopAddresses(USER_ACCOUNT_ID);
+  const userAddrs = ensureShopAddresses(targetUserAcctId);
   const userAddr = userAddrs.find(a => a.recipientKind === "user" && a.isDefault)
     ?? userAddrs.find(a => a.recipientKind === "user")
     ?? userAddrs[0];
@@ -866,7 +869,7 @@ export async function executeCharGiftToUserProposal(params: {
     orderSource: "chat_proposal",
   };
 
-  // 更新角色订单 + 镜像写入用户订单列表（让用户在“订单”页可见神秘包裹并手动确认收货揭晓）
+  // 更新角色订单 + 镜像写入目标用户订单列表（让用户在“订单”页可见神秘包裹并手动确认收货揭晓）
   const charData = loadShopAccountData(charAcctId);
   saveShopAccountData(
     {
@@ -886,7 +889,7 @@ export async function executeCharGiftToUserProposal(params: {
     { immediate: true },
   );
 
-  const userData = loadShopAccountData(USER_ACCOUNT_ID);
+  const userData = loadShopAccountData(targetUserAcctId);
   saveShopAccountData(
     {
       ...userData,
@@ -896,7 +899,7 @@ export async function executeCharGiftToUserProposal(params: {
   );
 
   emitShopDomainEvent("order", {
-    accountId: USER_ACCOUNT_ID,
+    accountId: targetUserAcctId,
     summary: `${charName}给你寄出了一份神秘礼物包裹`,
   });
   return { ok: true, order: mysteryOrder };
@@ -908,9 +911,11 @@ export function createCharPayForMeRequest(params: {
   productName: string;
   amount: number;
   note?: string;
+  targetUserAccountId?: string;
 }): { ok: boolean; request?: ShopPayForMeRequest; error?: string } {
   const amt = toPositiveInt(params.amount);
   if (amt <= 0 || amt > 1_000_000) return { ok: false, error: "代付金额不合理。" };
+  const targetUserAcctId = resolveEffectiveUserAccountId(params.targetUserAccountId || undefined);
   const ch = loadCharacters().find(c => c.id === params.characterId);
   const charName = ch?.name || "对方";
   const req: ShopPayForMeRequest = {
@@ -927,7 +932,7 @@ export function createCharPayForMeRequest(params: {
     createdAt: new Date().toISOString(),
   };
 
-  const userData = loadShopAccountData(USER_ACCOUNT_ID);
+  const userData = loadShopAccountData(targetUserAcctId);
   saveShopAccountData(
     {
       ...userData,
@@ -936,13 +941,14 @@ export function createCharPayForMeRequest(params: {
     { immediate: true },
   );
 
-  // 同步写入钱包待确认请求列表，双端可见
+  // 同步写入目标用户钱包待确认请求列表，双端可见
   createUserPaymentRequest({
     requesterAccountId: getCharAccountId(params.characterId),
     amount: amt,
     kind: "pay_for_me",
     title: `帮TA代付·${req.productName.slice(0, 14)}`,
     note: req.note,
+    targetUserAccountId: targetUserAcctId,
   });
 
   emitShopUpdated("pay_for_me");
@@ -953,8 +959,10 @@ export function createCharPayForMeRequest(params: {
 export async function respondToCharPayForMeRequest(
   requestId: string,
   accept: boolean,
+  targetUserAccountId?: string,
 ): Promise<{ ok: boolean; order?: ShopOrder; error?: string }> {
-  const userData = loadShopAccountData(USER_ACCOUNT_ID);
+  const effectiveUserAcctId = resolveEffectiveUserAccountId(targetUserAccountId || undefined);
+  const userData = loadShopAccountData(effectiveUserAcctId);
   const req = userData.payForMeRequests.find(r => r.id === requestId);
   if (!req) return { ok: false, error: "未找到该代付请求。" };
   if (req.status !== "pending") return { ok: false, error: "该代付请求已处理。" };
@@ -980,7 +988,7 @@ export async function respondToCharPayForMeRequest(
     skuName: req.skuName,
   });
   const res = await placeShopOrder({
-    buyerAccountId: USER_ACCOUNT_ID,
+    buyerAccountId: effectiveUserAcctId,
     items: [orderItem],
     address: charAddr,
     paymentChoice: { kind: "self" },
@@ -990,7 +998,7 @@ export async function respondToCharPayForMeRequest(
   }
 
   const paidOrder: ShopOrder = { ...res.order, orderSource: "pay_for_me" };
-  const latestUser = loadShopAccountData(USER_ACCOUNT_ID);
+  const latestUser = loadShopAccountData(effectiveUserAcctId);
   saveShopAccountData(
     {
       ...latestUser,

@@ -13,6 +13,7 @@ import { readDwellingLayoutCache } from "./dwelling-storage";
 import { formatDwellingContext } from "./dwelling-engine";
 import { matchesActiveTags } from "./content-tag-utils";
 import { formatXiaohongshuShareForPrompt } from "./chat-share";
+import { formatShopProductShareForPrompt } from "./shop-chat-share";
 import { stripStateAndInnerForPrompt } from "./prompt-sanitizer";
 import { formatPromptTimestamp, getPromptTimestampOptionsForTimeContext, resolvePromptTimeAware, type PromptTimestampOptions } from "./prompt-time";
 import { formatCharacterRelationsForPrompt } from "./character-world-storage";
@@ -1347,6 +1348,10 @@ export function formatRichMediaForHistory(msg: ChatMessage, userName: string, ch
                 body: d?.xiaohongshuBody,
                 description: d?.xiaohongshuDescription,
             });
+        case "shop_product_share":
+            return d?.shopProductShare
+                ? formatShopProductShareForPrompt(d.shopProductShare)
+                : (msg.content || "[分享商品]");
         case "accept_red_packet":
             if (isGroup && d?.claimer && d?.owner) return `[${d.claimer}领取了${d.owner}的红包]`;
             return "[领取红包]";

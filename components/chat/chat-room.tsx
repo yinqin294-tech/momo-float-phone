@@ -98,7 +98,19 @@ import { formatChatUiTime } from "@/lib/chat-time";
 import { parseActionTags } from "@/lib/action-parser";
 import { kvGet, kvSet, kvRemove } from "@/lib/kv-db";
 import { creditWalletBalance, payWithWalletBalance } from "@/lib/wallet-storage";
-import { ACCOUNT_NOTICE_EVENT, type AccountNoticeDetail } from "@/lib/account-storage";
+import { ACCOUNT_NOTICE_EVENT, resolveEffectiveUserAccountId, type AccountNoticeDetail } from "@/lib/account-storage";
+import { resolveSessionTargetOwnerEntityId } from "@/lib/chat-storage";
+import {
+    createCharPayForMeRequest,
+    executeCharCancelOrderProposal,
+    executeCharGiftToUserProposal,
+    executeCharRefundProposal,
+    executeCharShopBuyProposal,
+} from "@/lib/shop-char-life-engine";
+import {
+    formatShopProductShareForPrompt,
+    resolveRealShopProductForCharacterShare,
+} from "@/lib/shop-chat-share";
 import { earn as earnRealAccount } from "@/lib/account-settlement";
 import {
     acceptUnifiedTx,
@@ -3100,7 +3112,30 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                 scheduleChangeProposal: groupScheduleChangeProposal,
                 lifeCommitmentUpdate: groupCommitmentUpdate,
                 calendarReminders: groupCalendarReminders,
+                accountProposals: groupAccountProposals,
             } = parseAIResponse(groupResponseText, getCurrentStateForCharacter(r.characterId));
+            const groupShopShareParts: ParsedMessagePart[] = [];
+            if (groupAccountProposals && groupAccountProposals.length > 0) {
+                for (const prop of groupAccountProposals) {
+                    if (prop.kind === "shop_share_product") {
+                        const snap = resolveRealShopProductForCharacterShare(
+                            prop.query,
+                            r.characterId,
+                            prop.skuHint,
+                        );
+                        if (snap) {
+                            groupShopShareParts.push({
+                                content: formatShopProductShareForPrompt(snap),
+                                mediaType: "shop_product_share",
+                                mediaData: {
+                                    shopProductShare: snap,
+                                    label: snap.name,
+                                },
+                            });
+                        }
+                    }
+                }
+            }
             if (isCalendarLinkedToApps()) {
                 if (groupLifeStatusUpdate) {
                     recordChatLifeDecision(r.characterId, groupLifeStatusUpdate);
@@ -3151,7 +3186,7 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                     }
                 }
             }
-            const parts = stripInvalidStickerParts(rawParts, r.characterId);
+            const parts = [...stripInvalidStickerParts(rawParts, r.characterId), ...groupShopShareParts];
             let attachedState = false;
             let savedAnyPart = false;
             for (const part of parts) {
@@ -3685,8 +3720,11 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
             calendarReminders,
             accountProposals,
         } = parseAIResponse(aiResponseText, previousState);
+        const validatedShopShareParts: ParsedMessagePart[] = [];
         if (!session.isGroup && session.contactId && accountProposals && accountProposals.length > 0) {
             const charAcctId = getCharAccountId(session.contactId);
+            const sessionOwnerEntityId = resolveSessionTargetOwnerEntityId(session);
+            const targetUserAcctId = resolveEffectiveUserAccountId(sessionOwnerEntityId || undefined);
             for (const prop of accountProposals) {
                 if (prop.kind === "spend") {
                     validateAndApplyAiProposal({
@@ -3752,6 +3790,70 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                         companyNameOrId: prop.companyNameOrId,
                         reduceRatio: prop.reduceRatio,
                     });
+                } else if (prop.kind === "shop_buy") {
+                    const buyRes = await executeCharShopBuyProposal({
+                        characterId: session.contactId,
+                        productName: prop.productName,
+                        amount: prop.amount,
+                    });
+                    if (buyRes.ok && buyRes.order) {
+                        showChatToast(`🛍️ ${character?.name || "对方"}下单购买了「${prop.productName}」`);
+                    }
+                } else if (prop.kind === "shop_gift") {
+                    const giftRes = await executeCharGiftToUserProposal({
+                        characterId: session.contactId,
+                        productName: prop.productName,
+                        amount: prop.amount,
+                        giftNote: prop.giftNote,
+                        targetUserAccountId: targetUserAcctId,
+                    });
+                    if (giftRes.ok && giftRes.order) {
+                        showChatToast(`🎁 ${character?.name || "对方"}给你寄出了一份神秘礼物包裹，可在商城订单查看物流`);
+                    }
+                } else if (prop.kind === "shop_pay_for_me") {
+                    const pfmRes = createCharPayForMeRequest({
+                        characterId: session.contactId,
+                        productName: prop.productName,
+                        amount: prop.amount,
+                        note: prop.note,
+                        targetUserAccountId: targetUserAcctId,
+                    });
+                    if (pfmRes.ok) {
+                        showChatToast(`💳 ${character?.name || "对方"}发起了「${prop.productName}」代付请求，请到商城/钱包确认`);
+                    }
+                } else if (prop.kind === "shop_cancel") {
+                    const cancelRes = executeCharCancelOrderProposal({
+                        characterId: session.contactId,
+                        keyword: prop.keyword,
+                    });
+                    if (cancelRes.ok) {
+                        showChatToast(`📦 ${character?.name || "对方"}已取消未发货订单`);
+                    }
+                } else if (prop.kind === "shop_refund") {
+                    const refundRes = await executeCharRefundProposal({
+                        characterId: session.contactId,
+                        keyword: prop.keyword,
+                        reasonDetail: prop.reason,
+                    });
+                    if (refundRes.ok) {
+                        showChatToast(`↩️ ${character?.name || "对方"}已提交售后退款申请`);
+                    }
+                } else if (prop.kind === "shop_share_product") {
+                    const snap = resolveRealShopProductForCharacterShare(
+                        prop.query,
+                        session.contactId,
+                        prop.skuHint,
+                    );
+                    if (snap) {
+                        validatedShopShareParts.push({
+                            content: formatShopProductShareForPrompt(snap),
+                            mediaType: "shop_product_share",
+                            mediaData: {
+                                shopProductShare: snap,
+                                label: snap.name,
+                            },
+                        });
+                    }
                 } else if (prop.kind === "intel_commission") {
                     const intelRes = applyAiIntelProposal({
                         clientCharacterId: session.contactId,
@@ -3844,7 +3946,7 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                 }));
             }
         }
-        const parts = stripInvalidStickerParts(rawParts);
+        const parts = [...stripInvalidStickerParts(rawParts), ...validatedShopShareParts];
         throwIfGenerationStopped(options);
 
         // Detect call triggers and AI media actions, filter them out
@@ -4103,6 +4205,7 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
             audio: "发了一条语音",
             music_share: "分享了音乐",
             xiaohongshu_note_share: "分享了一条小红书帖子",
+            shop_product_share: "分享了一件商品",
             app_card: "分享了一张应用卡片",
             quote: "引用回复",
         };
@@ -4119,6 +4222,7 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
             if (m.mediaType === "audio") return `发了一条语音: ${m.mediaData?.label || ""}`.trim();
             if (m.mediaType === "music_share") return `分享了音乐: ${m.mediaData?.musicTitle || ""}`.trim();
             if (m.mediaType === "xiaohongshu_note_share") return `分享了一条小红书帖子: ${m.mediaData?.xiaohongshuTitle || ""}`.trim();
+            if (m.mediaType === "shop_product_share") return `分享了商品: ${m.mediaData?.shopProductShare?.name || m.mediaData?.label || ""}`.trim();
             if (m.mediaType === "app_card") return `分享了${m.mediaData?.appName || "APP"}卡片: ${m.mediaData?.appCardTitle || m.mediaData?.appCardSummary || ""}`.trim();
             if (m.mediaType === "quote") return `引用回复: ${m.mediaData?.quotePreview || ""}`.trim();
             if (m.mediaType === "payment_request") return `发起了代付请求: ${m.mediaData?.paymentRequestAmountLabel || m.mediaData?.amount || ""}`.trim();

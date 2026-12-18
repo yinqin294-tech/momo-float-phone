@@ -150,6 +150,8 @@ export type CheckPhoneChatBubble = {
   timeLabel: string;
   direction: "incoming" | "outgoing";
   authorLabel?: string;
+  mediaType?: import("./chat-storage").ChatMessage["mediaType"];
+  mediaData?: import("./chat-storage").ChatMessage["mediaData"];
 };
 
 export type CheckPhoneChatConversation = {

@@ -275,7 +275,7 @@ export function buildAccountPromptContext(
 
     const hasShopContext = Boolean(shopEventLine) || /包裹|待评|大促|近购/.test(userRes.line) || /包裹|待评|大促|近购/.test(charRes.line);
     const ruleLine = hasShopContext
-      ? "规则：快递/礼物/大促为事实，保密惊喜禁剧透；指令[网购:名:额][网购送礼:名:额:语][取消订单:名][申请退款:名:因]均由代码校验。"
+      ? "规则：快递/礼物/大促为事实，保密惊喜禁剧透；指令[网购:名:额][网购送礼:名:额:语][帮我付:名:额:语][取消订单:名][申请退款:名:因][分享商品:名]由代码校验。"
       : null;
 
     const priorityBlocks: string[] = [];

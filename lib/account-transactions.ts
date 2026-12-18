@@ -1540,12 +1540,14 @@ export function createUserPaymentRequest(params: {
   kind: UserPaymentRequest["kind"];
   title: string;
   note?: string;
+  targetUserAccountId?: string;
 }): { ok: boolean; request?: UserPaymentRequest; error?: string } {
   const amount = toPositiveInt(params.amount);
   if (amount <= 0) return { ok: false, error: "请求金额必须是正整数。" };
 
   const requesterHot = ensureAccountInitialized(params.requesterAccountId);
-  const userHot = settleAccountLazily(USER_ACCOUNT_ID);
+  const effectiveUserAcctId = resolveEffectiveUserAccountId(params.targetUserAccountId || undefined);
+  const userHot = settleAccountLazily(effectiveUserAcctId);
   const nowIso = new Date().toISOString();
   const request: UserPaymentRequest = {
     id: generateAccountRecordId("pr"),
@@ -1564,7 +1566,7 @@ export function createUserPaymentRequest(params: {
     { immediate: true },
   );
   emitAccountNotice({
-    accountId: USER_ACCOUNT_ID,
+    accountId: effectiveUserAcctId,
     title: params.kind === "pay_for_me" ? "收到代付请求" : "收到收款请求",
     message: `${requesterHot.ownerName}请求你支付 ${formatCnyInt(amount)}（${request.title}），需你手动确认`,
     kind: "warning",

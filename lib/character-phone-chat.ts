@@ -70,6 +70,9 @@ export function characterPhoneContacts(owner:Character,payload?:CheckPhoneChatPa
     timeLabel:m.createdAt,
     direction:m.role==="user"?"incoming" as const:"outgoing" as const,
     source:m.mediaData?.characterPhoneOperationId?"proxy" as const:undefined,
+    ...(m.mediaType==="shop_product_share"&&m.mediaData?.shopProductShare
+     ? {mediaType:m.mediaType,mediaData:{shopProductShare:m.mediaData.shopProductShare,label:m.mediaData.label}}
+     : {}),
    }));
   const displayName=isCurrent
    ?(currentUser?.name||ownerIdentity?.name||"用户")

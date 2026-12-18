@@ -666,6 +666,8 @@ export function getCityDeliveryEstimate(shipFromCityId: string): {
 
 // ── 3. 全局商品缓存（shop:cache，≤ 30KB，3 天过期 + LRU 淘汰） ─────────────────────────────
 
+const SHOP_MAX_PINNED_PRODUCTS = 40;
+
 function createEmptyCacheStore(): ShopCacheStore {
   return {
     slots: {},
@@ -673,6 +675,7 @@ function createEmptyCacheStore(): ShopCacheStore {
     products: {},
     reviews: {},
     serviceThreads: {},
+    pinnedProductIds: [],
     updatedAt: new Date().toISOString(),
   };
 }
@@ -688,12 +691,14 @@ function isSlotExpired(dateIso: string, todayIso: string): boolean {
 /** 清理过期槽位，并在总字节超过 30KB 时按 LRU 淘汰最久未用内容 */
 function compactShopCache(store: ShopCacheStore): ShopCacheStore {
   const todayIso = formatIsoDate(new Date());
+  const rawPinned = Array.isArray(store.pinnedProductIds) ? store.pinnedProductIds : [];
   const next: ShopCacheStore = {
     slots: { ...store.slots },
     stores: { ...store.stores },
     products: { ...store.products },
     reviews: { ...store.reviews },
     serviceThreads: { ...store.serviceThreads },
+    pinnedProductIds: Array.from(new Set(rawPinned.filter(id => typeof id === "string" && id))).slice(-SHOP_MAX_PINNED_PRODUCTS),
     updatedAt: new Date().toISOString(),
   };
 
@@ -721,6 +726,10 @@ function compactShopCache(store: ShopCacheStore): ShopCacheStore {
     for (const slot of Object.values(next.slots)) {
       for (const pid of slot.productIds) referencedProductIds.add(pid);
       for (const sid of slot.storeIds) referencedStoreIds.add(sid);
+    }
+    // 保护被分享到聊天的商品（避免 3 天后或查询槽被淘汰时点开空白）
+    for (const pid of next.pinnedProductIds ?? []) {
+      referencedProductIds.add(pid);
     }
     // 阶段 B4 多用户隔离：保留所有已加载账户（含多个用户与角色）购物车/收藏里引用的商品，避免切用户后被 LRU 误删
     for (const acct of accountDataCache.values()) {
@@ -790,12 +799,18 @@ function compactShopCache(store: ShopCacheStore): ShopCacheStore {
       delete next.serviceThreads[thEntries[0][0]];
       continue;
     }
-    // 最后按最久未见裁剪商品
+    // 最后按最久未见裁剪商品（优先淘汰未加钉的商品，避免分享到聊天的商品先被踢掉）
     const prodEntries = Object.entries(next.products);
     if (prodEntries.length > 5) {
-      prodEntries.sort((a, b) => (a[1].lastSeenAt || "").localeCompare(b[1].lastSeenAt || ""));
-      const oldestPid = prodEntries[0][0];
+      const pinnedSet = new Set(next.pinnedProductIds ?? []);
+      const unpinned = prodEntries.filter(([pid]) => !pinnedSet.has(pid));
+      const pool = unpinned.length > 0 ? unpinned : prodEntries;
+      pool.sort((a, b) => (a[1].lastSeenAt || "").localeCompare(b[1].lastSeenAt || ""));
+      const oldestPid = pool[0][0];
       delete next.products[oldestPid];
+      if (next.pinnedProductIds && next.pinnedProductIds.includes(oldestPid)) {
+        next.pinnedProductIds = next.pinnedProductIds.filter(id => id !== oldestPid);
+      }
       for (const slot of Object.values(next.slots)) {
         slot.productIds = slot.productIds.filter(id => id !== oldestPid);
       }
@@ -823,6 +838,7 @@ export function loadShopCache(): ShopCacheStore {
       products: parsed.products && typeof parsed.products === "object" ? parsed.products : {},
       reviews: parsed.reviews && typeof parsed.reviews === "object" ? parsed.reviews : {},
       serviceThreads: parsed.serviceThreads && typeof parsed.serviceThreads === "object" ? parsed.serviceThreads : {},
+      pinnedProductIds: Array.isArray(parsed.pinnedProductIds) ? parsed.pinnedProductIds.filter(id => typeof id === "string" && id) : [],
       updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : new Date().toISOString(),
     };
     shopCacheMem = compactShopCache(hydrated);
@@ -858,6 +874,132 @@ export function saveShopCache(next: ShopCacheStore, options?: { immediate?: bool
 export function clearShopCache(): void {
   const empty = createEmptyCacheStore();
   saveShopCache(empty, { immediate: true });
+}
+
+/**
+ * 将被分享到聊天的商品固定在 shop:cache 中（刷新 lastSeenAt 并加入 pinnedProductIds，上限 40 条）。
+ * 若传入 store 则一并写入店铺记录，保证后续点击卡片打开详情时数据完整。
+ */
+export function pinSharedShopProduct(product: ShopProduct, store?: ShopStore | null): void {
+  const cache = loadShopCache();
+  const nowIso = new Date().toISOString();
+  const nextProduct: ShopProduct = {
+    ...product,
+    lastSeenAt: nowIso,
+  };
+  const prevPinned = Array.isArray(cache.pinnedProductIds) ? cache.pinnedProductIds : [];
+  const nextPinned = [...prevPinned.filter(id => id !== product.id), product.id].slice(-SHOP_MAX_PINNED_PRODUCTS);
+  const nextStores = { ...cache.stores };
+  if (store && store.id) {
+    nextStores[store.id] = store;
+  }
+  saveShopCache({
+    ...cache,
+    products: { ...cache.products, [product.id]: nextProduct },
+    stores: nextStores,
+    pinnedProductIds: nextPinned,
+  });
+}
+
+/**
+ * 根据聊天里携带的 ShopProductShareSnapshot，确保商品与店铺存在于 shop:cache 中（零 AI 调用）。
+ * - 若缓存中已有该商品，直接返回并刷新 pin；
+ * - 若缓存已被淘汰或跨设备导入，用快照字段无损重建 ShopProduct 与兜底 ShopStore 并写入缓存。
+ */
+export function ensureProductInShopCacheFromSnapshot(snapshot: {
+  productId: string;
+  storeId: string;
+  storeName: string;
+  categoryId: string;
+  name: string;
+  basePrice: number;
+  price: number;
+  selectedSkuId?: string;
+  selectedSkuName?: string;
+  skus?: ShopSku[];
+  summary?: string;
+  tags?: string[];
+  shipFromCityId?: string;
+  shipFromCityName?: string;
+  rating?: number;
+  icon?: string;
+  toneIdx?: number;
+  promoDiscount?: number;
+  storeTier?: ShopStoreTier;
+}): { product: ShopProduct; store: ShopStore } {
+  const cache = loadShopCache();
+  const nowIso = new Date().toISOString();
+  const existingProduct = cache.products[snapshot.productId];
+  const existingStore = cache.stores[snapshot.storeId];
+
+  const city = resolveOrRegisterShipCity(snapshot.shipFromCityName || "上海");
+  const shipFromCityId = snapshot.shipFromCityId || city.id;
+  const shipFromCityName = snapshot.shipFromCityName || city.name;
+
+  const store: ShopStore = existingStore ?? {
+    id: snapshot.storeId || `store_snap_${snapshot.productId}`,
+    name: snapshot.storeName || "精选好店",
+    categoryId: snapshot.categoryId || "home",
+    tier: snapshot.storeTier ?? "mid",
+    rating: typeof snapshot.rating === "number" ? snapshot.rating : 4.8,
+    fansLabel: "老客回头率高",
+    shipFromCityId,
+    shipFromCityName,
+    styleLine: "品质甄选 · 售后无忧",
+    serviceTone: "热情耐心、回复利落",
+    announcement: "欢迎进店选购，支持七天无理由退换。",
+    updatedAt: nowIso,
+  };
+
+  const resolvedBasePrice = Number.isFinite(snapshot.basePrice) && snapshot.basePrice > 0
+    ? Math.round(snapshot.basePrice)
+    : (Number.isFinite(snapshot.price) && snapshot.price > 0 ? Math.round(snapshot.price) : 99);
+
+  const skus: ShopSku[] =
+    Array.isArray(snapshot.skus) && snapshot.skus.length > 0
+      ? snapshot.skus.map(s => ({
+          id: s.id,
+          name: s.name,
+          priceDelta: Number.isFinite(s.priceDelta) ? Math.round(s.priceDelta) : 0,
+          stock: Number.isFinite(s.stock) ? Math.max(0, Math.round(s.stock)) : 99,
+        }))
+      : [
+          {
+            id: snapshot.selectedSkuId || "sku_default",
+            name: snapshot.selectedSkuName || "标准款",
+            priceDelta: Number.isFinite(snapshot.price) && snapshot.price > 0
+              ? Math.round(snapshot.price) - resolvedBasePrice
+              : 0,
+            stock: 99,
+          },
+        ];
+
+  const product: ShopProduct = existingProduct
+    ? { ...existingProduct, lastSeenAt: nowIso }
+    : {
+        id: snapshot.productId,
+        storeId: store.id,
+        storeName: store.name,
+        categoryId: snapshot.categoryId || store.categoryId || "home",
+        name: snapshot.name || "精选商品",
+        basePrice: resolvedBasePrice,
+        ...(typeof snapshot.promoDiscount === "number" ? { promoDiscount: snapshot.promoDiscount } : {}),
+        skus,
+        baseSales: 120,
+        heat: 3,
+        createdDate: formatIsoDate(new Date()),
+        rating: typeof snapshot.rating === "number" ? snapshot.rating : 4.8,
+        summary: snapshot.summary || "来自聊天分享的商品",
+        tags: Array.isArray(snapshot.tags) ? snapshot.tags.slice(0, 3) : [],
+        shipFromCityId,
+        shipFromCityName,
+        icon: snapshot.icon || "🛍️",
+        toneIdx: typeof snapshot.toneIdx === "number" ? snapshot.toneIdx : 0,
+        lastSeenAt: nowIso,
+      };
+
+  pinSharedShopProduct(product, store);
+  return { product, store };
 }
 
 /** 查询 3 天内是否已有缓存槽（优先今日精确命中，其次近 3 天同类目+关键词命中） */

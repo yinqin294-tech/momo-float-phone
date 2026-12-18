@@ -189,6 +189,7 @@ export type ChatMessage = {
         | "listening_invite" | "music" | "music_share" | "music_notify" | "music_not_found"
         | "xiaohongshu_note_share"
         | "moment_share"
+        | "shop_product_share"
         | "gift"
         | "contact_card"
         | "app_card"
@@ -317,6 +318,7 @@ export type ChatMessage = {
         xiaohongshuCoverIcon?: string;
         xiaohongshuTone?: string;
         momentShare?: import("./chat-share").MomentShareSnapshot;
+        shopProductShare?: import("./shop-types").ShopProductShareSnapshot;
         callDuration?: string;    // 通话时长（如 05:23）
         voiceDuration?: number;   // 语音条时长（秒）
         synthesizedFromText?: string; // 语音条当前音频对应的合成文本
@@ -682,6 +684,7 @@ const MEDIA_PREVIEW_MAP: Record<string, string> = {
     listening_invite: "[一起听邀请]",
     xiaohongshu_note_share: "[小红书分享]",
     moment_share: "[朋友圈分享]",
+    shop_product_share: "[商品]",
     app_card: "[应用卡片]",
     tool_notice: "[执行动作]",
     system_instruction: "[系统指令]",
@@ -789,6 +792,14 @@ export function getChatMessagePreview(msg: ChatMessage): string {
         const appName = msg.mediaData?.appName || "APP";
         const title = msg.mediaData?.appCardTitle || msg.mediaData?.appCardSummary || msg.content;
         return title ? `[${appName}] ${title}` : `[${appName}]`;
+    }
+    if (msg.mediaType === "shop_product_share") {
+        const snap = msg.mediaData?.shopProductShare;
+        if (snap) {
+            const price = Number.isFinite(snap.price) ? ` ¥${snap.price}` : "";
+            return `[商品] ${snap.name}${price}`;
+        }
+        return "[商品]";
     }
 
     if (msg.mediaType) return MEDIA_PREVIEW_MAP[msg.mediaType] || `[${msg.mediaType}]`;

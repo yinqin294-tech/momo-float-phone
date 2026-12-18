@@ -36,6 +36,7 @@ import {
 } from "@/lib/shop-order-engine";
 import {
   SHOP_UPDATED_EVENT,
+  ensureProductInShopCacheFromSnapshot,
   formatSalesLabel,
   getEffectiveProductSales,
   getProductSwatch,
@@ -43,11 +44,19 @@ import {
   loadShopAccountData,
   loadShopCache,
 } from "@/lib/shop-storage";
-import type { ShopProduct, ShopStore } from "@/lib/shop-types";
+import type { ShopProduct, ShopProductShareSnapshot, ShopStore } from "@/lib/shop-types";
+
+export type CheckPhoneShoppingProductTarget = {
+  productId: string;
+  skuId?: string;
+  snapshot?: ShopProductShareSnapshot;
+};
 
 type CheckPhoneShoppingPageProps = {
   character: Character;
   onBack: () => void;
+  initialProductTarget?: CheckPhoneShoppingProductTarget | null;
+  onInitialProductConsumed?: () => void;
 };
 
 type CharShopTabId = "orders" | "cart" | "browsing" | "favorites" | "addresses" | "snapshot";
@@ -67,11 +76,17 @@ const CHAR_SHOP_TABS: Array<{ id: CharShopTabId; label: string; icon: LucideIcon
  * - 监听 SHOP_UPDATED_EVENT 实时更新，不再是一次性静态快照；
  * - 余额与支付明细仍受账户密码门禁保护，此处不暴露账户余额与密码。
  */
-export function CheckPhoneShoppingPage({ character, onBack }: CheckPhoneShoppingPageProps) {
+export function CheckPhoneShoppingPage({
+  character,
+  onBack,
+  initialProductTarget,
+  onInitialProductConsumed,
+}: CheckPhoneShoppingPageProps) {
   const charAccountId = useMemo(() => getCharAccountId(character.id), [character.id]);
   const [version, setVersion] = useState(0);
   const [activeTab, setActiveTab] = useState<CharShopTabId>("orders");
   const [selectedProductId, setSelectedProductId] = useState<string | null>(null);
+  const [selectedSkuId, setSelectedSkuId] = useState<string | undefined>(undefined);
   const [selectedStoreId, setSelectedStoreId] = useState<string | null>(null);
   const [serviceContext, setServiceContext] = useState<{ store: ShopStore; product?: ShopProduct } | null>(null);
 
@@ -95,6 +110,7 @@ export function CheckPhoneShoppingPage({ character, onBack }: CheckPhoneShopping
   useEffect(() => {
     let cancelled = false;
     setSelectedProductId(null);
+    setSelectedSkuId(undefined);
     setSelectedStoreId(null);
     setActiveTab("orders");
     void loadPhoneSnapshot<CheckPhoneShoppingPayload>(character.id, "shopping").then(cached => {
@@ -104,6 +120,20 @@ export function CheckPhoneShoppingPage({ character, onBack }: CheckPhoneShopping
       cancelled = true;
     };
   }, [character.id]);
+
+  useEffect(() => {
+    if (!initialProductTarget) return;
+    let targetId = initialProductTarget.productId;
+    if (initialProductTarget.snapshot) {
+      const ensured = ensureProductInShopCacheFromSnapshot(initialProductTarget.snapshot);
+      targetId = ensured.product.id;
+    }
+    setSelectedStoreId(null);
+    setSelectedProductId(targetId);
+    setSelectedSkuId(initialProductTarget.skuId || initialProductTarget.snapshot?.selectedSkuId);
+    setVersion(v => v + 1);
+    onInitialProductConsumed?.();
+  }, [initialProductTarget, onInitialProductConsumed]);
 
   const charShopData = useMemo(() => {
     void version;
@@ -260,10 +290,11 @@ export function CheckPhoneShoppingPage({ character, onBack }: CheckPhoneShopping
           <ShopProductDetail
             product={selectedProduct}
             store={selectedProductStore}
+            initialSkuId={selectedSkuId}
             isFavorite={charShopData.favoriteProductIds.includes(selectedProduct.id)}
             onToggleFavorite={() => {}}
             onAddToCart={() => ({ ok: false, error: "查手机视角仅支持浏览角色商品详情。" })}
-            onOpenStore={sid => { setSelectedProductId(null); setSelectedStoreId(sid); }}
+            onOpenStore={sid => { setSelectedProductId(null); setSelectedSkuId(undefined); setSelectedStoreId(sid); }}
             onOpenService={(st, prod) => setServiceContext({ store: st, product: prod })}
           />
         ) : selectedStore ? (

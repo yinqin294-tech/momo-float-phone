@@ -122,6 +122,11 @@ export type ParsedAccountProposal =
         reason?: string;
     }
     | {
+        kind: "shop_share_product";
+        query: string;
+        skuHint?: string;
+    }
+    | {
         kind: "intel_commission";
         targetName: string;
         channelHint?: string;
@@ -891,6 +896,7 @@ const SHOP_PROPOSAL_GIFT_RE = /[\[【]\s*(?:网购送礼|送礼网购)\s*[：:]\
 const SHOP_PROPOSAL_PAY_FOR_ME_RE = /[\[【]\s*(?:帮我付|求代付|代付一下)\s*[：:]\s*([^\]】\n]{1,100})\s*[\]】]/g;
 const SHOP_PROPOSAL_CANCEL_RE = /[\[【]\s*(?:取消订单|取消网购)\s*[：:]\s*([^\]】\n]{1,60})\s*[\]】]/g;
 const SHOP_PROPOSAL_REFUND_RE = /[\[【]\s*(?:申请退款|网购退款)\s*[：:]\s*([^\]】\n]{1,100})\s*[\]】]/g;
+const SHOP_PROPOSAL_SHARE_RE = /[\[【]\s*(?:分享商品|商品分享|发商品)\s*[：:]\s*([^\]】\n]{1,100})\s*[\]】]/g;
 const INTEL_PROPOSAL_COMMISSION_RE = /[\[【]\s*(?:委托调查|找人查|情报委托|查一下)\s*[：:]\s*([^\]】\n]{1,100})\s*[\]】]/g;
 
 function parseAccountProposalControls(rawText: string): ParsedAccountProposal[] {
@@ -1008,6 +1014,15 @@ function parseAccountProposalControls(rawText: string): ParsedAccountProposal[] 
         proposals.push({ kind: "shop_refund", keyword, reason });
     }
 
+    for (const match of rawText.matchAll(SHOP_PROPOSAL_SHARE_RE)) {
+        const segs = match[1].split(/[|｜]/).map(s => s.trim()).filter(Boolean);
+        const query = segs[0] || "";
+        const skuHint = segs[1] || undefined;
+        if (query) {
+            proposals.push({ kind: "shop_share_product", query, skuHint });
+        }
+    }
+
     for (const match of rawText.matchAll(INTEL_PROPOSAL_COMMISSION_RE)) {
         const segs = match[1].split(/[：:|｜]/).map(s => s.trim()).filter(Boolean);
         const targetName = segs[0] || "";
@@ -1107,6 +1122,7 @@ export function parseAIResponse(rawText: string, previousState: StateValue[]): P
         .replace(SHOP_PROPOSAL_PAY_FOR_ME_RE, "")
         .replace(SHOP_PROPOSAL_CANCEL_RE, "")
         .replace(SHOP_PROPOSAL_REFUND_RE, "")
+        .replace(SHOP_PROPOSAL_SHARE_RE, "")
         .replace(INTEL_PROPOSAL_COMMISSION_RE, "")
         .trim();
     actionCleaned = stripCalendarReminderControls(actionCleaned).trim();

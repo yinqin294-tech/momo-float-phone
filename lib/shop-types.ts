@@ -169,6 +169,32 @@ export type ShopServiceThread = {
   updatedAt: string;
 };
 
+/** 分享到聊天的商品快照（自包含：即使 shop:cache 被 LRU 淘汰，点击卡片也能零 AI 成本无损重建详情） */
+export type ShopProductShareSnapshot = {
+  productId: string;
+  storeId: string;
+  storeName: string;
+  categoryId: string;
+  name: string;
+  basePrice: number;
+  /** 分享时展示的单价（优先为已选 SKU 价格，否则为 basePrice） */
+  price: number;
+  selectedSkuId?: string;
+  selectedSkuName?: string;
+  skus: ShopSku[];
+  summary: string;
+  tags: string[];
+  shipFromCityId: string;
+  shipFromCityName: string;
+  rating: number;
+  icon: string;
+  toneIdx: number;
+  promoDiscount?: number;
+  storeTier?: ShopStoreTier;
+  /** 分享时的时间戳 */
+  sharedAt?: string;
+};
+
 /** 全局商品缓存（shop:cache，严格 ≤ 30KB，LRU 淘汰最久未用） */
 export type ShopCacheStore = {
   slots: Record<string, ShopQueryCacheSlot>;
@@ -177,6 +203,8 @@ export type ShopCacheStore = {
   reviews: Record<string, ShopReviewCacheEntry>;
   /** 客服聊天记录（每店只留最近 10 条，也受总大小守卫约束） */
   serviceThreads: Record<string, ShopServiceThread>;
+  /** 被分享到聊天的商品 ID（LRU 淘汰时优先保护，上限 40 条） */
+  pinnedProductIds?: string[];
   updatedAt: string;
 };
 

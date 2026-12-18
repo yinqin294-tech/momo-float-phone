@@ -32,6 +32,7 @@ import { BlackMarketApp } from "@/components/shopping/black-market-app";
 import { ShopCheckoutModal } from "@/components/shopping/shop-checkout-modal";
 import { ShopOrderViews } from "@/components/shopping/shop-order-views";
 import { ShopProductDetail } from "@/components/shopping/shop-product-detail";
+import { ShopShareModal } from "@/components/shopping/shop-share-modal";
 import { ShopServiceModal } from "@/components/shopping/shop-service-modal";
 import { ShopSettingsModal } from "@/components/shopping/shop-settings-modal";
 import { ShopStoreView } from "@/components/shopping/shop-store-view";
@@ -52,6 +53,7 @@ import {
   STORE_TIER_LABELS,
   addItemToShopCart,
   buildLocalHomeRecommendations,
+  ensureProductInShopCacheFromSnapshot,
   formatSalesLabel,
   getEffectiveProductSales,
   getEnabledShopCategories,
@@ -65,15 +67,32 @@ import {
   toggleFavoriteProduct,
   updateShopCartQuantity,
 } from "@/lib/shop-storage";
-import type { ShopCategoryDef, ShopOrderItem, ShopProduct, ShopSku, ShopStore } from "@/lib/shop-types";
+import type {
+  ShopCategoryDef,
+  ShopOrderItem,
+  ShopProduct,
+  ShopProductShareSnapshot,
+  ShopSku,
+  ShopStore,
+} from "@/lib/shop-types";
 import { loadShoppingState } from "@/lib/shopping-storage";
 import type { ShoppingOrder } from "@/lib/shopping-types";
+
+export type ShoppingLaunchTarget = {
+  productId: string;
+  skuId?: string;
+  snapshot?: ShopProductShareSnapshot;
+};
 
 type ShoppingAppProps = {
   onClose: (isBusy?: boolean) => void;
   visible?: boolean;
   onIdle?: () => void;
   onBusyChange?: (isBusy: boolean) => void;
+  launchTarget?: ShoppingLaunchTarget | null;
+  onLaunchTargetConsumed?: () => void;
+  returnChatSessionId?: string | null;
+  onReturnToChat?: (sessionId: string) => void;
 };
 
 type ShoppingTabId = "home" | "orders" | "cart" | "favorites";
@@ -101,7 +120,16 @@ function isBlackMarketSearchTrigger(value: string): boolean {
   return value.trim().toLowerCase().replace(/\s+/g, " ") === "black market";
 }
 
-export function ShoppingApp({ onClose, visible = true, onIdle, onBusyChange }: ShoppingAppProps) {
+export function ShoppingApp({
+  onClose,
+  visible = true,
+  onIdle,
+  onBusyChange,
+  launchTarget,
+  onLaunchTargetConsumed,
+  returnChatSessionId,
+  onReturnToChat,
+}: ShoppingAppProps) {
   const [version, setVersion] = useState(0);
   const [selectedTab, setSelectedTab] = useState<ShoppingTabId>("home");
   const [searchInput, setSearchInput] = useState("");
@@ -112,6 +140,12 @@ export function ShoppingApp({ onClose, visible = true, onIdle, onBusyChange }: S
   const [favPage, setFavPage] = useState(1);
   const [selectedStoreId, setSelectedStoreId] = useState<string | null>(null);
   const [selectedProductId, setSelectedProductId] = useState<string | null>(null);
+  const [selectedSkuId, setSelectedSkuId] = useState<string | undefined>(undefined);
+  const [shareContext, setShareContext] = useState<{
+    product: ShopProduct;
+    sku?: ShopSku;
+    store?: ShopStore;
+  } | null>(null);
 
   // 加载与提示状态
   const [loading, setLoading] = useState(false);
@@ -166,6 +200,23 @@ export function ShoppingApp({ onClose, visible = true, onIdle, onBusyChange }: S
     onBusyChange?.(loading);
     if (!visible && !loading) onIdle?.();
   }, [loading, visible, onBusyChange, onIdle]);
+
+  useEffect(() => {
+    if (!launchTarget) return;
+    let targetProductId = launchTarget.productId;
+    if (launchTarget.snapshot) {
+      const ensured = ensureProductInShopCacheFromSnapshot(launchTarget.snapshot);
+      targetProductId = ensured.product.id;
+    }
+    setBlackMarketOpen(false);
+    setSelectedTab("home");
+    setSelectedStoreId(null);
+    setSelectedProductId(targetProductId);
+    setSelectedSkuId(launchTarget.skuId || launchTarget.snapshot?.selectedSkuId);
+    setVersion(v => v + 1);
+    resetScroll();
+    onLaunchTargetConsumed?.();
+  }, [launchTarget, onLaunchTargetConsumed]);
 
   useEffect(() => () => {
     if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
@@ -411,13 +462,15 @@ export function ShoppingApp({ onClose, visible = true, onIdle, onBusyChange }: S
     if (!res.ok && res.error) showToast(res.error, false);
   }
 
-  function handleOpenProduct(product: ShopProduct) {
+  function handleOpenProduct(product: ShopProduct, skuId?: string) {
     setSelectedProductId(product.id);
+    setSelectedSkuId(skuId);
     resetScroll();
   }
 
   function handleOpenStore(storeId: string) {
     setSelectedProductId(null);
+    setSelectedSkuId(undefined);
     setSelectedStoreId(storeId);
     resetScroll();
   }
@@ -425,6 +478,7 @@ export function ShoppingApp({ onClose, visible = true, onIdle, onBusyChange }: S
   function handleBack() {
     if (selectedProductId) {
       setSelectedProductId(null);
+      setSelectedSkuId(undefined);
       return;
     }
     if (selectedStoreId) {
@@ -702,6 +756,28 @@ export function ShoppingApp({ onClose, visible = true, onIdle, onBusyChange }: S
         </div>
 
         <div style={{ display: "flex", alignItems: "center", gap: "8px", flexShrink: 0 }}>
+          {returnChatSessionId && onReturnToChat && (
+            <button
+              type="button"
+              onClick={() => onReturnToChat(returnChatSessionId)}
+              style={{
+                height: "34px",
+                padding: "0 11px",
+                borderRadius: "999px",
+                border: "1px solid #fed7aa",
+                background: "#fff7ed",
+                color: "#ea580c",
+                fontSize: "11.5px",
+                fontWeight: 700,
+                display: "inline-flex",
+                alignItems: "center",
+                gap: "4px",
+                cursor: "pointer",
+              }}
+            >
+              回聊天
+            </button>
+          )}
           <button
             type="button"
             aria-label="优惠券包"
@@ -802,6 +878,7 @@ export function ShoppingApp({ onClose, visible = true, onIdle, onBusyChange }: S
           <ShopProductDetail
             product={selectedProduct}
             store={selectedProductStore}
+            initialSkuId={selectedSkuId}
             isFavorite={favoriteSet.has(selectedProduct.id)}
             onToggleFavorite={handleToggleFavorite}
             onAddToCart={handleAddToCart}
@@ -829,6 +906,7 @@ export function ShoppingApp({ onClose, visible = true, onIdle, onBusyChange }: S
             }}
             onOpenStore={handleOpenStore}
             onOpenService={(st, prod) => setServiceContext({ store: st, product: prod })}
+            onShare={(prod, sku) => setShareContext({ product: prod, sku, store: selectedProductStore })}
           />
         ) : selectedStore ? (
           /* 2. 店铺页 */
@@ -1671,6 +1749,19 @@ export function ShoppingApp({ onClose, visible = true, onIdle, onBusyChange }: S
           );
         })}
       </nav>
+
+      {/* 分享商品到聊天弹窗 */}
+      {shareContext && (
+        <ShopShareModal
+          product={shareContext.product}
+          selectedSku={shareContext.sku}
+          store={shareContext.store}
+          onClose={() => setShareContext(null)}
+          onShared={(_sessionId, targetTitle) => {
+            showToast(`已分享给「${targetTitle}」`);
+          }}
+        />
+      )}
 
       {/* 万事通客服弹窗 */}
       {serviceContext && (

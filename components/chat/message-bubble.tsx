@@ -24,7 +24,9 @@ import remarkGfm from "remark-gfm";
 import remarkCjkFriendly from "remark-cjk-friendly";
 import remarkBreaks from "remark-breaks";
 import { createPortal } from "react-dom";
-import { Aperture, Blocks, FileSignature, MapPin, Maximize2, ReceiptText, Smartphone } from "lucide-react";
+import { Aperture, Blocks, ChevronRight, FileSignature, MapPin, Maximize2, ReceiptText, ShoppingBag, Smartphone } from "lucide-react";
+import { getProductSwatch } from "@/lib/shop-storage";
+import type { ShopProductShareSnapshot } from "@/lib/shop-types";
 import { USER_ACCOUNT_ID } from "@/lib/account-types";
 import { resolveEffectiveUserAccountId, resolveStorageAccountId } from "@/lib/account-storage";
 import { claimGroupRedPacket, getGroupRedPacketTx } from "@/lib/account-transactions";
@@ -60,6 +62,7 @@ interface MessageBubbleProps {
     displayContent?: string;
     defaultTranslationExpanded?: boolean;
     onFavoriteMedia?: (msg: ChatMessage) => void | Promise<void>;
+    onOpenShopProduct?: (snapshot: ShopProductShareSnapshot) => void;
     isIMessage?: boolean;
 }
 
@@ -104,7 +107,7 @@ function PluginKindBubble({ msg, kind }: { msg: ChatMessage; kind: string }) {
  * Renders a message bubble based on its mediaType.
  * Falls back to ReactMarkdown for plain text messages.
  */
-export const MessageBubble = memo(function MessageBubble({ msg, onUpdate, charName, userName, isSelfMessage, currentUserAccountId, onSystemMessage, groupSize, onShowDetail, characterId, onMusicPlay, onActionSelect, onMeetingInviteAction, displayContent, defaultTranslationExpanded = false, onFavoriteMedia, quoteSource, isIMessage }: MessageBubbleProps) {
+export const MessageBubble = memo(function MessageBubble({ msg, onUpdate, charName, userName, isSelfMessage, currentUserAccountId, onSystemMessage, groupSize, onShowDetail, characterId, onMusicPlay, onActionSelect, onMeetingInviteAction, displayContent, defaultTranslationExpanded = false, onFavoriteMedia, onOpenShopProduct, quoteSource, isIMessage }: MessageBubbleProps) {
     switch (msg.mediaType) {
         case "listening_invite":
             return <ListeningInviteCard msg={msg} />;
@@ -142,6 +145,8 @@ export const MessageBubble = memo(function MessageBubble({ msg, onUpdate, charNa
             return <XiaohongshuShareBubble msg={msg} />;
         case "moment_share":
             return <MomentShareBubble msg={msg} />;
+        case "shop_product_share":
+            return <ShopProductShareBubble msg={msg} onOpenShopProduct={onOpenShopProduct} />;
         case "audio":
             return <VoiceMessageBubble msg={msg} characterId={characterId} onUpdate={onUpdate} defaultTranslationExpanded={defaultTranslationExpanded} />;
         case "meeting_invite":
@@ -2843,6 +2848,164 @@ function XiaohongshuShareBubble({ msg }: { msg: ChatMessage }) {
                 </div>
             ) : null}
         </div>
+    );
+}
+
+// ── Shop Product Share Bubble ──────────────────────────
+
+function ShopProductShareBubble({
+    msg,
+    onOpenShopProduct,
+}: {
+    msg: ChatMessage;
+    onOpenShopProduct?: (snapshot: ShopProductShareSnapshot) => void;
+}) {
+    const snap = msg.mediaData?.shopProductShare;
+    if (!snap) return <TextBubble content={msg.content || "[商品分享]"} />;
+
+    const swatch = getProductSwatch(snap.toneIdx, snap.categoryId);
+
+    const handleOpen = () => {
+        if (onOpenShopProduct) {
+            onOpenShopProduct(snap);
+            return;
+        }
+        if (typeof window !== "undefined") {
+            window.dispatchEvent(
+                new CustomEvent("open-app", {
+                    detail: {
+                        appId: "shopping",
+                        productId: snap.productId,
+                        skuId: snap.selectedSkuId,
+                        snapshot: snap,
+                        returnChatSessionId: msg.sessionId,
+                    },
+                }),
+            );
+        }
+    };
+
+    return (
+        <button
+            type="button"
+            onClick={handleOpen}
+            style={{
+                width: "238px",
+                maxWidth: "100%",
+                padding: 0,
+                border: "1px solid rgba(0,0,0,0.08)",
+                borderRadius: "16px",
+                background: "#fff",
+                overflow: "hidden",
+                textAlign: "left",
+                cursor: "pointer",
+                boxShadow: "0 4px 14px rgba(0,0,0,0.06)",
+                display: "flex",
+                flexDirection: "column",
+            }}
+        >
+            {/* 顶部视觉条 */}
+            <div
+                style={{
+                    padding: "11px 12px",
+                    display: "flex",
+                    alignItems: "center",
+                    gap: "10px",
+                }}
+            >
+                <div
+                    style={{
+                        width: "54px",
+                        height: "54px",
+                        borderRadius: "12px",
+                        background: swatch.bg,
+                        color: swatch.fg,
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "center",
+                        fontSize: "28px",
+                        flexShrink: 0,
+                    }}
+                >
+                    {snap.icon || "🛍️"}
+                </div>
+                <div style={{ minWidth: 0, flex: 1, display: "flex", flexDirection: "column", gap: "3px" }}>
+                    <div
+                        style={{
+                            fontSize: "13px",
+                            fontWeight: 700,
+                            color: "#18181b",
+                            lineHeight: 1.35,
+                            display: "-webkit-box",
+                            WebkitLineClamp: 2,
+                            WebkitBoxOrient: "vertical",
+                            overflow: "hidden",
+                        }}
+                    >
+                        {snap.name}
+                    </div>
+                    {snap.selectedSkuName && (
+                        <span
+                            style={{
+                                fontSize: "10.5px",
+                                color: "#71717a",
+                                overflow: "hidden",
+                                textOverflow: "ellipsis",
+                                whiteSpace: "nowrap",
+                            }}
+                        >
+                            已选：{snap.selectedSkuName}
+                        </span>
+                    )}
+                    <div style={{ display: "flex", alignItems: "baseline", gap: "6px" }}>
+                        <strong style={{ fontSize: "15px", color: "#ea580c", lineHeight: 1 }}>
+                            ¥{snap.price}
+                        </strong>
+                        {snap.shipFromCityName && (
+                            <span style={{ fontSize: "10.5px", color: "#a1a1aa" }}>
+                                {snap.shipFromCityName}发货
+                            </span>
+                        )}
+                    </div>
+                </div>
+            </div>
+
+            {/* 底部店铺来源条 */}
+            <div
+                style={{
+                    borderTop: "1px solid #f4f4f5",
+                    background: "#fafafa",
+                    padding: "7px 12px",
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: "6px",
+                    fontSize: "11px",
+                    color: "#71717a",
+                }}
+            >
+                <span
+                    style={{
+                        display: "inline-flex",
+                        alignItems: "center",
+                        gap: "4px",
+                        minWidth: 0,
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                        whiteSpace: "nowrap",
+                    }}
+                >
+                    <ShoppingBag size={12} color="#ea580c" style={{ flexShrink: 0 }} />
+                    <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
+                        {snap.storeName || "在线商城"}
+                    </span>
+                </span>
+                <span style={{ display: "inline-flex", alignItems: "center", gap: "2px", color: "#ea580c", fontWeight: 600, flexShrink: 0 }}>
+                    去看看
+                    <ChevronRight size={12} />
+                </span>
+            </div>
+        </button>
     );
 }
 

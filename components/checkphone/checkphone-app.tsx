@@ -63,7 +63,8 @@ import { CheckPhonePhonePage } from "@/components/checkphone/checkphone-phone-pa
 import { CheckPhonePhotosPage } from "@/components/checkphone/checkphone-photos-page";
 import { CheckPhoneReadingPage } from "@/components/checkphone/checkphone-reading-page";
 import { CheckPhoneRedditPage } from "@/components/checkphone/checkphone-reddit-page";
-import { CheckPhoneShoppingPage } from "@/components/checkphone/checkphone-shopping-page";
+import { CheckPhoneShoppingPage, type CheckPhoneShoppingProductTarget } from "@/components/checkphone/checkphone-shopping-page";
+import type { ShopProductShareSnapshot } from "@/lib/shop-types";
 import { CheckPhoneSteamPage } from "@/components/checkphone/checkphone-steam-page";
 import { CheckPhoneTelegramPage } from "@/components/checkphone/checkphone-telegram-page";
 import { CheckPhoneTakeoutPage } from "@/components/checkphone/checkphone-takeout-page";
@@ -453,7 +454,11 @@ export function CheckPhoneApp({ onClose }: CheckPhoneAppProps) {
     !!selectedAppId &&
     CHECKPHONE_EMBEDDED_APP_IDS.includes(selectedAppId as (typeof CHECKPHONE_EMBEDDED_APP_IDS)[number]);
 
-  const closeSelectedApp = () => setSelectedAppId(null);
+  const [shoppingProductTarget, setShoppingProductTarget] = useState<CheckPhoneShoppingProductTarget | null>(null);
+  const closeSelectedApp = () => {
+    setShoppingProductTarget(null);
+    setSelectedAppId(null);
+  };
 
   function updateUnreadApps(characterId: string, update: (current: CheckPhoneAppId[]) => CheckPhoneAppId[]) {
     setUnreadAppIdsByCharacter((previous) => {
@@ -491,13 +496,33 @@ export function CheckPhoneApp({ onClose }: CheckPhoneAppProps) {
     if (!activeCharacter || !selectedAppId) return null;
     switch (selectedAppId) {
       case "chat":
-        return <CheckPhoneChatPage character={activeCharacter} onBack={closeSelectedApp} />;
+        return (
+          <CheckPhoneChatPage
+            character={activeCharacter}
+            onBack={closeSelectedApp}
+            onOpenShopProduct={(snap: ShopProductShareSnapshot) => {
+              setShoppingProductTarget({
+                productId: snap.productId,
+                skuId: snap.selectedSkuId,
+                snapshot: snap,
+              });
+              setSelectedAppId("shopping");
+            }}
+          />
+        );
       case "phone":
         return <CheckPhonePhonePage character={activeCharacter} onBack={closeSelectedApp} />;
       case "notes":
         return <CheckPhoneNotesPage character={activeCharacter} onBack={closeSelectedApp} />;
       case "shopping":
-        return <CheckPhoneShoppingPage character={activeCharacter} onBack={closeSelectedApp} />;
+        return (
+          <CheckPhoneShoppingPage
+            character={activeCharacter}
+            onBack={closeSelectedApp}
+            initialProductTarget={shoppingProductTarget}
+            onInitialProductConsumed={() => setShoppingProductTarget(null)}
+          />
+        );
       case "assets":
         return <CheckPhoneAssetsPage character={activeCharacter} onBack={closeSelectedApp} />;
       case "photos":
@@ -539,7 +564,7 @@ export function CheckPhoneApp({ onClose }: CheckPhoneAppProps) {
       default:
         return null;
     }
-  }, [activeCharacter, selectedAppId]);
+  }, [activeCharacter, selectedAppId, shoppingProductTarget]);
 
   async function handleGenerate() {
     if (!activeCharId || activeState?.loading) return;

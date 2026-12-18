@@ -41,6 +41,14 @@ export function getQuotePreview(message: ChatMessage): string {
         case "contact_card": return labeled("名片", d?.contactCardName || text);
         case "app_card": return labeled("卡片", [d?.appCardTitle, d?.appCardSummary || d?.appCardBody || text].filter(Boolean).join(" · "));
         case "music_share": return labeled("音乐", [d?.musicTitle, d?.musicArtist].filter(Boolean).join(" — ") || text);
+        case "shop_product_share": {
+            const snap = d?.shopProductShare;
+            if (snap) {
+                const priceText = formatQuoteAmount(snap.price);
+                return labeled("商品", [snap.name, priceText ? `¥${priceText}` : ""].filter(Boolean).join(" "));
+            }
+            return labeled("商品");
+        }
         case "media_file": return labeled("文件", d?.fileName || text);
         default: return text || "消息";
     }

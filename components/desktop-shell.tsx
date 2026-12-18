@@ -38,7 +38,8 @@ import { MascotPreviewHost } from "@/components/mascot/mascot-preview-host";
 import { useMusicControlsOptional } from "@/lib/music-context";
 import { PhoneResourcesApp, type ResourceSubPage } from "@/components/phone-resources-app";
 import { CheckPhoneApp } from "@/components/checkphone/checkphone-app";
-import { ShoppingApp } from "@/components/shopping/shopping-app";
+import { ShoppingApp, type ShoppingLaunchTarget } from "@/components/shopping/shopping-app";
+import type { ShopProductShareSnapshot } from "@/lib/shop-types";
 import { GameHubApp } from "@/components/game/game-hub-app";
 import { MixologyApp } from "@/components/mixology/mixology-app";
 import { getMixSession, MIX_SESSION_DELETED_EVENT } from "@/lib/mixology/storage";
@@ -1086,6 +1087,8 @@ export function DesktopShell({ initialThemeProfile, initialThemeAssets }: Deskto
   const [xiaohongshuBusy, setXiaohongshuBusy] = useState(false);
   const [shoppingMounted, setShoppingMounted] = useState(false);
   const [shoppingBusy, setShoppingBusy] = useState(false);
+  const [shoppingLaunchTarget, setShoppingLaunchTarget] = useState<ShoppingLaunchTarget | null>(null);
+  const [shoppingReturnChatSessionId, setShoppingReturnChatSessionId] = useState<string | null>(null);
   if (activeApp === "dwelling" && !dwellingMounted) setDwellingMounted(true);
   if (activeApp === "xiaohongshu" && !xiaohongshuMounted) setXiaohongshuMounted(true);
   if (activeApp === "shopping" && !shoppingMounted) setShoppingMounted(true);
@@ -2353,6 +2356,10 @@ html,body{margin:0;padding:0;width:100%;height:100%;background:#121110;color:rgb
     if (builtinIconId === "resources") setResourcesInitialPage("main");
     if (builtinIconId === "chat") setChatInitSessionId(null);
     if (builtinIconId === "finance") setFinanceLaunchTarget(null);
+    if (builtinIconId === "shopping") {
+      setShoppingLaunchTarget(null);
+      setShoppingReturnChatSessionId(null);
+    }
     setActiveApp(builtinIconId);
   }
 
@@ -2490,11 +2497,42 @@ html,body{margin:0;padding:0;width:100%;height:100%;background:#121110;color:rgb
             tab,
           });
         }
+        if (nextAppId === "shopping") {
+          const snapshot = detail.snapshot && typeof detail.snapshot === "object"
+            ? detail.snapshot as ShopProductShareSnapshot
+            : undefined;
+          const productId = typeof detail.productId === "string" && detail.productId.trim()
+            ? detail.productId.trim()
+            : snapshot?.productId;
+          if (productId) {
+            setShoppingLaunchTarget({
+              productId,
+              skuId: typeof detail.skuId === "string" && detail.skuId.trim() ? detail.skuId.trim() : snapshot?.selectedSkuId,
+              snapshot,
+            });
+          } else {
+            setShoppingLaunchTarget(null);
+          }
+          setShoppingReturnChatSessionId(
+            typeof detail.returnChatSessionId === "string" && detail.returnChatSessionId.trim()
+              ? detail.returnChatSessionId.trim()
+              : null,
+          );
+        }
         setStoryReturnChatSessionId(nextAppId === "story" && activeAppRef.current === "chat"
           && typeof detail.returnChatSessionId === "string" ? detail.returnChatSessionId : null);
         setActiveApp(nextAppId as DesktopIconId);
-        if (detail.sessionId) setChatInitSessionId(detail.sessionId);
-        else setChatInitSessionId(null);
+        if (detail.sessionId) {
+          setChatInitSessionId(detail.sessionId);
+          if (nextAppId === "chat") {
+            const targetSessionId = String(detail.sessionId);
+            window.setTimeout(() => {
+              window.dispatchEvent(new CustomEvent(CHAT_OPEN_SESSION_EVENT, { detail: { sessionId: targetSessionId } }));
+            }, 0);
+          }
+        } else {
+          setChatInitSessionId(null);
+        }
       }
     };
     window.addEventListener("open-app", handler);
@@ -3970,6 +4008,7 @@ html,body{margin:0;padding:0;width:100%;height:100%;background:#121110;color:rgb
 
   const handleCloseShopping = useCallback((isBusy?: boolean) => {
     const shouldKeepMounted = isBusy ?? shoppingBusy;
+    setShoppingReturnChatSessionId(null);
     setActiveApp(null);
     if (shouldKeepMounted) {
       setNotice("购物正在后台生成，完成后会自动更新。");
@@ -3978,6 +4017,24 @@ html,body{margin:0;padding:0;width:100%;height:100%;background:#121110;color:rgb
     setShoppingBusy(false);
     setShoppingMounted(false);
   }, [shoppingBusy]);
+
+  const handleReturnFromShoppingToChat = useCallback((sessionId: string) => {
+    setShoppingReturnChatSessionId(null);
+    const session = findChatSessionById(sessionId);
+    if (session && sessionMatchesChatScope(session, loadChatScope())) {
+      setChatInitSessionId(session.id);
+      setActiveApp("chat" as IconId);
+      window.setTimeout(() => {
+        window.dispatchEvent(new CustomEvent(CHAT_OPEN_SESSION_EVENT, { detail: { sessionId: session.id } }));
+      }, 0);
+      return;
+    }
+    setActiveApp("chat" as IconId);
+  }, []);
+
+  const handleShoppingLaunchTargetConsumed = useCallback(() => {
+    setShoppingLaunchTarget(null);
+  }, []);
 
   function closeCustomAppRunner(app: InstalledCustomApp): void {
     const launchState = customAppLaunchContext?.appId === app.id ? customAppLaunchContext : null;
@@ -4876,6 +4933,10 @@ html,body{margin:0;padding:0;width:100%;height:100%;background:#121110;color:rgb
                       onClose={handleCloseShopping}
                       visible={activeApp === "shopping"}
                       onBusyChange={setShoppingBusy}
+                      launchTarget={shoppingLaunchTarget}
+                      onLaunchTargetConsumed={handleShoppingLaunchTargetConsumed}
+                      returnChatSessionId={shoppingReturnChatSessionId}
+                      onReturnToChat={handleReturnFromShoppingToChat}
                       onIdle={() => {
                         if (activeApp !== "shopping") {
                           setShoppingBusy(false);

@@ -11,6 +11,7 @@ import {
   Minus,
   Plus,
   RefreshCw,
+  Share2,
   ShoppingCart,
   Star,
   Store,
@@ -31,12 +32,14 @@ import type { ShopProduct, ShopReview, ShopSku, ShopStore } from "@/lib/shop-typ
 type ShopProductDetailProps = {
   product: ShopProduct;
   store?: ShopStore;
+  initialSkuId?: string;
   isFavorite: boolean;
   onToggleFavorite: (productId: string) => void;
   onAddToCart: (product: ShopProduct, sku: ShopSku, quantity: number) => { ok: boolean; error?: string };
   onBuyNow?: (product: ShopProduct, sku: ShopSku, quantity: number) => void;
   onOpenStore: (storeId: string) => void;
   onOpenService: (store: ShopStore, product: ShopProduct) => void;
+  onShare?: (product: ShopProduct, sku?: ShopSku) => void;
 };
 
 const SENTIMENT_META: Record<ShopReview["sentiment"], { label: string; bg: string; fg: string }> = {
@@ -48,18 +51,23 @@ const SENTIMENT_META: Record<ShopReview["sentiment"], { label: string; bg: strin
 export function ShopProductDetail({
   product,
   store,
+  initialSkuId,
   isFavorite,
   onToggleFavorite,
   onAddToCart,
   onBuyNow,
   onOpenStore,
   onOpenService,
+  onShare,
 }: ShopProductDetailProps) {
-  const firstAvailableSku = useMemo(
-    () => product.skus.find(s => s.stock > 0) ?? product.skus[0],
-    [product.skus],
-  );
-  const [selectedSkuId, setSelectedSkuId] = useState<string>(firstAvailableSku?.id ?? "");
+  const preferredSku = useMemo(() => {
+    if (initialSkuId) {
+      const matched = product.skus.find(s => s.id === initialSkuId);
+      if (matched) return matched;
+    }
+    return product.skus.find(s => s.stock > 0) ?? product.skus[0];
+  }, [product.skus, initialSkuId]);
+  const [selectedSkuId, setSelectedSkuId] = useState<string>(preferredSku?.id ?? "");
   const [quantity, setQuantity] = useState(1);
   const [cartNotice, setCartNotice] = useState<{ ok: boolean; text: string } | null>(null);
 
@@ -70,11 +78,11 @@ export function ShopProductDetail({
   const [reviewFilter, setReviewFilter] = useState<"all" | "positive" | "neutral" | "negative">("all");
 
   useEffect(() => {
-    setSelectedSkuId(firstAvailableSku?.id ?? "");
+    setSelectedSkuId(preferredSku?.id ?? "");
     setQuantity(1);
     setCartNotice(null);
     setReviewFilter("all");
-  }, [product.id, firstAvailableSku?.id]);
+  }, [product.id, preferredSku?.id]);
 
   // 点开商品详情时按需加载或生成评价并缓存
   useEffect(() => {
@@ -164,29 +172,60 @@ export function ShopProductDetail({
             </span>
           ))}
         </div>
-        <button
-          type="button"
-          aria-label={isFavorite ? "取消收藏" : "收藏商品"}
-          onClick={() => onToggleFavorite(product.id)}
+        <div
           style={{
             position: "absolute",
             top: "14px",
             right: "14px",
-            width: "36px",
-            height: "36px",
-            borderRadius: "50%",
-            border: "none",
-            background: isFavorite ? "#ff6b00" : "rgba(255,255,255,0.9)",
-            color: isFavorite ? "#fff" : "#52525b",
             display: "flex",
             alignItems: "center",
-            justifyContent: "center",
-            boxShadow: "0 4px 12px rgba(0,0,0,0.08)",
-            cursor: "pointer",
+            gap: "8px",
           }}
         >
-          <Heart size={17} fill={isFavorite ? "currentColor" : "none"} />
-        </button>
+          {onShare && (
+            <button
+              type="button"
+              aria-label="分享商品到聊天"
+              title="分享到聊天"
+              onClick={() => onShare(product, activeSku)}
+              style={{
+                width: "36px",
+                height: "36px",
+                borderRadius: "50%",
+                border: "none",
+                background: "rgba(255,255,255,0.9)",
+                color: "#52525b",
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "center",
+                boxShadow: "0 4px 12px rgba(0,0,0,0.08)",
+                cursor: "pointer",
+              }}
+            >
+              <Share2 size={16} />
+            </button>
+          )}
+          <button
+            type="button"
+            aria-label={isFavorite ? "取消收藏" : "收藏商品"}
+            onClick={() => onToggleFavorite(product.id)}
+            style={{
+              width: "36px",
+              height: "36px",
+              borderRadius: "50%",
+              border: "none",
+              background: isFavorite ? "#ff6b00" : "rgba(255,255,255,0.9)",
+              color: isFavorite ? "#fff" : "#52525b",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "center",
+              boxShadow: "0 4px 12px rgba(0,0,0,0.08)",
+              cursor: "pointer",
+            }}
+          >
+            <Heart size={17} fill={isFavorite ? "currentColor" : "none"} />
+          </button>
+        </div>
       </div>
 
       {/* 价格与核心信息卡 */}
