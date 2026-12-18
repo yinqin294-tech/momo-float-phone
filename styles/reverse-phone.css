@@ -93,3 +93,74 @@
 
 .rp-favorite-full { position: absolute; inset: 0; z-index: 10; display: flex; flex-direction: column; padding: 12px; background: #161616; color: white; overflow: auto; }
 .rp-favorites .rp-favorite-full img { width: 100%; height: auto; max-height: none; object-fit: contain; }
+
+/* 反查手机嵌入新版购物/钱包/金融中心容器与图标 */
+.rp-embedded-host {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  background: var(--c-page-body-bg, #f7f8fa);
+}
+.rp-embedded-host > * {
+  position: relative !important;
+  flex: 1 1 auto;
+  min-height: 0;
+  height: 100%;
+}
+.rp-icon-wallet > span { background: #e6f2ed; color: #3c7c66; }
+.rp-icon-finance > span { background: #ece8f5; color: #5b558a; }
+
+/* 查岗记录卡片底部操作区样式优化 */
+.rp-history-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid #eceef2;
+}
+.rp-history-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 36px;
+  padding: 7px 14px;
+  border-radius: 999px;
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.2;
+  border: 1px solid transparent;
+  transition: transform .12s ease, background-color .15s ease, border-color .15s ease, opacity .15s ease;
+}
+.rp-history-btn:active {
+  transform: scale(.97);
+}
+.rp-history-btn-primary {
+  background: #edf1f7;
+  color: #3a4659;
+  border-color: #d6dde8;
+}
+.rp-history-btn-primary:hover {
+  background: #e3e9f2;
+}
+.rp-history-btn-secondary {
+  background: #f8f9fb;
+  color: #555f73;
+  border-color: #dfe3eb;
+}
+.rp-history-btn-secondary:hover {
+  background: #f0f2f6;
+}
+.rp-history-btn-danger {
+  margin-left: auto;
+  background: #fef2f2;
+  color: #c2414b;
+  border-color: #f6d5d8;
+}
+.rp-history-btn-danger:hover {
+  background: #fde6e8;
+}

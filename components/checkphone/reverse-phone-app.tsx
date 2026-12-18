@@ -5,63 +5,146 @@ import { isAbortError } from "@/lib/abort-utils";
 import { bgSetTimeout } from "@/lib/bg-timer";
 import { useEffect, useMemo, useRef, useState } from "react";
 import dynamic from "next/dynamic";
-import { BookOpen, Globe, LockKeyhole, MessageCircle, ShoppingBag, Settings, History, ChevronLeft } from "lucide-react";
+import { BookOpen, Globe, Landmark, LockKeyhole, MessageCircle, ShoppingBag, Settings, History, ChevronLeft, Wallet } from "lucide-react";
 import { loadCharacters } from "@/lib/character-storage";
-import { loadReverseShoppingViewForScope } from "@/lib/reverse-phone-actions";
+import { payReverseCart, resolveReverseUserAccountId } from "@/lib/reverse-phone-actions";
 import { loadBooks } from "@/lib/reading-storage";
 import { getThemeAssetMap, readThemeProfile } from "@/lib/theme-storage";
-import { appendReverseReplay, loadReverseSession, loadReverseSettings, loadUserBrowser, resolveReversePermissions, reverseScope, isReverseRecordUnread } from "@/lib/reverse-phone-storage";
+import { appendReverseReplay, loadReverseSession, loadReverseSettings, loadUserBrowser, resolveReversePermissions, reverseId, reverseScope, isReverseRecordUnread } from "@/lib/reverse-phone-storage";
 import { REVERSE_APPS, type ReverseSession, type ReverseApp, type ReverseScope } from "@/lib/reverse-phone-types";
 import { ReversePhoneReplay, freezeReverseFrame } from "./reverse-phone-replay";
 import { ReversePhoneHistory } from "./reverse-phone-history";
 import { useReverseRecords } from "./use-reverse-records";
 import { ReversePhoneSettings } from "./reverse-phone-settings";
 import { ReverseFavoritesPage } from "./reverse-favorites-page";
+import { ReverseCharacterTransferBar } from "./reverse-character-transfer-bar";
 import { UserBrowser } from "./user-browser";
 import { useReversePhone, type ReverseScreen } from "./use-reverse-phone";
 import "@/styles/reverse-phone.css";
 
 const PhoneChatApp = dynamic(() => import("@/components/chat/phone-chat-app").then(module => module.PhoneChatApp), { ssr: false });
-const ICONS = { chat: MessageCircle, shopping: ShoppingBag, browser: Globe, reading: BookOpen };
+const ShoppingApp = dynamic(() => import("@/components/shopping/shopping-app").then(module => module.ShoppingApp), { ssr: false });
+const WalletPanel = dynamic(() => import("@/components/chat/wallet-panel").then(module => module.WalletPanel), { ssr: false });
+const FinanceApp = dynamic(() => import("@/components/finance/finance-app").then(module => module.FinanceApp), { ssr: false });
+const ICONS = { chat: MessageCircle, shopping: ShoppingBag, wallet: Wallet, finance: Landmark, browser: Globe, reading: BookOpen };
 
 function Avatar({ src, name }: { src?: string | null; name: string }) {
   return <span className="rp-avatar">{src ? <img src={src} alt={name} onError={event => { event.currentTarget.style.display = "none"; }} /> : name.slice(0, 1)}</span>;
 }
 
-/** The controlled phone reuses the real chat renderer; the other apps expose only their permitted modules. */
-function InspectionPage({ screen, scope, characterId, onBack, onScreen }: { screen: ReverseScreen; scope: ReverseScope; characterId: string; onBack: () => void; onScreen: (value: ReverseScreen) => void }) {
+/** The controlled phone reuses the real chat/shopping/wallet/finance renderers; other apps expose only permitted modules. */
+function InspectionPage({ screen, scope, characterId, onBack, onScreen, onToast }: { screen: ReverseScreen; scope: ReverseScope; characterId: string; onBack: () => void; onScreen: (value: ReverseScreen) => void; onToast?: (msg: string) => void }) {
   const p = resolveReversePermissions(characterId, scope);
   if (screen.app === "desktop") return null;
   if (screen.locked || p.modes[screen.app] === "locked") return <section className="rp-panel rp-locked"><LockKeyhole size={46} /><h2>该APP已被用户隐私锁定</h2><p>{REVERSE_APPS[screen.app]}的内容不可查看。</p></section>;
   if (p.modes[screen.app] === "hidden") return <section className="rp-panel rp-locked"><p>当前应用不可用</p></section>;
+  const inspectedAccountId = resolveReverseUserAccountId(scope);
+  const character = loadCharacters().find(item => item.id === characterId);
   if (screen.app === "chat") return <div className="rp-chat-host"><PhoneChatApp key={`${scope.key}:${characterId}`} onClose={onBack} inspectionControl={screen.chat ?? { page: "messages" }} inspectionViewer={{characterId,scope}} /></div>;
+  if (screen.app === "shopping") {
+    const controlledTab = screen.section === "cart" || screen.section === "orders" || screen.section === "favorites" || screen.section === "home"
+      ? screen.section
+      : undefined;
+    const focusedOrderId = screen.itemId?.startsWith("order:") ? screen.itemId.slice(6) : undefined;
+    return (
+      <div className="rp-embedded-host">
+        <ShoppingApp
+          key={`rp-shop:${inspectedAccountId}:${characterId}`}
+          accountId={inspectedAccountId}
+          onClose={() => onBack()}
+          reverseInspection={{
+            characterId,
+            characterName: character?.name ?? "Ta",
+            userName: scope.userName,
+            permissions: p.shopping,
+            controlledTab,
+            focusedOrderId,
+            onCharacterPayCart: character
+              ? async cartKeys => {
+                  try {
+                    const summary = await payReverseCart(character, scope, cartKeys, `rp_manual_pay:${reverseId()}`);
+                    const msg = `${character.name}已替${scope.userName}买单：${summary}`;
+                    onToast?.(msg);
+                    return { ok: true, message: msg };
+                  } catch (err) {
+                    const msg = err instanceof Error ? err.message : "角色代付失败";
+                    return { ok: false, message: msg };
+                  }
+                }
+              : undefined,
+          }}
+        />
+      </div>
+    );
+  }
+  if (screen.app === "wallet") {
+    return (
+      <div className="rp-embedded-host">
+        <WalletPanel
+          key={`rp-wallet:${inspectedAccountId}:${characterId}`}
+          onBack={onBack}
+          lockedAccountId={inspectedAccountId}
+          isReverseInspection
+          onOpenFinance={() => {
+            if (p.modes.finance === "hidden") {
+              onToast?.("金融中心已被用户系统限制，无法进入");
+              return;
+            }
+            onScreen({ app: "finance", locked: p.modes.finance === "locked" });
+          }}
+          extraActionSlot={
+            p.wallet.transfer ? (
+              <ReverseCharacterTransferBar
+                character={character}
+                scope={scope}
+                source="wallet"
+                defaultChannel="wallet"
+                onTransferred={msg => onToast?.(msg)}
+              />
+            ) : undefined
+          }
+        />
+      </div>
+    );
+  }
+  if (screen.app === "finance") {
+    return (
+      <div className="rp-embedded-host">
+        <FinanceApp
+          key={`rp-finance:${inspectedAccountId}:${characterId}`}
+          onClose={onBack}
+          lockedAccountId={inspectedAccountId}
+          isReverseInspection
+          extraActionSlot={
+            p.finance.transfer ? (
+              <ReverseCharacterTransferBar
+                character={character}
+                scope={scope}
+                source="finance"
+                defaultChannel="bank_card"
+                onTransferred={msg => onToast?.(msg)}
+              />
+            ) : undefined
+          }
+        />
+      </div>
+    );
+  }
   if (screen.app === "favorites") return <ReverseFavoritesPage scope={scope} characterId={characterId} screen={screen} onScreen={onScreen} onBack={onBack} />;
-  const section = screen.section ?? (screen.app === "shopping" ? "cart" : screen.app === "browser" ? "history" : "shelf");
-  // 按被查会话里的用户作用域（scope.identityId）读取购物页数据，不依赖当前全局操作用户
-  const shopping = screen.app === "shopping" ? loadReverseShoppingViewForScope(scope) : null;
+  const section = screen.section ?? (screen.app === "browser" ? "history" : "shelf");
   const entries = screen.app === "browser" ? loadUserBrowser(scope).filter(item => p.browser[item.kind]) : [];
   const books = screen.app === "reading" ? loadBooks() : [];
-  const cartItem = p.shopping.cart && shopping?.cartItems.find(item => "cart:" + item.id === screen.itemId);
-  const order = p.shopping.orders && shopping?.orders.find(item => "order:" + item.id === screen.itemId);
   const entry = entries.find(item => "entry:" + item.id === screen.itemId);
   const changeTab = (value: string) => onScreen({ app: screen.app, section: value });
   return <section className="rp-panel">
     <header className="rp-header"><button data-reverse-target="back" onClick={onBack}><ChevronLeft size={18} />桌面</button><h2>{REVERSE_APPS[screen.app]}</h2><span /></header>
-    {screen.app === "shopping" && <nav className="rp-tabs">{p.shopping.cart && <button data-rp-target="cart" aria-pressed={section === "cart"} onClick={() => changeTab("cart")}>购物车</button>}{p.shopping.orders && <button data-rp-target="orders" aria-pressed={section === "orders"} onClick={() => changeTab("orders")}>订单</button>}</nav>}
     {screen.app === "browser" && <nav className="rp-tabs">{p.browser.history && <button data-rp-target="history" aria-pressed={section === "history"} onClick={() => changeTab("history")}>历史记录</button>}{p.browser.bookmarks && <button data-rp-target="bookmarks" aria-pressed={section === "bookmarks"} onClick={() => changeTab("bookmarks")}>收藏夹</button>}</nav>}
     <main className="rp-scroll" key={`${screen.app}:${section}:${screen.itemId ?? ""}`}>
-      {cartItem ? <article className="rp-detail"><small>商品详情</small><h2>{cartItem.title}</h2><p>{cartItem.subtitle}</p><p>{cartItem.detail}</p><strong>{cartItem.priceLabel}</strong><p>{cartItem.quantityLabel} · {cartItem.merchantLabel}</p></article>
-        : order ? <article className="rp-detail"><small>订单详情 · {order.statusLabel}</small><h2>{order.summary}</h2><strong>{order.totalLabel}</strong><p>{order.timeLabel}</p>{order.items.map(item => <div className="rp-card" key={item.id}><b>{item.title}</b><p>{item.detail}</p><small>{item.priceLabel} {item.quantityLabel}</small></div>)}</article>
-          : entry ? <article className="rp-detail"><small>{entry.kind === "history" ? "历史记录" : "收藏夹"}</small><h2>{entry.title}</h2><small>{entry.url}</small><p>{entry.description}</p></article>
-            : <>
-              {screen.app === "shopping" && (section === "cart" && p.shopping.cart ? <>
-                {shopping!.cartItems.map(item => <button className="rp-card rp-product" data-rp-target={`cart:${item.id}`} key={item.id} onClick={() => onScreen({ ...screen, itemId: "cart:" + item.id })}><span className="rp-product-icon">{item.previewIcon || "▧"}</span><span><b>{item.title}</b><small>{item.subtitle}</small><strong>{item.priceLabel}</strong><small>{item.quantityLabel} · {item.merchantLabel}</small></span></button>)}
-                {!shopping!.cartItems.length && <p className="rp-empty">购物车还是空的</p>}
-                {!!shopping!.cartItems.length && <button data-rp-target="buy" className="rp-primary">替你买单</button>}
-              </> : section === "orders" && p.shopping.orders ? <>{shopping!.orders.map(item => <button className="rp-card" data-rp-target={`order:${item.id}`} key={item.id} onClick={() => onScreen({ ...screen, itemId: "order:" + item.id })}><small>{item.statusLabel} · {item.timeLabel}</small><b>{item.summary}</b><strong>{item.totalLabel}</strong></button>)}{!shopping!.orders.length && <p className="rp-empty">还没有订单</p>}</> : <p className="rp-empty">购物车和订单均未开放查看</p>)}
-              {screen.app === "browser" && (p.browser[section as "history" | "bookmarks"] ? <>{entries.filter(item => item.kind === section).map(item => <button className="rp-card" data-rp-target={`entry:${item.id}`} key={item.id} onClick={() => onScreen({ ...screen, itemId: "entry:" + item.id })}><b>{item.title}</b><small>{item.url}</small><p>{item.description}</p></button>)}{!entries.some(item => item.kind === section) && <p className="rp-empty">这里暂时没有记录</p>}</> : <p className="rp-empty">历史记录和收藏夹均未开放查看</p>)}
-              {screen.app === "reading" && <><h3>我的书架</h3><div className="rp-books">{books.map((book, index) => <div className={`rp-book rp-book-${index % 4}`} data-rp-target={`book:${book.id}`} key={book.id}><BookOpen size={24} /><span>{book.title}</span></div>)}</div>{!books.length && <p className="rp-empty">书架上还没有书</p>}</>}
-            </>}
+      {entry ? <article className="rp-detail"><small>{entry.kind === "history" ? "历史记录" : "收藏夹"}</small><h2>{entry.title}</h2><small>{entry.url}</small><p>{entry.description}</p></article>
+        : <>
+          {screen.app === "browser" && (p.browser[section as "history" | "bookmarks"] ? <>{entries.filter(item => item.kind === section).map(item => <button className="rp-card" data-rp-target={`entry:${item.id}`} key={item.id} onClick={() => onScreen({ ...screen, itemId: "entry:" + item.id })}><b>{item.title}</b><small>{item.url}</small><p>{item.description}</p></button>)}{!entries.some(item => item.kind === section) && <p className="rp-empty">这里暂时没有记录</p>}</> : <p className="rp-empty">历史记录和收藏夹均未开放查看</p>)}
+          {screen.app === "reading" && <><h3>我的书架</h3><div className="rp-books">{books.map((book, index) => <div className={`rp-book rp-book-${index % 4}`} data-rp-target={`book:${book.id}`} key={book.id}><BookOpen size={24} /><span>{book.title}</span></div>)}</div>{!books.length && <p className="rp-empty">书架上还没有书</p>}</>}
+        </>}
     </main>
   </section>;
 }
@@ -118,13 +201,16 @@ export function ReversePhoneApp({ initialCharacterId, resumeSessionId, autoConti
                   <div className="rp-app-grid">
                     {(Object.keys(REVERSE_APPS) as ReverseApp[]).map(app => {
                       const Icon = app === "favorites" ? null : ICONS[app];
-                      const skin = app === "browser" || app === "favorites" ? undefined : theme.iconSkins[app];
+                      const skin = app === "chat" || app === "shopping" || app === "reading" ? theme.iconSkins[app] : undefined;
                       return (
                         <button className={`rp-app-icon rp-icon-${app}`} data-rp-target={`app:${app}`} key={app}
                           onClick={() => {
                             if (app === "browser") setPanel("browser");
-                            else if (app === "favorites") run.setScreen({ app: "favorites" });
-                            else run.setToast("选择角色后，点击下方开始查岗。浏览器可以直接进入编辑。");
+                            else if (app === "favorites" || app === "shopping" || app === "wallet" || app === "finance") {
+                              run.setScreen({ app });
+                            } else {
+                              run.setToast("选择角色后，点击下方开始查岗。购物、钱包、金融中心与浏览器可直接进入。");
+                            }
                           }}>
                           {Icon ? (
                             <span>{skin && assets[skin] ? <img src={assets[skin]} alt="" /> : <Icon size={29} strokeWidth={1.7} />}</span>
@@ -137,7 +223,7 @@ export function ReversePhoneApp({ initialCharacterId, resumeSessionId, autoConti
                     })}
                   </div>
                   {!run.running && <p className="rp-desktop-tip">应用权限在右上角设置中配置</p>}
-                </div> : <InspectionPage scope={inspectedScope} characterId={run.session?.characterId ?? run.characterId} screen={run.screen} onScreen={run.setScreen} onBack={back} />}
+                </div> : <InspectionPage scope={inspectedScope} characterId={run.session?.characterId ?? run.characterId} screen={run.screen} onScreen={run.setScreen} onBack={back} onToast={run.setToast} />}
               </div>
               {run.running && <div className="rp-control-shield" onPointerDown={event => { event.preventDefault(); run.setToast("手机正在被他控制～"); }} />}
               {run.running && settings.showTouch && run.touch.visible && <span aria-hidden className={`rp-touch ${run.touch.pressed ? "is-pressed" : ""}`} style={{ transform: `translate(${run.touch.x - 14}px, ${run.touch.y - 14}px)` }} />}

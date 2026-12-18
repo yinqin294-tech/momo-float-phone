@@ -13,8 +13,8 @@ import { hydrateChatStorage, loadChatMessages, loadChatSessions, pushChatMessage
 import { CHAT_SCOPE_UPDATED_EVENT } from "@/lib/chat-scope-storage";
 import { chatDb } from "@/lib/chat-db";
 import { hydrateReadingStorage, loadBooks } from "@/lib/reading-storage";
-import { loadWalletState } from "@/lib/wallet-storage";
-import { loadReverseShoppingViewForScope, recoverReversePayments, reverseAllowedSessions, reverseCharacterFunds, sendReverseMessage, renameReverseContact, topUpReverseWallet, payReverseCart } from "@/lib/reverse-phone-actions";
+import { formatCnyInt } from "@/lib/account-storage";
+import { loadReverseCharacterFundsSummary, loadReverseShoppingViewForScope, loadReverseUserFinanceSummaryForScope, recoverReversePayments, reverseAllowedSessions, reverseCharacterFunds, sendReverseMessage, renameReverseContact, transferReverseCharacterToUser, payReverseCart } from "@/lib/reverse-phone-actions";
 import { requestReverseSection, requestReverseChat } from "@/lib/reverse-phone-engine";
 import { allowedReverseApps, appendReverseEvent, assertReverseScope, createReverseSession, loadReverseSession, loadReverseSessionSummaries, loadReverseSettings, loadUserBrowser, rememberReverseSession, resolveReversePermissions, reverseId, saveReverseSession } from "@/lib/reverse-phone-storage";
 import { REVERSE_APPS, type ChatDecision, type ReverseApp, type ReverseChatControl, type ReverseResult, type ReverseScope, type ReverseSession, type ReverseTask } from "@/lib/reverse-phone-types";
@@ -282,13 +282,38 @@ export function useReversePhone(scope: ReverseScope, host: RefObject<HTMLDivElem
       setScreen({ app: "chat", chat: { page: "messages" } }); await settle(signal);
       await tap("profile", signal); setScreen({ app: "chat", chat: { page: "me" } }); await settle(signal);
       await tap("assets", signal); setScreen({ app: "chat", chat: { page: "wallet" } }); await settle(signal);
-      const wallet = loadWalletState();
-      await event("view", `我查看了${scope.userName}的资产，余额为${wallet.balance.toFixed(2)}元。银行卡：${wallet.cards.map(card => `${card.title} ${card.maskedNumber}，余额${card.balance}`).join("；")}。`, `${task.id}:view`);
-      const result = await section(character, task, "assets", { 用户余额: wallet.balance, 用户银行卡: wallet.cards.map(({ title, maskedNumber, balance }) => ({ title, maskedNumber, balance })), 我的可用资产: await reverseCharacterFunds(character.id), 允许充值: p.chat.balance }, signal);
-      if (result.amount) {
+      const inspectedScope = latest.current?.scope ?? scope;
+      const userFin = loadReverseUserFinanceSummaryForScope(inspectedScope);
+      const charFunds = loadReverseCharacterFundsSummary(character.id, character.name);
+      await event("view", `我查看了${inspectedScope.userName}的资产，钱包现金 ${formatCnyInt(userFin.cash)}，可见银行卡活期 ${formatCnyInt(userFin.visibleDemandTotal)}。`, `${task.id}:view`);
+      const result = await section(character, task, "assets", {
+        用户钱包现金: userFin.cash,
+        用户可见银行卡: userFin.visibleCards.map(card => ({ 银行: card.bankName, 卡名: card.alias || card.cardLabel, 尾号: card.tail4, 活期余额: card.demandBalance })),
+        我的钱包零钱: charFunds.walletCash,
+        我的可用普通银行卡: charFunds.normalCards.map(card => ({ id: card.id, 卡名: card.alias || card.cardLabel, 尾号: card.tail4, 活期余额: card.demandBalance })),
+        大额银行卡阈值: charFunds.largeTransferThreshold,
+        允许转账: p.chat.balance,
+      }, signal);
+      const proposedAmount = result.transfer?.amount ?? (result.amount ? Math.round(result.amount) : 0);
+      if (proposedAmount > 0) {
         if (!permissions().chat.balance) throw new Error("修改余额权限已关闭。");
-        await topUpReverseWallet(character, scope, result.amount, `${latest.current!.id}:${task.id}:topup`);
-        await event("action", `我从自己的资产扣除${result.amount}元，给${scope.userName}充值；余额变为${loadWalletState().balance.toFixed(2)}元。`, `${latest.current!.id}:${task.id}:topup`);
+        const channel = result.transfer?.channel ?? (proposedAmount > charFunds.largeTransferThreshold || charFunds.walletCash < proposedAmount ? "bank_card" : "wallet");
+        const tr = await transferReverseCharacterToUser({
+          character,
+          scope: inspectedScope,
+          channel,
+          amount: proposedAmount,
+          fromCardId: result.transfer?.fromCardId,
+          note: result.transfer?.note || "查手机顺手转账",
+          operationId: `${latest.current!.id}:${task.id}:topup`,
+          source: "chat_assets",
+          enforcePermission: true,
+        });
+        if (tr.ok) {
+          await event("action", tr.summaryText, `${latest.current!.id}:${task.id}:topup`);
+        } else {
+          await event("control", `我想给${inspectedScope.userName}转账 ${formatCnyInt(proposedAmount)}，但未成功：${tr.error || "余额不足"}。`, `${latest.current!.id}:${task.id}:topup_fail`);
+        }
       }
       throwIfAborted(signal); await showSpeech(result.reaction, signal, `${task.id}:speech`);
     } else if (task.app === "chat") {
@@ -302,17 +327,85 @@ export function useReversePhone(scope: ReverseScope, host: RefObject<HTMLDivElem
       if (p.chat.assets) next.push({ id: `${task.id}:assets`, kind: "assets", app: "chat", state: "pending" });
       const tasks = [...latest.current!.tasks], index = tasks.findIndex(item => item.id === task.id);
       tasks.splice(index + 1, 0, ...next.filter(item => !tasks.some(existing => existing.id === item.id))); await persist({ ...latest.current!, tasks });
+    } else if (task.app === "wallet" || task.app === "finance") {
+      const app = task.app;
+      await tap(`app:${app}`, signal);
+      setScreen({ app }); await settle(signal);
+      const inspectedScope = latest.current?.scope ?? scope;
+      const userFin = loadReverseUserFinanceSummaryForScope(inspectedScope);
+      const charFunds = loadReverseCharacterFundsSummary(character.id, character.name);
+      const allowTransfer = app === "wallet" ? p.wallet.transfer : p.finance.transfer;
+      if (app === "wallet") {
+        await event(
+          "view",
+          `我打开了${inspectedScope.userName}的钱包：可用现金 ${formatCnyInt(userFin.cash)}，可见银行活期 ${formatCnyInt(userFin.visibleDemandTotal)}，最近账单 ${userFin.recentLedger.slice(0, 4).map(e => `${e.note}(${e.dir === "out" ? "-" : "+"}${formatCnyInt(e.amount)})`).join("、") || "暂无"}。`,
+          `${task.id}:view`,
+        );
+      } else {
+        await event(
+          "view",
+          `我打开了${inspectedScope.userName}的金融中心：可见银行卡 ${userFin.visibleCards.length} 张（活期共 ${formatCnyInt(userFin.visibleDemandTotal)}），在途定期存单 ${userFin.activeTerms.length} 笔（共 ${formatCnyInt(userFin.termTotal)}）。`,
+          `${task.id}:view`,
+        );
+      }
+      const data = {
+        被查用户: inspectedScope.userName,
+        用户钱包现金: userFin.cash,
+        用户可见银行活期总额: userFin.visibleDemandTotal,
+        用户可见银行卡: userFin.visibleCards.map(c => ({ 银行: c.bankName, 卡名: c.alias || c.cardLabel, 尾号: c.tail4, 活期余额: c.demandBalance })),
+        用户定期存单: userFin.activeTerms,
+        用户近期账单: userFin.recentLedger.slice(0, 8),
+        我的钱包零钱: charFunds.walletCash,
+        我的可用普通银行卡: charFunds.normalCards.map(c => ({ id: c.id, 卡名: c.alias || c.cardLabel, 尾号: c.tail4, 活期余额: c.demandBalance })),
+        大额银行卡阈值: charFunds.largeTransferThreshold,
+        允许我主动向用户转账: allowTransfer,
+      };
+      const result = await section(character, task, app, data, signal);
+      if (result.transfer && result.transfer.amount > 0) {
+        if (allowTransfer) {
+          const requestedChannel = result.transfer.amount > charFunds.largeTransferThreshold ? "bank_card" : result.transfer.channel;
+          await tap(`transfer:${requestedChannel}`, signal);
+          const tr = await transferReverseCharacterToUser({
+            character,
+            scope: inspectedScope,
+            channel: requestedChannel,
+            amount: result.transfer.amount,
+            fromCardId: result.transfer.fromCardId,
+            note: result.transfer.note || (app === "finance" ? "银行卡转账" : "零花钱"),
+            operationId: `${latest.current!.id}:${task.id}:transfer`,
+            source: app,
+            enforcePermission: true,
+          });
+          if (tr.ok) {
+            await event("action", tr.summaryText, `${latest.current!.id}:${task.id}:transfer`);
+            setToast(`${character.name}给你转了 ${formatCnyInt(tr.amount)}`);
+          } else {
+            await event("control", `我想向${inspectedScope.userName}转账 ${formatCnyInt(result.transfer.amount)}，但未通过校验：${tr.error || "余额不足"}。`, `${latest.current!.id}:${task.id}:transfer_fail`);
+          }
+        }
+      }
+      throwIfAborted(signal);
+      await showSpeech(result.reaction, signal, `${task.id}:speech`);
     } else if (task.app) {
       const app = task.app; await tap(`app:${app}`, signal);
-      const sectionName = app === "shopping" ? (p.shopping.cart ? "cart" : "orders") : app === "browser" ? (p.browser.history ? "history" : "bookmarks") : "shelf";
+      const sectionName = app === "shopping" ? (p.shopping.cart ? "cart" : p.shopping.orders ? "orders" : "favorites") : app === "browser" ? (p.browser.history ? "history" : "bookmarks") : "shelf";
       setScreen({ app, section: sectionName }); await settle(signal);
       const inspectedScope = latest.current?.scope ?? scope;
-      const shopping = app === "shopping" ? loadReverseShoppingViewForScope(inspectedScope) : { cartItems: [], orders: [] }, browser = app === "browser" ? loadUserBrowser(inspectedScope) : [], books = app === "reading" ? loadBooks() : [];
+      const shopping = app === "shopping" ? loadReverseShoppingViewForScope(inspectedScope) : { cartItems: [], orders: [], favorites: [] }, browser = app === "browser" ? loadUserBrowser(inspectedScope) : [], books = app === "reading" ? loadBooks() : [];
       let data: unknown, allowed = new Set<string>();
       if (app === "shopping") {
-        data = { 购物车: p.shopping.cart ? shopping.cartItems : "无权查看", 订单: p.shopping.orders ? shopping.orders : "无权查看", 我的可用资产: await reverseCharacterFunds(character.id) };
-        allowed = new Set([...(p.shopping.cart ? ["cart", ...shopping.cartItems.map(item => "cart:" + item.id)] : []), ...(p.shopping.orders ? ["orders", ...shopping.orders.map(item => "order:" + item.id)] : [])]);
-        await event("view", `我查看了${scope.userName}的购物APP。${p.shopping.cart ? `购物车：${shopping.cartItems.map(item => `${item.title} ${item.priceLabel} ${item.quantityLabel}`).join("；") || "空"}。` : ""}${p.shopping.orders ? `订单：${shopping.orders.map(item => `${item.summary} ${item.totalLabel} ${item.statusLabel}`).join("；") || "空"}。` : ""}`, `${task.id}:view`);
+        data = {
+          购物车: p.shopping.cart ? shopping.cartItems : "无权查看",
+          订单: p.shopping.orders ? shopping.orders : "无权查看",
+          收藏商品: shopping.favorites,
+          我的可用资产: await reverseCharacterFunds(character.id),
+        };
+        allowed = new Set([
+          "favorites",
+          ...(p.shopping.cart ? ["cart", ...shopping.cartItems.map(item => "cart:" + item.id)] : []),
+          ...(p.shopping.orders ? ["orders", ...shopping.orders.map(item => "order:" + item.id)] : []),
+        ]);
+        await event("view", `我查看了${inspectedScope.userName}的购物APP。${p.shopping.cart ? `购物车：${shopping.cartItems.map(item => `${item.title} ${item.priceLabel} ${item.quantityLabel}`).join("；") || "空"}。` : ""}${p.shopping.orders ? `订单：${shopping.orders.map(item => `${item.summary} ${item.totalLabel} ${item.statusLabel}`).join("；") || "空"}。` : ""}${shopping.favorites.length ? `收藏：${shopping.favorites.slice(0, 6).map(item => `${item.title}(${item.priceLabel})`).join("、")}。` : ""}`, `${task.id}:view`);
       } else if (app === "browser") {
         const entries = browser.filter(item => p.browser[item.kind]);
         data = { 历史记录: p.browser.history ? entries.filter(item => item.kind === "history") : "无权查看", 收藏夹: p.browser.bookmarks ? entries.filter(item => item.kind === "bookmarks") : "无权查看" };
@@ -328,7 +421,7 @@ export function useReversePhone(scope: ReverseScope, host: RefObject<HTMLDivElem
         if (!allowed.has(step.target)) continue;
         throwIfAborted(signal);
         let section = sectionName;
-        if (["cart", "orders", "history", "bookmarks"].includes(step.target)) section = step.target;
+        if (["cart", "orders", "favorites", "history", "bookmarks"].includes(step.target)) section = step.target;
         else if (step.target.startsWith("cart:")) section = "cart";
         else if (step.target.startsWith("order:")) section = "orders";
         else if (step.target.startsWith("entry:")) section = browser.find(item => item.id === step.target.slice(6))?.kind ?? section;

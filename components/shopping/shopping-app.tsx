@@ -84,6 +84,16 @@ export type ShoppingLaunchTarget = {
   snapshot?: ShopProductShareSnapshot;
 };
 
+export type ShoppingReverseInspectionConfig = {
+  characterId: string;
+  characterName: string;
+  userName?: string;
+  permissions: { cart: boolean; orders: boolean };
+  controlledTab?: ShoppingTabId;
+  focusedOrderId?: string | null;
+  onCharacterPayCart?: (cartKeys: string[]) => Promise<{ ok: boolean; message: string }>;
+};
+
 type ShoppingAppProps = {
   onClose: (isBusy?: boolean) => void;
   visible?: boolean;
@@ -93,6 +103,10 @@ type ShoppingAppProps = {
   onLaunchTargetConsumed?: () => void;
   returnChatSessionId?: string | null;
   onReturnToChat?: (sessionId: string) => void;
+  /** 可选锁定账户 ID（用于反查手机严格按 inspectedScope 读取被查用户购物数据） */
+  accountId?: string;
+  /** 反查手机只读与代付联动模式 */
+  reverseInspection?: ShoppingReverseInspectionConfig;
 };
 
 type ShoppingTabId = "home" | "orders" | "cart" | "favorites";
@@ -197,9 +211,23 @@ export function ShoppingApp({
   onLaunchTargetConsumed,
   returnChatSessionId,
   onReturnToChat,
+  accountId,
+  reverseInspection,
 }: ShoppingAppProps) {
+  const isReverseMode = Boolean(reverseInspection);
   const [version, setVersion] = useState(0);
-  const [selectedTab, setSelectedTab] = useState<ShoppingTabId>("home");
+  const [selectedTab, setSelectedTab] = useState<ShoppingTabId>(() => {
+    if (reverseInspection?.controlledTab) return reverseInspection.controlledTab;
+    if (reverseInspection) {
+      return reverseInspection.permissions.cart
+        ? "cart"
+        : reverseInspection.permissions.orders
+          ? "orders"
+          : "favorites";
+    }
+    return "home";
+  });
+  const [reversePayBusy, setReversePayBusy] = useState(false);
   const [searchInput, setSearchInput] = useState("");
 
   // 二级页面导航栈：类目/搜索页 → 店铺页 / 商品详情页
@@ -246,9 +274,21 @@ export function ShoppingApp({
     return getActiveChatActor();
   }, [version]);
   const activeShopAccountId = useMemo(
-    () => resolveEffectiveUserAccountId(activeActor.ownerUserEntityId) || USER_ACCOUNT_ID,
-    [activeActor.ownerUserEntityId],
+    () => accountId || resolveEffectiveUserAccountId(activeActor.ownerUserEntityId) || USER_ACCOUNT_ID,
+    [accountId, activeActor.ownerUserEntityId],
   );
+
+  useEffect(() => {
+    if (!reverseInspection) return;
+    if (reverseInspection.controlledTab) {
+      setSelectedTab(reverseInspection.controlledTab);
+      setSelectedProductId(null);
+      setSelectedStoreId(null);
+    }
+    if (reverseInspection.focusedOrderId !== undefined) {
+      setFocusedOrderId(reverseInspection.focusedOrderId ?? null);
+    }
+  }, [reverseInspection?.controlledTab, reverseInspection?.focusedOrderId]);
 
   useEffect(() => {
     // 惰性检查大促状态、发放大促券并清理过期券（零轮询）
@@ -416,7 +456,7 @@ export function ShoppingApp({
   // ── 交互处理 ─────────────────────────────
 
   function enterBlackMarketFromSearch() {
-    if (blackMarketTransition) return;
+    if (isReverseMode || blackMarketTransition) return;
     setBlackMarketTransition(true);
     setSelectedProductId(null);
     setSelectedStoreId(null);
@@ -512,6 +552,10 @@ export function ShoppingApp({
   }
 
   function handleToggleFavorite(productId: string) {
+    if (isReverseMode) {
+      showToast("反查模式下不可修改对方收藏", false);
+      return;
+    }
     const wasFav = favoriteSet.has(productId);
     toggleFavoriteProduct(productId, activeShopAccountId);
     setVersion(v => v + 1);
@@ -519,6 +563,10 @@ export function ShoppingApp({
   }
 
   function handleAddToCart(product: ShopProduct, sku: ShopSku, quantity: number) {
+    if (isReverseMode) {
+      showToast("反查模式下不可修改对方购物车", false);
+      return { ok: false, error: "反查模式下不可修改对方购物车" };
+    }
     const res = addItemToShopCart(product, sku, quantity, activeShopAccountId);
     setVersion(v => v + 1);
     if (res.ok) showToast(`已加购：${product.name.slice(0, 10)} (${sku.name})`);
@@ -527,6 +575,10 @@ export function ShoppingApp({
   }
 
   function handleQuickAddCart(product: ShopProduct) {
+    if (isReverseMode) {
+      showToast("反查模式下不可修改对方购物车", false);
+      return;
+    }
     const availSku = product.skus.find(s => s.stock > 0);
     if (!availSku) {
       showToast("该商品当前所有规格均已缺货", false);
@@ -797,6 +849,7 @@ export function ShoppingApp({
         <div style={{ display: "flex", alignItems: "center", gap: "10px", minWidth: 0 }}>
           <button
             type="button"
+            data-reverse-target="back"
             aria-label="返回"
             onClick={handleBack}
             style={{
@@ -901,25 +954,27 @@ export function ShoppingApp({
           >
             <MapPin size={17} />
           </button>
-          <button
-            type="button"
-            aria-label="商城设置"
-            onClick={() => setSettingsOpen(true)}
-            style={{
-              width: "38px",
-              height: "38px",
-              borderRadius: "50%",
-              border: "1px solid #eaeaea",
-              background: "#fff",
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "center",
-              color: "#333",
-              cursor: "pointer",
-            }}
-          >
-            <Settings2 size={18} />
-          </button>
+          {!isReverseMode && (
+            <button
+              type="button"
+              aria-label="商城设置"
+              onClick={() => setSettingsOpen(true)}
+              style={{
+                width: "38px",
+                height: "38px",
+                borderRadius: "50%",
+                border: "1px solid #eaeaea",
+                background: "#fff",
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "center",
+                color: "#333",
+                cursor: "pointer",
+              }}
+            >
+              <Settings2 size={18} />
+            </button>
+          )}
         </div>
       </header>
 
@@ -970,8 +1025,14 @@ export function ShoppingApp({
               initialSkuId={selectedSkuId}
               isFavorite={favoriteSet.has(selectedProduct.id)}
               onToggleFavorite={handleToggleFavorite}
-              onAddToCart={handleAddToCart}
-              onBuyNow={(prod, sku, qty) => {
+              onAddToCart={(prod, sku, qty) => {
+                if (isReverseMode) {
+                  showToast("反查模式下不可修改对方购物车", false);
+                  return { ok: false, error: "反查模式下不可修改对方购物车" };
+                }
+                return handleAddToCart(prod, sku, qty);
+              }}
+              onBuyNow={isReverseMode ? undefined : (prod, sku, qty) => {
                 setCheckoutPayload({
                   mode: "checkout",
                   items: [
@@ -1343,9 +1404,9 @@ export function ShoppingApp({
                             </div>
                             <button
                               type="button"
-                              disabled={out}
+                              disabled={out || isReverseMode}
                               onClick={() => {
-                                if (out) return;
+                                if (out || isReverseMode) return;
                                 setCheckoutPayload({
                                   mode: "checkout",
                                   flashSaleItemId: fi.id,
@@ -1474,9 +1535,13 @@ export function ShoppingApp({
         ) : selectedTab === "cart" ? (
           /* 5. 购物车（上限 30 条 + 规格/数量 + 价格变动提示） */
           <div style={{ display: "flex", flexDirection: "column", gap: "12px" }}>
-            {accountData.cart.length === 0 ? (
+            {reverseInspection && !reverseInspection.permissions.cart ? (
               <div style={{ background: "#fff", borderRadius: "18px", padding: "36px 16px", textAlign: "center", color: "#71717a", fontSize: "calc(13px*var(--app-text-scale,1))" }}>
-                购物车还是空的，去首页挑几件喜欢的吧。
+                用户未开放购物车查看权限。
+              </div>
+            ) : accountData.cart.length === 0 ? (
+              <div style={{ background: "#fff", borderRadius: "18px", padding: "36px 16px", textAlign: "center", color: "#71717a", fontSize: "calc(13px*var(--app-text-scale,1))" }}>
+                购物车还是空的{isReverseMode ? "。" : "，去首页挑几件喜欢的吧。"}
               </div>
             ) : (
               <>
@@ -1490,6 +1555,7 @@ export function ShoppingApp({
                   return (
                     <div
                       key={item.key}
+                      data-rp-target={`cart:${item.key}`}
                       style={{
                         background: "#fff",
                         borderRadius: "18px",
@@ -1526,14 +1592,16 @@ export function ShoppingApp({
                           <strong style={{ fontSize: "calc(13px*var(--app-text-scale,1))", color: "#18181b", lineHeight: 1.35 }}>
                             {item.productName}
                           </strong>
-                          <button
-                            type="button"
-                            aria-label="删除"
-                            onClick={() => setConfirmRemoveCartKey(item.key)}
-                            style={{ border: "none", background: "transparent", color: "#a1a1aa", padding: "2px", cursor: "pointer" }}
-                          >
-                            <Trash2 size={14} />
-                          </button>
+                          {!isReverseMode && (
+                            <button
+                              type="button"
+                              aria-label="删除"
+                              onClick={() => setConfirmRemoveCartKey(item.key)}
+                              style={{ border: "none", background: "transparent", color: "#a1a1aa", padding: "2px", cursor: "pointer" }}
+                            >
+                              <Trash2 size={14} />
+                            </button>
+                          )}
                         </div>
 
                         <div style={{ fontSize: "11px", color: "#71717a", display: "flex", alignItems: "center", gap: "6px", flexWrap: "wrap" }}>
@@ -1574,31 +1642,37 @@ export function ShoppingApp({
                           <strong style={{ fontSize: "calc(14.5px*var(--app-text-scale,1))", color: "#ea580c" }}>
                             ¥{item.currentUnitPrice}
                           </strong>
-                          <div style={{ display: "inline-flex", alignItems: "center", gap: "8px", background: "#f4f4f5", borderRadius: "10px", padding: "3px 5px" }}>
-                            <button
-                              type="button"
-                              onClick={() => handleCartQtyChange(item.key, -1)}
-                              style={{ width: "22px", height: "22px", borderRadius: "7px", border: "none", background: "#fff", display: "flex", alignItems: "center", justifyContent: "center", cursor: "pointer" }}
-                            >
-                              <Minus size={12} />
-                            </button>
-                            <span style={{ minWidth: "18px", textAlign: "center", fontSize: "12.5px", fontWeight: 700 }}>{item.quantity}</span>
-                            <button
-                              type="button"
-                              disabled={soldOut}
-                              onClick={() => handleCartQtyChange(item.key, 1)}
-                              style={{ width: "22px", height: "22px", borderRadius: "7px", border: "none", background: "#fff", display: "flex", alignItems: "center", justifyContent: "center", cursor: soldOut ? "not-allowed" : "pointer" }}
-                            >
-                              <Plus size={12} />
-                            </button>
-                          </div>
+                          {isReverseMode ? (
+                            <span style={{ fontSize: "12px", fontWeight: 700, color: "#52525b", background: "#f4f4f5", borderRadius: "8px", padding: "3px 8px" }}>
+                              x {item.quantity}
+                            </span>
+                          ) : (
+                            <div style={{ display: "inline-flex", alignItems: "center", gap: "8px", background: "#f4f4f5", borderRadius: "10px", padding: "3px 5px" }}>
+                              <button
+                                type="button"
+                                onClick={() => handleCartQtyChange(item.key, -1)}
+                                style={{ width: "22px", height: "22px", borderRadius: "7px", border: "none", background: "#fff", display: "flex", alignItems: "center", justifyContent: "center", cursor: "pointer" }}
+                              >
+                                <Minus size={12} />
+                              </button>
+                              <span style={{ minWidth: "18px", textAlign: "center", fontSize: "12.5px", fontWeight: 700 }}>{item.quantity}</span>
+                              <button
+                                type="button"
+                                disabled={soldOut}
+                                onClick={() => handleCartQtyChange(item.key, 1)}
+                                style={{ width: "22px", height: "22px", borderRadius: "7px", border: "none", background: "#fff", display: "flex", alignItems: "center", justifyContent: "center", cursor: soldOut ? "not-allowed" : "pointer" }}
+                              >
+                                <Plus size={12} />
+                              </button>
+                            </div>
+                          )}
                         </div>
                       </div>
                     </div>
                   );
                 })}
 
-                {/* 底部合计与阶段 B 过渡提示 */}
+                {/* 底部合计与结算 / 反查代付清空购物车 */}
                 <div
                   style={{
                     background: "#fff",
@@ -1610,53 +1684,86 @@ export function ShoppingApp({
                     gap: "10px",
                   }}
                 >
-                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "10px" }}>
                     <div>
-                      <div style={{ fontSize: "11px", color: "#71717a" }}>商品合计（不含运费）</div>
+                      <div style={{ fontSize: "11px", color: "#71717a" }}>
+                        {isReverseMode ? `由${reverseInspection?.characterName}账户扣款代付` : "商品合计（不含运费）"}
+                      </div>
                       <strong style={{ fontSize: "calc(20px*var(--app-text-scale,1))", color: "#18181b" }}>
                         ¥{cartTotalAmount}
                       </strong>
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const orderItems: ShopOrderItem[] = accountData.cart.map(ci => {
-                          const prod = cache.products[ci.productId];
-                          return {
-                            productId: ci.productId,
-                            skuId: ci.skuId,
-                            storeId: ci.storeId,
-                            storeName: ci.storeName,
-                            categoryId: ci.categoryId,
-                            productName: ci.productName,
-                            skuName: ci.skuName,
-                            icon: ci.icon,
-                            toneIdx: ci.toneIdx,
-                            unitPrice: ci.currentUnitPrice,
-                            quantity: ci.quantity,
-                            shipFromCityId: prod?.shipFromCityId || "",
-                            shipFromCityName: ci.shipFromCityName,
-                          };
-                        });
-                        setCheckoutPayload({
-                          mode: "checkout",
-                          items: orderItems,
-                          clearCartKeys: accountData.cart.map(c => c.key),
-                        });
-                      }}
-                      style={{
-                        border: "none",
-                        borderRadius: "14px",
-                        padding: "11px 20px",
-                        background: "#ff6b00",
-                        color: "#fff",
-                        fontSize: "calc(13px*var(--app-text-scale,1))",
-                        fontWeight: 700,
-                        cursor: "pointer",
-                      }}
-                    >
-                      去结算 ({cartBadgeCount})
-                    </button>
+                    {isReverseMode ? (
+                      <button
+                        type="button"
+                        data-rp-target="buy"
+                        disabled={reversePayBusy || !reverseInspection?.onCharacterPayCart}
+                        onClick={async () => {
+                          if (!reverseInspection?.onCharacterPayCart || reversePayBusy) return;
+                          setReversePayBusy(true);
+                          try {
+                            const res = await reverseInspection.onCharacterPayCart(accountData.cart.map(c => c.key));
+                            setVersion(v => v + 1);
+                            showToast(res.message, res.ok);
+                          } finally {
+                            setReversePayBusy(false);
+                          }
+                        }}
+                        style={{
+                          border: "none",
+                          borderRadius: "14px",
+                          padding: "11px 16px",
+                          background: reversePayBusy ? "#a1a1aa" : "#ff6b00",
+                          color: "#fff",
+                          fontSize: "calc(12.5px*var(--app-text-scale,1))",
+                          fontWeight: 700,
+                          cursor: reversePayBusy ? "wait" : "pointer",
+                        }}
+                      >
+                        {reversePayBusy ? "代付中…" : `${reverseInspection?.characterName}替Ta买单 (${cartBadgeCount})`}
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const orderItems: ShopOrderItem[] = accountData.cart.map(ci => {
+                            const prod = cache.products[ci.productId];
+                            return {
+                              productId: ci.productId,
+                              skuId: ci.skuId,
+                              storeId: ci.storeId,
+                              storeName: ci.storeName,
+                              categoryId: ci.categoryId,
+                              productName: ci.productName,
+                              skuName: ci.skuName,
+                              icon: ci.icon,
+                              toneIdx: ci.toneIdx,
+                              unitPrice: ci.currentUnitPrice,
+                              quantity: ci.quantity,
+                              shipFromCityId: prod?.shipFromCityId || "",
+                              shipFromCityName: ci.shipFromCityName,
+                            };
+                          });
+                          setCheckoutPayload({
+                            mode: "checkout",
+                            items: orderItems,
+                            clearCartKeys: accountData.cart.map(c => c.key),
+                          });
+                        }}
+                        style={{
+                          border: "none",
+                          borderRadius: "14px",
+                          padding: "11px 20px",
+                          background: "#ff6b00",
+                          color: "#fff",
+                          fontSize: "calc(13px*var(--app-text-scale,1))",
+                          fontWeight: 700,
+                          cursor: "pointer",
+                        }}
+                      >
+                        去结算 ({cartBadgeCount})
+                      </button>
+                    )}
                   </div>
                 </div>
               </>
@@ -1701,12 +1808,19 @@ export function ShoppingApp({
         ) : (
           /* 7. 订单 Tab（阶段 B 完整状态机、SVG 物流、售后与评价，零轮询；下方折叠保留旧历史只读记录） */
           <div style={{ display: "flex", flexDirection: "column", gap: "12px" }}>
-            <ShopOrderViews
-              key={activeShopAccountId}
-              accountId={activeShopAccountId}
-              initialOrderId={focusedOrderId}
-              onOrderDetailOpenChange={id => setFocusedOrderId(id)}
-            />
+            {reverseInspection && !reverseInspection.permissions.orders ? (
+              <div style={{ background: "#fff", borderRadius: "18px", padding: "36px 16px", textAlign: "center", color: "#71717a", fontSize: "calc(13px*var(--app-text-scale,1))" }}>
+                用户未开放订单查看权限。
+              </div>
+            ) : (
+              <ShopOrderViews
+                key={activeShopAccountId}
+                accountId={activeShopAccountId}
+                readOnly={isReverseMode}
+                initialOrderId={focusedOrderId}
+                onOrderDetailOpenChange={id => setFocusedOrderId(id)}
+              />
+            )}
             {legacyOrders.length > 0 && !focusedOrderId && (
               <div style={{ background: "#fff", borderRadius: "16px", padding: "11px 13px", border: "1px solid #ececef" }}>
                 <button
@@ -1788,6 +1902,7 @@ export function ShoppingApp({
             <button
               key={tab.id}
               type="button"
+              data-rp-target={tab.id}
               onClick={() => {
                 setSelectedTab(tab.id);
                 setSelectedProductId(null);

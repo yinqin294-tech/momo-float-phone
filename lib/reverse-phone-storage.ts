@@ -16,14 +16,20 @@ export function reverseScope(): ReverseScope {
 }
 export function assertReverseScope(scope: ReverseScope) { if (reverseScope().key !== scope.key) throw new Error("当前用户或聊天账号已切换，已停止本次查岗。"); }
 export function defaultReversePermissions(): ReversePermissions {
-  return { modes: { chat: "open", shopping: "open", browser: "open", reading: "open", favorites: "open" },
-    chat: { targets: null, reply: true, remark: true, assets: true, balance: true }, shopping: { cart: true, orders: true }, browser: { history: true, bookmarks: true } };
+  return {
+    modes: { chat: "open", shopping: "open", wallet: "open", finance: "open", browser: "open", reading: "open", favorites: "open" },
+    chat: { targets: null, reply: true, remark: true, assets: true, balance: true },
+    shopping: { cart: true, orders: true },
+    wallet: { transfer: true },
+    finance: { transfer: true },
+    browser: { history: true, bookmarks: true },
+  };
 }
 function settingsKey(scope: ReverseScope) { return REVERSE_PREFIX + "settings:" + scope.key; }
 const recordObject = (value: unknown): Record<string, unknown> => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 function normalizeOverride(input: unknown): ReverseOverride {
   const value = recordObject(input), result: ReverseOverride = {};
-  for (const section of ["chat", "shopping", "browser", "modes", "automation"] as const) {
+  for (const section of ["chat", "shopping", "wallet", "finance", "browser", "modes", "automation"] as const) {
     const source = recordObject(value[section]), target: Record<string, unknown> = {};
     for (const [key, entry] of Object.entries(source)) {
       if (section === "modes") { if (key in REVERSE_APPS && ["open", "locked", "hidden"].includes(String(entry))) target[key] = entry; }
@@ -34,7 +40,13 @@ function normalizeOverride(input: unknown): ReverseOverride {
         if (["intervalHours", "minGapHours", "weeklyLimit"].includes(key) && typeof entry === "number" && Number.isFinite(entry)) target[key] = entry;
         if (["startsAt", "endsAt"].includes(key) && typeof entry === "string" && (!entry || Number.isFinite(Date.parse(entry)))) target[key] = entry;
       } else {
-        const keys = section === "chat" ? ["reply", "remark", "assets", "balance"] : section === "shopping" ? ["cart", "orders"] : ["history", "bookmarks"];
+        const keys = section === "chat"
+          ? ["reply", "remark", "assets", "balance"]
+          : section === "shopping"
+            ? ["cart", "orders"]
+            : section === "wallet" || section === "finance"
+              ? ["transfer"]
+              : ["history", "bookmarks"];
         if (keys.includes(key) && typeof entry === "boolean") target[key] = entry;
       }
     }
@@ -47,13 +59,31 @@ function normalizeSettings(raw: string | null): ReverseSettings {
   const unified = normalizeOverride(data.unified);
   const characters = Object.fromEntries(Object.entries(recordObject(data.characters)).map(([id, value]) => [id, normalizeOverride(value)]));
   const automation = normalizeOverride({automation: data.automation}).automation;
-  return {automation: automation as ReverseSettings["automation"], unified: {modes: {...defaults.modes, ...unified.modes}, chat: {...defaults.chat, ...unified.chat}, shopping: {...defaults.shopping, ...unified.shopping}, browser: {...defaults.browser, ...unified.browser}}, characters, showTouch: data.showTouch !== false};
+  return {
+    automation: automation as ReverseSettings["automation"],
+    unified: {
+      modes: { ...defaults.modes, ...unified.modes },
+      chat: { ...defaults.chat, ...unified.chat },
+      shopping: { ...defaults.shopping, ...unified.shopping },
+      wallet: { ...defaults.wallet, ...unified.wallet },
+      finance: { ...defaults.finance, ...unified.finance },
+      browser: { ...defaults.browser, ...unified.browser },
+    },
+    characters,
+    showTouch: data.showTouch !== false,
+  };
 }
 export function loadReverseSettings(scope = reverseScope()): ReverseSettings { return normalizeSettings(kvGet(settingsKey(scope))); }
 export function resolveReversePermissions(characterId: string, scope = reverseScope()): ReversePermissions {
   const settings = loadReverseSettings(scope), override = settings.characters[characterId] ?? {};
-  return { modes: { ...settings.unified.modes, ...override.modes }, chat: { ...settings.unified.chat, ...override.chat },
-    shopping: { ...settings.unified.shopping, ...override.shopping }, browser: { ...settings.unified.browser, ...override.browser } };
+  return {
+    modes: { ...settings.unified.modes, ...override.modes },
+    chat: { ...settings.unified.chat, ...override.chat },
+    shopping: { ...settings.unified.shopping, ...override.shopping },
+    wallet: { ...settings.unified.wallet, ...override.wallet },
+    finance: { ...settings.unified.finance, ...override.finance },
+    browser: { ...settings.unified.browser, ...override.browser },
+  };
 }
 export async function updateReverseSettings(scope: ReverseScope, update: (settings: ReverseSettings) => ReverseSettings) {
   assertReverseScope(scope);

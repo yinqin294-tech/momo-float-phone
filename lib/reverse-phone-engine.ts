@@ -65,22 +65,43 @@ export async function requestReverseSection(character: Character, scope: Reverse
     invite: '决定是否同意用户邀请共享屏幕。返回JSON {"accepted":true或false,"reaction":"你的答复"}。',
     desktop: '对桌面给一句反应，为给出的应用安排查看顺序。隐私锁定应用可以选择点击。只返回JSON {"reaction":"说的话","order":["给出的应用ID"],"farewell":"结束时的话"}，order只用给出的应用ID，各出现一次。',
     chat: '只根据当前屏幕可见的会话规划查看全部或其中几个的先后顺序。不猜测或补充未显示会话。只返回JSON {"reaction":"列表反应","sessions":["会话ID","会话ID"]}。',
-    shopping: '查看允许的购物车与订单。可自行决定替用户买下购物车中的部分商品，钱从你的可用资产扣除，不花用户的钱。不打开其他购物栏目。返回JSON {"reaction":"进入后的反应","steps":[{"target":"cart或orders或cart:商品ID或order:订单ID","speech":"该处反应"}],"payCartIds":["决定买单的购物车ID"],"farewell":"结束语"}。金额不能超出可用资产。不买单时payCartIds为空。',
+    shopping: '查看允许的购物车、订单与收藏商品。可自行决定替用户买下购物车中的部分商品，钱从你的真实可用资产扣除，绝不花用户的钱。返回JSON {"reaction":"进入后的反应","steps":[{"target":"cart或orders或favorites或cart:商品ID或order:订单ID","speech":"该处反应"}],"payCartIds":["决定买单的购物车ID"],"farewell":"结束语"}。金额不能超出可用资产。不买单时payCartIds为空。',
+    wallet: '你已打开用户的钱包，只能看到用户现金与近期流水，不能动用或转走用户的钱。可根据人设与双方财务决定是否用自己的钱给用户转一笔：走钱包零钱（channel:"wallet"，不可超过大额阈值且不超过你的钱包现金）或走你的普通银行卡（channel:"bank_card"，不可超过所选卡余额，入账到用户日常卡）。不允许转账或不打算转账时，transfer设为null。返回JSON {"reaction":"查看钱包后的自然反应（若决定转账请按成功转账来回应）","transfer":null或{"channel":"wallet或bank_card","amount":正整数金额,"fromCardId":"可选，bank_card时填你名下普通卡ID","note":"简短备注"},"farewell":"结束语"}。',
+    finance: '你已打开用户的金融中心（银行），只能看到用户的普通银行卡与定期存单，看不到未解锁私房卡、看不到密码，也绝不能动用用户的钱。可根据人设决定是否用你自己的钱包零钱或普通银行卡给用户转一笔钱（超过大额阈值必须用channel:"bank_card"）。不允许转账或不打算转账时，transfer设为null。返回JSON {"reaction":"查看金融中心后的自然反应（若决定转账请按成功转账来回应）","transfer":null或{"channel":"wallet或bank_card","amount":正整数金额,"fromCardId":"可选，bank_card时填你名下普通卡ID","note":"简短备注"},"farewell":"结束语"}。',
     browser: '查看允许的历史记录与收藏夹。没有记录就自然回应空页面，不虚构内容。不生成内心独白。返回JSON {"reaction":"进入后的话","steps":[{"target":"history或bookmarks或entry:条目ID","speech":"说的话"}],"farewell":"结束语"}。',
     reading: '只看书架书名，不读取正文，不推断读到的章节。空书架也可回应。返回JSON {"reaction":"看到书架说的话","steps":[{"target":"book:书ID","speech":"对书名的反应"}],"farewell":"结束语"}。',
     favorites: '你刚打开真实收藏的当前一屏，只能看见给出的缩略图和短摘要，尚未打开详情。按人设回应，选最多3条当前可见的收藏ID打开。禁止声称已经读完整段聊天。必要时可先切换图片/文字分类或翻一页（最多一次），此时sessions先留空，steps只写一个target：favorites:tab:images、favorites:tab:text或favorites:next-page。禁止在看到新页面之前评价其中内容。返回JSON {"reaction":"对当前屏幕的反应","sessions":["收藏ID"],"steps":[]}。没有图像输入时不得猜图片内容；标题和描述只是文字。',
     favorite_detail: '你已实际打开收藏详情，只依据当前可见文字和附带截图回应。未展开内容、滚动区域外、未播放音视频不可推断。没有截图时明确图片未识别，不能凭标题声称看见细节。可以要求展开全文或查看下一条，最多一个操作。返回JSON {"reaction":"当前画面反应","steps":[{"target":"favorites:expand或favorites:next-entry","speech":""}]}。',
-    assets: '你已打开用户资产与信用卡页面。根据人设和双方资产自主决定是否给用户充值。仅允许把你自己的可用资产转入用户余额，不得减少用户余额，金额不超过可用资产；权限禁止时amount必须为0。返回JSON {"amount":0或充值金额,"reaction":"实际充值成功后说的话或不充值时的反应","farewell":"结束语"}。决定、金额和反应在本次一并生成。',
+    assets: '你已打开用户钱包资产页面。根据人设和双方资产自主决定是否给用户转一笔钱。仅允许把你自己的钱转给用户，绝不得动用用户的钱；金额不超过你的对应渠道余额，超过大额阈值须用bank_card；权限禁止时transfer为null且amount为0。返回JSON {"amount":0或转账金额,"transfer":null或{"channel":"wallet或bank_card","amount":正整数金额,"fromCardId":"可选卡ID","note":"备注"},"reaction":"实际转账成功后说的话或不转账时的反应","farewell":"结束语"}。决定、金额和反应在本次一并生成。',
     locked: '你点开应用后发现「该APP已被用户隐私锁定」。没有读取里面的任何内容。按人设回应这个事实。返回JSON {"reaction":"你的话"}。',
     blocked: '用户刚刚说「不要看这个」，你停止当前查看，不再进入这部分。按人设回应用户的阻止。返回JSON {"reaction":"你的话"}。',
   };
   const value = reverseParseJson(await requestReverse(character, scope, rules[kind] ?? rules.blocked, data, signal, undefined, { ...context, userIntervened: kind === "blocked" || context.userIntervened }, kind === "invite"));
-  return { reaction: text(value.reaction).slice(0, 2000), farewell: text(value.farewell).slice(0, 1000), accepted: value.accepted === true,
+  const rawTransfer = value.transfer && typeof value.transfer === "object" && !Array.isArray(value.transfer)
+    ? (value.transfer as Record<string, unknown>)
+    : null;
+  const parsedTransferAmount = rawTransfer && typeof rawTransfer.amount === "number" && Number.isFinite(rawTransfer.amount) && rawTransfer.amount >= 1
+    ? Math.round(rawTransfer.amount)
+    : 0;
+  const parsedTransfer = rawTransfer && parsedTransferAmount > 0
+    ? {
+        channel: (rawTransfer.channel === "bank_card" ? "bank_card" : "wallet") as "wallet" | "bank_card",
+        amount: parsedTransferAmount,
+        ...(typeof rawTransfer.fromCardId === "string" && rawTransfer.fromCardId.trim() ? { fromCardId: rawTransfer.fromCardId.trim() } : {}),
+        ...(typeof rawTransfer.note === "string" && rawTransfer.note.trim() ? { note: rawTransfer.note.trim().slice(0, 40) } : {}),
+      }
+    : undefined;
+  return {
+    reaction: text(value.reaction).slice(0, 2000),
+    farewell: text(value.farewell).slice(0, 1000),
+    accepted: value.accepted === true,
     order: Array.isArray(value.order) ? value.order.filter((id): id is keyof typeof REVERSE_APPS => String(id) in REVERSE_APPS) : [],
     sessions: Array.isArray(value.sessions) ? value.sessions.filter((id): id is string => typeof id === "string") : [],
     steps: Array.isArray(value.steps) ? value.steps.slice(0, 80).map(item => ({ target: text(item?.target), speech: text(item?.speech).slice(0, 1500) })) : [],
-    amount: typeof value.amount === "number" && Number.isFinite(value.amount) && value.amount > 0 ? Math.round(value.amount * 100) / 100 : 0,
-    payCartIds: Array.isArray(value.payCartIds) ? [...new Set(value.payCartIds.filter((id): id is string => typeof id === "string"))] : [] };
+    amount: typeof value.amount === "number" && Number.isFinite(value.amount) && value.amount > 0 ? Math.round(value.amount * 100) / 100 : (parsedTransfer?.amount ?? 0),
+    ...(parsedTransfer ? { transfer: parsedTransfer } : {}),
+    payCartIds: Array.isArray(value.payCartIds) ? [...new Set(value.payCartIds.filter((id): id is string => typeof id === "string"))] : [],
+  };
 }
 export async function requestReverseChat(character: Character, scope: ReverseScope, data: unknown, signal: AbortSignal, onPreview: (value: ChatDecision) => void, context: ReverseEntryContext = {}): Promise<ChatDecision> {
   const raw = await requestReverse(character, scope, [

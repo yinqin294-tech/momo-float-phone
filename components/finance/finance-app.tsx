@@ -23,7 +23,7 @@ import {
 import { getCharAccountId, parseAccountId, USER_ACCOUNT_ID, type AccountHotState } from "@/lib/account-types";
 import { ACTIVE_USER_UPDATED_EVENT, getActiveChatActor } from "@/lib/chat-scope-storage";
 import { settleFinanceLazily } from "@/lib/finance-bank-engine";
-import { FINANCE_UPDATED_EVENT } from "@/lib/finance-storage";
+import { FINANCE_UPDATED_EVENT, isPrivateStashCard } from "@/lib/finance-storage";
 import type { AccountFinanceHot } from "@/lib/finance-types";
 
 import { FinanceApiSettingsModal } from "./finance-api-settings-modal";
@@ -38,9 +38,21 @@ type FinanceAppProps = {
   onClose: () => void;
   initialAccountId?: string;
   initialTab?: FinanceTab;
+  /** 反查手机模式：严格锁定展示被查用户账户，禁止切人、隐藏设置、强制全只读并隐藏未解锁私房卡 */
+  lockedAccountId?: string;
+  isReverseInspection?: boolean;
+  /** 银行主体顶部附加交互区（如反查模式下角色主动向用户转账） */
+  extraActionSlot?: React.ReactNode;
 };
 
-export function FinanceApp({ onClose, initialAccountId, initialTab }: FinanceAppProps) {
+export function FinanceApp({
+  onClose,
+  initialAccountId,
+  initialTab,
+  lockedAccountId,
+  isReverseInspection = false,
+  extraActionSlot,
+}: FinanceAppProps) {
   const characters = useMemo(() => loadCharacters(), []);
   const [activeUserTick, setActiveUserTick] = useState(0);
   const activeActor = useMemo(() => {
@@ -51,19 +63,23 @@ export function FinanceApp({ onClose, initialAccountId, initialTab }: FinanceApp
     () => resolveEffectiveUserAccountId(activeActor.ownerUserEntityId) || USER_ACCOUNT_ID,
     [activeActor.ownerUserEntityId],
   );
-  const [selectedAccountId, setSelectedAccountId] = useState<string>(initialAccountId || activeUserAccountId);
+  const effectiveLockedId = isReverseInspection ? (lockedAccountId || initialAccountId || activeUserAccountId) : undefined;
+  const [selectedAccountId, setSelectedAccountId] = useState<string>(effectiveLockedId || initialAccountId || activeUserAccountId);
   const [activeTab, setActiveTab] = useState<FinanceTab>(initialTab || "bank");
 
   useEffect(() => {
-    if (initialAccountId) {
+    if (effectiveLockedId) {
+      setSelectedAccountId(effectiveLockedId);
+    } else if (initialAccountId) {
       setSelectedAccountId(initialAccountId);
     }
     if (initialTab) {
       setActiveTab(initialTab);
     }
-  }, [initialAccountId, initialTab]);
+  }, [effectiveLockedId, initialAccountId, initialTab]);
 
   useEffect(() => {
+    if (effectiveLockedId) return;
     const syncActiveUser = () => {
       setActiveUserTick(v => v + 1);
       const nextUserAcct = resolveEffectiveUserAccountId(getActiveChatActor().ownerUserEntityId) || USER_ACCOUNT_ID;
@@ -75,13 +91,13 @@ export function FinanceApp({ onClose, initialAccountId, initialTab }: FinanceApp
       window.removeEventListener(ACTIVE_USER_UPDATED_EVENT, syncActiveUser);
       window.removeEventListener("user-identities-updated", syncActiveUser);
     };
-  }, []);
+  }, [effectiveLockedId]);
 
   const [focusStockCode, setFocusStockCode] = useState<string | null>(null);
   const [showSettings, setShowSettings] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
 
-  const initId = initialAccountId || activeUserAccountId;
+  const initId = effectiveLockedId || initialAccountId || activeUserAccountId;
   const [hot, setHot] = useState<AccountHotState>(() => {
     const initChar = characters.find(c => getCharAccountId(c.id) === initId);
     ensureAccountInitialized(initId, initChar?.name || activeActor.ownerIdentity?.name);
@@ -89,7 +105,8 @@ export function FinanceApp({ onClose, initialAccountId, initialTab }: FinanceApp
   });
   const [fin, setFin] = useState<AccountFinanceHot>(() => settleFinanceLazily(initId));
 
-  const isUser = selectedAccountId === activeUserAccountId;
+  const isUser = !isReverseInspection && selectedAccountId === activeUserAccountId;
+  const effectiveReadOnly = isReverseInspection || !isUser;
 
   const flashToast = useCallback((msg?: string) => {
     if (!msg) return;
@@ -124,7 +141,26 @@ export function FinanceApp({ onClose, initialAccountId, initialTab }: FinanceApp
     };
   }, [refreshState]);
 
-  const netInfo = useMemo(() => computeNetAssets(hot), [hot, fin.updatedAt]);
+  const hiddenStashDemand = useMemo(
+    () =>
+      isReverseInspection
+        ? fin.bankCards
+            .filter(c => isPrivateStashCard(c) && !c.discovered)
+            .reduce((sum, c) => sum + Math.max(0, Math.round(c.demandBalance || 0)), 0)
+        : 0,
+    [fin.bankCards, isReverseInspection],
+  );
+  const netInfo = useMemo(() => {
+    const raw = computeNetAssets(hot);
+    if (!hiddenStashDemand) return raw;
+    const adjTotal = Math.max(0, raw.totalAssets - hiddenStashDemand);
+    return {
+      totalAssets: adjTotal,
+      demandDeposit: Math.max(0, raw.demandDeposit - hiddenStashDemand),
+      liabilities: raw.liabilities,
+      netAssets: adjTotal - raw.liabilities,
+    };
+  }, [hot, fin.updatedAt, hiddenStashDemand]);
 
   const headerActions = (
     <div className="flex items-center gap-1.5">
@@ -137,21 +173,23 @@ export function FinanceApp({ onClose, initialAccountId, initialTab }: FinanceApp
       >
         <RefreshCw size={15} />
       </button>
-      <button
-        type="button"
-        onClick={() => setShowSettings(true)}
-        className="w-8 h-8 rounded-full flex items-center justify-center bg-[var(--c-card)] text-[var(--c-text-title)] border border-[var(--c-card-border)]"
-        aria-label="金融与AI接口设置"
-        title="金融与AI接口设置"
-      >
-        <Settings2 size={15} />
-      </button>
+      {!isReverseInspection ? (
+        <button
+          type="button"
+          onClick={() => setShowSettings(true)}
+          className="w-8 h-8 rounded-full flex items-center justify-center bg-[var(--c-card)] text-[var(--c-text-title)] border border-[var(--c-card-border)]"
+          aria-label="金融与AI接口设置"
+          title="金融与AI接口设置"
+        >
+          <Settings2 size={15} />
+        </button>
+      ) : null}
     </div>
   );
 
   return (
     <PageShell
-      title={isUser ? "金融中心" : `${hot.ownerName} · 金融详情`}
+      title={isReverseInspection ? `${hot.ownerName}的金融中心` : isUser ? "金融中心" : `${hot.ownerName} · 金融详情`}
       onBack={onClose}
       rightAction={headerActions}
       className="finance-app-root absolute inset-0 z-[100]"
@@ -187,7 +225,7 @@ export function FinanceApp({ onClose, initialAccountId, initialTab }: FinanceApp
 
         {/* ── 固定顶栏：角色切换 + 资产摘要 + 4 大 Tab ── */}
         <div className="px-4 pt-2 pb-2.5 flex flex-col gap-2 shrink-0 border-b border-[color-mix(in_srgb,var(--c-card-border)_50%,transparent)]">
-          {characters.length > 0 ? (
+          {!isReverseInspection && characters.length > 0 ? (
             <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
               <button
                 type="button"
@@ -280,12 +318,15 @@ export function FinanceApp({ onClose, initialAccountId, initialTab }: FinanceApp
           className="flex-1 min-h-0 overflow-y-auto px-4 pt-3"
           style={{ paddingBottom: "calc(16px + env(safe-area-inset-bottom, 0px))" }}
         >
+          {extraActionSlot ? <div className="mb-3">{extraActionSlot}</div> : null}
+
           {activeTab === "bank" ? (
             <FinanceBankTab
               accountId={selectedAccountId}
               hot={hot}
               fin={fin}
-              readOnly={!isUser}
+              readOnly={effectiveReadOnly}
+              isReverseInspection={isReverseInspection}
               onChanged={refreshState}
             />
           ) : null}
@@ -294,7 +335,7 @@ export function FinanceApp({ onClose, initialAccountId, initialTab }: FinanceApp
             <FinanceIouTab
               accountId={selectedAccountId}
               fin={fin}
-              readOnly={!isUser}
+              readOnly={effectiveReadOnly}
               onChanged={refreshState}
             />
           ) : null}
@@ -304,7 +345,7 @@ export function FinanceApp({ onClose, initialAccountId, initialTab }: FinanceApp
               accountId={selectedAccountId}
               hot={hot}
               fin={fin}
-              readOnly={!isUser}
+              readOnly={effectiveReadOnly}
               focusStockCode={focusStockCode}
               onFocusConsumed={() => setFocusStockCode(null)}
               onChanged={refreshState}
@@ -315,7 +356,7 @@ export function FinanceApp({ onClose, initialAccountId, initialTab }: FinanceApp
             <FinanceCompanyTab
               accountId={selectedAccountId}
               hot={hot}
-              readOnly={!isUser}
+              readOnly={effectiveReadOnly}
               onJumpToStock={code => {
                 setFocusStockCode(code);
                 setActiveTab("market");

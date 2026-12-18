@@ -1,19 +1,20 @@
 import type { Character } from "./character-types";
-import { loadPhoneSnapshot, updatePhoneSnapshot } from "./checkphone-storage";
-import type { CheckPhoneAssetsPayload } from "./checkphone-config";
 import { loadChatMessages, loadChatSessions, pushChatMessage, saveChatSessions, type ChatMessage, type ChatSession } from "./chat-storage";
 import { chatDb } from "./chat-db";
 import { getCharacterWorldGroup } from "./character-world-storage";
 import { loadCharacters } from "./character-storage";
 import { kvGet, kvKeysWithPrefix, kvUpdatePersisted } from "./kv-db";
-import { loadWalletState, WALLET_UPDATED_EVENT, WALLET_BALANCE_ACCOUNT_ID } from "./wallet-storage";
-import type { WalletState } from "./wallet-types";
 import { loadShoppingState, SHOPPING_STATE_UPDATED_EVENT } from "./shopping-storage";
 import type { ShoppingOrder, ShoppingState } from "./shopping-types";
-import { loadShopAccountData, saveShopAccountData } from "./shop-storage";
+import { loadShopAccountData, loadShopCache, saveShopAccountData } from "./shop-storage";
 import { ensureShopAddresses, ORDER_STATUS_LABELS } from "./shop-order-engine";
-import { resolveEffectiveUserAccountId } from "./account-storage";
+import { ensureAccountInitialized } from "./account-profile-engine";
+import { pay, settleAccountLazily } from "./account-settlement";
+import { emitAccountNotice, formatCnyInt, resolveEffectiveUserAccountId, toPositiveInt } from "./account-storage";
+import { sendTransfer } from "./account-transactions";
 import { getCharAccountId, USER_ACCOUNT_ID } from "./account-types";
+import { settleFinanceLazily } from "./finance-bank-engine";
+import { getBankCardDisplayName, isPrivateStashCard, loadFinanceGlobalSettings } from "./finance-storage";
 import { dedupeEntityIds, makeCharEntityId, makeUserEntityId } from "./entity-id";
 import type { ShopOrder, ShopOrderItem } from "./shop-types";
 import { buildShoppingShippingTimeline } from "./shopping-payment-request";
@@ -45,18 +46,162 @@ export type ReverseShoppingOrderViewItem = {
   shippingTimeline: unknown[];
 };
 
+export type ReverseShoppingFavoriteViewItem = {
+  id: string;
+  title: string;
+  priceLabel: string;
+  merchantLabel: string;
+};
+
 export type ReverseShoppingView = {
   source: "v2" | "legacy";
   shopAccountId: string;
   cartItems: ReverseShoppingCartViewItem[];
   orders: ReverseShoppingOrderViewItem[];
+  favorites: ReverseShoppingFavoriteViewItem[];
 };
+
+export type ReverseSanitizedBankCard = {
+  id: string;
+  bankName: string;
+  cardLabel: string;
+  alias?: string;
+  purpose?: string;
+  tail4: string;
+  demandBalance: number;
+  isPrimary?: boolean;
+};
+
+export type ReverseUserFinanceSummary = {
+  userAccountId: string;
+  cash: number;
+  visibleDemandTotal: number;
+  termTotal: number;
+  visibleCards: ReverseSanitizedBankCard[];
+  activeTerms: Array<{
+    note: string;
+    principal: number;
+    annualRate: number;
+    startDate: string;
+    endDate: string;
+  }>;
+  recentLedger: Array<{
+    time: string;
+    dir: "in" | "out";
+    amount: number;
+    category: string;
+    note: string;
+  }>;
+};
+
+export type ReverseCharacterFundsSummary = {
+  charAccountId: string;
+  walletCash: number;
+  normalCards: ReverseSanitizedBankCard[];
+  normalDemandTotal: number;
+  largeTransferThreshold: number;
+  totalSpendable: number;
+};
+
+/** 将反查手机的被查用户作用域解析为真实账本/购物/金融账户 ID（严格隔离多用户）。 */
+export function resolveReverseUserAccountId(scope: ReverseScope): string {
+  return resolveEffectiveUserAccountId(scope.identityId) || USER_ACCOUNT_ID;
+}
+
+/** 读取被查用户在反查视角下允许暴露的财务摘要：严格隐藏未解锁私房卡，绝不暴露密码或完整卡号。 */
+export function loadReverseUserFinanceSummaryForScope(scope: ReverseScope): ReverseUserFinanceSummary {
+  const userAccountId = resolveReverseUserAccountId(scope);
+  ensureAccountInitialized(userAccountId, scope.userName);
+  const hot = settleAccountLazily(userAccountId);
+  const fin = settleFinanceLazily(userAccountId);
+  const visibleCards: ReverseSanitizedBankCard[] = fin.bankCards
+    .filter(card => !isPrivateStashCard(card) || Boolean(card.discovered))
+    .map(card => ({
+      id: card.id,
+      bankName: card.bankName,
+      cardLabel: card.cardLabel,
+      ...(card.alias ? { alias: card.alias } : {}),
+      ...(card.purpose ? { purpose: card.purpose } : {}),
+      tail4: card.cardNumber.slice(-4),
+      demandBalance: Math.max(0, Math.round(card.demandBalance || 0)),
+      isPrimary: card.isPrimary,
+    }));
+  const visibleDemandTotal = visibleCards.reduce((sum, card) => sum + card.demandBalance, 0);
+  const activeTerms = fin.contracts
+    .filter(ct => ct.kind === "term" && ct.status === "active")
+    .map(ct => ({
+      note: ct.note || "定期存单",
+      principal: Math.max(0, Math.round(ct.remainingPrincipal || ct.principal || 0)),
+      annualRate: ct.annualRate,
+      startDate: ct.startDate,
+      endDate: ct.endDate,
+    }));
+  const termTotal = activeTerms.reduce((sum, ct) => sum + ct.principal, 0);
+  const recentLedger = hot.ledger.slice(0, 12).map(entry => ({
+    time: entry.t.slice(0, 16).replace("T", " "),
+    dir: entry.d,
+    amount: entry.a,
+    category: entry.c,
+    note: entry.n,
+  }));
+  return {
+    userAccountId,
+    cash: hot.cash,
+    visibleDemandTotal,
+    termTotal,
+    visibleCards,
+    activeTerms,
+    recentLedger,
+  };
+}
+
+/** 读取角色名下真实可用资金（钱包现金 + 普通银行卡活期，不含受保护私房卡）。 */
+export function loadReverseCharacterFundsSummary(characterId: string, characterName?: string): ReverseCharacterFundsSummary {
+  const charAccountId = getCharAccountId(characterId);
+  const resolvedName = characterName || loadCharacters().find(c => c.id === characterId)?.name || "角色";
+  ensureAccountInitialized(charAccountId, resolvedName);
+  const hot = settleAccountLazily(charAccountId);
+  const fin = settleFinanceLazily(charAccountId);
+  const normalCards: ReverseSanitizedBankCard[] = fin.bankCards
+    .filter(card => !isPrivateStashCard(card))
+    .map(card => ({
+      id: card.id,
+      bankName: card.bankName,
+      cardLabel: card.cardLabel,
+      ...(card.alias ? { alias: card.alias } : {}),
+      ...(card.purpose ? { purpose: card.purpose } : {}),
+      tail4: card.cardNumber.slice(-4),
+      demandBalance: Math.max(0, Math.round(card.demandBalance || 0)),
+      isPrimary: card.isPrimary,
+    }));
+  const normalDemandTotal = normalCards.reduce((sum, card) => sum + card.demandBalance, 0);
+  const largeTransferThreshold = loadFinanceGlobalSettings().largeTransferThreshold || 5000;
+  return {
+    charAccountId,
+    walletCash: Math.max(0, Math.round(hot.cash || 0)),
+    normalCards,
+    normalDemandTotal,
+    largeTransferThreshold,
+    totalSpendable: Math.max(0, Math.round(hot.cash || 0)) + normalDemandTotal,
+  };
+}
 
 /** 按被查会话里的用户（scope.identityId）读取购物页数据，不依赖当前全局操作用户。 */
 export function loadReverseShoppingViewForScope(scope: ReverseScope): ReverseShoppingView {
-  const shopAccountId = resolveEffectiveUserAccountId(scope.identityId);
+  const shopAccountId = resolveReverseUserAccountId(scope);
   const newShop = loadShopAccountData(shopAccountId);
-  if (newShop.cart.length > 0 || newShop.orders.length > 0) {
+  const shopCache = loadShopCache();
+  const favorites: ReverseShoppingFavoriteViewItem[] = newShop.favoriteProductIds
+    .map(id => shopCache.products[id])
+    .filter((prod): prod is NonNullable<typeof prod> => Boolean(prod))
+    .slice(0, 20)
+    .map(prod => ({
+      id: prod.id,
+      title: prod.name,
+      priceLabel: `¥${prod.basePrice}`,
+      merchantLabel: prod.storeName,
+    }));
+  if (newShop.cart.length > 0 || newShop.orders.length > 0 || favorites.length > 0) {
     return {
       source: "v2",
       shopAccountId,
@@ -94,6 +239,7 @@ export function loadReverseShoppingViewForScope(scope: ReverseScope): ReverseSho
         })),
         shippingTimeline: [],
       })),
+      favorites,
     };
   }
   if (shopAccountId === USER_ACCOUNT_ID) {
@@ -135,9 +281,10 @@ export function loadReverseShoppingViewForScope(scope: ReverseScope): ReverseSho
         })),
         shippingTimeline: ord.shippingTimeline ?? [],
       })),
+      favorites: [],
     };
   }
-  return { source: "v2", shopAccountId, cartItems: [], orders: [] };
+  return { source: "v2", shopAccountId, cartItems: [], orders: [], favorites: [] };
 }
 
 export function reverseMoney(value: unknown): number {
@@ -149,31 +296,30 @@ export function reverseMoney(value: unknown): number {
 }
 const cents = (amount: number) => Math.round(amount * 100);
 export async function reverseCharacterFunds(characterId: string) {
-  const snapshot = await loadPhoneSnapshot<CheckPhoneAssetsPayload>(characterId, "assets");
-  return (snapshot?.payload.accounts ?? []).filter(account => ["cash", "savings"].includes(account.kind)).reduce((sum, account) => sum + cents(reverseMoney(account.balance)), 0) / 100;
+  return loadReverseCharacterFundsSummary(characterId).totalSpendable;
 }
 export async function debitReverseCharacter(characterId: string, amount: number, operationId: string, title: string) {
-  if (!Number.isFinite(amount) || cents(amount) <= 0) throw new Error("付款金额无效。");
-  return updatePhoneSnapshot<CheckPhoneAssetsPayload>(characterId, "assets", current => {
-    const previous = current.payload.activities.filter(activity => activity.id.startsWith(operationId + ":"));
-    if (previous.length) {
-      const charged = previous.reduce((sum, item) => sum + cents(reverseMoney(item.amount.replace(/^-/, ""))), 0);
-      if (charged !== cents(amount)) throw new Error("这笔操作已有不同的扣款记录，请恢复原操作。");
-      return current;
-    }
-    const total = current.payload.accounts.filter(account => ["cash", "savings"].includes(account.kind)).reduce((sum, account) => sum + cents(reverseMoney(account.balance)), 0);
-    if (total < cents(amount)) throw new Error("角色可用资产不足，本次未扣款。");
-    let remaining = cents(amount);
-    const now = new Date().toISOString(), activities = [...current.payload.activities];
-    const accounts = current.payload.accounts.map((account, index) => {
-      if (!remaining || !["cash", "savings"].includes(account.kind)) return account;
-      const balance = cents(reverseMoney(account.balance)), used = Math.min(balance, remaining);
-      remaining -= used;
-      if (used) activities.push({ id: `${operationId}:${index}`, accountId: account.id, title, amount: `-${(used / 100).toFixed(2)}`, category: "反查岗", createdAt: now, detail: title });
-      return { ...account, balance: `¥${((balance - used) / 100).toFixed(2)}` };
-    });
-    return { ...current, updatedAt: now, payload: { ...current.payload, accounts, activities } };
+  const intAmount = toPositiveInt(amount);
+  if (intAmount <= 0) throw new Error("付款金额无效。");
+  const charAccountId = getCharAccountId(characterId);
+  const character = loadCharacters().find(c => c.id === characterId);
+  ensureAccountInitialized(charAccountId, character?.name || "角色");
+  const hot = settleAccountLazily(charAccountId);
+  const existingEntry = hot.ledger.find(entry => entry.txId === operationId && entry.d === "out");
+  if (existingEntry) {
+    if (existingEntry.a !== intAmount) throw new Error("这笔操作已有不同的扣款记录，请恢复原操作。");
+    return;
+  }
+  const payRes = pay(charAccountId, {
+    amount: intAmount,
+    title: title.slice(0, 28),
+    category: "反查代付",
+    source: "pay",
+    txId: operationId,
   });
+  if (!payRes.ok) {
+    throw new Error(payRes.error || "角色可用资产不足，本次未扣款。");
+  }
 }
 export function reverseAllowedSessions(characterId: string, scope: ReverseScope): ChatSession[] {
   const permissions = resolveReversePermissions(characterId, scope);
@@ -214,15 +360,250 @@ export async function renameReverseContact(characterId: string, scope: ReverseSc
   window.dispatchEvent(new CustomEvent("reverse-phone-contact-updated", { detail: { sessionId } }));
   return alias.trim().slice(0, 80);
 }
+export type ReverseTransferResult = {
+  ok: boolean;
+  error?: string;
+  channel: "wallet" | "bank_card";
+  amount: number;
+  txId?: string;
+  fromCardLabel?: string;
+  creditedToBankCard?: boolean;
+  characterCashAfter?: number;
+  userCashAfter?: number;
+  userVisibleDemandAfter?: number;
+  summaryText: string;
+};
+
+async function appendReverseTransferChatTrace(params: {
+  character: Character;
+  scope: ReverseScope;
+  operationId: string;
+  channel: "wallet" | "bank_card";
+  amount: number;
+  note: string;
+  fromCardLabel?: string;
+  creditedToBankCard?: boolean;
+}) {
+  try {
+    const targetSession = loadChatSessions().find(
+      s => !s.isGroup && s.contactId === params.character.id && (s.chatAccountId || null) === params.scope.chatAccountId,
+    );
+    if (!targetSession) return;
+    const existing = loadChatMessages(targetSession.id).find(
+      m => m.mediaData?.reversePhoneOperationId === params.operationId,
+    );
+    if (existing) return;
+    const channelLabel = params.channel === "bank_card"
+      ? `银行卡转账${params.fromCardLabel ? `（${params.fromCardLabel} → 日常卡）` : ""}`
+      : "钱包零钱转账";
+    const body = `${params.character.name}查看你的手机时，通过${channelLabel}给你转了 ${formatCnyInt(params.amount)}${params.note ? ` · ${params.note}` : ""}（已实时入账${params.creditedToBankCard ? "银行日常卡" : "钱包余额"}）`;
+    const msg = pushChatMessage({
+      sessionId: targetSession.id,
+      role: "assistant",
+      senderName: params.character.name,
+      mediaType: "app_card",
+      content: body,
+      mediaData: {
+        appId: "reverse-phone",
+        appName: params.channel === "bank_card" ? "反查手机 · 银行卡转账" : "反查手机 · 钱包转账",
+        appCardTitle: `${params.character.name}给你转了 ${formatCnyInt(params.amount)}`,
+        appCardBody: body,
+        reversePhoneOperationId: params.operationId,
+        reversePhoneActorId: params.character.id,
+      },
+    });
+    await chatDb.messages.put(msg);
+    window.dispatchEvent(new CustomEvent("chat-messages-updated", { detail: { sessionId: targetSession.id } }));
+  } catch (err) {
+    console.warn("[ReverseTransfer] append chat trace failed:", err);
+  }
+}
+
+/**
+ * 角色在反查手机中主动给被查用户转账（支持钱包零钱 + 银行卡双渠道联动）。
+ * 严格资金守恒：余额不足则拒绝，不凭空生钱；大额强制走银行卡；同步双边流水、动账通知、银行短信与聊天痕迹。
+ */
+export async function transferReverseCharacterToUser(params: {
+  character: Character;
+  scope: ReverseScope;
+  channel: "wallet" | "bank_card";
+  amount: number;
+  fromCardId?: string;
+  note?: string;
+  operationId?: string;
+  source?: "wallet" | "finance" | "chat_assets";
+  enforcePermission?: boolean;
+}): Promise<ReverseTransferResult> {
+  assertReverseScope(params.scope);
+  const amount = toPositiveInt(params.amount);
+  if (amount <= 0) {
+    return { ok: false, error: "转账金额必须是正整数。", channel: params.channel, amount: 0, summaryText: "" };
+  }
+
+  const permissions = resolveReversePermissions(params.character.id, params.scope);
+  if (params.enforcePermission !== false) {
+    const allowed =
+      params.source === "finance"
+        ? permissions.modes.finance === "open" && permissions.finance.transfer
+        : params.source === "chat_assets"
+          ? permissions.modes.chat === "open" && permissions.chat.assets && permissions.chat.balance
+          : permissions.modes.wallet === "open" && permissions.wallet.transfer;
+    if (!allowed) {
+      return { ok: false, error: "当前未开启角色向你转账的权限。", channel: params.channel, amount, summaryText: "" };
+    }
+  }
+
+  const opId = params.operationId || `rev_tr_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+  const existingIntent = readReverseJson<PaymentIntent | null>(kvGet(paymentKey(opId)), null);
+  if (existingIntent?.done && existingIntent.summaryText) {
+    const userSummary = loadReverseUserFinanceSummaryForScope(params.scope);
+    const charSummary = loadReverseCharacterFundsSummary(params.character.id, params.character.name);
+    return {
+      ok: true,
+      channel: existingIntent.channel || params.channel,
+      amount: existingIntent.amount,
+      txId: existingIntent.txId,
+      fromCardLabel: existingIntent.fromCardLabel,
+      creditedToBankCard: existingIntent.creditedToBankCard,
+      characterCashAfter: charSummary.walletCash,
+      userCashAfter: userSummary.cash,
+      userVisibleDemandAfter: userSummary.visibleDemandTotal,
+      summaryText: existingIntent.summaryText,
+    };
+  }
+
+  const charAccountId = getCharAccountId(params.character.id);
+  const userAccountId = resolveReverseUserAccountId(params.scope);
+  ensureAccountInitialized(charAccountId, params.character.name);
+  ensureAccountInitialized(userAccountId, params.scope.userName);
+
+  const largeThreshold = loadFinanceGlobalSettings().largeTransferThreshold || 5000;
+  if (params.channel === "wallet" && amount > largeThreshold) {
+    return {
+      ok: false,
+      error: `单笔超过 ${formatCnyInt(largeThreshold)} 的大额资金须走银行卡转账，不支持钱包零钱。`,
+      channel: params.channel,
+      amount,
+      summaryText: "",
+    };
+  }
+
+  // 银行卡渠道严格禁止动用私房卡，且提前校验指定卡是否存在
+  let chosenCardLabel: string | undefined;
+  if (params.channel === "bank_card") {
+    const charFin = settleFinanceLazily(charAccountId);
+    if (params.fromCardId) {
+      const card = charFin.bankCards.find(c => c.id === params.fromCardId);
+      if (!card) {
+        return { ok: false, error: "未找到角色对应的银行卡。", channel: params.channel, amount, summaryText: "" };
+      }
+      if (isPrivateStashCard(card)) {
+        return { ok: false, error: "私房卡受保护，反查转账不可直接动用。", channel: params.channel, amount, summaryText: "" };
+      }
+      chosenCardLabel = getBankCardDisplayName(card);
+    }
+  }
+
+  const cleanNote = (params.note || "顺手给你转一笔").trim().slice(0, 32);
+  const transferRes = sendTransfer({
+    fromAccountId: charAccountId,
+    toAccountId: userAccountId,
+    amount,
+    note: cleanNote,
+    requireAcceptance: false,
+    fundingSource: params.channel,
+    fromCardId: params.channel === "bank_card" ? params.fromCardId : undefined,
+    allowPrivateStash: false,
+    skipPasswordCheck: true,
+  });
+
+  if (!transferRes.ok || !transferRes.tx) {
+    return {
+      ok: false,
+      error: transferRes.error || "角色余额不足，转账失败。",
+      channel: params.channel,
+      amount,
+      summaryText: "",
+    };
+  }
+
+  const fromCardLabel = transferRes.tx.fromCardLabel || chosenCardLabel;
+  const creditedToBankCard = Boolean(transferRes.tx.toCardId);
+  const userSummary = loadReverseUserFinanceSummaryForScope(params.scope);
+  const charSummary = loadReverseCharacterFundsSummary(params.character.id, params.character.name);
+  const summaryText =
+    params.channel === "bank_card"
+      ? `我从自己的银行卡${fromCardLabel ? `（${fromCardLabel}）` : ""}向${params.scope.userName}${creditedToBankCard ? "的日常银行卡" : "的钱包"}转账 ${formatCnyInt(amount)}${cleanNote ? `（${cleanNote}）` : ""}。`
+      : `我从自己的钱包零钱向${params.scope.userName}的钱包转账 ${formatCnyInt(amount)}${cleanNote ? `（${cleanNote}）` : ""}；对方钱包余额变为 ${formatCnyInt(userSummary.cash)}。`;
+
+  await kvUpdatePersisted(paymentKey(opId), () =>
+    JSON.stringify({
+      id: opId,
+      characterId: params.character.id,
+      characterName: params.character.name,
+      scope: params.scope,
+      kind: "transfer",
+      channel: params.channel,
+      amount,
+      title: `给${params.scope.userName}转账`,
+      txId: transferRes.tx!.id,
+      fromCardLabel,
+      creditedToBankCard,
+      summaryText,
+      done: true,
+    } satisfies PaymentIntent),
+  );
+
+  emitAccountNotice({
+    accountId: userAccountId,
+    title: params.channel === "bank_card" ? "收到银行卡转账" : "收到钱包转账",
+    message: `${params.character.name}给你转了 ${formatCnyInt(amount)}${creditedToBankCard ? "（已入日常卡）" : "（已入钱包）"}${cleanNote ? ` · ${cleanNote}` : ""}`,
+    kind: "income",
+  });
+
+  await appendReverseTransferChatTrace({
+    character: params.character,
+    scope: params.scope,
+    operationId: opId,
+    channel: params.channel,
+    amount,
+    note: cleanNote,
+    fromCardLabel,
+    creditedToBankCard,
+  });
+
+  return {
+    ok: true,
+    channel: params.channel,
+    amount,
+    txId: transferRes.tx.id,
+    fromCardLabel,
+    creditedToBankCard,
+    characterCashAfter: charSummary.walletCash,
+    userCashAfter: userSummary.cash,
+    userVisibleDemandAfter: userSummary.visibleDemandTotal,
+    summaryText,
+  };
+}
+
 export async function topUpReverseWallet(character: Character, scope: ReverseScope, amount: number, operationId: string) {
   assertReverseScope(scope);
-  const permissions = resolveReversePermissions(character.id, scope);
-  if (permissions.modes.chat !== "open" || !permissions.chat.assets || !permissions.chat.balance) throw new Error("修改资产余额权限已关闭。");
-  const fallback = loadWalletState();
-  if (fallback.transactions.some(tx => tx.relatedOrderId === operationId)) return;
-  const intent = await paymentIntent({ id: operationId, characterId: character.id, characterName: character.name, scope,
-    kind: "topup", amount, title: `给${scope.userName}充值`, done: false });
-  await settlePayment(intent, true);
+  const intAmount = toPositiveInt(amount);
+  if (intAmount <= 0) throw new Error("转账金额无效。");
+  const funds = loadReverseCharacterFundsSummary(character.id, character.name);
+  const preferBank = intAmount > funds.largeTransferThreshold || funds.walletCash < intAmount;
+  const res = await transferReverseCharacterToUser({
+    character,
+    scope,
+    channel: preferBank ? "bank_card" : "wallet",
+    amount: intAmount,
+    note: "查手机顺手转账",
+    operationId,
+    source: "chat_assets",
+    enforcePermission: true,
+  });
+  if (!res.ok) throw new Error(res.error || "角色余额不足，本次未转账。");
+  return res;
 }
 export function reverseCartAmount(items: Array<{ priceLabel: string; quantityLabel: string }>) {
   return items.reduce((sum, item) => sum + cents(reverseMoney(item.priceLabel)) * Math.max(1, parseInt(item.quantityLabel.replace(/\D/g, ""), 10) || 1), 0) / 100;
@@ -350,7 +731,25 @@ export async function payReverseCart(character: Character, scope: ReverseScope, 
   await settlePayment(intent, true); return intent.order!.summary;
 }
 
-type PaymentIntent = { id: string; characterId: string; characterName: string; scope: ReverseScope; kind: "topup" | "shopping"; amount: number; title: string; itemIds?: string[]; order?: ShoppingOrder; shopAccountId?: string; shopOrderV2?: ShopOrder; summaryText?: string; done: boolean };
+type PaymentIntent = {
+  id: string;
+  characterId: string;
+  characterName: string;
+  scope: ReverseScope;
+  kind: "topup" | "transfer" | "shopping";
+  channel?: "wallet" | "bank_card";
+  amount: number;
+  title: string;
+  txId?: string;
+  fromCardLabel?: string;
+  creditedToBankCard?: boolean;
+  itemIds?: string[];
+  order?: ShoppingOrder;
+  shopAccountId?: string;
+  shopOrderV2?: ShopOrder;
+  summaryText?: string;
+  done: boolean;
+};
 const paymentKey = (id: string) => REVERSE_PREFIX + "payment:" + id;
 async function paymentIntent(value: PaymentIntent): Promise<PaymentIntent> {
   if (!Number.isFinite(value.amount) || cents(value.amount) <= 0) throw new Error("付款金额无效。");
@@ -365,24 +764,13 @@ async function paymentIntent(value: PaymentIntent): Promise<PaymentIntent> {
 /** Finish an already committed debit even after a crash, without starting a new debit on recovery. */
 async function settlePayment(intent: PaymentIntent, startDebit: boolean) {
   if (intent.done) return true;
+  if (intent.kind === "transfer") return false;
   if (!startDebit) {
-    const assets = await loadPhoneSnapshot<CheckPhoneAssetsPayload>(intent.characterId, "assets");
-    if (!assets?.payload.activities.some(item => item.id.startsWith(intent.id + ":"))) return false;
+    const charHot = settleAccountLazily(getCharAccountId(intent.characterId));
+    if (!charHot.ledger.some(entry => entry.txId === intent.id && entry.d === "out")) return false;
   }
   await debitReverseCharacter(intent.characterId, intent.amount, intent.id, intent.title);
-  if (intent.kind === "topup") {
-    const fallback = loadWalletState();
-    await kvUpdatePersisted("ai_phone_wallet_state_v1", raw => {
-      const current = readReverseJson<WalletState>(raw, fallback);
-      if (current.transactions.some(tx => tx.relatedOrderId === intent.id)) return JSON.stringify(current);
-      const now = new Date().toISOString(), balance = (cents(current.balance) + cents(intent.amount)) / 100;
-      return JSON.stringify({ ...current, balance, updatedAt: now, transactions: [...current.transactions, {
-        id: intent.id, relatedOrderId: intent.id, cardId: WALLET_BALANCE_ACCOUNT_ID, accountType: "balance", title: `${intent.characterName}充值`, amount: intent.amount,
-        kind: "transfer_in", category: "反查岗", detail: `由${intent.characterName}的资产转入`, balanceAfter: balance, createdAt: now,
-      }] });
-    });
-    window.dispatchEvent(new Event(WALLET_UPDATED_EVENT));
-  } else if (intent.shopOrderV2 && intent.shopAccountId) {
+  if (intent.shopOrderV2 && intent.shopAccountId) {
     const currentShop = loadShopAccountData(intent.shopAccountId);
     if (!currentShop.orders.some(ord => ord.id === intent.id)) {
       const removeSet = new Set(intent.itemIds ?? []);
@@ -394,8 +782,14 @@ async function settlePayment(intent: PaymentIntent, startDebit: boolean) {
         },
         { immediate: true },
       );
+      emitAccountNotice({
+        accountId: resolveReverseUserAccountId(intent.scope),
+        title: "购物车已由对方代付",
+        message: `${intent.characterName}替你买下了「${intent.summaryText || "购物车商品"}」（${formatCnyInt(intent.amount)}）`,
+        kind: "info",
+      });
     }
-  } else {
+  } else if (intent.order) {
     const fallback = loadShoppingState();
     await kvUpdatePersisted("ai_phone_shopping_state_v1", raw => {
       const current = readReverseJson<ShoppingState>(raw, fallback);
@@ -413,9 +807,16 @@ export async function recoverReversePayments(scope: ReverseScope, sessionId: str
   for (const key of kvKeysWithPrefix(paymentKey(sessionId + ":"))) {
     const intent = readReverseJson<PaymentIntent | null>(kvGet(key), null);
     if (!intent || intent.scope.key !== scope.key) continue;
-    if (await settlePayment(intent, false)) receipts.push({ id: intent.id, text: intent.kind === "topup"
-      ? `我从自己的资产扣除${intent.amount}元，给${scope.userName}充值；余额变为${loadWalletState().balance.toFixed(2)}元。`
-      : `我用自己的资产替${scope.userName}购买了${intent.summaryText || intent.order?.summary || "购物车商品"}。` });
+    if (await settlePayment(intent, false)) {
+      receipts.push({
+        id: intent.id,
+        text:
+          intent.summaryText ||
+          (intent.kind === "shopping"
+            ? `我用自己的资产替${scope.userName}购买了${intent.order?.summary || "购物车商品"}。`
+            : `我从自己的账户向${scope.userName}转账 ${formatCnyInt(intent.amount)}。`),
+      });
+    }
   }
   return receipts;
 }

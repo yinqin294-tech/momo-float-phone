@@ -23,7 +23,7 @@ import { CHAT_SESSIONS_MERGED_EVENT, type ChatSessionsMergedDetail } from "@/lib
 import { getMascotSettingsSnapshot } from "@/lib/mascot-settings";
 import { CHAT_SCOPE_UPDATED_EVENT, loadChatScope, sessionMatchesChatScope, type ChatScopeState } from "@/lib/chat-scope-storage";
 import type { ReverseChatControl, ReverseScope } from "@/lib/reverse-phone-types";
-import { reverseAllowedSessions } from "@/lib/reverse-phone-actions";
+import { resolveReverseUserAccountId, reverseAllowedSessions } from "@/lib/reverse-phone-actions";
 import { resolveReversePermissions } from "@/lib/reverse-phone-storage";
 import { getCharacterWorldGroup } from "@/lib/character-world-storage";
 import { WalletPanel } from "./wallet-panel";
@@ -437,7 +437,7 @@ export const PhoneChatApp = memo(function PhoneChatApp({ onClose, initialSession
                     />
                 )}
                 {activeTab === "feeds" && <MomentsFeed sceneVisible={sceneVisible} onCloseApp={onClose} onUserPublished={onMomentPublished} />}
-                {activeTab === "me" && (inspectionControl?.page === "wallet" ? <WalletPanel onBack={() => {}} isReverseInspection={Boolean(inspectionControl)} /> : <UserProfilePanel onClose={() => setActiveTab("messages")} />)}
+                {activeTab === "me" && (inspectionControl?.page === "wallet" ? <WalletPanel onBack={() => {}} lockedAccountId={inspectionViewer ? resolveReverseUserAccountId(inspectionViewer.scope) : undefined} isReverseInspection={Boolean(inspectionControl)} /> : <UserProfilePanel onClose={() => setActiveTab("messages")} />)}
             </div>
 
             {/* Bottom Navigation Bar — hide when inside a chat room */}

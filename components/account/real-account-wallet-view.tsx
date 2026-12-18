@@ -36,7 +36,7 @@ import {
   generateSpendingProfileWithAI,
   updateSpendingProfileManually,
 } from "@/lib/account-profile-engine";
-import { FINANCE_UPDATED_EVENT, loadAccountFinanceHot } from "@/lib/finance-storage";
+import { FINANCE_UPDATED_EVENT, isPrivateStashCard, loadAccountFinanceHot } from "@/lib/finance-storage";
 import { settleFinanceLazily } from "@/lib/finance-bank-engine";
 import {
   getMealSlotLabel,
@@ -90,6 +90,10 @@ export type RealAccountWalletViewProps = {
   isReverseInspection?: boolean;
   /** 是否在顶部展示切换查看他人钱包的插槽 */
   topHeaderExtra?: React.ReactNode;
+  /** 反查手机内点击金融中心入口时的路由回调（不传则走全局 open-app 事件） */
+  onOpenFinance?: () => void;
+  /** 顶部资产卡下方的附加互动插槽（如反查模式下角色主动向用户转账） */
+  extraActionSlot?: React.ReactNode;
 };
 
 export function RealAccountWalletView({
@@ -97,6 +101,8 @@ export function RealAccountWalletView({
   readOnly = false,
   isReverseInspection = false,
   topHeaderExtra,
+  onOpenFinance,
+  extraActionSlot,
 }: RealAccountWalletViewProps) {
   const [hot, setHot] = useState<AccountHotState>(() => settleAccountLazily(accountId));
   const [access, setAccess] = useState(() =>
@@ -180,8 +186,38 @@ export function RealAccountWalletView({
 
   const coldProfile = useMemo(() => loadAccountProfileCold(accountId), [accountId, hot.updatedAt]);
   const finHot = useMemo(() => loadAccountFinanceHot(accountId), [accountId, hot.updatedAt]);
-  const totalAssets = useMemo(() => computeTotalAssets(hot), [hot]);
-  const netAssetsInfo = useMemo(() => computeNetAssets(hot), [hot]);
+  const visibleBankCards = useMemo(
+    () =>
+      isReverseInspection
+        ? finHot.bankCards.filter(card => !isPrivateStashCard(card) || Boolean(card.discovered))
+        : finHot.bankCards,
+    [finHot.bankCards, isReverseInspection],
+  );
+  const hiddenStashDemand = useMemo(
+    () =>
+      isReverseInspection
+        ? finHot.bankCards
+            .filter(card => isPrivateStashCard(card) && !card.discovered)
+            .reduce((sum, card) => sum + Math.max(0, Math.round(card.demandBalance || 0)), 0)
+        : 0,
+    [finHot.bankCards, isReverseInspection],
+  );
+  const totalAssets = useMemo(
+    () => Math.max(0, computeTotalAssets(hot) - hiddenStashDemand),
+    [hot, hiddenStashDemand],
+  );
+  const netAssetsInfo = useMemo(() => {
+    const raw = computeNetAssets(hot);
+    if (!hiddenStashDemand) return raw;
+    const demandDeposit = Math.max(0, raw.demandDeposit - hiddenStashDemand);
+    const adjTotal = Math.max(0, raw.totalAssets - hiddenStashDemand);
+    return {
+      totalAssets: adjTotal,
+      demandDeposit,
+      liabilities: raw.liabilities,
+      netAssets: adjTotal - raw.liabilities,
+    };
+  }, [hot, hiddenStashDemand]);
   const nonCashTotal = useMemo(() => computeNonCashTotal(hot.nonCash, hot.id), [hot.nonCash, hot.id]);
   const heldSubCards = useMemo(
     () => listSubCardsHeldBy(hot.ownerKind === "user" ? hot.id : hot.id.replace(/^char:/, "")),
@@ -412,7 +448,12 @@ export function RealAccountWalletView({
               ) : null}
               <button
                 type="button"
+                data-rp-target="open:finance"
                 onClick={() => {
+                  if (onOpenFinance) {
+                    onOpenFinance();
+                    return;
+                  }
                   window.dispatchEvent(
                     new CustomEvent("open-app", {
                       detail: { appId: "finance", accountId: hot.id, tab: "bank" },
@@ -434,15 +475,17 @@ export function RealAccountWalletView({
               >
                 <BarChart3 size={15} />
               </button>
-              <button
-                type="button"
-                onClick={() => setShowSettings(true)}
-                className="w-8 h-8 rounded-full flex items-center justify-center bg-[var(--c-input)] text-[var(--c-text-title)]"
-                title="账户设置与画像"
-                aria-label="账户设置与画像"
-              >
-                <Settings size={15} />
-              </button>
+              {!isReverseInspection ? (
+                <button
+                  type="button"
+                  onClick={() => setShowSettings(true)}
+                  className="w-8 h-8 rounded-full flex items-center justify-center bg-[var(--c-input)] text-[var(--c-text-title)]"
+                  title="账户设置与画像"
+                  aria-label="账户设置与画像"
+                >
+                  <Settings size={15} />
+                </button>
+              ) : null}
             </div>
           </div>
 
@@ -470,10 +513,15 @@ export function RealAccountWalletView({
           </button>
 
           {/* ── 名下银行卡资产条（联动金融中心，点击可直达该账户银行详情页） ── */}
-          {finHot.bankCards.length > 0 ? (
+          {visibleBankCards.length > 0 ? (
             <button
               type="button"
+              data-rp-target="wallet:bank"
               onClick={() => {
+                if (onOpenFinance) {
+                  onOpenFinance();
+                  return;
+                }
                 window.dispatchEvent(
                   new CustomEvent("open-app", {
                     detail: { appId: "finance", accountId: hot.id, tab: "bank" },
@@ -486,11 +534,11 @@ export function RealAccountWalletView({
                 <CreditCard size={15} className="text-[var(--c-icon-active)] shrink-0" />
                 <div className="min-w-0">
                   <div className="ts-12 font-semibold text-[var(--c-text-title)] truncate">
-                    {finHot.bankCards[0].bankName} · {finHot.bankCards[0].cardNumber}
-                    {finHot.bankCards.length > 1 ? ` 等${finHot.bankCards.length}张卡` : ""}
+                    {visibleBankCards[0].bankName} · {visibleBankCards[0].cardNumber}
+                    {visibleBankCards.length > 1 ? ` 等${visibleBankCards.length}张卡` : ""}
                   </div>
                   <div className="ts-10 opacity-65">
-                    银行活期 {formatCnyInt(netAssetsInfo.demandDeposit)} · 轻触进入{hot.ownerKind === "user" ? "银行/存取/借条/股市" : `${hot.ownerName}的银行详情页`}
+                    银行活期 {formatCnyInt(netAssetsInfo.demandDeposit)} · 轻触进入{isReverseInspection ? `${hot.ownerName}的金融中心` : hot.ownerKind === "user" ? "银行/存取/借条/股市" : `${hot.ownerName}的银行详情页`}
                   </div>
                 </div>
               </div>
@@ -516,21 +564,23 @@ export function RealAccountWalletView({
                       {tendencyMap[sp.stockupTendency]}
                     </span>
                   </div>
-                  <button
-                    type="button"
-                    disabled={generatingSpending}
-                    onClick={async () => {
-                      setGeneratingSpending(true);
-                      const res = await generateSpendingProfileWithAI(hot.id);
-                      setGeneratingSpending(false);
-                      setSpendingVersion(v => v + 1);
-                      flashToast(res.ok ? `已更新消费画像：${SPENDING_PERSONALITY_LABELS[res.spendingProfile.personality]}` : res.error);
-                    }}
-                    className="ts-10 px-2 py-1 rounded-lg bg-[var(--c-card)] border border-[var(--c-card-border)] text-[var(--c-icon-active)] font-semibold shrink-0 flex items-center gap-1"
-                  >
-                    {generatingSpending ? <Loader2 size={11} className="animate-spin" /> : <Sparkles size={11} />}
-                    {generatingSpending ? "生成中" : "AI 生成"}
-                  </button>
+                  {!isReverseInspection ? (
+                    <button
+                      type="button"
+                      disabled={generatingSpending}
+                      onClick={async () => {
+                        setGeneratingSpending(true);
+                        const res = await generateSpendingProfileWithAI(hot.id);
+                        setGeneratingSpending(false);
+                        setSpendingVersion(v => v + 1);
+                        flashToast(res.ok ? `已更新消费画像：${SPENDING_PERSONALITY_LABELS[res.spendingProfile.personality]}` : res.error);
+                      }}
+                      className="ts-10 px-2 py-1 rounded-lg bg-[var(--c-card)] border border-[var(--c-card-border)] text-[var(--c-icon-active)] font-semibold shrink-0 flex items-center gap-1"
+                    >
+                      {generatingSpending ? <Loader2 size={11} className="animate-spin" /> : <Sparkles size={11} />}
+                      {generatingSpending ? "生成中" : "AI 生成"}
+                    </button>
+                  ) : null}
                 </div>
                 <div className="ts-11 text-[var(--c-text)] opacity-80 leading-snug">
                   {sp.summary}
@@ -543,35 +593,39 @@ export function RealAccountWalletView({
                       </span>
                     ))}
                   </div>
-                  <div className="flex items-center gap-1">
-                    {(["frugal", "rational", "indulgent", "impulsive"] as const).map(p => (
-                      <button
-                        key={p}
-                        type="button"
-                        onClick={() => {
-                          updateSpendingProfileManually(hot.id, {
-                            personality: p,
-                            stockupTendency: p === "impulsive" ? "high" : p === "frugal" ? "low" : "medium",
-                          });
-                          setSpendingVersion(v => v + 1);
-                          flashToast(`已切换为${SPENDING_PERSONALITY_LABELS[p]}`);
-                        }}
-                        className="ts-10 px-1.5 py-0.5 rounded-md border"
-                        style={{
-                          background: sp.personality === p ? "var(--c-icon-active)" : "var(--c-card)",
-                          color: sp.personality === p ? "#fff" : "var(--c-text)",
-                          borderColor: sp.personality === p ? "transparent" : "var(--c-card-border)",
-                        }}
-                      >
-                        {SPENDING_PERSONALITY_LABELS[p].slice(0, 2)}
-                      </button>
-                    ))}
-                  </div>
+                  {!isReverseInspection ? (
+                    <div className="flex items-center gap-1">
+                      {(["frugal", "rational", "indulgent", "impulsive"] as const).map(p => (
+                        <button
+                          key={p}
+                          type="button"
+                          onClick={() => {
+                            updateSpendingProfileManually(hot.id, {
+                              personality: p,
+                              stockupTendency: p === "impulsive" ? "high" : p === "frugal" ? "low" : "medium",
+                            });
+                            setSpendingVersion(v => v + 1);
+                            flashToast(`已切换为${SPENDING_PERSONALITY_LABELS[p]}`);
+                          }}
+                          className="ts-10 px-1.5 py-0.5 rounded-md border"
+                          style={{
+                            background: sp.personality === p ? "var(--c-icon-active)" : "var(--c-card)",
+                            color: sp.personality === p ? "#fff" : "var(--c-text)",
+                            borderColor: sp.personality === p ? "transparent" : "var(--c-card-border)",
+                          }}
+                        >
+                          {SPENDING_PERSONALITY_LABELS[p].slice(0, 2)}
+                        </button>
+                      ))}
+                    </div>
+                  ) : null}
                 </div>
               </div>
             );
           })()}
         </section>
+
+        {extraActionSlot}
 
         {/* ── 快捷入口（仅 user 自己钱包可用） ── */}
         {!readOnly ? (

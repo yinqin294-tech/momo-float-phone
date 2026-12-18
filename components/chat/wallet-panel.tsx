@@ -12,11 +12,24 @@ type WalletPanelProps = {
   onBack: () => void;
   /** 可选默认展示的账户 ID（例如从某角色聊天设置一键打开该角色钱包） */
   initialAccountId?: string;
-  /** 是否处于角色反查手机查看模式：强制仅展示用户本人钱包，隐藏角色切换栏，并强制校验密码 */
+  /** 反查手机锁定的被查用户账户 ID（严格隔离多用户） */
+  lockedAccountId?: string;
+  /** 是否处于角色反查手机查看模式：强制仅展示被查用户钱包，隐藏角色切换栏，并强制校验密码 */
   isReverseInspection?: boolean;
+  /** 反查手机内点击金融中心入口时的跳转回调 */
+  onOpenFinance?: () => void;
+  /** 顶部资产卡下方的附加互动插槽（如角色主动向用户转账） */
+  extraActionSlot?: React.ReactNode;
 };
 
-export function WalletPanel({ onBack, initialAccountId, isReverseInspection = false }: WalletPanelProps) {
+export function WalletPanel({
+  onBack,
+  initialAccountId,
+  lockedAccountId,
+  isReverseInspection = false,
+  onOpenFinance,
+  extraActionSlot,
+}: WalletPanelProps) {
   const characters = useMemo(() => loadCharacters(), []);
   const [activeUserTick, setActiveUserTick] = useState(0);
   const activeActor = useMemo(() => {
@@ -45,7 +58,7 @@ export function WalletPanel({ onBack, initialAccountId, isReverseInspection = fa
     };
   }, []);
 
-  const effectiveAccountId = isReverseInspection ? activeUserAccountId : selectedAccountId;
+  const effectiveAccountId = isReverseInspection ? (lockedAccountId || activeUserAccountId) : selectedAccountId;
   const isUser = effectiveAccountId === activeUserAccountId;
   const activeUserLabel = activeActor.ownerIdentity?.name?.trim()
     ? `我的钱包 · ${activeActor.ownerIdentity.name.trim()}`
@@ -118,6 +131,8 @@ export function WalletPanel({ onBack, initialAccountId, isReverseInspection = fa
         readOnly={!isUser || isReverseInspection}
         isReverseInspection={isReverseInspection}
         topHeaderExtra={accountSwitcher}
+        onOpenFinance={onOpenFinance}
+        extraActionSlot={extraActionSlot}
       />
     </PageShell>
   );

@@ -72,6 +72,8 @@ type FinanceBankTabProps = {
   hot: AccountHotState;
   fin: AccountFinanceHot;
   readOnly: boolean;
+  /** 反查手机视角：默认完全隐藏未解锁的私房卡（不暴露卡片、张数和余额），且隐藏重新整理入口 */
+  isReverseInspection?: boolean;
   onChanged: (msg?: string) => void;
 };
 
@@ -86,11 +88,21 @@ export function FinanceBankTab({
   hot,
   fin,
   readOnly,
+  isReverseInspection = false,
   onChanged,
 }: FinanceBankTabProps) {
   const bank = useMemo(() => loadBankProfile(), [fin.updatedAt]);
   const quota = useMemo(() => computeLoanQuotaSummary(accountId), [accountId, hot.updatedAt, fin.updatedAt]);
-  const demandTotal = computeAccountDemandTotal(fin);
+  const displayedBankCards = useMemo(
+    () =>
+      isReverseInspection
+        ? fin.bankCards.filter(card => !isPrivateStashCard(card) || Boolean(card.discovered))
+        : fin.bankCards,
+    [fin.bankCards, isReverseInspection],
+  );
+  const demandTotal = isReverseInspection
+    ? displayedBankCards.reduce((sum, card) => sum + Math.max(0, Math.round(card.demandBalance || 0)), 0)
+    : computeAccountDemandTotal(fin);
   const termTotal = computeAccountTermTotal(fin);
   const creditInfo = CREDIT_BADGE[fin.creditImpression] || CREDIT_BADGE.good;
 
@@ -405,23 +417,25 @@ export function FinanceBankTab({
                 <span className="ts-10 px-2 py-0.5 rounded-full bg-[var(--c-input)] font-semibold">
                   {hot.tierLabel || "常规客户"}
                 </span>
-                {fin.bankCards.some(c => c.cardTier === "black" || /黑卡|黑金|私行|无限/.test(c.cardLabel)) ? (
+                {displayedBankCards.some(c => c.cardTier === "black" || /黑卡|黑金|私行|无限/.test(c.cardLabel)) ? (
                   <span className="ts-10 px-2 py-0.5 rounded-full font-bold bg-[#18181b] text-[#f5d08a] inline-flex items-center gap-0.5">
                     <Crown size={10} /> 黑卡贵宾
                   </span>
                 ) : null}
               </div>
               <div className="ts-11 opacity-65 mt-0.5">
-                开户行：{bank.bankName} · 持有 {fin.bankCards.length} 张银行卡 · 定期 {activeTerms.length} 笔 · 贷款 {activeLoans.length} 笔
+                开户行：{bank.bankName} · 持有 {displayedBankCards.length} 张银行卡 · 定期 {activeTerms.length} 笔 · 贷款 {activeLoans.length} 笔
               </div>
             </div>
-            <button
-              type="button"
-              onClick={() => setShowReorgConfirm(true)}
-              className="px-2.5 py-1.5 rounded-xl bg-[var(--c-input)] ts-11 font-semibold text-[var(--c-icon-active)] shrink-0"
-            >
-              重新整理
-            </button>
+            {!isReverseInspection ? (
+              <button
+                type="button"
+                onClick={() => setShowReorgConfirm(true)}
+                className="px-2.5 py-1.5 rounded-xl bg-[var(--c-input)] ts-11 font-semibold text-[var(--c-icon-active)] shrink-0"
+              >
+                重新整理
+              </button>
+            ) : null}
           </div>
           <div className="grid grid-cols-3 gap-2">
             <div className="rounded-2xl bg-[var(--c-input)] px-2.5 py-2">
@@ -514,7 +528,7 @@ export function FinanceBankTab({
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-1.5 ts-14 font-bold text-[var(--c-text-title)]">
             <CreditCard size={15} className="text-[var(--c-icon-active)]" />
-            名下银行卡（{fin.bankCards.length} 张）
+            名下银行卡（{displayedBankCards.length} 张）
           </div>
           {!readOnly ? (
             <button
@@ -593,7 +607,7 @@ export function FinanceBankTab({
           </div>
         ) : null}
 
-        {fin.bankCards.map(card => {
+        {displayedBankCards.map(card => {
           const isBlack = card.cardTier === "black" || /黑卡|黑金|百夫长|私行|无限/.test(card.cardLabel);
           const isPlatinum = !isBlack && (card.cardTier === "platinum" || /白金|尊享|钻石/.test(card.cardLabel));
           const isStash = isPrivateStashCard(card);
