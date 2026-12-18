@@ -90,9 +90,66 @@ import {
 export const WORLD_TIMELINE_UPDATED_EVENT = "world-timeline-updated";
 
 const CHAT_CHANGE_DEBOUNCE_MS = 1600;
-const FALLBACK_DEFAULT_MINUTES = 30;
-const MAX_ROLLING_WINDOW_HARD_CAP = 360;
-const MIN_BLOCK_MINUTES = 5;
+const FALLBACK_DEFAULT_MINUTES = 45;
+const MAX_ROLLING_WINDOW_HARD_CAP = 480;
+const MAX_STABLE_RENEW_MINUTES = 720;
+const MIN_BLOCK_MINUTES = 10;
+
+function floorToMinuteMs(ms: number): number {
+  return Math.floor(ms / 60_000) * 60_000;
+}
+
+/** 保证每条日程块至少有可读的自然生活叙述，避免详情页空框或只剩标题 */
+export function buildDefaultEventNarrative(params: {
+  title: string;
+  locationName?: string;
+  activityState: WorldActivityState;
+  fromLocationName?: string;
+  isNap?: boolean;
+  subSteps?: CalendarScheduleItem["subSteps"];
+}): string {
+  const loc = params.locationName?.trim() || "";
+  const title = params.title?.trim() || "日常活动";
+  if (params.activityState === "sleeping") {
+    if (params.isNap || /午睡|小憩|午休/.test(title)) {
+      return loc ? `在${loc}小睡片刻，闭目养神补充精力。` : "小睡片刻，闭目养神补充精力。";
+    }
+    return loc ? `在${loc}安稳入睡，保持安静休息到天亮。` : "安稳入睡，保持安静休息到天亮。";
+  }
+  if (params.activityState === "working") {
+    return loc
+      ? `在${loc}专注推进「${title}」，按既定节奏处理手头事务。`
+      : `专注推进「${title}」，按既定节奏处理手头事务。`;
+  }
+  if (params.activityState === "moving") {
+    if (params.fromLocationName && loc && params.fromLocationName !== loc) {
+      return `从${params.fromLocationName}出发前往${loc}，正在路上通行。`;
+    }
+    return loc ? `正在前往${loc}的路上，按行程顺利推进。` : `正在「${title}」途中，按行程推进。`;
+  }
+  if (params.subSteps && params.subSteps.length > 1) {
+    const stepSummary = params.subSteps.slice(0, 3).map(s => s.title).join(" → ");
+    return loc
+      ? `在${loc}一带进行「${title}」，大致经过：${stepSummary}。`
+      : `进行「${title}」，大致经过：${stepSummary}。`;
+  }
+  if (params.activityState === "home") {
+    return loc
+      ? `在${loc}放松休整，进行「${title}」，按自己的节奏度过这段时间。`
+      : `在家放松休整，进行「${title}」，按自己的节奏度过这段时间。`;
+  }
+  return loc
+    ? `在${loc}进行「${title}」，按计划自然推进。`
+    : `进行「${title}」，按计划自然推进。`;
+}
+
+function buildDefaultMoodNote(activityState: WorldActivityState): string {
+  if (activityState === "sleeping") return "安稳平静";
+  if (activityState === "working") return "专注平稳";
+  if (activityState === "moving") return "平静赶路";
+  if (activityState === "home") return "轻松舒展";
+  return "状态平稳";
+}
 
 let schedulerRunning = false;
 let lastTickAt: string | null = null;
@@ -439,15 +496,127 @@ export function estimateTravelMinutesBetweenNodes(
   return 12;
 }
 
-// ── 2. 稳定状态零调用续约判断 ──────────────────────────────────────────────────
+// ── 2. 稳定状态零调用续约判断（直接续约到起床 / 午休 / 下班时间，绝不切成小段） ──
 
-/** 判断一个末尾日程块是否属于「稳定状态」可由代码直接零调用续约 */
+/** 按角色作息底色与当天是否周末/节假日，推导次日或当日的自然起床时间（小时/分钟） */
+function resolveWakeUpClock(lifeState: CharacterLifeState, refDate: Date): { hour: number; minute: number } {
+  const wakeDay = new Date(refDate);
+  if (refDate.getHours() >= 20) {
+    wakeDay.setDate(wakeDay.getDate() + 1);
+  }
+  const dayCtx = getRealCalendarDayContext(formatIsoDate(wakeDay));
+  const isRestDay = dayCtx.dayType === "weekend" || dayCtx.dayType === "legal_holiday";
+  const rhythm = `${lifeState.profile?.rhythmHint || ""} ${lifeState.profile?.roleSummary || ""}`;
+
+  let totalMinutes = isRestDay ? 8 * 60 + 30 : 7 * 60 + 30; // 工作日默认 07:30，周末/节假日默认 08:30
+  if (/早起|自律|晨跑|早睡|医生|教师|学生/.test(rhythm)) {
+    totalMinutes -= 30;
+  } else if (/夜猫|晚睡|赖床|熬夜|自由职业|夜班/.test(rhythm)) {
+    totalMinutes += 60;
+  }
+  totalMinutes = Math.max(6 * 60, Math.min(10 * 60 + 30, totalMinutes));
+  return { hour: Math.floor(totalMinutes / 60), minute: totalMinutes % 60 };
+}
+
+/** 按角色作息底色推导常规下班时间 */
+function resolveOffWorkClock(lifeState: CharacterLifeState): { hour: number; minute: number } {
+  const rhythm = `${lifeState.profile?.rhythmHint || ""} ${lifeState.profile?.roleSummary || ""}`;
+  if (/早下班|准点下班|清闲|学生/.test(rhythm)) return { hour: 17, minute: 30 };
+  if (/加班|工作狂|忙碌|高管|创业|程序员/.test(rhythm)) return { hour: 19, minute: 0 };
+  return { hour: 18, minute: 0 };
+}
+
+/** 计算指定稳定状态的目标自然结束时刻（毫秒）；返回 null 表示当前不在可续约稳定区间 */
+export function resolveStableTargetEndMs(
+  state: WorldActivityState,
+  title: string,
+  lifeState: CharacterLifeState,
+  refDate: Date,
+  existingStableUntil?: string,
+): { targetEndMs: number; reason: string } | null {
+  const refMs = floorToMinuteMs(refDate.getTime());
+  const hour = refDate.getHours();
+  const min = refDate.getMinutes();
+
+  // 若事件本身已声明明确的 stableUntil 且尚未到达，直接续约至该时刻
+  if (existingStableUntil) {
+    const untilMs = floorToMinuteMs(Date.parse(existingStableUntil));
+    if (Number.isFinite(untilMs) && untilMs - refMs >= 10 * 60_000 && untilMs - refMs <= MAX_STABLE_RENEW_MINUTES * 60_000) {
+      return { targetEndMs: untilMs, reason: "explicit_stable_until" };
+    }
+  }
+
+  // 1) 睡眠稳定态：夜间一次性续约到自然起床时间；午睡一次性续约到 14:00（不切片）
+  if (state === "sleeping") {
+    const wake = resolveWakeUpClock(lifeState, refDate);
+    const inNightSleep = hour >= 21 || hour < wake.hour || (hour === wake.hour && min < wake.minute - 10);
+    if (inNightSleep) {
+      const target = new Date(refMs);
+      if (hour >= 21) target.setDate(target.getDate() + 1);
+      target.setHours(wake.hour, wake.minute, 0, 0);
+      if (target.getTime() - refMs >= 10 * 60_000) {
+        return { targetEndMs: target.getTime(), reason: "sleeping_until_wake" };
+      }
+    }
+    // 午睡 / 小憩：12:00 ~ 14:15 一次性续到 14:00（最长不超过 14:30）
+    if (hour >= 12 && (hour < 14 || (hour === 14 && min < 15))) {
+      const target = new Date(refMs);
+      target.setHours(14, 0, 0, 0);
+      if (target.getTime() - refMs < 15 * 60_000) {
+        target.setHours(14, 30, 0, 0);
+      }
+      if (target.getTime() - refMs >= 10 * 60_000) {
+        return { targetEndMs: target.getTime(), reason: "nap_until_afternoon" };
+      }
+    }
+    return null;
+  }
+
+  // 2) 上班 / 上课 / 专注办公 / 值班 / 拍戏 / 排练：一次性续约到午休或下班时间
+  const isStableWork =
+    state === "working"
+    || /上班|办公|长会议|开会|上课|自习|值班|拍戏|排练|写代码|赶稿|专注工作/.test(title);
+  if (isStableWork) {
+    // 上午工作/上课（08:00 ~ 11:45）→ 续约到 12:00 午休
+    if (hour >= 8 && (hour < 11 || (hour === 11 && min <= 45))) {
+      const noon = new Date(refMs);
+      noon.setHours(12, 0, 0, 0);
+      if (noon.getTime() - refMs >= 10 * 60_000) {
+        return { targetEndMs: noon.getTime(), reason: "working_until_noon" };
+      }
+    }
+    // 下午工作/上课（13:00 ~ 下班前 15 分钟）→ 续约到下班时间
+    const offWork = resolveOffWorkClock(lifeState);
+    const offWorkMinutes = offWork.hour * 60 + offWork.minute;
+    const curMinutes = hour * 60 + min;
+    if (curMinutes >= 13 * 60 && curMinutes <= offWorkMinutes - 15) {
+      const target = new Date(refMs);
+      target.setHours(offWork.hour, offWork.minute, 0, 0);
+      if (target.getTime() - refMs >= 10 * 60_000) {
+        return { targetEndMs: target.getTime(), reason: "working_until_offwork" };
+      }
+    }
+    // 晚间加班 / 晚自习 / 夜班（19:00 ~ 21:45）→ 续约到 22:00
+    if (/加班|晚自习|夜班|值班/.test(title) && hour >= 19 && (hour < 21 || (hour === 21 && min <= 45))) {
+      const target = new Date(refMs);
+      target.setHours(22, 0, 0, 0);
+      if (target.getTime() - refMs >= 10 * 60_000) {
+        return { targetEndMs: target.getTime(), reason: "overtime_until_finish" };
+      }
+    }
+    return null;
+  }
+
+  return null;
+}
+
+/** 判断一个末尾日程块是否属于「稳定状态」可由代码直接零调用续约到自然结束时刻（不切成小段） */
 export function isStableRenewableBlock(
   lastBlock: CalendarScheduleItem | null,
   lifeState: CharacterLifeState,
-  now: Date,
+  refTime: Date,
   economyMode = false,
-): { renewable: boolean; extendMinutes: number; reason?: string } {
+): { renewable: boolean; extendMinutes: number; targetEndMs?: number; reason?: string } {
   if (!lastBlock) return { renewable: false, extendMinutes: 0 };
 
   // 有未消化的聊天锚点、聊天口述状况或活跃突发事件时，交由 AI 决定转折而非盲目续约
@@ -460,36 +629,32 @@ export function isStableRenewableBlock(
 
   const state = inferActivityState(lastBlock);
   const title = lastBlock.title || "";
-  const hour = now.getHours();
+  const refMs = floorToMinuteMs(refTime.getTime());
 
-  // 1) 睡眠稳定期：深夜至早晨（22:00 ~ 07:30），直接代码续约，零 AI 调用
-  if (state === "sleeping") {
-    const inNightSleepWindow = hour >= 22 || hour < 7 || (hour === 7 && now.getMinutes() < 30);
-    if (inNightSleepWindow) {
-      return { renewable: true, extendMinutes: economyMode ? 30 : 25, reason: "sleeping_stable" };
-    }
-    // 午睡最多续一小段
-    if (hour >= 12 && hour < 14) {
-      return { renewable: true, extendMinutes: 15, reason: "nap_stable" };
-    }
-    return { renewable: false, extendMinutes: 0, reason: "wake_up_transition" };
+  // 1 & 2) 睡眠、上班/上课/值班/长途行程：一次性续约至起床 / 午休 / 下班 / stableUntil
+  const resolved = resolveStableTargetEndMs(state, title, lifeState, refTime, lastBlock.stableUntil);
+  if (resolved) {
+    const extendMinutes = Math.max(MIN_BLOCK_MINUTES, Math.round((resolved.targetEndMs - refMs) / 60_000));
+    return {
+      renewable: true,
+      extendMinutes,
+      targetEndMs: resolved.targetEndMs,
+      reason: resolved.reason,
+    };
   }
 
-  // 2) 上班 / 上课 / 长会议 / 专注办公稳定期：在常规工作时段内自动续约
-  const isLongWorkOrMeeting =
-    state === "working"
-    || /上班|办公|长会议|开会|上课|自习|值班|拍戏|排练|写代码|赶稿/.test(title);
-  if (isLongWorkOrMeeting) {
-    const inWorkSlot = (hour >= 9 && hour < 11) || (hour >= 14 && hour < 17);
-    if (inWorkSlot) {
-      return { renewable: true, extendMinutes: economyMode ? 30 : 20, reason: "working_stable" };
-    }
-    return { renewable: false, extendMinutes: 0, reason: "work_slot_boundary" };
-  }
-
-  // 3) 省钱模式下：居家休闲块若还未满 60 分钟且处于同一块，适度续约一次
+  // 3) 省钱模式下：居家休整块若尚未续约过，一次性延至下一个自然节点（最多 90 分钟）
   if (economyMode && state === "home" && lastBlock.blockSource !== "renew") {
-    return { renewable: true, extendMinutes: 20, reason: "economy_home_renew" };
+    const hour = refTime.getHours();
+    const target = new Date(refMs + 90 * 60_000);
+    // 不越过常规饭点或夜间睡眠点
+    if (hour < 12 && target.getHours() >= 12) target.setHours(12, 0, 0, 0);
+    else if (hour < 18 && target.getHours() >= 18) target.setHours(18, 0, 0, 0);
+    else if (hour < 23 && target.getHours() >= 23) target.setHours(23, 0, 0, 0);
+    const ext = Math.round((target.getTime() - refMs) / 60_000);
+    if (ext >= 20) {
+      return { renewable: true, extendMinutes: ext, targetEndMs: target.getTime(), reason: "economy_home_renew" };
+    }
   }
 
   return { renewable: false, extendMinutes: 0 };
@@ -502,14 +667,15 @@ function splitRangeByMidnight(
   endMs: number,
 ): Array<{ date: string; startTime: string; endTime: string; startAt: string; endAt: string }> {
   const segments: Array<{ date: string; startTime: string; endTime: string; startAt: string; endAt: string }> = [];
-  let cursor = startMs;
-  while (cursor < endMs) {
+  let cursor = floorToMinuteMs(startMs);
+  const safeEnd = Math.max(cursor + 60_000, floorToMinuteMs(endMs));
+  while (cursor < safeEnd) {
     const curDate = new Date(cursor);
     const dateIso = formatIsoDate(curDate);
     const nextDayStart = new Date(curDate.getFullYear(), curDate.getMonth(), curDate.getDate() + 1, 0, 0, 0, 0).getTime();
-    const segEnd = Math.min(endMs, nextDayStart);
+    const segEnd = Math.min(safeEnd, nextDayStart);
     const startTime = formatHHMM(curDate);
-    // 跨午夜段截至 23:59，次日从 00:00 接续
+    // 跨午夜段截至 23:59（endAt 精确到次日 00:00:00），次日从 00:00 接续，避免 23:59-00:00 盲区
     const endTime = segEnd === nextDayStart ? "23:59" : formatHHMM(new Date(segEnd));
     if (isCalendarTimeRangeAllowed(startTime, endTime)) {
       segments.push({
@@ -519,6 +685,10 @@ function splitRangeByMidnight(
         startAt: new Date(cursor).toISOString(),
         endAt: new Date(segEnd).toISOString(),
       });
+    } else if (startTime === "23:59" && segEnd === nextDayStart && safeEnd > nextDayStart) {
+      // 恰好卡在 23:59 跨越午夜，直接进入次日 00:00 段，不丢失后续事件
+      cursor = nextDayStart;
+      continue;
     }
     cursor = segEnd;
   }
@@ -541,6 +711,7 @@ function makeScheduleItemsFromWindow(params: {
   moodNote?: string;
   isSuddenEvent?: boolean;
   subSteps?: CalendarScheduleItem["subSteps"];
+  stableUntil?: string;
 }): CalendarScheduleItem[] {
   const nowIso = new Date().toISOString();
   const segments = splitRangeByMidnight(params.startMs, params.endMs);
@@ -548,6 +719,15 @@ function makeScheduleItemsFromWindow(params: {
   const resolvedMovingLocation = params.activityState === "moving"
     ? findRoadNameBetweenNodes(params.fromNode, params.node)
     : params.node.name;
+
+  const ensuredDetail = params.detail?.trim() || buildDefaultEventNarrative({
+    title: params.title,
+    locationName: params.node.name,
+    activityState: params.activityState,
+    fromLocationName: params.fromNode?.name,
+    subSteps: params.subSteps,
+  });
+  const ensuredMoodNote = params.moodNote?.trim() || buildDefaultMoodNote(params.activityState);
 
   return segments.map((seg, idx) => ({
     id: `wt_${Date.now()}_${Math.random().toString(36).slice(2, 7)}_${idx}`,
@@ -568,7 +748,7 @@ function makeScheduleItemsFromWindow(params: {
       }
       : {}),
     title: params.title.slice(0, 40),
-    emoji: sanitizeScheduleEmoji(params.emoji || (params.activityState === "moving" ? "🚶" : undefined)),
+    emoji: sanitizeScheduleEmoji(params.emoji || (params.activityState === "moving" ? "🚶" : params.activityState === "sleeping" ? "💤" : undefined)),
     colorKey: pickScheduleColorKey(`${seg.date}-${seg.startTime}-${params.title}`),
     source: "generated",
     blockSource: params.blockSource,
@@ -578,27 +758,32 @@ function makeScheduleItemsFromWindow(params: {
     eventTag: idx === 0 ? (params.eventTag ?? null) : null,
     kind: params.isSuddenEvent || params.eventTag ? "event" : "activity",
     importanceTier: params.isSuddenEvent || params.eventTag ? "notable" : "routine",
-    detail: params.detail,
-    ...(params.moodNote ? { moodNote: params.moodNote } : {}),
+    detail: ensuredDetail,
+    moodNote: ensuredMoodNote,
     ...(params.isSuddenEvent ? { isSuddenEvent: true } : {}),
     ...(idx === 0 && params.subSteps?.length ? { subSteps: params.subSteps } : {}),
+    ...(params.stableUntil ? { stableUntil: params.stableUntil } : {}),
     createdAt: nowIso,
     updatedAt: nowIso,
   }));
 }
 
 /**
- * 核心代码校验器：
- * 1. 绝不写入 <= cutoffMs 的过去部分；
+ * 核心代码校验器（以「完整事件」为单位）：
+ * 1. 绝不写入 <= cutoffMs 的过去部分，起始时刻精确对齐分钟；
  * 2. 地点强校验为已有节点池中的节点；
- * 3. 总时长受 windowMaxMinutes 硬约束（最多 30 分钟；若需补移动块则确保移动时间真实合理）；
- * 4. 跨节点移动且未给足路程时间时，自动前置「移动中」块并顺延目标活动；
- * 5. 事件标签强度严格限幅 1~3。
+ * 3. 时长由 AI 按现实估算，代码只做 [minEventMinutes, maxEventMinutes] 上下限夹取；
+ *    若事件属于睡觉/上班等稳定状态，自动补全到自然起床/午休/下班时间，不切碎；
+ * 4. 跨节点通勤自动折叠为该事件的第一个 subStep（保留地图移动动画），不再拆出独立顶层块；
+ * 5. 若 AI 误返回多段过短同类块，自动合并为同一事件，并确保每条事件都有完整 detail 叙述；
+ * 6. 事件标签强度严格限幅 1~3。
  */
 export function validateAndAdjustProposedBlocks(params: {
   cutoffMs: number;
   startFromMs: number;
   windowMaxMinutes: number;
+  minEventMinutes?: number;
+  lifeState?: CharacterLifeState;
   previousNode: WorldLocationNode;
   nodes: WorldLocationNode[];
   proposed: RawAiTimelineBlock[];
@@ -610,25 +795,90 @@ export function validateAndAdjustProposedBlocks(params: {
   emittedEventTags: Array<{ tag: WorldScheduleEventTag; node: WorldLocationNode; timestamp: string }>;
   reason?: string;
 } {
-  const safeMaxWindow = Math.max(MIN_BLOCK_MINUTES, Math.min(MAX_ROLLING_WINDOW_HARD_CAP, Math.round(params.windowMaxMinutes)));
-  const startCursor = Math.max(params.cutoffMs, params.startFromMs);
+  const safeMinEvent = Math.max(
+    MIN_BLOCK_MINUTES,
+    Math.min(120, Math.round(params.minEventMinutes ?? 30)),
+  );
+  const safeMaxEvent = Math.max(
+    safeMinEvent,
+    Math.min(MAX_ROLLING_WINDOW_HARD_CAP, Math.round(params.windowMaxMinutes)),
+  );
+  const startCursor = floorToMinuteMs(Math.max(params.cutoffMs, params.startFromMs));
 
   if (!Array.isArray(params.proposed) || params.proposed.length === 0) {
     return { valid: false, items: [], emittedEventTags: [], reason: "empty_blocks" };
   }
 
+  // 若 AI 误拆了多段同类/短块，先在原始层合并相邻过短同类事件，保证以「完整事件」落地
+  const validRawList = params.proposed.filter(b => Boolean(String(b.activity || "").trim()));
+  if (validRawList.length === 0) {
+    return { valid: false, items: [], emittedEventTags: [], reason: "empty_blocks" };
+  }
+
+  const normalizedProposed: RawAiTimelineBlock[] = [];
+  for (const raw of validRawList.slice(0, 4)) {
+    if (normalizedProposed.length === 0) {
+      normalizedProposed.push({ ...raw, subSteps: raw.subSteps ? [...raw.subSteps] : undefined });
+      continue;
+    }
+    const prev = normalizedProposed[normalizedProposed.length - 1];
+    const prevDur = Math.round(Number(prev.durationMinutes) || safeMinEvent);
+    const curDur = Math.round(Number(raw.durationMinutes) || safeMinEvent);
+    const prevState = normalizeActivityState(prev.activityState, String(prev.activity || ""));
+    const curState = normalizeActivityState(raw.activityState, String(raw.activity || ""));
+    const shouldMerge =
+      params.blockSource === "rolling"
+      || prevState === curState && (prevDur < safeMinEvent || curDur < safeMinEvent || prevState === "sleeping" || prevState === "working");
+
+    if (shouldMerge && (prevDur + curDur) <= safeMaxEvent) {
+      const mergedSteps: RawAiSubStep[] = prev.subSteps?.length
+        ? [...prev.subSteps]
+        : [{
+          durationMinutes: prevDur,
+          title: String(prev.activity || "").trim(),
+          locationNodeId: prev.locationNodeId,
+          locationName: prev.locationName,
+          activityState: prevState,
+        }];
+      if (raw.subSteps?.length) {
+        mergedSteps.push(...raw.subSteps);
+      } else {
+        mergedSteps.push({
+          durationMinutes: curDur,
+          title: String(raw.activity || "").trim(),
+          locationNodeId: raw.locationNodeId,
+          locationName: raw.locationName,
+          activityState: curState,
+        });
+      }
+      const prevDetail = String(prev.detail || "").trim();
+      const curDetail = String(raw.detail || "").trim();
+      prev.durationMinutes = prevDur + curDur;
+      prev.subSteps = mergedSteps.slice(0, 8);
+      if (curDetail && curDetail !== prevDetail) {
+        prev.detail = prevDetail ? `${prevDetail}；${curDetail}`.slice(0, 220) : curDetail;
+      }
+      if (!prev.moodNote && raw.moodNote) prev.moodNote = raw.moodNote;
+      if (raw.isSuddenEvent) prev.isSuddenEvent = true;
+      if (!prev.eventTag && raw.eventTag) prev.eventTag = raw.eventTag;
+    } else {
+      normalizedProposed.push({ ...raw, subSteps: raw.subSteps ? [...raw.subSteps] : undefined });
+    }
+  }
+
+  // 滚动生成严格每次只落 1 件完整事件，不在单次调用里堆多条顶层日程
+  const blocksToCommit = params.blockSource === "rolling"
+    ? normalizedProposed.slice(0, 1)
+    : normalizedProposed.slice(0, 2);
+
   const items: CalendarScheduleItem[] = [];
   const emittedEventTags: Array<{ tag: WorldScheduleEventTag; node: WorldLocationNode; timestamp: string }> = [];
   let cursorMs = startCursor;
   let currentNode = params.previousNode;
-  let usedMinutes = 0;
 
-  for (const raw of params.proposed.slice(0, 4)) {
+  for (const raw of blocksToCommit) {
     const title = String(raw.activity || "").trim();
     if (!title) continue;
-
-    const remainingBudget = safeMaxWindow - usedMinutes;
-    if (remainingBudget < MIN_BLOCK_MINUTES) break;
 
     const targetNode = resolveLocationNode(params.nodes, raw.locationNodeId, raw.locationName, currentNode);
     const activityState = normalizeActivityState(raw.activityState, `${title} ${targetNode.name}`);
@@ -636,63 +886,81 @@ export function validateAndAdjustProposedBlocks(params: {
     const companions = Array.isArray(raw.companions)
       ? raw.companions.map(c => String(c || "").trim()).filter(Boolean).slice(0, 6)
       : undefined;
-    const requestedMin = Math.round(Number(raw.durationMinutes) || 15);
-    let durMin = Math.max(MIN_BLOCK_MINUTES, Math.min(remainingBudget, requestedMin));
 
-    // 路程校验：目标节点与当前所在节点不同且当前块不是 moving 时，自动核查并补足「移动」块
-    const travelMin = estimateTravelMinutesBetweenNodes(currentNode, targetNode);
-    if (travelMin > 0 && activityState !== "moving") {
-      const cappedTravel = Math.min(travelMin, params.allowTravelOverflow ? 45 : safeMaxWindow);
-      if (usedMinutes + cappedTravel <= safeMaxWindow || params.allowTravelOverflow) {
-        const moveEndMs = cursorMs + cappedTravel * 60_000;
-        items.push(
-          ...makeScheduleItemsFromWindow({
-            startMs: cursorMs,
-            endMs: moveEndMs,
-            title: `前往${targetNode.name}`,
-            node: targetNode,
-            fromNode: currentNode,
-            activityState: "moving",
-            availability: "available",
-            blockSource: params.blockSource,
-            companions,
-            emoji: "🚶",
-          }),
-        );
-        cursorMs = moveEndMs;
-        usedMinutes += cappedTravel;
-        currentNode = targetNode;
-        const leftAfterMove = safeMaxWindow - usedMinutes;
-        if (leftAfterMove < MIN_BLOCK_MINUTES) {
-          if (params.allowTravelOverflow) {
-            durMin = Math.min(durMin, 15);
-          } else {
-            // 本窗口都在路上，目标活动将在下一段滚动接续
-            break;
-          }
-        } else {
-          durMin = Math.min(durMin, leftAfterMove);
-        }
-      }
-    } else if (activityState === "moving" && travelMin > durMin) {
-      durMin = Math.min(params.allowTravelOverflow ? 45 : remainingBudget, travelMin);
+    // 路程估算：跨地点时把通勤折叠为本事件首个 subStep，不单独拆分顶层日程块
+    const travelMin = activityState !== "moving"
+      ? estimateTravelMinutesBetweenNodes(currentNode, targetNode)
+      : 0;
+    const cappedTravel = travelMin > 0 ? Math.min(travelMin, 60) : 0;
+
+    // 时长由 AI 按现实估算，代码仅做 [minEventMinutes, maxEventMinutes] 夹取
+    const aiRequestedMin = Math.round(Number(raw.durationMinutes) || Math.max(45, safeMinEvent));
+    let durMin = Math.max(safeMinEvent, Math.min(safeMaxEvent, aiRequestedMin));
+    if (activityState === "moving" && travelMin > durMin) {
+      durMin = Math.min(safeMaxEvent, travelMin);
+    }
+    if (cappedTravel > 0 && durMin < cappedTravel + 15) {
+      durMin = Math.min(params.allowTravelOverflow ? safeMaxEvent + cappedTravel : safeMaxEvent, cappedTravel + 20);
     }
 
-    const endMs = cursorMs + durMin * 60_000;
+    // 若该事件属于睡觉/上班稳定状态，直接一次性覆盖到自然起床/午休/下班时间，不切成短块
+    let stableUntil: string | undefined;
+    if (params.lifeState && (activityState === "sleeping" || activityState === "working")) {
+      const stableTarget = resolveStableTargetEndMs(activityState, title, params.lifeState, new Date(cursorMs));
+      if (stableTarget) {
+        const stableDur = Math.round((stableTarget.targetEndMs - cursorMs) / 60_000);
+        if (stableDur >= safeMinEvent && stableDur <= MAX_STABLE_RENEW_MINUTES) {
+          durMin = Math.max(durMin, stableDur);
+          stableUntil = new Date(cursorMs + durMin * 60_000).toISOString();
+        }
+      }
+    }
+
+    const endMs = floorToMinuteMs(cursorMs + durMin * 60_000);
     const eventTag = sanitizeEventTag(raw.eventTag);
 
-    // 解析并规整嵌套子步骤 subSteps（使同一主事件内部各阶段平滑推进，不额外调 AI）
+    // 整理子步骤 subSteps：跨节点移动自动前置为第一个子步骤，其余由 AI 提供的子步骤自然衔接
+    const rawStepsInput: RawAiSubStep[] = Array.isArray(raw.subSteps) ? [...raw.subSteps] : [];
+    const firstStepAlreadyMoving = rawStepsInput.length > 0 && normalizeActivityState(
+      rawStepsInput[0].activityState,
+      String(rawStepsInput[0].title || ""),
+    ) === "moving";
+
+    if (cappedTravel > 0 && !firstStepAlreadyMoving) {
+      rawStepsInput.unshift({
+        durationMinutes: cappedTravel,
+        title: `前往${targetNode.name}`,
+        locationNodeId: targetNode.id,
+        locationName: targetNode.name,
+        activityState: "moving",
+      });
+      if (rawStepsInput.length === 1) {
+        rawStepsInput.push({
+          durationMinutes: Math.max(10, durMin - cappedTravel),
+          title,
+          locationNodeId: targetNode.id,
+          locationName: targetNode.name,
+          activityState,
+        });
+      }
+    }
+
     let subSteps: CalendarScheduleItem["subSteps"];
-    if (Array.isArray(raw.subSteps) && raw.subSteps.length > 0) {
+    if (rawStepsInput.length > 0) {
       const builtSteps: NonNullable<CalendarScheduleItem["subSteps"]> = [];
       let stepCursor = cursorMs;
       let stepNode = currentNode;
-      for (const rawStep of raw.subSteps.slice(0, 8)) {
+      const slicedSteps = rawStepsInput.slice(0, 8);
+      for (let si = 0; si < slicedSteps.length; si += 1) {
+        const rawStep = slicedSteps[si];
         const sTitle = String(rawStep.title || "").trim().slice(0, 32);
         if (!sTitle || stepCursor >= endMs) continue;
         const leftMin = Math.max(1, Math.round((endMs - stepCursor) / 60_000));
-        const sDur = Math.max(2, Math.min(leftMin, Math.round(Number(rawStep.durationMinutes) || Math.ceil(leftMin / 2))));
-        const sEnd = Math.min(endMs, stepCursor + sDur * 60_000);
+        const isLastStep = si === slicedSteps.length - 1;
+        const sDur = isLastStep
+          ? leftMin
+          : Math.max(2, Math.min(leftMin, Math.round(Number(rawStep.durationMinutes) || Math.ceil(leftMin / Math.max(1, slicedSteps.length - si)))));
+        const sEnd = isLastStep ? endMs : Math.min(endMs, stepCursor + sDur * 60_000);
         const sNode = resolveLocationNode(params.nodes, rawStep.locationNodeId, rawStep.locationName, targetNode);
         const sState = normalizeActivityState(rawStep.activityState, `${sTitle} ${sNode.name}`);
         builtSteps.push({
@@ -718,11 +986,17 @@ export function validateAndAdjustProposedBlocks(params: {
     }
 
     const detailText = typeof raw.detail === "string" && raw.detail.trim()
-      ? raw.detail.trim().slice(0, 180)
-      : `${title}（@${targetNode.name}）`;
+      ? raw.detail.trim().slice(0, 220)
+      : buildDefaultEventNarrative({
+        title,
+        locationName: targetNode.name,
+        activityState,
+        fromLocationName: activityState === "moving" ? currentNode.name : undefined,
+        subSteps,
+      });
     const moodNoteText = typeof raw.moodNote === "string" && raw.moodNote.trim()
       ? raw.moodNote.trim().slice(0, 80)
-      : undefined;
+      : buildDefaultMoodNote(activityState);
 
     const created = makeScheduleItemsFromWindow({
       startMs: cursorMs,
@@ -740,6 +1014,7 @@ export function validateAndAdjustProposedBlocks(params: {
       moodNote: moodNoteText,
       isSuddenEvent: Boolean(raw.isSuddenEvent),
       subSteps,
+      stableUntil,
     });
     items.push(...created);
     if (eventTag) {
@@ -750,7 +1025,6 @@ export function validateAndAdjustProposedBlocks(params: {
       });
     }
     cursorMs = endMs;
-    usedMinutes += durMin;
     currentNode = targetNode;
   }
 
@@ -771,11 +1045,14 @@ function commitValidatedTimelineBlocks(params: {
   emittedEventTags?: Array<{ tag: WorldScheduleEventTag; node: WorldLocationNode; timestamp: string }>;
   eventSource?: "schedule" | "chat" | "story";
   clearPendingAnchors?: boolean;
+  minEventMinutes?: number;
   now?: Date;
 }): void {
   const now = params.now ?? new Date();
+  const minEventMinutes = params.minEventMinutes ?? loadWorldScheduleSettings().minEventMinutes;
   replaceCharacterFutureScheduleItems(params.characterId, params.cutoff, params.items, {
     preserveManualAndReminders: true,
+    minEventMinutes,
   });
 
   // 同步更新 lifeState.currentStatus 缓存，保证旧组件/聊天状态栏即时一致
@@ -831,7 +1108,7 @@ function commitValidatedTimelineBlocks(params: {
   notifyTimelineUpdated({ characterId: params.characterId });
 }
 
-// ── 5. 续约与降级兜底（0 次 AI 调用，永不留空档） ────────────────────────────────
+// ── 5. 续约、即时补覆与降级兜底（0 次 AI 调用，永不留空档，永不缺叙述） ─────────
 
 function applyDeterministicExtension(params: {
   characterId: string;
@@ -840,6 +1117,8 @@ function applyDeterministicExtension(params: {
   horizonEnd: Date | null;
   lastBlock: CalendarScheduleItem | null;
   extendMinutes: number;
+  targetEndMs?: number;
+  startFromMs?: number;
   blockSource: "renew" | "fallback";
 }): void {
   const nodes = buildWorldLocationNodesForCharacter(params.characterId);
@@ -850,18 +1129,47 @@ function applyDeterministicExtension(params: {
     last?.toLocationName || last?.location,
     nodes[0],
   );
-  const startMs = Math.max(params.now.getTime(), params.horizonEnd?.getTime() ?? params.now.getTime());
-  const durMin = Math.max(MIN_BLOCK_MINUTES, Math.min(MAX_ROLLING_WINDOW_HARD_CAP, Math.round(params.extendMinutes)));
-  const endMs = startMs + durMin * 60_000;
+  const rawStartMs = params.startFromMs
+    ?? (params.horizonEnd ? params.horizonEnd.getTime() : params.now.getTime());
+  const startMs = floorToMinuteMs(rawStartMs);
 
-  let activityState: WorldActivityState = last ? inferActivityState(last) : (params.now.getHours() >= 23 || params.now.getHours() < 7 ? "sleeping" : "home");
-  let title = last?.title || (activityState === "sleeping" ? "休息睡觉" : "在室内休整");
+  let endMs: number;
+  if (params.targetEndMs && Number.isFinite(params.targetEndMs) && params.targetEndMs > startMs + MIN_BLOCK_MINUTES * 60_000) {
+    const cappedTarget = Math.min(params.targetEndMs, startMs + MAX_STABLE_RENEW_MINUTES * 60_000);
+    endMs = floorToMinuteMs(cappedTarget);
+  } else {
+    const cap = params.blockSource === "renew" ? MAX_STABLE_RENEW_MINUTES : MAX_ROLLING_WINDOW_HARD_CAP;
+    const durMin = Math.max(MIN_BLOCK_MINUTES, Math.min(cap, Math.round(params.extendMinutes)));
+    endMs = floorToMinuteMs(startMs + durMin * 60_000);
+  }
+  // 确保覆盖到至少超过 now 若干分钟，避免落盘瞬间又落空
+  const minCoverEnd = floorToMinuteMs(params.now.getTime()) + MIN_BLOCK_MINUTES * 60_000;
+  if (endMs < minCoverEnd) {
+    endMs = minCoverEnd;
+  }
+
+  const refDate = new Date(startMs);
+  const isNightHour = refDate.getHours() >= 23 || refDate.getHours() < 6;
+  let activityState: WorldActivityState = last
+    ? inferActivityState(last)
+    : (isNightHour ? "sleeping" : "home");
+  let title = last?.title || (activityState === "sleeping" ? "就寝入睡" : "在室内休整");
   // 若上一块刚好是移动中，延长时自然落地为抵达后活动
   if (activityState === "moving") {
     activityState = fallbackNode.category === "home" ? "home" : fallbackNode.category === "work" ? "working" : "out";
     title = `在${fallbackNode.name}停留`;
   }
   const availability = normalizeAvailability(last?.availability, activityState);
+
+  const inheritedDetail = last && inferActivityState(last) === activityState && last.detail?.trim()
+    ? last.detail.trim()
+    : undefined;
+  const detail = inheritedDetail || buildDefaultEventNarrative({
+    title,
+    locationName: fallbackNode.name,
+    activityState,
+  });
+  const moodNote = last?.moodNote?.trim() || buildDefaultMoodNote(activityState);
 
   const items = makeScheduleItemsFromWindow({
     startMs,
@@ -873,9 +1181,12 @@ function applyDeterministicExtension(params: {
     blockSource: params.blockSource,
     companions: last?.companions,
     emoji: last?.emoji,
+    detail,
+    moodNote,
+    stableUntil: params.blockSource === "renew" ? new Date(endMs).toISOString() : undefined,
   });
 
-  // 续约/降级严格从 startMs 往后接续，不动过去与当前未走完的部分
+  // 续约/降级从 startMs 往后接续（若当天已有同名/同稳定态块，storage 会自动原地延长合并，绝不堆叠重复块）
   commitValidatedTimelineBlocks({
     characterId: params.characterId,
     characterName: params.characterName,
@@ -884,6 +1195,106 @@ function applyDeterministicExtension(params: {
     now: params.now,
   });
   recordWorldScheduleMetric(params.blockSource === "renew" ? "renew" : "fallback", 1, params.now);
+}
+
+/** 计算在当前时刻缺失覆盖时，应该从何时起补齐（消除跨午夜 00:00~00:07 等短缺口） */
+function resolveGapStartMs(lastBlock: CalendarScheduleItem | null, now: Date): number {
+  const nowFloor = floorToMinuteMs(now.getTime());
+  if (lastBlock) {
+    const lastRange = resolveBlockTimeRangeMs(lastBlock);
+    if (lastRange && lastRange.endMs <= nowFloor) {
+      const gapMin = (nowFloor - lastRange.endMs) / 60_000;
+      // 刚结束不久（<= 30 分钟，含跨午夜 23:59 → 00:07）：从上一块结束时刻无缝接续，彻底消除空白隙
+      if (gapMin <= 30) {
+        return floorToMinuteMs(lastRange.endMs);
+      }
+    }
+  }
+  // 凌晨 00:00~00:30 且今天尚无块：从 00:00 接起
+  if (now.getHours() === 0 && now.getMinutes() <= 30) {
+    const dayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0).getTime();
+    return dayStart;
+  }
+  return nowFloor;
+}
+
+/**
+ * 同步零调用即时覆盖检查：确保在凌晨跨午夜（如 00:07）或冷启动的瞬间，
+ * 处于睡眠/上班等稳定态或深夜空白期的角色立刻被代码续约覆盖，不必等待定时器或 AI 响应。
+ */
+export function ensureImmediateCoverageForEligibleCharacters(now = new Date()): number {
+  const settings = loadWorldScheduleSettings();
+  if (!settings.enabled) return 0;
+  const eligibleIds = listEligibleWorldScheduleCharacterIds();
+  if (eligibleIds.length === 0) return 0;
+  const charMap = new Map(loadCharacters().map(c => [c.id, c]));
+  let covered = 0;
+
+  for (const cid of eligibleIds) {
+    const active = getActiveScheduleBlockAt(cid, now);
+    if (active) continue;
+
+    const char = charMap.get(cid);
+    if (!char) continue;
+    const lifeState = loadCharacterLifeState(cid);
+    const lastBlock = getLatestScheduleBlockUpTo(cid, now);
+    const gapStartMs = resolveGapStartMs(lastBlock, now);
+    const stableCheck = isStableRenewableBlock(lastBlock, lifeState, new Date(gapStartMs), settings.economyMode);
+
+    if (stableCheck.renewable && stableCheck.targetEndMs && stableCheck.targetEndMs > now.getTime()) {
+      applyDeterministicExtension({
+        characterId: cid,
+        characterName: char.name,
+        now,
+        horizonEnd: new Date(gapStartMs),
+        startFromMs: gapStartMs,
+        lastBlock,
+        extendMinutes: stableCheck.extendMinutes,
+        targetEndMs: stableCheck.targetEndMs,
+        blockSource: "renew",
+      });
+      covered += 1;
+      continue;
+    }
+
+    // 深夜/凌晨（23:00 ~ 06:00）且完全无活跃块：直接由代码落地睡眠块至次日起床，保证 00:07 等时刻永不留空
+    const hour = now.getHours();
+    if ((hour >= 23 || hour < 6) && lifeState.pendingAnchors.length === 0 && lifeState.ongoingEvent?.status !== "active") {
+      const wakeTarget = resolveStableTargetEndMs("sleeping", "就寝入睡", lifeState, new Date(gapStartMs));
+      if (wakeTarget && wakeTarget.targetEndMs > now.getTime()) {
+        const homeNodes = buildWorldLocationNodesForCharacter(cid);
+        const homeNode = homeNodes.find(n => n.category === "home") ?? homeNodes[0];
+        const sleepStart = gapStartMs;
+        const sleepEnd = wakeTarget.targetEndMs;
+        const sleepItems = makeScheduleItemsFromWindow({
+          startMs: sleepStart,
+          endMs: sleepEnd,
+          title: lastBlock && inferActivityState(lastBlock) === "sleeping" ? lastBlock.title : "就寝入睡",
+          node: homeNode,
+          activityState: "sleeping",
+          availability: "unreachable",
+          blockSource: "renew",
+          emoji: "💤",
+          detail: lastBlock && inferActivityState(lastBlock) === "sleeping" && lastBlock.detail?.trim()
+            ? lastBlock.detail.trim()
+            : buildDefaultEventNarrative({ title: "就寝入睡", locationName: homeNode.name, activityState: "sleeping" }),
+          moodNote: lastBlock?.moodNote?.trim() || "安稳平静",
+          stableUntil: new Date(sleepEnd).toISOString(),
+        });
+        commitValidatedTimelineBlocks({
+          characterId: cid,
+          characterName: char.name,
+          cutoff: new Date(sleepStart),
+          items: sleepItems,
+          now,
+        });
+        recordWorldScheduleMetric("renew", 1, now);
+        covered += 1;
+      }
+    }
+  }
+
+  return covered;
 }
 
 // ── 6. LLM 批量滚动生成（合并调用 + 精简世界快照 + 重试 1 次 + 降级） ────────────
@@ -934,6 +1345,7 @@ function buildCompactBatchRollPrompt(
   candidates: BatchRollCandidate[],
   now: Date,
   windowMaxMinutes: number,
+  minEventMinutes: number,
   options?: { retryHint?: string; allowGlobalEvent?: boolean },
 ): string {
   const todayIso = formatIsoDate(now);
@@ -952,7 +1364,7 @@ function buildCompactBatchRollPrompt(
     const imprints = (c.lifeState.lifeImprints ?? []).map(i => i.text).join("；");
     return [
       `- id=${c.characterId}｜名=${c.characterName}｜人设=${c.personaBrief}`,
-      `  当前块=${c.lastBlock ? `${c.lastBlock.startTime}-${c.lastBlock.endTime} ${c.lastBlock.title}@${c.previousNode.name}(${c.previousNode.id})` : "无"}｜起始=${formatHHMM(new Date(c.startFromMs))}`,
+      `  上一事件=${c.lastBlock ? `${c.lastBlock.startTime}-${c.lastBlock.endTime} ${c.lastBlock.title}@${c.previousNode.name}(${c.previousNode.id})` : "无"}｜新事件起始=${formatHHMM(new Date(c.startFromMs))}`,
       `  心情=愉悦${mood.pleasure}/活力${mood.energy}｜待办锚点=${anchors || "无"}${imprints ? `｜人生烙印=${imprints}` : ""}`,
       c.suddenDirective ? `  突发事件裁定（必须严格服从代码裁定）：${c.suddenDirective.promptDirective}` : "",
       financeHints.length > 0 ? `  近期财务与市场参考素材（仅供参考，按情境自然采纳）：${financeHints.join("；")}` : "",
@@ -966,24 +1378,31 @@ function buildCompactBatchRollPrompt(
     : "无";
 
   const globalEventRule = options?.allowGlobalEvent
-    ? `5. 若认为此刻适合发生一条低频宏观/行业新闻或央行动向，可顺带在顶层输出可选字段 "globalEvent":{"type":"央行利率|行业新闻","summary":"不超过24字","industry?":"...","company?":"...","direction":"up|down|neutral","intensity":1|2|3}；无需触发时填 null。`
+    ? `6. 若认为此刻适合发生一条低频宏观/行业新闻或央行动向，可顺带在顶层输出可选字段 "globalEvent":{"type":"央行利率|行业新闻","summary":"不超过24字","industry?":"...","company?":"...","direction":"up|down|neutral","intensity":1|2|3}；无需触发时填 null。`
     : "";
 
   return [
-    `你是世界时间线调度器。请为下列角色规划从各自起始时刻往后的下一件完整主事项（由你按常识自主决定自然总时长，最多 ${windowMaxMinutes} 分钟；同一件事合并成 1 块，不要切碎）。`,
+    `你是世界时间线「事件」调度器。请以【完整事件】为单位，判断每个角色从「新事件起始」开始接下来自然要做的【下一件完整事件】，按现实生活估算它需要多久，并一次性生成该事件及其内部子步骤（subSteps）。`,
     `【世界快照】时间=${todayIso} ${formatHHMM(now)}｜日历=${dayCtx.summaryText}｜城市天气=${localCity}/${weather.label}｜近期世界事件=${eventLines}`,
+    `【常见事件现实耗时参考（请按人设与情境自然估算，代码仅做 ${minEventMinutes}~${windowMaxMinutes} 分钟上下限夹取）】`,
+    `- 洗漱整理/简单准备：20~35 分钟｜吃早餐/喝咖啡/买日常用品：30~45 分钟`,
+    `- 吃正餐（午饭/晚饭，含往返与点餐）：60~90 分钟｜通勤/短途出行：15~45 分钟（通常放进主事件的第一个 subStep）`,
+    `- 居家休闲/看剧/打游戏/阅读/做饭：60~150 分钟｜逛街/看电影/健身/聚会约会：90~180 分钟`,
+    `- 上班/上课/深度办公：120~240 分钟（进入后由代码自动续约至午休或下班，勿切碎）`,
+    `- 夜间就寝入睡：直接填 activityState="sleeping"（进入后由代码自动续约至次日起床，勿切碎也勿重复生成）`,
     `【角色状态与可用节点】\n${charSnapshots}`,
     `【硬性规则】`,
     `1. 只能从对应角色的「可选地点节点」中选择 locationNodeId，严禁编造不在列表里的地点。`,
-    `2. 每个角色输出 1 个主事项块（总时长 10~${windowMaxMinutes} 分钟）。若该主事项包含连贯小步骤（如吃午饭=开车去10分→买午饭20分→开车回10分→吃饭30分），请放进该块的 subSteps 数组，不要拆成多条顶层日程。`,
-    `3. 每块务必填写 detail（1~2句自然生活经过）和 moodNote（简短情绪）；activityState 仅限 home|out|moving|sleeping|working|other；availability 仅限 available|busy|unreachable。`,
-    `4. 严格服从每个角色的「突发事件裁定」：未触发时不要自行编造戏剧冲突；中/大事件触发、延续或收尾时填写 ongoingEventUpdate；大事件收尾时顺带输出一句 <=20 字的 lifeImprint；若事件涉及花销可提议 moneyProposal，涉及通知短信可提议 phoneNotice（均由代码校验）。`,
+    `2. 每个角色在 blocks 中严格只输出 1 个完整主事件（绝不把同一件事拆成多条顶层块）。若该事件有多个连贯阶段（如出门→办事/就餐→返回），全部放进该块的 subSteps 数组，日历只显示一条主事件。`,
+    `3. 自然承接「上一事件」，不要无故重复生成与上一事件完全同名同内容的事件。`,
+    `4. 必须填写 detail（1~2句具体生活经过与细节，严禁留空）和 moodNote（简短情绪）；activityState 仅限 home|out|moving|sleeping|working|other；availability 仅限 available|busy|unreachable。`,
+    `5. 严格服从每个角色的「突发事件裁定」：未触发时不要自行编造戏剧冲突；中/大事件触发、延续或收尾时填写 ongoingEventUpdate；大事件收尾时顺带输出一句 <=20 字的 lifeImprint；若事件涉及花销可提议 moneyProposal，涉及通知短信可提议 phoneNotice（均由代码校验）。`,
     globalEventRule,
     options?.retryHint ? `【上次校验未通过，请修正】${options.retryHint}` : "",
     `只输出严格 JSON，不要解释文字，格式如下：`,
     options?.allowGlobalEvent
-      ? `{"plans":[{"characterId":"...","blocks":[{"durationMinutes":60,"locationNodeId":"...","activity":"吃午饭","detail":"...","moodNote":"...","activityState":"out","availability":"available","companions":[],"emoji":"🍽️","isSuddenEvent":false,"subSteps":[{"durationMinutes":10,"title":"开车前往","locationNodeId":"...","activityState":"moving"}],"eventTag":null}],"ongoingEventUpdate":null,"lifeImprint":null,"moneyProposal":null,"phoneNotice":null,"moodDelta":null}],"globalEvent":null}`
-      : `{"plans":[{"characterId":"...","blocks":[{"durationMinutes":60,"locationNodeId":"...","activity":"吃午饭","detail":"...","moodNote":"...","activityState":"out","availability":"available","companions":[],"emoji":"🍽️","isSuddenEvent":false,"subSteps":[{"durationMinutes":10,"title":"开车前往","locationNodeId":"...","activityState":"moving"}],"eventTag":null}],"ongoingEventUpdate":null,"lifeImprint":null,"moneyProposal":null,"phoneNotice":null,"moodDelta":null}]}`,
+      ? `{"plans":[{"characterId":"...","blocks":[{"durationMinutes":75,"locationNodeId":"...","activity":"吃午饭","detail":"...","moodNote":"...","activityState":"out","availability":"available","companions":[],"emoji":"🍽️","isSuddenEvent":false,"subSteps":[{"durationMinutes":12,"title":"出发前往","locationNodeId":"...","activityState":"moving"},{"durationMinutes":50,"title":"点餐吃午饭","locationNodeId":"...","activityState":"out"},{"durationMinutes":13,"title":"散步返回","locationNodeId":"...","activityState":"moving"}],"eventTag":null}],"ongoingEventUpdate":null,"lifeImprint":null,"moneyProposal":null,"phoneNotice":null,"moodDelta":null}],"globalEvent":null}`
+      : `{"plans":[{"characterId":"...","blocks":[{"durationMinutes":75,"locationNodeId":"...","activity":"吃午饭","detail":"...","moodNote":"...","activityState":"out","availability":"available","companions":[],"emoji":"🍽️","isSuddenEvent":false,"subSteps":[{"durationMinutes":12,"title":"出发前往","locationNodeId":"...","activityState":"moving"},{"durationMinutes":50,"title":"点餐吃午饭","locationNodeId":"...","activityState":"out"},{"durationMinutes":13,"title":"散步返回","locationNodeId":"...","activityState":"moving"}],"eventTag":null}],"ongoingEventUpdate":null,"lifeImprint":null,"moneyProposal":null,"phoneNotice":null,"moodDelta":null}]}`,
   ].filter(Boolean).join("\n");
 }
 
@@ -991,6 +1410,7 @@ async function runBatchAiRoll(
   candidates: BatchRollCandidate[],
   now: Date,
   windowMaxMinutes: number,
+  minEventMinutes: number,
 ): Promise<{ rolledByAi: number; fallbackCount: number }> {
   const apiBundle = resolveWorldScheduleApiConfig(candidates.map(c => c.characterId));
   if (!apiBundle) {
@@ -1000,8 +1420,9 @@ async function runBatchAiRoll(
         characterName: c.characterName,
         now,
         horizonEnd: new Date(c.startFromMs),
+        startFromMs: c.startFromMs,
         lastBlock: c.lastBlock,
-        extendMinutes: Math.min(windowMaxMinutes, FALLBACK_DEFAULT_MINUTES),
+        extendMinutes: Math.max(minEventMinutes, Math.min(windowMaxMinutes, FALLBACK_DEFAULT_MINUTES)),
         blockSource: "fallback",
       });
     }
@@ -1014,9 +1435,9 @@ async function runBatchAiRoll(
 
   let globalEventEmittedInBatch = false;
   for (let attempt = 0; attempt < 2 && remaining.length > 0; attempt += 1) {
-    const retryHint = attempt === 1 ? "请返回合法 JSON，每个角色至少包含 1 个有效活动块，且 locationNodeId 必须来自可选节点。" : undefined;
+    const retryHint = attempt === 1 ? "请返回合法 JSON，每个角色输出 1 个完整事件块（含 detail 叙述），且 locationNodeId 必须来自可选节点。" : undefined;
     const allowGlobalEvent = attempt === 0 && !globalEventEmittedInBatch && canEmitGlobalWorldEventNow(now);
-    const prompt = buildCompactBatchRollPrompt(remaining, now, windowMaxMinutes, { retryHint, allowGlobalEvent });
+    const prompt = buildCompactBatchRollPrompt(remaining, now, windowMaxMinutes, minEventMinutes, { retryHint, allowGlobalEvent });
 
     let rawText = "";
     try {
@@ -1044,8 +1465,9 @@ async function runBatchAiRoll(
           characterName: c.characterName,
           now,
           horizonEnd: new Date(c.startFromMs),
+          startFromMs: c.startFromMs,
           lastBlock: c.lastBlock,
-          extendMinutes: Math.min(windowMaxMinutes, FALLBACK_DEFAULT_MINUTES),
+          extendMinutes: Math.max(minEventMinutes, Math.min(windowMaxMinutes, FALLBACK_DEFAULT_MINUTES)),
           blockSource: "fallback",
         });
         fallbackCount += 1;
@@ -1085,9 +1507,11 @@ async function runBatchAiRoll(
     for (const c of remaining) {
       const plan = plans.find(p => p.characterId === c.characterId) ?? (remaining.length === 1 ? plans[0] : undefined);
       const checked = validateAndAdjustProposedBlocks({
-        cutoffMs: now.getTime(),
+        cutoffMs: c.startFromMs,
         startFromMs: c.startFromMs,
         windowMaxMinutes,
+        minEventMinutes,
+        lifeState: c.lifeState,
         previousNode: c.previousNode,
         nodes: c.nodes,
         proposed: plan?.blocks ?? [],
@@ -1097,11 +1521,12 @@ async function runBatchAiRoll(
         commitValidatedTimelineBlocks({
           characterId: c.characterId,
           characterName: c.characterName,
-          cutoff: new Date(Math.max(now.getTime(), c.startFromMs)),
+          cutoff: new Date(c.startFromMs),
           items: checked.items,
           emittedEventTags: checked.emittedEventTags,
           eventSource: "schedule",
           clearPendingAnchors: true,
+          minEventMinutes,
           now,
         });
 
@@ -1202,8 +1627,9 @@ async function runBatchAiRoll(
       characterName: c.characterName,
       now,
       horizonEnd: new Date(c.startFromMs),
+      startFromMs: c.startFromMs,
       lastBlock: c.lastBlock,
-      extendMinutes: Math.min(windowMaxMinutes, FALLBACK_DEFAULT_MINUTES),
+      extendMinutes: Math.max(minEventMinutes, Math.min(windowMaxMinutes, FALLBACK_DEFAULT_MINUTES)),
       blockSource: "fallback",
     });
     fallbackCount += 1;
@@ -1212,7 +1638,7 @@ async function runBatchAiRoll(
   return { rolledByAi, fallbackCount };
 }
 
-// ── 7. 前台实时滚动 Tick 入口 ────────────────────────────────────────────────
+// ── 7. 前台事件驱动预取 Tick 入口（仅在当前事件快结束或存在覆盖缺口时触发） ───
 
 export async function rollWorldSchedulesTick(options?: {
   now?: Date;
@@ -1248,29 +1674,73 @@ export async function rollWorldSchedulesTick(options?: {
       const char = charMap.get(cid);
       if (!char) continue;
       const horizon = getTimelineHorizon(cid, now);
+      const lifeState = loadCharacterLifeState(cid);
 
-      // 只要剩余窗口大于预取提前量，无需任何操作
-      if (!options?.force && horizon.remainingMinutes > settings.prefetchLeadMinutes) {
+      // 触发时机（事件驱动而非固定时间窗口）：
+      // 1) 当前已有进行中事件，且其后已经预取好下一个事件 → 绝不重复生成
+      if (!options?.force && horizon.currentBlock && horizon.hasPrefetchedNext) {
+        continue;
+      }
+      // 2) 当前已有进行中事件，且距离该事件结束还超过 prefetchLeadMinutes → 等待快结束再预取下一个
+      if (!options?.force && horizon.currentBlock && horizon.currentRemainingMinutes > settings.prefetchLeadMinutes) {
         continue;
       }
 
-      const lifeState = loadCharacterLifeState(cid);
-      const lastBlock = horizon.lastBlock ?? getLatestScheduleBlockUpTo(cid, now);
+      const lastBlock = horizon.lastBlock ?? horizon.currentBlock ?? getLatestScheduleBlockUpTo(cid, now);
 
-      // 优先检查稳定状态零调用续约
-      const stableCheck = isStableRenewableBlock(lastBlock, lifeState, now, settings.economyMode);
-      if (stableCheck.renewable) {
+      // 新事件严格从上一个事件的结束时刻开始（若有缺口则从缺口起点接续，保证 00:07 等任意时刻都被覆盖）
+      const startFromMs = horizon.currentBlock && horizon.currentBlockEnd
+        ? floorToMinuteMs(horizon.currentBlockEnd.getTime())
+        : (horizon.horizonEnd
+          ? floorToMinuteMs(horizon.horizonEnd.getTime())
+          : resolveGapStartMs(lastBlock, now));
+
+      // 生成前防重复检查：若目标起始时刻往后已被某个事件覆盖，避免重复生成叠加块
+      if (!options?.force && getActiveScheduleBlockAt(cid, new Date(startFromMs + 60_000))) {
+        continue;
+      }
+
+      // 优先检查稳定状态零调用续约（直接续约到起床 / 午休 / 下班时间，不切小段）
+      const stableCheck = isStableRenewableBlock(lastBlock, lifeState, new Date(startFromMs), settings.economyMode);
+      if (stableCheck.renewable && stableCheck.targetEndMs && stableCheck.targetEndMs > startFromMs + MIN_BLOCK_MINUTES * 60_000) {
         applyDeterministicExtension({
           characterId: cid,
           characterName: char.name,
           now,
-          horizonEnd: horizon.horizonEnd,
+          horizonEnd: new Date(startFromMs),
+          startFromMs,
           lastBlock,
-          extendMinutes: Math.min(settings.windowMaxMinutes, stableCheck.extendMinutes),
+          extendMinutes: stableCheck.extendMinutes,
+          targetEndMs: stableCheck.targetEndMs,
           blockSource: "renew",
         });
         renewed += 1;
         continue;
+      }
+
+      // 若此刻完全无事件覆盖且处于深夜/凌晨（23:00~06:00），直接代码落地完整睡眠块至起床，绝不留空也不耗 AI
+      if (
+        !horizon.currentBlock
+        && (now.getHours() >= 23 || now.getHours() < 6)
+        && lifeState.pendingAnchors.length === 0
+        && lifeState.ongoingEvent?.status !== "active"
+      ) {
+        const wakeTarget = resolveStableTargetEndMs("sleeping", "就寝入睡", lifeState, new Date(startFromMs));
+        if (wakeTarget && wakeTarget.targetEndMs > now.getTime()) {
+          applyDeterministicExtension({
+            characterId: cid,
+            characterName: char.name,
+            now,
+            horizonEnd: new Date(startFromMs),
+            startFromMs,
+            lastBlock: lastBlock && inferActivityState(lastBlock) === "sleeping" ? lastBlock : null,
+            extendMinutes: Math.round((wakeTarget.targetEndMs - startFromMs) / 60_000),
+            targetEndMs: wakeTarget.targetEndMs,
+            blockSource: "renew",
+          });
+          renewed += 1;
+          continue;
+        }
       }
 
       const nodes = buildWorldLocationNodesForCharacter(cid);
@@ -1280,7 +1750,6 @@ export async function rollWorldSchedulesTick(options?: {
         lastBlock?.toLocationName || lastBlock?.location || lifeState.currentStatus?.location,
         nodes[0],
       );
-      const startFromMs = Math.max(now.getTime(), horizon.horizonEnd?.getTime() ?? now.getTime());
       const suddenCfg = resolveEffectiveSuddenEventConfig(cid);
       const suddenDirective = rollSuddenEventForSchedule({
         life: lifeState,
@@ -1309,7 +1778,7 @@ export async function rollWorldSchedulesTick(options?: {
     const batchSize = Math.max(1, settings.maxBatchCharacters);
     for (let i = 0; i < aiCandidates.length; i += batchSize) {
       const batch = aiCandidates.slice(i, i + batchSize);
-      const res = await runBatchAiRoll(batch, now, settings.windowMaxMinutes);
+      const res = await runBatchAiRoll(batch, now, settings.windowMaxMinutes, settings.minEventMinutes);
       rolledByAi += res.rolledByAi;
       fallbackCount += res.fallbackCount;
     }
@@ -1366,15 +1835,17 @@ async function executeMergedScheduleChange(
   const targetNode = resolveLocationNode(nodes, latest.locationNodeId, latest.location, previousNode);
 
   const requestedDuration = latest.durationMinutes && latest.durationMinutes > 0
-    ? Math.min(settings.windowMaxMinutes, Math.max(MIN_BLOCK_MINUTES, Math.round(latest.durationMinutes)))
-    : Math.min(settings.windowMaxMinutes, 25);
+    ? Math.min(settings.windowMaxMinutes, Math.max(settings.minEventMinutes, Math.round(latest.durationMinutes)))
+    : Math.min(settings.windowMaxMinutes, Math.max(settings.minEventMinutes, 45));
 
   const applyLocalDeterministicChange = (): boolean => {
     const inferredState = latest.activityState ?? normalizeActivityState(undefined, `${latest.activity} ${targetNode.name}`);
     const checked = validateAndAdjustProposedBlocks({
-      cutoffMs: now.getTime(),
-      startFromMs: now.getTime(),
+      cutoffMs: floorToMinuteMs(now.getTime()),
+      startFromMs: floorToMinuteMs(now.getTime()),
       windowMaxMinutes: settings.windowMaxMinutes,
+      minEventMinutes: settings.minEventMinutes,
+      lifeState,
       previousNode,
       nodes,
       proposed: [{
@@ -1382,6 +1853,11 @@ async function executeMergedScheduleChange(
         locationNodeId: targetNode.id,
         locationName: targetNode.name,
         activity: latest.activity,
+        detail: latest.reason?.trim() || buildDefaultEventNarrative({
+          title: latest.activity,
+          locationName: targetNode.name,
+          activityState: inferredState,
+        }),
         activityState: inferredState,
         availability: latest.availability ?? normalizeAvailability(undefined, inferredState),
         companions: latest.companions,
@@ -1394,10 +1870,11 @@ async function executeMergedScheduleChange(
     commitValidatedTimelineBlocks({
       characterId,
       characterName,
-      cutoff: now,
+      cutoff: new Date(floorToMinuteMs(now.getTime())),
       items: checked.items,
       emittedEventTags: checked.emittedEventTags,
       eventSource: latest.source,
+      minEventMinutes: settings.minEventMinutes,
       now,
     });
     publishWorldEvent({
@@ -1426,10 +1903,10 @@ async function executeMergedScheduleChange(
   lastChatChangeAiAtByChar.set(characterId, now.getTime());
   const nodeTable = nodes.slice(0, 14).map(n => `${n.id}=${n.name}(${n.category})`).join("; ");
   const prompt = [
-    `角色「${characterName}」在${latest.source === "story" ? "剧情" : "聊天"}中改变了接下来的计划，请为其重排从此刻(${formatHHMM(now)})往后最多 ${settings.windowMaxMinutes} 分钟的日程（绝不修改过去）。`,
+    `角色「${characterName}」在${latest.source === "story" ? "剧情" : "聊天"}中改变了接下来的计划，请以「完整事件」为单位重排从此刻(${formatHHMM(now)})开始的下一件事件（按现实估算 ${settings.minEventMinutes}~${settings.windowMaxMinutes} 分钟，绝不修改过去）。`,
     `变更意向：${mergedNotes}；期望地点：${targetNode.name}(${targetNode.id})；当前所在：${previousNode.name}(${previousNode.id})。`,
     `可选地点节点：[${nodeTable}]`,
-    `只输出严格 JSON：{"blocks":[{"durationMinutes":20,"locationNodeId":"...","activity":"...","activityState":"out","availability":"available","companions":[],"emoji":"✨","eventTag":null}]}`,
+    `只输出严格 JSON（务必填写 detail 叙述与 moodNote）：{"blocks":[{"durationMinutes":60,"locationNodeId":"...","activity":"...","detail":"1~2句自然生活经过","moodNote":"简短情绪","activityState":"out","availability":"available","companions":[],"emoji":"✨","subSteps":[],"eventTag":null}]}`,
   ].join("\n");
 
   try {
@@ -1448,9 +1925,11 @@ async function executeMergedScheduleChange(
     });
     const parsed = extractJsonObject(rawText) as { blocks?: RawAiTimelineBlock[] } | null;
     const checked = validateAndAdjustProposedBlocks({
-      cutoffMs: now.getTime(),
-      startFromMs: now.getTime(),
+      cutoffMs: floorToMinuteMs(now.getTime()),
+      startFromMs: floorToMinuteMs(now.getTime()),
       windowMaxMinutes: settings.windowMaxMinutes,
+      minEventMinutes: settings.minEventMinutes,
+      lifeState,
       previousNode,
       nodes,
       proposed: parsed?.blocks ?? [],
@@ -1461,10 +1940,11 @@ async function executeMergedScheduleChange(
       commitValidatedTimelineBlocks({
         characterId,
         characterName,
-        cutoff: now,
+        cutoff: new Date(floorToMinuteMs(now.getTime())),
         items: checked.items,
         emittedEventTags: checked.emittedEventTags,
         eventSource: latest.source,
+        minEventMinutes: settings.minEventMinutes,
         now,
       });
       publishWorldEvent({

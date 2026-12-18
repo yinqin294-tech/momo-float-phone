@@ -100,9 +100,11 @@ export type WorldLlmPriority = "chat" | "schedule_change" | "schedule_roll" | "o
 export type WorldScheduleSettings = {
   /** 总开关：启用前台实时滚动时间线（关闭后不自动滚动，仍保留手动/离线补账） */
   enabled: boolean;
-  /** 单次 AI 滚动生成的窗口长度上限（分钟，硬上限 30） */
+  /** 单个事件最长时长（分钟，代码上限夹取；AI 按现实估算，稳定状态续约不受此限） */
   windowMaxMinutes: number;
-  /** 预取提前量（当前时间线剩余 <= 该分钟数时预取下一段） */
+  /** 最短事件时长（分钟，代码下限夹取；过短的相邻同类事件自动合并） */
+  minEventMinutes: number;
+  /** 预取提前量（当前事件剩余 <= 该分钟数时预取下一个事件） */
   prefetchLeadMinutes: number;
   /** 同批合并调用最多包含几个角色 */
   maxBatchCharacters: number;

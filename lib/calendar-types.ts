@@ -16,7 +16,7 @@ export type CalendarItemKind = "activity" | "chat" | "event" | "anchor" | "remin
 
 export type CalendarImportanceTier = "routine" | "notable" | "major" | "milestone";
 
-/** 嵌套在主日程块内的子步骤（同一件事合并为 1 条主日程，地图与状态按子步骤自动推进） */
+/** 嵌套在主日程块内的子步骤（同一事件合并为 1 条主日程，地图与状态按子步骤自动推进，点开可查看各阶段） */
 export type CalendarScheduleSubStep = {
   startTime: string; // HH:MM
   endTime: string;   // HH:MM
@@ -29,20 +29,6 @@ export type CalendarScheduleSubStep = {
   toLocationName?: string;
   activityState?: import("./world-schedule-types").WorldActivityState;
   availability?: CalendarAvailability;
-};
-
-/** 主事件内部的子过程（例如“吃午饭”内的开车前往→买午餐→开车回家→吃饭），点开日程按当前时间渐进查看 */
-export type CalendarScheduleSubStep = {
-  startTime: string; // HH:MM
-  endTime: string;   // HH:MM
-  title: string;
-  location?: string;
-  locationNodeId?: string;
-  activityState?: import("./world-schedule-types").WorldActivityState;
-  fromNodeId?: string;
-  toNodeId?: string;
-  fromLocationName?: string;
-  toLocationName?: string;
 };
 
 export type CalendarScheduleItem = {
@@ -75,9 +61,7 @@ export type CalendarScheduleItem = {
   placeTier?: 0 | 1 | 2 | 3 | 4;
   /** 角色生活引擎：是否为突发事件 */
   isSuddenEvent?: boolean;
-  /** 世界层时间线：嵌套事件集子步骤（如「吃午饭」内含开车去→买午餐→开车回→吃饭，点开按当前时间渐进查看） */
-  subSteps?: CalendarScheduleSubStep[];
-  /** 角色生活引擎：嵌套事件集子步骤（同一主事件不重复调 AI，点开按当前时间渐进显示） */
+  /** 世界层时间线 / 生活引擎：嵌套事件子步骤（同一事件只占 1 条主日程，不重复调 AI，点开查看子步骤） */
   subSteps?: CalendarScheduleSubStep[];
   /** 世界层时间线：精确开始/结束 ISO 时间戳（可选，缺失时由 date + startTime/endTime 推算） */
   startAt?: string;

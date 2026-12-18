@@ -31,14 +31,18 @@ type PositionedEvent = {
   width: number;  // %
 };
 
-/** 重叠事件“列分配”布局 */
+/** 重叠事件“列分配”布局（按真实起止时间判定重叠，避免紧邻短事件被视觉拉长后误判并列叠加） */
 function layoutDayEvents(items: CalendarScheduleItem[]): PositionedEvent[] {
   const sorted = [...items]
-    .map(item => ({
-      item,
-      start: timeToMinutes(item.startTime),
-      end: Math.max(timeToMinutes(item.endTime), timeToMinutes(item.startTime) + 25),
-    }))
+    .map(item => {
+      const start = timeToMinutes(item.startTime);
+      const rawEnd = item.endTime === "23:59" ? 1440 : timeToMinutes(item.endTime);
+      return {
+        item,
+        start,
+        end: Math.max(rawEnd, start + 1),
+      };
+    })
     .filter(entry => !Number.isNaN(entry.start) && !Number.isNaN(entry.end))
     .sort((a, b) => a.start - b.start || a.end - b.end);
 
@@ -466,6 +470,7 @@ export function CalendarDetailPage({
                         <span>
                           {pos.item.startTime}–{pos.item.endTime}
                           {pos.item.location ? ` · ${pos.item.location}` : ""}
+                          {Array.isArray(pos.item.subSteps) && pos.item.subSteps.length > 1 ? ` · ${pos.item.subSteps.length}步` : ""}
                           {memoryStage === "fuzzy"
                             ? " · 记忆渐模糊"
                             : memoryStage === "fading"

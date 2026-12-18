@@ -17,6 +17,7 @@ import { prepareShortTermContext } from "./short-term-assembler";
 import { sendLLMRequest } from "./chat-engine";
 import { getRealCalendarDayContext } from "./calendar-china";
 import {
+  deduplicateAndMergeScheduleItems,
   isCalendarLinkedToApps,
   isCharacterLifeAutoSyncEnabled,
   loadCalendarConfig,
@@ -32,7 +33,6 @@ import {
   parseIsoDate,
   pickScheduleColorKey,
   sanitizeScheduleEmoji,
-  sortScheduleItems,
   timeToMinutes,
 } from "./calendar-utils";
 import type { CalendarAvailability, CalendarImportanceTier, CalendarItemKind, CalendarScheduleItem } from "./calendar-types";
@@ -522,31 +522,11 @@ function mergeGeneratedBlocksIntoCalendar(
   for (const [weekStart, incoming] of byWeek.entries()) {
     const existingPlan = loadCalendarWeekPlan("character", characterId, weekStart);
     const existingItems = existingPlan?.items ?? [];
-    const merged = [...existingItems];
-
-    for (const item of incoming) {
-      const s = timeToMinutes(item.startTime);
-      const e = timeToMinutes(item.endTime);
-      const duplicate = merged.some(prev => {
-        if (prev.date !== item.date) return false;
-        if (prev.title === item.title && prev.startTime === item.startTime) return true;
-        // 避免与同一日期、同一时段几乎完全重叠的已有 AI 块重复堆叠
-        if (prev.source !== "manual") {
-          const ps = timeToMinutes(prev.startTime);
-          const pe = timeToMinutes(prev.endTime);
-          const overlap = Math.min(e, pe) - Math.max(s, ps);
-          const minLen = Math.max(1, Math.min(e - s, pe - ps));
-          if (overlap / minLen >= 0.8) return true;
-        }
-        return false;
-      });
-      if (!duplicate) {
-        merged.push(item);
-        added += 1;
-      }
-    }
-
-    replaceCalendarWeekItems("character", characterId, weekStart, sortScheduleItems(merged));
+    const beforeCount = existingItems.length;
+    // 统一走日历层防重复、防重叠与同名/同稳定态合并，避免与实时时间线引擎叠加出多条「就寝入睡」
+    const deduped = deduplicateAndMergeScheduleItems([...existingItems, ...incoming]);
+    added += Math.max(0, deduped.length - beforeCount);
+    replaceCalendarWeekItems("character", characterId, weekStart, deduped);
   }
 
   if (typeof window !== "undefined") {
@@ -746,8 +726,14 @@ async function runLifeSimulationInternal(
       availability: normalizeAvailability(b.availability),
       kind: normalizeItemKind(b.kind),
       importanceTier: normalizeImportanceTier(b.importanceTier, Boolean(b.isSuddenEvent || b.kind === "event")),
-      detail: typeof b.detail === "string" ? b.detail.trim().slice(0, 220) : undefined,
-      moodNote: typeof b.moodNote === "string" ? b.moodNote.trim().slice(0, 120) : undefined,
+      detail: typeof b.detail === "string" && b.detail.trim()
+        ? b.detail.trim().slice(0, 220)
+        : (String(b.location || "").trim()
+          ? `在${String(b.location || "").trim()}进行「${title.slice(0, 40)}」，按自己的节奏度过这段时间。`
+          : `进行「${title.slice(0, 40)}」，按自己的节奏度过这段时间。`),
+      moodNote: typeof b.moodNote === "string" && b.moodNote.trim()
+        ? b.moodNote.trim().slice(0, 120)
+        : "状态平稳",
       placeTier: normalizePlaceTier(b.placeTier),
       isSuddenEvent: Boolean(b.isSuddenEvent || b.kind === "event"),
     });

@@ -75,7 +75,7 @@ export function CalendarEventEditModal({
         </div>
 
         <div className="modal-body hide-scrollbar flex flex-col gap-3 pb-10" data-ui="modal-body">
-          {(draft.detail || draft.moodNote || draft.availability || draft.kind === "reminder" || draft.memoryPromoted || draft.source === "generated") ? (
+          {(draft.id || draft.detail || draft.moodNote || draft.availability || draft.kind === "reminder" || draft.memoryPromoted || draft.source === "generated") ? (
             <div className="calendar-life-event-preview">
               <div className="calendar-life-event-preview-head">
                 {draft.kind === "reminder" ? (
@@ -115,13 +115,34 @@ export function CalendarEventEditModal({
                   </span>
                 ) : null}
               </div>
-              {draft.detail ? (
-                <div className="calendar-life-event-preview-detail">{draft.detail}</div>
-              ) : draft.title ? (
-                <div className="calendar-life-event-preview-detail">
-                  {draft.title}{draft.location ? `（@${draft.location}）` : ""}
-                </div>
-              ) : null}
+              {(() => {
+                const trimmedDetail = draft.detail?.trim();
+                if (trimmedDetail) {
+                  return <div className="calendar-life-event-preview-detail">{trimmedDetail}</div>;
+                }
+                // 历史/续约旧日程若未写入 detail，按时段、地点与标题生成可读叙述，保证详情页永不空白
+                const title = draft.title?.trim() || "日常安排";
+                const loc = draft.location?.trim();
+                const timeSpan = draft.startTime && draft.endTime ? `${draft.startTime}–${draft.endTime}` : "";
+                let fallbackNarrative: string;
+                if (/睡|入睡|就寝|午睡|小憩|补觉/.test(title)) {
+                  fallbackNarrative = loc
+                    ? `${timeSpan ? `${timeSpan} ` : ""}在${loc}安稳休息入睡，暂时不看手机。`
+                    : `${timeSpan ? `${timeSpan} ` : ""}安稳休息入睡，暂时不看手机。`;
+                } else if (/上班|办公|开会|上课|自习|值班|加班/.test(title)) {
+                  fallbackNarrative = loc
+                    ? `${timeSpan ? `${timeSpan} ` : ""}在${loc}专注进行「${title}」，按既定节奏处理手头事务。`
+                    : `${timeSpan ? `${timeSpan} ` : ""}专注进行「${title}」，按既定节奏处理手头事务。`;
+                } else if (Array.isArray(draft.subSteps) && draft.subSteps.length > 0) {
+                  const previewSteps = draft.subSteps.slice(0, 3).map(s => s.title).join(" → ");
+                  fallbackNarrative = `${timeSpan ? `${timeSpan} ` : ""}${loc ? `在${loc}一带` : ""}进行「${title}」（${previewSteps}）。`;
+                } else {
+                  fallbackNarrative = loc
+                    ? `${timeSpan ? `${timeSpan} ` : ""}在${loc}进行「${title}」，按计划自然推进。`
+                    : `${timeSpan ? `${timeSpan} ` : ""}进行「${title}」，按计划自然推进。`;
+                }
+                return <div className="calendar-life-event-preview-detail">{fallbackNarrative}</div>;
+              })()}
               {Array.isArray(draft.subSteps) && draft.subSteps.length > 0 ? (() => {
                 const now = new Date();
                 const todayIso = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;

@@ -2,6 +2,7 @@
 
 import { useEffect } from "react";
 import {
+  ensureImmediateCoverageForEligibleCharacters,
   handleWorldForegroundResume,
   markWorldBackgroundPaused,
   rollWorldSchedulesTick,
@@ -73,6 +74,8 @@ export function WorldTimelineScheduler() {
         setWorldSchedulerRunning(false);
         markWorldBackgroundPaused();
       } else {
+        // 回到前台立即同步执行零调用覆盖检查（消除跨午夜 00:07 等瞬时无覆盖空档）
+        ensureImmediateCoverageForEligibleCharacters();
         startForegroundLoop();
         void handleWorldForegroundResume().catch(err => {
           console.warn("[WorldTimelineScheduler] foreground resume error:", err);
@@ -90,6 +93,11 @@ export function WorldTimelineScheduler() {
       if (disposed) return;
       startForegroundLoop();
     };
+
+    // 首屏立刻做一次纯本地零调用覆盖补齐（不阻塞渲染，确保 00:07 等跨午夜时刻立即可见）
+    if (document.visibilityState === "visible") {
+      ensureImmediateCoverageForEligibleCharacters();
+    }
 
     // 启动稍作延迟，避免和首屏渲染、主题预热争抢主线程
     bootTimer = setTimeout(() => {

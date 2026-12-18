@@ -256,7 +256,6 @@ export function upsertCalendarScheduleItem(
     ...(item.placeTier !== undefined ? { placeTier: item.placeTier } : {}),
     ...(item.isSuddenEvent ? { isSuddenEvent: true } : {}),
     ...(item.subSteps?.length ? { subSteps: item.subSteps } : {}),
-    ...(item.subSteps?.length ? { subSteps: item.subSteps } : {}),
     ...(item.startAt ? { startAt: item.startAt } : {}),
     ...(item.endAt ? { endAt: item.endAt } : {}),
     ...(item.locationNodeId ? { locationNodeId: item.locationNodeId } : {}),
@@ -422,7 +421,6 @@ export function normalizeGeneratedScheduleItems(
     placeTier?: CalendarScheduleItem["placeTier"];
     isSuddenEvent?: boolean;
     subSteps?: CalendarScheduleItem["subSteps"];
-    subSteps?: CalendarScheduleItem["subSteps"];
     startAt?: string;
     endAt?: string;
     locationNodeId?: string;
@@ -460,7 +458,6 @@ export function normalizeGeneratedScheduleItems(
         ...(item.moodNote?.trim() ? { moodNote: item.moodNote.trim() } : {}),
         ...(item.placeTier !== undefined ? { placeTier: item.placeTier } : {}),
         ...(item.isSuddenEvent ? { isSuddenEvent: true } : {}),
-        ...(item.subSteps?.length ? { subSteps: item.subSteps } : {}),
         ...(item.subSteps?.length ? { subSteps: item.subSteps } : {}),
         ...(item.startAt ? { startAt: item.startAt } : {}),
         ...(item.endAt ? { endAt: item.endAt } : {}),
@@ -544,9 +541,277 @@ export function getCalendarOwnerKey(ownerType: CalendarOwnerType, ownerId: strin
   return getOwnerStorageKey(ownerType, ownerId);
 }
 
+function normalizeScheduleKey(text?: string): string {
+  return (text || "").trim().toLowerCase().replace(/[\s·\-_・,，.。()（）「」『』]/g, "");
+}
+
+function inferSimpleScheduleCategory(item: CalendarScheduleItem): string {
+  if (item.activityState) return item.activityState;
+  const text = `${item.title || ""} ${item.location || ""}`;
+  if (/前往|赶往|出发去|路上|通勤|坐车|打车|地铁|步行去|回程|返程|移动/.test(text)) return "moving";
+  if (/睡|入睡|就寝|午睡|小憩|补觉|安睡|休息中/.test(text)) return "sleeping";
+  if (/上班|办公|开会|会议|工位|加班|上课|自习|值班|写代码|写方案|项目|排练|拍摄/.test(text)) return "working";
+  if (/家|卧室|客厅|宿舍|公寓|住处|居家|在家/.test(text)) return "home";
+  if (item.location?.trim()) return "out";
+  return "other";
+}
+
+function scheduleBlockPriority(item: CalendarScheduleItem): number {
+  if (item.source === "manual") return 4;
+  if (item.blockSource === "chat_change" || item.blockSource === "story") return 3;
+  if (item.blockSource === "rolling") return 2;
+  if (item.blockSource === "renew") return 1;
+  return 0;
+}
+
+function effectiveEndMinute(endTime: string): number {
+  if (endTime === "23:59") return 1440;
+  return timeToMinutes(endTime);
+}
+
+function buildIsoAtDateTime(dateIso: string, hhmm: string): string {
+  const m = timeToMinutes(hhmm);
+  if (Number.isNaN(m)) return new Date().toISOString();
+  const base = new Date(`${dateIso}T00:00:00`);
+  if (hhmm === "23:59") {
+    return new Date(base.getFullYear(), base.getMonth(), base.getDate() + 1, 0, 0, 0, 0).toISOString();
+  }
+  return new Date(base.getFullYear(), base.getMonth(), base.getDate(), Math.floor(m / 60), m % 60, 0, 0).toISOString();
+}
+
+function mergeTwoScheduleItems(
+  prev: CalendarScheduleItem,
+  cur: CalendarScheduleItem,
+  foldAsSubSteps: boolean,
+): CalendarScheduleItem {
+  const prevEnd = effectiveEndMinute(prev.endTime);
+  const curEnd = effectiveEndMinute(cur.endTime);
+  const endTime = curEnd >= prevEnd ? cur.endTime : prev.endTime;
+  const endAt = curEnd >= prevEnd
+    ? (cur.endAt || buildIsoAtDateTime(prev.date, endTime))
+    : (prev.endAt || buildIsoAtDateTime(prev.date, endTime));
+
+  const prevDetail = prev.detail?.trim() || "";
+  const curDetail = cur.detail?.trim() || "";
+  let mergedDetail = prevDetail;
+  if (!prevDetail) {
+    mergedDetail = curDetail;
+  } else if (curDetail && curDetail !== prevDetail && !prevDetail.includes(curDetail)) {
+    mergedDetail = foldAsSubSteps
+      ? `${prevDetail}；${curDetail}`.slice(0, 240)
+      : (curDetail.length > prevDetail.length ? curDetail : prevDetail);
+  }
+
+  let mergedSubSteps = prev.subSteps ? [...prev.subSteps] : undefined;
+  if (foldAsSubSteps && normalizeScheduleKey(prev.title) !== normalizeScheduleKey(cur.title)) {
+    const steps: NonNullable<CalendarScheduleItem["subSteps"]> = mergedSubSteps ? [...mergedSubSteps] : [
+      {
+        startTime: prev.startTime,
+        endTime: prev.endTime,
+        title: prev.title,
+        location: prev.location || undefined,
+        locationNodeId: prev.locationNodeId,
+        activityState: prev.activityState,
+      },
+    ];
+    if (cur.subSteps && cur.subSteps.length > 0) {
+      steps.push(...cur.subSteps);
+    } else {
+      steps.push({
+        startTime: cur.startTime,
+        endTime: cur.endTime,
+        title: cur.title,
+        location: cur.location || undefined,
+        locationNodeId: cur.locationNodeId,
+        activityState: cur.activityState,
+      });
+    }
+    const seen = new Set<string>();
+    mergedSubSteps = steps.filter(s => {
+      const k = `${s.startTime}-${s.endTime}-${normalizeScheduleKey(s.title)}`;
+      if (seen.has(k)) return false;
+      seen.add(k);
+      return true;
+    }).slice(0, 10);
+  } else if (cur.subSteps?.length) {
+    const existing = mergedSubSteps ?? [];
+    const seen = new Set(existing.map(s => `${s.startTime}-${normalizeScheduleKey(s.title)}`));
+    const extra = cur.subSteps.filter(s => !seen.has(`${s.startTime}-${normalizeScheduleKey(s.title)}`));
+    mergedSubSteps = [...existing, ...extra].slice(0, 10);
+  }
+
+  const stableUntil = prev.stableUntil && cur.stableUntil
+    ? (prev.stableUntil > cur.stableUntil ? prev.stableUntil : cur.stableUntil)
+    : (cur.stableUntil || prev.stableUntil);
+
+  return {
+    ...prev,
+    endTime,
+    endAt,
+    location: prev.location || cur.location,
+    locationNodeId: prev.locationNodeId || cur.locationNodeId,
+    detail: mergedDetail || prev.detail || cur.detail,
+    moodNote: prev.moodNote || cur.moodNote,
+    ...(mergedSubSteps?.length ? { subSteps: mergedSubSteps } : {}),
+    ...(stableUntil ? { stableUntil } : {}),
+    updatedAt: cur.updatedAt || new Date().toISOString(),
+  };
+}
+
+/**
+ * 同一日历周内去重、消除重叠并自动合并相邻同类/过短事件：
+ * 1. 同日期、同名且重叠或相邻（间隔 <= 3 分钟）的日程自动合并为 1 条；
+ * 2. 同日期、同稳定状态（sleeping / working）的相邻/重叠自动日程合并为 1 条，绝不拆碎或堆叠多条「就寝入睡」；
+ * 3. 若指定 minEventMinutes，相邻且过短（< minEventMinutes）的同类自动事件自动合并（原事件保留在 subSteps 内）；
+ * 4. 不同名自动事件发生时间重叠时自动裁剪或去重，避免日历出现重叠叠加块。
+ */
+export function deduplicateAndMergeScheduleItems(
+  items: CalendarScheduleItem[],
+  options?: { minEventMinutes?: number },
+): CalendarScheduleItem[] {
+  const reminders: CalendarScheduleItem[] = [];
+  const byDate = new Map<string, CalendarScheduleItem[]>();
+
+  for (const item of items) {
+    if (item.kind === "reminder") {
+      reminders.push(item);
+      continue;
+    }
+    if (!isCalendarTimeRangeAllowed(item.startTime, item.endTime)) continue;
+    const list = byDate.get(item.date) ?? [];
+    list.push(item);
+    byDate.set(item.date, list);
+  }
+
+  const minEventMinutes = options?.minEventMinutes && options.minEventMinutes > 0
+    ? Math.round(options.minEventMinutes)
+    : 0;
+  const output: CalendarScheduleItem[] = [...reminders];
+
+  for (const [, dayItems] of byDate.entries()) {
+    const sorted = [...dayItems].sort((a, b) => {
+      const sa = timeToMinutes(a.startTime);
+      const sb = timeToMinutes(b.startTime);
+      if (sa !== sb) return sa - sb;
+      const pa = scheduleBlockPriority(a);
+      const pb = scheduleBlockPriority(b);
+      if (pa !== pb) return pb - pa;
+      const ea = effectiveEndMinute(a.endTime);
+      const eb = effectiveEndMinute(b.endTime);
+      if (ea !== eb) return eb - ea;
+      return (b.updatedAt || "").localeCompare(a.updatedAt || "");
+    });
+
+    const merged: CalendarScheduleItem[] = [];
+    for (const raw of sorted) {
+      let cur = { ...raw };
+      if (merged.length === 0) {
+        merged.push(cur);
+        continue;
+      }
+
+      const prev = merged[merged.length - 1];
+      const ps = timeToMinutes(prev.startTime);
+      const pe = effectiveEndMinute(prev.endTime);
+      const cs = timeToMinutes(cur.startTime);
+      const ce = effectiveEndMinute(cur.endTime);
+      if (Number.isNaN(ps) || Number.isNaN(pe) || Number.isNaN(cs) || Number.isNaN(ce)) {
+        merged.push(cur);
+        continue;
+      }
+
+      const sameTitle = normalizeScheduleKey(prev.title) !== ""
+        && normalizeScheduleKey(prev.title) === normalizeScheduleKey(cur.title);
+      const prevCat = inferSimpleScheduleCategory(prev);
+      const curCat = inferSimpleScheduleCategory(cur);
+      const bothAuto = prev.source !== "manual" && cur.source !== "manual";
+      const neitherSudden = !prev.isSuddenEvent && !cur.isSuddenEvent;
+      const gap = cs - pe;
+
+      // 1) 同名且重叠或紧邻（<= 3 分钟）→ 合并为 1 条
+      if (sameTitle && gap <= 3 && (bothAuto || prev.startTime === cur.startTime)) {
+        merged[merged.length - 1] = mergeTwoScheduleItems(prev, cur, false);
+        continue;
+      }
+
+      // 2) 同稳定状态（sleeping / working）的相邻/重叠自动块 → 合并为 1 条
+      if (
+        bothAuto
+        && neitherSudden
+        && gap <= 3
+        && prevCat === curCat
+        && (prevCat === "sleeping" || prevCat === "working")
+      ) {
+        merged[merged.length - 1] = mergeTwoScheduleItems(prev, cur, false);
+        continue;
+      }
+
+      // 3) 过短的相邻同类自动事件自动合并（保留子步骤与合并叙述）
+      if (
+        minEventMinutes > 0
+        && bothAuto
+        && neitherSudden
+        && prev.kind !== "chat"
+        && cur.kind !== "chat"
+        && gap >= -2
+        && gap <= 3
+        && prevCat === curCat
+        && ((pe - ps) < minEventMinutes || (ce - cs) < minEventMinutes)
+        && (Math.max(pe, ce) - ps) <= 480
+      ) {
+        const samePlaceOrIndoor =
+          prevCat === "home"
+          || prevCat === "sleeping"
+          || prevCat === "working"
+          || (normalizeScheduleKey(prev.location) !== "" && normalizeScheduleKey(prev.location) === normalizeScheduleKey(cur.location));
+        if (samePlaceOrIndoor) {
+          merged[merged.length - 1] = mergeTwoScheduleItems(prev, cur, true);
+          continue;
+        }
+      }
+
+      // 4) 不同名事件发生时间重叠：避免重叠叠加
+      if (cs < pe) {
+        if (cur.source === "manual") {
+          // 手动日程优先：若上一条是自动日程且早于手动开始，截断上一条
+          if (prev.source !== "manual" && ps < cs && isCalendarTimeRangeAllowed(prev.startTime, cur.startTime)) {
+            merged[merged.length - 1] = {
+              ...prev,
+              endTime: cur.startTime,
+              endAt: cur.startAt || buildIsoAtDateTime(prev.date, cur.startTime),
+            };
+          }
+          merged.push(cur);
+          continue;
+        }
+        // 自动日程重叠在已有块之后：若完全被覆盖则丢弃，否则从 prev.endTime 顺延开始
+        if (ce <= pe || prev.endTime === "23:59") {
+          continue;
+        }
+        const trimmedStart = prev.endTime;
+        if (!isCalendarTimeRangeAllowed(trimmedStart, cur.endTime)) {
+          continue;
+        }
+        cur = {
+          ...cur,
+          startTime: trimmedStart,
+          startAt: prev.endAt || buildIsoAtDateTime(cur.date, trimmedStart),
+        };
+      }
+
+      merged.push(cur);
+    }
+
+    output.push(...merged);
+  }
+
+  return sortScheduleItems(output);
+}
+
 /**
  * 世界层时间线专用写入：严格保护 <= cutoff（已发生部分）以及手动日程/约定备忘不被改写；
- * 若某条自动生成的日程跨越 cutoff，则将其截断至 cutoff（保留已发生部分），然后写入 > cutoff 的新块。
+ * 若某条自动生成的日程跨越 cutoff，则将其截断至 cutoff（保留已发生部分），然后写入 > cutoff 的新块，
+ * 并统一执行防重复、防重叠与过短相邻同类事件自动合并。
  */
 export function replaceCharacterFutureScheduleItems(
   characterId: string,
@@ -555,6 +820,8 @@ export function replaceCharacterFutureScheduleItems(
   options?: {
     /** 仅替换未来某日期及之后的条目（默认覆盖所有 > cutoff 的自动日程块，但永不删 manual/reminder） */
     preserveManualAndReminders?: boolean;
+    /** 最短事件时长（分钟）：用于自动合并过短的相邻同类自动事件 */
+    minEventMinutes?: number;
   },
 ): { keptCount: number; addedCount: number } {
   const preserveProtected = options?.preserveManualAndReminders !== false;
@@ -582,7 +849,7 @@ export function replaceCharacterFutureScheduleItems(
       }
       // 同一天：根据起止分钟与 cutoff 比较
       const sMin = timeToMinutes(item.startTime);
-      const eMin = timeToMinutes(item.endTime);
+      const eMin = effectiveEndMinute(item.endTime);
       if (Number.isNaN(sMin) || Number.isNaN(eMin)) {
         kept.push(item);
         continue;
@@ -596,7 +863,7 @@ export function replaceCharacterFutureScheduleItems(
           kept.push({
             ...item,
             endTime: cutoffHHMM,
-            endAt: cutoff.toISOString(),
+            endAt: buildIsoAtDateTime(item.date, cutoffHHMM),
             updatedAt: nowIso,
           });
         }
@@ -621,7 +888,7 @@ export function replaceCharacterFutureScheduleItems(
     if (!startTime || !endTime) continue;
     if (raw.date === cutoffIsoDate) {
       const sMin = timeToMinutes(startTime);
-      const eMin = timeToMinutes(endTime);
+      const eMin = effectiveEndMinute(endTime);
       if (Number.isNaN(sMin) || Number.isNaN(eMin) || eMin <= cutoffMinutes) continue;
       if (sMin < cutoffMinutes) {
         startTime = cutoffHHMM;
@@ -630,11 +897,13 @@ export function replaceCharacterFutureScheduleItems(
     if (!isCalendarTimeRangeAllowed(startTime, endTime)) continue;
 
     const weekStart = getWeekStartIso(new Date(`${raw.date}T00:00:00`));
-    const bucket = keptByWeek.get(weekStart) ?? loadCalendarWeekPlan("character", characterId, weekStart)?.items ?? [];
+    const bucket = keptByWeek.get(weekStart) ?? [...(loadCalendarWeekPlan("character", characterId, weekStart)?.items ?? [])];
     const nextItem: CalendarScheduleItem = {
       ...raw,
       startTime,
       endTime,
+      startAt: raw.startAt || buildIsoAtDateTime(raw.date, startTime),
+      endAt: raw.endAt || buildIsoAtDateTime(raw.date, endTime),
       updatedAt: nowIso,
     };
     bucket.push(nextItem);
@@ -645,7 +914,9 @@ export function replaceCharacterFutureScheduleItems(
 
   let keptCount = 0;
   for (const weekStart of touchedWeeks) {
-    const items = sortScheduleItems(keptByWeek.get(weekStart) ?? []);
+    const items = deduplicateAndMergeScheduleItems(keptByWeek.get(weekStart) ?? [], {
+      minEventMinutes: options?.minEventMinutes,
+    });
     keptCount += items.length;
     replaceCalendarWeekItems("character", characterId, weekStart, items);
   }

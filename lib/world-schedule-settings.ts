@@ -108,7 +108,8 @@ export function getSuddenEventPresetPatch(preset: SuddenEventIntensityPreset): P
 
 export const DEFAULT_WORLD_SCHEDULE_SETTINGS: WorldScheduleSettings = {
   enabled: true,
-  windowMaxMinutes: 120,
+  windowMaxMinutes: 180,
+  minEventMinutes: 30,
   prefetchLeadMinutes: 5,
   maxBatchCharacters: 4,
   maxConcurrency: 2,
@@ -210,9 +211,15 @@ export function normalizeWorldScheduleSettings(raw?: Partial<WorldScheduleSettin
       ...(ov.config && typeof ov.config === "object" ? { config: ov.config } : {}),
     };
   }
+  const minEventMinutes = clampInt(input.minEventMinutes, DEFAULT_WORLD_SCHEDULE_SETTINGS.minEventMinutes, 10, 120);
+  const windowMaxMinutes = Math.max(
+    minEventMinutes,
+    clampInt(input.windowMaxMinutes, DEFAULT_WORLD_SCHEDULE_SETTINGS.windowMaxMinutes, 30, 480),
+  );
   return {
     enabled: input.enabled !== false,
-    windowMaxMinutes: clampInt(input.windowMaxMinutes, DEFAULT_WORLD_SCHEDULE_SETTINGS.windowMaxMinutes, 15, 360),
+    windowMaxMinutes,
+    minEventMinutes,
     prefetchLeadMinutes: clampInt(input.prefetchLeadMinutes, DEFAULT_WORLD_SCHEDULE_SETTINGS.prefetchLeadMinutes, 1, 15),
     maxBatchCharacters: clampInt(input.maxBatchCharacters, DEFAULT_WORLD_SCHEDULE_SETTINGS.maxBatchCharacters, 1, 10),
     maxConcurrency: clampInt(input.maxConcurrency, DEFAULT_WORLD_SCHEDULE_SETTINGS.maxConcurrency, 1, 5),

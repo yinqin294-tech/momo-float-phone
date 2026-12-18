@@ -263,8 +263,8 @@ export function WorldScheduleSettings({ onNotice }: WorldScheduleSettingsProps) 
       <div className="menu-group">
         <div className="menu-item">
           <span className="settings-tools-menu-copy">
-            <span className="menu-label">启用前台实时滚动时间线</span>
-            <span className="menu-desc">App 打开时按预取窗口无缝接续；关闭时暂停并由离线机制粗粒度接管</span>
+            <span className="menu-label">启用前台事件驱动时间线</span>
+            <span className="menu-desc">按完整事件生成并在当前事件快结束时预取下一个；睡觉/上班等稳定状态自动续约至起床或下班</span>
           </span>
           <span className="menu-right">
             <Toggle checked={settings.enabled} onChange={v => updatePatch({ enabled: v })} />
@@ -273,7 +273,7 @@ export function WorldScheduleSettings({ onNotice }: WorldScheduleSettingsProps) 
         <div className="menu-item">
           <span className="settings-tools-menu-copy">
             <span className="menu-label">省钱模式</span>
-            <span className="menu-desc">拉长稳定状态零调用续约，日调用上限按 60% 约束，达限自动降级延长</span>
+            <span className="menu-desc">居家休整也启用零调用续约，日调用上限按 60% 约束，达限自动降级延长</span>
           </span>
           <span className="menu-right">
             <Toggle checked={settings.economyMode} onChange={v => updatePatch({ economyMode: v })} />
@@ -298,17 +298,26 @@ export function WorldScheduleSettings({ onNotice }: WorldScheduleSettingsProps) 
         </div>
 
         <NumberRow
-          label="单次事件集时长上限（分钟）"
-          desc="AI 自主决定做一件事需要多久（如吃午饭 70 分钟），拆成子步骤，同一件事不再重复调 AI"
+          label="单个事件最长时长（分钟）"
+          desc="AI 按现实估算事件耗时后的代码上限夹取（睡觉/上班等稳定状态自动续约至起床/下班，不受此限）"
           value={settings.windowMaxMinutes}
           min={30}
-          max={360}
+          max={480}
           step={15}
           onChange={v => updatePatch({ windowMaxMinutes: v })}
         />
         <NumberRow
+          label="最短事件时长（分钟）"
+          desc="代码下限夹取：过短的事件会被拉齐，相邻同类短事件自动合并为一条，避免日程过碎"
+          value={settings.minEventMinutes}
+          min={10}
+          max={120}
+          step={5}
+          onChange={v => updatePatch({ minEventMinutes: v })}
+        />
+        <NumberRow
           label="预取提前量（分钟）"
-          desc="当前时间线剩余不足该分钟数时自动预取下一段"
+          desc="仅在当前事件剩余不足该分钟数时预取下一个完整事件，不按固定窗口反复生成"
           value={settings.prefetchLeadMinutes}
           min={1}
           max={15}

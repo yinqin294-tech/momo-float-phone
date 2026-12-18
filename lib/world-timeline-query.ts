@@ -3,22 +3,32 @@ import { loadOwnerCalendarPlans } from "./calendar-storage";
 import { formatIsoDate, parseIsoDate, sortScheduleItems, timeToMinutes } from "./calendar-utils";
 import type { DerivedScheduleLocation, WorldActivityState } from "./world-schedule-types";
 
-/** 将单条日程块的开始/结束转为本地时间戳（毫秒） */
+/** 将单条日程块的开始/结束转为本地时间戳（毫秒）；23:59 视为覆盖至次日 00:00，消除跨午夜 1 分钟盲区 */
 export function resolveBlockTimeRangeMs(item: CalendarScheduleItem): { startMs: number; endMs: number } | null {
+  const base = parseIsoDate(item.date);
+  const nextDayStartMs = !Number.isNaN(base.getTime())
+    ? new Date(base.getFullYear(), base.getMonth(), base.getDate() + 1, 0, 0, 0, 0).getTime()
+    : NaN;
+
   if (item.startAt && item.endAt) {
     const s = Date.parse(item.startAt);
-    const e = Date.parse(item.endAt);
+    let e = Date.parse(item.endAt);
     if (Number.isFinite(s) && Number.isFinite(e) && e > s) {
+      // 若结束时间为 23:59 且 endAt 停在 23:59:00，补齐至次日 00:00:00 避免 23:59-00:00 失覆盖
+      if (item.endTime === "23:59" && Number.isFinite(nextDayStartMs) && e < nextDayStartMs && nextDayStartMs - e <= 60_000) {
+        e = nextDayStartMs;
+      }
       return { startMs: s, endMs: e };
     }
   }
   const sMin = timeToMinutes(item.startTime);
   const eMin = timeToMinutes(item.endTime);
   if (Number.isNaN(sMin) || Number.isNaN(eMin) || eMin <= sMin) return null;
-  const base = parseIsoDate(item.date);
   if (Number.isNaN(base.getTime())) return null;
   const startMs = new Date(base.getFullYear(), base.getMonth(), base.getDate(), Math.floor(sMin / 60), sMin % 60, 0, 0).getTime();
-  const endMs = new Date(base.getFullYear(), base.getMonth(), base.getDate(), Math.floor(eMin / 60), eMin % 60, 0, 0).getTime();
+  const endMs = item.endTime === "23:59"
+    ? nextDayStartMs
+    : new Date(base.getFullYear(), base.getMonth(), base.getDate(), Math.floor(eMin / 60), eMin % 60, 0, 0).getTime();
   return endMs > startMs ? { startMs, endMs } : null;
 }
 
@@ -125,7 +135,7 @@ export function getLatestScheduleBlockUpTo(
   return latest?.item ?? null;
 }
 
-/** 查询角色当前连续时间线向未来覆盖到的最晚结束时刻与最后一个块 */
+/** 查询角色当前连续时间线向未来覆盖到的最晚结束时刻、当前进行中事件与最后一个块 */
 export function getTimelineHorizon(
   characterId: string,
   now = new Date(),
@@ -133,13 +143,18 @@ export function getTimelineHorizon(
   horizonEnd: Date | null;
   lastBlock: CalendarScheduleItem | null;
   remainingMinutes: number;
+  currentBlock: CalendarScheduleItem | null;
+  currentBlockEnd: Date | null;
+  currentRemainingMinutes: number;
+  hasPrefetchedNext: boolean;
 } {
   const nowMs = now.getTime();
-  const todayIso = formatIsoDate(now);
+  const yesterday = new Date(now);
+  yesterday.setDate(yesterday.getDate() - 1);
   const tomorrow = new Date(now);
   tomorrow.setDate(tomorrow.getDate() + 1);
   const blocks = loadCharacterTimelineBlocks(characterId, {
-    fromDate: todayIso,
+    fromDate: formatIsoDate(yesterday),
     toDate: formatIsoDate(tomorrow),
     includeReminders: false,
   });
@@ -153,14 +168,32 @@ export function getTimelineHorizon(
     }
   }
   if (relevant.length === 0) {
-    return { horizonEnd: null, lastBlock: null, remainingMinutes: 0 };
+    return {
+      horizonEnd: null,
+      lastBlock: null,
+      remainingMinutes: 0,
+      currentBlock: null,
+      currentBlockEnd: null,
+      currentRemainingMinutes: 0,
+      hasPrefetchedNext: false,
+    };
   }
   relevant.sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs);
 
   // 只要第一块覆盖 now（或距 now 间隙 <= 2 分钟），沿连续块向前推进算出连续覆盖末端
   if (relevant[0].startMs > nowMs + 2 * 60_000) {
-    return { horizonEnd: null, lastBlock: null, remainingMinutes: 0 };
+    return {
+      horizonEnd: null,
+      lastBlock: null,
+      remainingMinutes: 0,
+      currentBlock: null,
+      currentBlockEnd: null,
+      currentRemainingMinutes: 0,
+      hasPrefetchedNext: false,
+    };
   }
+
+  const activeEntry = relevant.find(r => r.startMs <= nowMs && nowMs < r.endMs) ?? null;
 
   let cursorEndMs = relevant[0].endMs;
   let lastBlock = relevant[0].item;
@@ -176,10 +209,20 @@ export function getTimelineHorizon(
     }
   }
 
+  const currentBlock = activeEntry?.item ?? null;
+  const currentBlockEndMs = activeEntry?.endMs ?? null;
+  const currentRemainingMinutes = currentBlockEndMs ? Math.max(0, (currentBlockEndMs - nowMs) / 60_000) : 0;
+  // 若当前事件结束后已有紧邻的后续事件（延伸超过当前事件 2 分钟以上），视为已预取下一个事件
+  const hasPrefetchedNext = Boolean(currentBlockEndMs && cursorEndMs > currentBlockEndMs + 2 * 60_000);
+
   return {
     horizonEnd: new Date(cursorEndMs),
     lastBlock,
     remainingMinutes: Math.max(0, (cursorEndMs - nowMs) / 60_000),
+    currentBlock,
+    currentBlockEnd: currentBlockEndMs ? new Date(currentBlockEndMs) : null,
+    currentRemainingMinutes,
+    hasPrefetchedNext,
   };
 }
 
