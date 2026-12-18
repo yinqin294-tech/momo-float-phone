@@ -1628,3 +1628,265 @@
 
 /* 关系标签在编辑模式下可点（剪断关系） */
 .wt-line-label-editable { cursor: pointer; }
+
+/* ═══ 一键补齐关联 ═══ */
+
+.wt-autofill-trigger-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 32px;
+  padding: 0 10px;
+  border: 1px solid rgba(17, 17, 17, 0.12);
+  border-radius: 100px;
+  background: rgba(17, 17, 17, 0.06);
+  color: #222222;
+  font-family: inherit;
+  font-size: calc(11.5px * var(--app-text-scale, 1));
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 0.16s ease, color 0.16s ease, transform 0.12s ease;
+}
+.wt-autofill-trigger-btn:hover {
+  background: #111111;
+  color: #ffffff;
+}
+.wt-autofill-trigger-btn:active {
+  transform: scale(0.96);
+}
+
+.wt-autofill-paper {
+  max-width: 356px;
+  max-height: 84%;
+  display: flex;
+  flex-direction: column;
+}
+
+.wt-autofill-scope-group {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+.wt-autofill-scope-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  padding: 9px 10px;
+  border: 1.5px solid #dedede;
+  border-radius: 4px;
+  background: #f7f7f7;
+  color: #333333;
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+.wt-autofill-scope-card:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.wt-autofill-scope-card.is-active {
+  border-color: #111111;
+  background: #ffffff;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.08);
+}
+.wt-autofill-scope-title {
+  font-size: calc(12px * var(--app-text-scale, 1));
+  font-weight: 700;
+  color: #111111;
+}
+.wt-autofill-scope-sub {
+  font-size: calc(10.5px * var(--app-text-scale, 1));
+  color: #777777;
+  line-height: 1.35;
+}
+
+.wt-autofill-checkbox-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin-top: 12px;
+  padding: 9px 10px;
+  border-radius: 4px;
+  background: #f5f5f5;
+  font-size: calc(12px * var(--app-text-scale, 1));
+  font-weight: 600;
+  color: #222222;
+  cursor: pointer;
+  line-height: 1.4;
+}
+.wt-autofill-checkbox-row input[type="checkbox"] {
+  margin-top: 2px;
+  accent-color: #111111;
+  width: 15px;
+  height: 15px;
+  flex-shrink: 0;
+}
+
+.wt-autofill-state-box {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 20px 8px 6px;
+}
+
+.wt-autofill-spinner {
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  border: 2.5px solid #e2e2e2;
+  border-top-color: #111111;
+  margin-bottom: 10px;
+  animation: wt-autofill-spin 0.8s linear infinite;
+}
+@keyframes wt-autofill-spin {
+  to { transform: rotate(360deg); }
+}
+
+.wt-autofill-stats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 4px 0 8px;
+  font-size: calc(10.5px * var(--app-text-scale, 1));
+  color: #666666;
+}
+.wt-autofill-stats span {
+  padding: 2px 7px;
+  border-radius: 100px;
+  background: #f2f2f2;
+}
+
+.wt-autofill-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.wt-autofill-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 44vh;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.wt-autofill-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 9px 10px;
+  border-radius: 4px;
+  background: #f6f6f6;
+  border: 1px solid #e6e6e6;
+  transition: opacity 0.15s ease, background 0.15s ease;
+}
+.wt-autofill-card.is-unselected {
+  opacity: 0.52;
+  background: #fafafa;
+}
+
+.wt-autofill-card-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+}
+
+.wt-autofill-check {
+  margin-top: 2px;
+  accent-color: #111111;
+  width: 15px;
+  height: 15px;
+  flex-shrink: 0;
+  cursor: pointer;
+}
+
+.wt-autofill-pair {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  font-size: calc(12px * var(--app-text-scale, 1));
+  line-height: 1.4;
+  color: #222222;
+}
+
+.wt-autofill-node {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.wt-autofill-city-tag,
+.wt-autofill-user-tag {
+  font-size: calc(9.5px * var(--app-text-scale, 1));
+  padding: 0 4px;
+  border-radius: 3px;
+  font-weight: 600;
+  line-height: 1.45;
+}
+.wt-autofill-city-tag {
+  background: #e9e9e9;
+  color: #555555;
+}
+.wt-autofill-user-tag {
+  background: #222222;
+  color: #ffffff;
+}
+
+.wt-autofill-badge {
+  flex-shrink: 0;
+  font-size: calc(10px * var(--app-text-scale, 1));
+  font-weight: 700;
+  padding: 2px 6px;
+  border-radius: 3px;
+  letter-spacing: 0.02em;
+}
+.wt-autofill-badge.is-local {
+  background: #e8eef5;
+  color: #2c4a70;
+}
+.wt-autofill-badge.is-cross {
+  background: #f6eadf;
+  color: #8c4a14;
+}
+
+.wt-autofill-label-row {
+  padding-left: 22px;
+}
+.wt-autofill-label-input {
+  padding: 5px 8px;
+  font-size: calc(12px * var(--app-text-scale, 1));
+  background: #ffffff;
+  border: 1px solid #dddddd;
+}
+
+.wt-autofill-evidence {
+  padding-left: 22px;
+  display: flex;
+  align-items: flex-start;
+  gap: 5px;
+  font-size: calc(11px * var(--app-text-scale, 1));
+  line-height: 1.45;
+  color: #666666;
+}
+.wt-autofill-source {
+  flex-shrink: 0;
+  font-size: calc(10px * var(--app-text-scale, 1));
+  font-weight: 700;
+  padding: 0 5px;
+  border-radius: 3px;
+  background: #e8e8e8;
+  color: #444444;
+  line-height: 1.5;
+}

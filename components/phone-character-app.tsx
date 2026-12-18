@@ -55,11 +55,12 @@ import {
   RelationPairSheet,
   type CrossWorldNodeOption,
 } from "@/components/character/relation-dialogs";
+import { RelationAutoFillModal } from "@/components/character/relation-auto-fill-modal";
 import { loadMomentsConfig, saveMomentsConfig } from "@/lib/moments-storage";
 import type { CanvasBgItem } from "@/lib/character-types";
 import { PageShell } from "@/components/ui/page-shell";
 import { ConfirmDialog } from "@/components/ui/modal";
-import { AlertCircle, Check, Download, History, Plus, UserPlus, X } from "lucide-react";
+import { AlertCircle, Check, Download, History, Plus, Sparkles, UserPlus, X } from "lucide-react";
 import {
   backupCharacterVersion,
   clearCharacterVersions,
@@ -608,6 +609,7 @@ function CharListView({
   const [showWorldEditor, setShowWorldEditor] = useState(false);
   const [showNewWorld, setShowNewWorld] = useState(false);
   const [showCrossRelations, setShowCrossRelations] = useState(false);
+  const [showAutoFillRelations, setShowAutoFillRelations] = useState(false);
   const [dropTargetWorldId, setDropTargetWorldId] = useState<string | null>(null);
   const worldByNodeId = (() => {
     const map = new Map<string, CharacterWorldGroup>();
@@ -1269,7 +1271,17 @@ function CharListView({
         }
         className="[&_.page-body]:pb-0"
         rightAction={
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              className="wt-autofill-trigger-btn"
+              onClick={() => setShowAutoFillRelations(true)}
+              aria-label="一键补齐关联"
+              title="一键补齐关联（根据人设、世界书与长期记忆推理）"
+            >
+              <Sparkles size={14} strokeWidth={2.2} />
+              <span>补齐关联</span>
+            </button>
             {isEditing && (
               <button
                 className="flex items-center justify-center w-[34px] h-[34px] rounded-full bg-black/5 text-[#666] hover:bg-black/10 transition-colors"
@@ -1736,6 +1748,29 @@ function CharListView({
             onNotice("已剪断跨城市关系连线");
           }}
           onClose={() => setShowCrossRelations(false)}
+        />
+      )}
+
+      {/* 一键补齐关联弹窗 */}
+      {showAutoFillRelations && currentGroup && (
+        <RelationAutoFillModal
+          currentWorld={currentGroup}
+          allWorlds={worldGroups}
+          totalCharacterCount={characters.length}
+          onApplied={({ addedLocalCount, addedCrossCount, skippedCount }) => {
+            setShowAutoFillRelations(false);
+            const total = addedLocalCount + addedCrossCount;
+            if (total === 0) {
+              onNotice("没有新增关联写入（可能已存在相同连线）");
+              return;
+            }
+            const parts: string[] = [];
+            if (addedLocalCount > 0) parts.push(`同城 ${addedLocalCount}`);
+            if (addedCrossCount > 0) parts.push(`跨城 ${addedCrossCount}`);
+            const skipNote = skippedCount > 0 ? `，跳过重复 ${skippedCount} 条` : "";
+            onNotice(`已补齐 ${total} 条关联（${parts.join(" · ")}）${skipNote}`);
+          }}
+          onClose={() => setShowAutoFillRelations(false)}
         />
       )}
 

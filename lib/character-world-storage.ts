@@ -524,6 +524,180 @@ export function deleteCrossWorldRelation(relationId: string): void {
     }
 }
 
+export type BatchRelationAppendInput = {
+    fromNodeId: string;
+    toNodeId: string;
+    label: string;
+};
+
+export type BatchRelationAppendResult = {
+    addedLocalCount: number;
+    addedCrossCount: number;
+    skippedCount: number;
+};
+
+function makeUndirectedNodePairKey(a: string, b: string): string {
+    return a <= b ? `${a}::${b}` : `${b}::${a}`;
+}
+
+/**
+ * 批量无损新增关系连线（用于「一键补齐关联」确认写入）：
+ * - 绝不删除或覆盖已有连线；
+ * - 写入前二次检查无向对去重，防止重复生成；
+ * - 自动分流：同城角色对及「角色 ↔ 用户身份」写入对应城市的 group.relations，
+ *   跨城角色对写入跨城关系表 ai_phone_cross_world_relations_v1。
+ */
+export function batchAppendCharacterWorldRelations(
+    items: ReadonlyArray<BatchRelationAppendInput>,
+): BatchRelationAppendResult {
+    if (!isBrowser() || items.length === 0) {
+        return { addedLocalCount: 0, addedCrossCount: 0, skippedCount: items.length };
+    }
+    if (!isKvHydrated()) {
+        console.warn("[CharacterWorld] KV 未水合完成，跳过 batchAppendCharacterWorldRelations 写入");
+        return { addedLocalCount: 0, addedCrossCount: 0, skippedCount: items.length };
+    }
+
+    const groups = loadCharacterWorldGroups();
+    const crossRelations = loadCrossWorldRelations();
+    const validNodes = getValidGraphNodeIdSet();
+
+    const worldIdByCharId = new Map<string, string>();
+    const existingPairs = new Set<string>();
+    for (const group of groups) {
+        for (const memberId of group.memberIds) {
+            worldIdByCharId.set(memberId, group.id);
+        }
+        for (const rel of group.relations) {
+            existingPairs.add(makeUndirectedNodePairKey(rel.fromCharacterId, rel.toCharacterId));
+        }
+    }
+    for (const rel of crossRelations) {
+        existingPairs.add(makeUndirectedNodePairKey(rel.fromCharacterId, rel.toCharacterId));
+    }
+
+    const localAddsByWorldId = new Map<string, CharacterWorldRelation[]>();
+    const localUserIdsByWorldId = new Map<string, Set<string>>();
+    const crossAdds: CharacterWorldRelation[] = [];
+    let skippedCount = 0;
+
+    for (let i = 0; i < items.length; i += 1) {
+        const item = items[i];
+        const fromNodeId = item.fromNodeId?.trim() || "";
+        const toNodeId = item.toNodeId?.trim() || "";
+        const label = item.label?.trim() || "";
+        if (!fromNodeId || !toNodeId || !label || fromNodeId === toNodeId) {
+            skippedCount += 1;
+            continue;
+        }
+        if (!validNodes.has(fromNodeId) || !validNodes.has(toNodeId)) {
+            skippedCount += 1;
+            continue;
+        }
+
+        const fromUserId = getCharacterWorldUserIdentityId(fromNodeId);
+        const toUserId = getCharacterWorldUserIdentityId(toNodeId);
+        // 禁止用户 ↔ 用户连线
+        if (fromUserId && toUserId) {
+            skippedCount += 1;
+            continue;
+        }
+
+        const pairKey = makeUndirectedNodePairKey(fromNodeId, toNodeId);
+        if (existingPairs.has(pairKey)) {
+            skippedCount += 1;
+            continue;
+        }
+
+        const fromWorldId = fromUserId ? null : (worldIdByCharId.get(fromNodeId) ?? null);
+        const toWorldId = toUserId ? null : (worldIdByCharId.get(toNodeId) ?? null);
+
+        if (fromUserId || toUserId) {
+            // 角色 ↔ 用户身份：写入该角色所在城市的 group.relations
+            const targetWorldId = fromWorldId || toWorldId;
+            const userId = fromUserId || toUserId;
+            if (!targetWorldId || !userId) {
+                skippedCount += 1;
+                continue;
+            }
+            const bucket = localAddsByWorldId.get(targetWorldId) ?? [];
+            bucket.push({
+                id: `${generateId("relation")}_${i}`,
+                fromCharacterId: fromNodeId,
+                toCharacterId: toNodeId,
+                label,
+            });
+            localAddsByWorldId.set(targetWorldId, bucket);
+            const uSet = localUserIdsByWorldId.get(targetWorldId) ?? new Set<string>();
+            uSet.add(userId);
+            localUserIdsByWorldId.set(targetWorldId, uSet);
+            existingPairs.add(pairKey);
+        } else if (fromWorldId && toWorldId && fromWorldId === toWorldId) {
+            // 同城角色对
+            const bucket = localAddsByWorldId.get(fromWorldId) ?? [];
+            bucket.push({
+                id: `${generateId("relation")}_${i}`,
+                fromCharacterId: fromNodeId,
+                toCharacterId: toNodeId,
+                label,
+            });
+            localAddsByWorldId.set(fromWorldId, bucket);
+            existingPairs.add(pairKey);
+        } else if (fromWorldId && toWorldId && fromWorldId !== toWorldId) {
+            // 跨城角色对
+            crossAdds.push({
+                id: `${generateId("xrel")}_${i}`,
+                fromCharacterId: fromNodeId,
+                toCharacterId: toNodeId,
+                label,
+                crossWorld: true,
+            });
+            existingPairs.add(pairKey);
+        } else {
+            skippedCount += 1;
+        }
+    }
+
+    let addedLocalCount = 0;
+    if (localAddsByWorldId.size > 0) {
+        const now = new Date().toISOString();
+        const nextGroups = groups.map(group => {
+            const additions = localAddsByWorldId.get(group.id);
+            if (!additions || additions.length === 0) return group;
+            addedLocalCount += additions.length;
+            const extraUserIds = localUserIdsByWorldId.get(group.id);
+            let nextUserIdentityIds = group.userIdentityIds;
+            if (extraUserIds && extraUserIds.size > 0) {
+                const existingUserNodes = new Set([
+                    ...group.userIdentityIds,
+                    ...Object.keys(group.userNodes || {}),
+                ]);
+                const toAddUsers = [...extraUserIds].filter(uid => !existingUserNodes.has(uid));
+                if (toAddUsers.length > 0) {
+                    nextUserIdentityIds = [...group.userIdentityIds, ...toAddUsers];
+                }
+            }
+            return {
+                ...group,
+                relations: [...group.relations, ...additions],
+                userIdentityIds: nextUserIdentityIds,
+                updatedAt: now,
+            };
+        });
+        saveCharacterWorldGroups(nextGroups);
+    }
+
+    if (crossAdds.length > 0) {
+        saveCrossWorldRelations([...crossRelations, ...crossAdds]);
+    }
+
+    return {
+        addedLocalCount,
+        addedCrossCount: crossAdds.length,
+        skippedCount,
+    };
+}
+
 export function listAllRelationsForWorld(worldId: string): {
     local: CharacterWorldRelation[];
     cross: CharacterWorldRelation[];
