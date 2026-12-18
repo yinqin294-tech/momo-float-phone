@@ -8,7 +8,9 @@ import {
   rollWorldSchedulesTick,
   setWorldSchedulerRunning,
 } from "@/lib/world-schedule-engine";
+import { settleIntelCommissionsLazily } from "@/lib/intel-engine";
 import { initWorldFinanceBridge } from "@/lib/world-finance-bridge";
+import { initWorldIntelBridge, syncAllActiveOngoingEventsToIntel } from "@/lib/world-intel-bridge";
 import { initWorldShopBridge } from "@/lib/world-shop-bridge";
 import { evaluateWorldEncountersTick } from "@/lib/world-story-encounter";
 import {
@@ -32,9 +34,10 @@ export function WorldTimelineScheduler() {
     let timer: ReturnType<typeof setInterval> | null = null;
     let bootTimer: ReturnType<typeof setTimeout> | null = null;
     let disposed = false;
-    // 阶段 C & E：挂载世界事件总线 → 金融联动与购物联动订阅
+    // 阶段 C & E：挂载世界事件总线 → 金融、购物与情报双向联动订阅
     const disposeFinanceBridge = initWorldFinanceBridge();
     const disposeShopBridge = initWorldShopBridge();
+    const disposeIntelBridge = initWorldIntelBridge();
 
     const clearTickTimer = () => {
       if (timer) {
@@ -55,6 +58,12 @@ export function WorldTimelineScheduler() {
         if (disposed || document.visibilityState !== "visible") return;
         const latest = loadWorldScheduleSettings();
         if (!latest.enabled) return;
+        try {
+          syncAllActiveOngoingEventsToIntel();
+          settleIntelCommissionsLazily();
+        } catch {
+          // ignore local intel sync error
+        }
         void rollWorldSchedulesTick()
           .then(() => {
             if (!disposed && document.visibilityState === "visible") {
@@ -94,9 +103,15 @@ export function WorldTimelineScheduler() {
       startForegroundLoop();
     };
 
-    // 首屏立刻做一次纯本地零调用覆盖补齐（不阻塞渲染，确保 00:07 等跨午夜时刻立即可见）
+    // 首屏立刻做一次纯本地零调用覆盖补齐与情报同步（不阻塞渲染，确保 00:07 等跨午夜时刻立即可见）
     if (document.visibilityState === "visible") {
       ensureImmediateCoverageForEligibleCharacters();
+      try {
+        syncAllActiveOngoingEventsToIntel();
+        settleIntelCommissionsLazily();
+      } catch {
+        // ignore
+      }
     }
 
     // 启动稍作延迟，避免和首屏渲染、主题预热争抢主线程
@@ -118,6 +133,7 @@ export function WorldTimelineScheduler() {
       disposed = true;
       disposeFinanceBridge();
       disposeShopBridge();
+      disposeIntelBridge();
       if (bootTimer) clearTimeout(bootTimer);
       clearTickTimer();
       setWorldSchedulerRunning(false);

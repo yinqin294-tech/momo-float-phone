@@ -25,6 +25,7 @@ import {
   type ResolvedMapLocation,
 } from "./facing-map-storage";
 import { facingId } from "./facing-storage";
+import { resolveCohabitingUserPresence } from "./cohabitation-presence";
 import { loadCharacterLifeState, resolveEffectiveCurrentStatus } from "./life-engine-storage";
 
 export type FlattenedAtlasPlace = {
@@ -250,17 +251,22 @@ export function resolveCharacterCurrentMapLocation(characterId?: string, now: Da
   return first ? toResolvedLocation(first, "facing_map") : null;
 }
 
-/** 解析用户当前的地图位置（优先绑定地图的当前位置 → 用户最近发送/定位快照 → 角色世界地图中的用户位置）。 */
+/** 解析用户当前的地图位置（严格按 identityId 隔离，显式传入时不回退 .default；同居且未外出时回退角色的家）。 */
 export function resolveUserCurrentMapLocation(identityId?: string | null, fallbackCharacterId?: string): ResolvedMapLocation | null {
   if (typeof window === "undefined") return null;
-  const key = identityId || "default";
+  const hasExplicitIdentity = Boolean(identityId && identityId.trim());
+  const key = hasExplicitIdentity ? identityId!.trim() : "default";
   const binding = loadUserMapBinding();
-  const snap = binding.currentPlaceByIdentity[key] ?? binding.currentPlaceByIdentity.default;
+  const snap = hasExplicitIdentity
+    ? binding.currentPlaceByIdentity[key]
+    : (binding.currentPlaceByIdentity[key] ?? binding.currentPlaceByIdentity.default);
 
-  // 1. 优先检查用户绑定地图的 userPlaces
+  // 1. 优先检查用户绑定地图的 userPlaces（显式 identityId 绝不串读 .default）
   const boundAtlas = getUserBoundAtlas(identityId);
   if (boundAtlas) {
-    const userPlaceId = boundAtlas.userPlaces[key] ?? boundAtlas.userPlaces.default;
+    const userPlaceId = hasExplicitIdentity
+      ? boundAtlas.userPlaces[key]
+      : (boundAtlas.userPlaces[key] ?? boundAtlas.userPlaces.default);
     if (userPlaceId) {
       const found = mapPlace(boundAtlas, userPlaceId);
       if (found) {
@@ -307,10 +313,12 @@ export function resolveUserCurrentMapLocation(identityId?: string | null, fallba
     };
   }
 
-  // 3. 回退到角色所属世界地图里记录的 userPlaces
+  // 3. 回退到角色所属世界地图里记录的 userPlaces（显式 identityId 绝不串读 .default）
   const candidateAtlases = fallbackCharacterId ? getAtlasesForCharacter(fallbackCharacterId) : loadAllFacingAtlases();
   for (const atlas of candidateAtlases) {
-    const pid = atlas.userPlaces[key] ?? atlas.userPlaces.default;
+    const pid = hasExplicitIdentity
+      ? atlas.userPlaces[key]
+      : (atlas.userPlaces[key] ?? atlas.userPlaces.default);
     if (!pid) continue;
     const found = mapPlace(atlas, pid);
     if (found) {
@@ -332,6 +340,23 @@ export function resolveUserCurrentMapLocation(identityId?: string | null, fallba
       };
     }
   }
+
+  // 4. 同居兜底：若角色与该绑定用户同居且未在聊天/地图明确外出，默认落位在该角色的「家」
+  if (fallbackCharacterId) {
+    const cohab = resolveCohabitingUserPresence(fallbackCharacterId);
+    const matchesBoundUser = !hasExplicitIdentity || (cohab.boundUserId !== null && cohab.boundUserId === key);
+    if (cohab.cohabiting && cohab.isHomeWithCharacter && matchesBoundUser) {
+      for (const atlas of candidateAtlases) {
+        const all = listAtlasPlacesFlattened(atlas);
+        const home = all.find(item => item.place.homeCharacterIds?.includes(fallbackCharacterId))
+          ?? all.find(item => item.place.category === "home");
+        if (home) {
+          return toResolvedLocation(home, "facing_map");
+        }
+      }
+    }
+  }
+
   return null;
 }
 

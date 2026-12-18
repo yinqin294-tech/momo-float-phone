@@ -39,8 +39,8 @@ import {
     resolveEffectiveUserAccountId,
 } from "./account-storage";
 import { getCharAccountId } from "./account-types";
-import { sendRealTransfer } from "./account-transactions";
-import { loadAccountFinanceHot, loadCompanyRegistry } from "./finance-storage";
+import { sendTransfer } from "./account-transactions";
+import { loadAccountFinanceHot, loadCompanyRegistry, loadFinanceGlobalSettings } from "./finance-storage";
 import { loadShopAccountData } from "./shop-storage";
 import { deriveCharacterLocationFromSchedule } from "./world-timeline-query";
 import { publishWorldEvent } from "./world-event-bus";
@@ -296,6 +296,51 @@ function estimateCommissionFeeAndHours(
     };
 }
 
+/** 供 UI 预览报酬与预计耗时（与 createIntelCommission 使用同一套计算规则）。 */
+export function estimateIntelCommissionQuote(input: {
+    clientEntityId: string;
+    targetEntityId: string;
+    channel: IntelChannel;
+    targetGrade: IntelGrade;
+}): { fee: number; durationHours: number; cityDistance: CityDistanceLevel | "same" } {
+    const clientWorldId = resolveEntityWorldId(input.clientEntityId);
+    const targetWorldId = resolveEntityWorldId(input.targetEntityId);
+    const cityDistance = getCityDistanceLevel(clientWorldId, targetWorldId);
+    const est = estimateCommissionFeeAndHours(input.channel, input.targetGrade, cityDistance);
+    return { ...est, cityDistance };
+}
+
+// ── 生命周期事件钩子（解耦供 world-intel-bridge 同步日程与突发事件，零循环依赖） ──
+
+export type IntelLifecycleEvent =
+    | { kind: "created"; commission: IntelCommission; now: Date }
+    | {
+        kind: "settled";
+        results: Array<{ commission: IntelCommission; newEntries: IntelEntry[] }>;
+        now: Date;
+    };
+
+export type IntelLifecycleListener = (event: IntelLifecycleEvent) => void;
+
+const intelLifecycleListeners = new Set<IntelLifecycleListener>();
+
+export function subscribeIntelLifecycle(listener: IntelLifecycleListener): () => void {
+    intelLifecycleListeners.add(listener);
+    return () => {
+        intelLifecycleListeners.delete(listener);
+    };
+}
+
+function emitIntelLifecycle(event: IntelLifecycleEvent): void {
+    for (const listener of Array.from(intelLifecycleListeners)) {
+        try {
+            listener(event);
+        } catch (err) {
+            console.warn("[IntelEngine] lifecycle listener error:", err);
+        }
+    }
+}
+
 // ── 3. 创建委托（代码校验 + 扣报酬 + 登记与执行者往来） ──────────────────────
 
 export type CreateIntelCommissionInput = {
@@ -333,11 +378,19 @@ export function createIntelCommission(input: CreateIntelCommissionInput): {
     if (targetParsed.kind === "user" && !settings.allowQueryUsers) {
         return { ok: false, error: "设置未开启「允许查询用户」，已拦截本次委托" };
     }
+    if (input.executorCharacterId && makeCharEntityId(input.executorCharacterId) === targetParsed.canonicalId) {
+        return { ok: false, error: "执行者不能同时是查询目标，请更换执行者或查询目标" };
+    }
 
-    const candidates = listIntelExecutorCandidates(clientParsed.canonicalId)
-        .filter(c => c.entityId !== targetParsed.canonicalId);
+    const allCandidates = listIntelExecutorCandidates(clientParsed.canonicalId);
+    const candidates = allCandidates.filter(c => c.entityId !== targetParsed.canonicalId);
     if (candidates.length === 0) {
-        return { ok: false, error: "关系图中没有可用的执行者（小弟/私家侦探/秘书/人脉），请先在关系图建立连线" };
+        return {
+            ok: false,
+            error: allCandidates.length > 0
+                ? "关系图中仅有查询目标本人，没有其他可用的执行者"
+                : "关系图中没有可用的执行者（小弟/私家侦探/秘书/人脉），请先在关系图建立连线",
+        };
     }
     const executor = input.executorCharacterId
         ? candidates.find(c => c.characterId === input.executorCharacterId)
@@ -384,16 +437,58 @@ export function createIntelCommission(input: CreateIntelCommissionInput): {
     const clientName = resolveEntityName(clientParsed.canonicalId);
     const targetName = resolveEntityName(targetParsed.canonicalId);
 
-    // 报酬走真实账户转账给执行者（严格守恒：直接即时到账）
-    const payRes = sendRealTransfer({
+    // 报酬走真实账户转账给执行者（严格资金守恒：直接即时到账）
+    // 超大额阈值或零钱现金不足时，自动路由日常银行卡活期（绝不动私房卡，绝不凭空生钱）
+    const largeThreshold = loadFinanceGlobalSettings().largeTransferThreshold || 5000;
+    const clientHot = loadAccountHot(clientAccountId);
+    const preferBankCard = fee > largeThreshold || (clientHot !== null && clientHot.cash < fee);
+    const transferNote = `情报委托报酬(${INTEL_CHANNEL_LABELS[channel]})`;
+
+    let payRes = sendTransfer({
         fromAccountId: clientAccountId,
         toAccountId: executorAccountId,
         amount: fee,
-        note: `情报委托报酬(${INTEL_CHANNEL_LABELS[channel]})`,
+        note: transferNote,
         requireAcceptance: false,
+        ...(preferBankCard
+            ? {
+                fundingSource: "bank_card" as const,
+                allowPrivateStash: false,
+                skipPasswordCheck: true,
+            }
+            : { fundingSource: "wallet" as const }),
     });
+    if (!payRes.ok && !preferBankCard) {
+        // 首次钱包扣款失败（例如账户刚惰性结算后零钱不足），尝试日常活期银行卡兜底
+        const bankFallback = sendTransfer({
+            fromAccountId: clientAccountId,
+            toAccountId: executorAccountId,
+            amount: fee,
+            note: transferNote,
+            requireAcceptance: false,
+            fundingSource: "bank_card",
+            allowPrivateStash: false,
+            skipPasswordCheck: true,
+        });
+        if (bankFallback.ok) {
+            payRes = bankFallback;
+        }
+    } else if (!payRes.ok && preferBankCard && fee <= largeThreshold) {
+        // 银行卡无活期余额但金额未超阈值时，再回退检查一次钱包零钱
+        const walletFallback = sendTransfer({
+            fromAccountId: clientAccountId,
+            toAccountId: executorAccountId,
+            amount: fee,
+            note: transferNote,
+            requireAcceptance: false,
+            fundingSource: "wallet",
+        });
+        if (walletFallback.ok) {
+            payRes = walletFallback;
+        }
+    }
     if (!payRes.ok) {
-        return { ok: false, error: `委托报酬支付失败：${payRes.error || "余额不足"}` };
+        return { ok: false, error: `委托报酬支付失败（需 ¥${fee}）：${payRes.error || "余额不足"}` };
     }
 
     const createdAt = now.toISOString();
@@ -457,6 +552,8 @@ export function createIntelCommission(input: CreateIntelCommissionInput): {
         commissions: [commission, ...store.commissions],
         interactions: [transferLog, chatLog, ...store.interactions],
     });
+
+    emitIntelLifecycle({ kind: "created", commission, now });
 
     return { ok: true, commission };
 }
@@ -912,6 +1009,7 @@ export function settleIntelCommissionsLazily(
     let settledCount = 0;
     const newlyAddedEntries: IntelEntry[] = [];
     const newInteractionsAll: IntelExecutorInteraction[] = [];
+    const settledResults: Array<{ commission: IntelCommission; newEntries: IntelEntry[] }> = [];
 
     const nextCommissions = store.commissions.map(commission => {
         if (commission.status !== "in_progress") return commission;
@@ -925,6 +1023,7 @@ export function settleIntelCommissionsLazily(
         settledCount += 1;
         newlyAddedEntries.push(...res.newEntries);
         newInteractionsAll.push(...res.newInteractions);
+        settledResults.push({ commission: res.updatedCommission, newEntries: res.newEntries });
         return res.updatedCommission;
     });
 
@@ -963,6 +1062,8 @@ export function settleIntelCommissionsLazily(
         dossiers: nextDossiers,
         interactions: [...newInteractionsAll, ...store.interactions],
     });
+
+    emitIntelLifecycle({ kind: "settled", results: settledResults, now });
 
     return { settledCount, newlyAddedEntries };
 }

@@ -49,6 +49,15 @@ import {
 } from "./world-finance-bridge";
 import { collectShoppingScheduleHintsForCharacter } from "./world-shop-bridge";
 import {
+  collectIntelScheduleHintsForCharacter,
+  syncOngoingEventToIntelCommission,
+} from "./world-intel-bridge";
+import {
+  listOtherUserIdentityNames,
+  resolveCohabitingUserPresence,
+  type CohabitingUserPresence,
+} from "./cohabitation-presence";
+import {
   addOrUpdateLifeImprint,
   recordCrossSystemRecentIncident,
   resolveEffectiveSuddenEventConfig,
@@ -784,6 +793,8 @@ export function validateAndAdjustProposedBlocks(params: {
   windowMaxMinutes: number;
   minEventMinutes?: number;
   lifeState?: CharacterLifeState;
+  cohabitingPresence?: CohabitingUserPresence;
+  otherUserNames?: Set<string>;
   previousNode: WorldLocationNode;
   nodes: WorldLocationNode[];
   proposed: RawAiTimelineBlock[];
@@ -883,9 +894,29 @@ export function validateAndAdjustProposedBlocks(params: {
     const targetNode = resolveLocationNode(params.nodes, raw.locationNodeId, raw.locationName, currentNode);
     const activityState = normalizeActivityState(raw.activityState, `${title} ${targetNode.name}`);
     const availability = normalizeAvailability(raw.availability, activityState);
-    const companions = Array.isArray(raw.companions)
-      ? raw.companions.map(c => String(c || "").trim()).filter(Boolean).slice(0, 6)
-      : undefined;
+    let companionList = Array.isArray(raw.companions)
+      ? raw.companions
+        .map(c => String(c || "").trim())
+        .filter(Boolean)
+        .filter(name => !params.otherUserNames?.has(name))
+        .slice(0, 6)
+      : [];
+    // 同居且绑定用户未外出：角色处于居家时段（非明确独处/关门闭关）时，自然确保同居用户在场
+    const cohab = params.cohabitingPresence;
+    const isHomeNode = activityState === "home" || targetNode.category === "home";
+    const isExplicitSolo = /独自|一个人|关门|锁门|闭关|独处/.test(title);
+    if (
+      cohab?.cohabiting
+      && cohab.isHomeWithCharacter
+      && cohab.boundUserName
+      && isHomeNode
+      && activityState !== "moving"
+      && !isExplicitSolo
+      && !companionList.includes(cohab.boundUserName)
+    ) {
+      companionList = [cohab.boundUserName, ...companionList].slice(0, 6);
+    }
+    const companions = companionList.length > 0 ? companionList : undefined;
 
     // 路程估算：跨地点时把通勤折叠为本事件首个 subStep，不单独拆分顶层日程块
     const travelMin = activityState !== "moving"
@@ -1361,12 +1392,23 @@ function buildCompactBatchRollPrompt(
     const anchors = c.lifeState.pendingAnchors.slice(-2).map(a => `${a.activity}${a.location ? `@${a.location}` : ""}`).join("；");
     const financeHints = collectFinanceScheduleHintsForCharacter(c.characterId, now);
     const shoppingHints = collectShoppingScheduleHintsForCharacter(c.characterId, now);
+    const intelHints = collectIntelScheduleHintsForCharacter(c.characterId, now);
+    const cohab = resolveCohabitingUserPresence(c.characterId, now);
+    const cohabLine = cohab.cohabiting
+      ? (cohab.isHomeWithCharacter
+        ? `与绑定用户「${cohab.boundUserName}」同居，且${cohab.boundUserName}此刻在家未外出（角色处于居家/在家时段时，请自然带上${cohab.boundUserName}，写入 detail 互动并在 companions 中加入"${cohab.boundUserName}"；不要写成独居，且严禁出现其他用户）`
+        : `与绑定用户「${cohab.boundUserName}」同居，但${cohab.boundUserName}当前暂时外出（${cohab.awayLocation || cohab.awaySnippet || "不在家"}），居家时段按独处安排`)
+      : (cohab.boundUser
+        ? `未与绑定用户「${cohab.boundUserName}」同居（仅明确见面或锚点提及才同框，严禁串入其他用户）`
+        : "无同居用户");
     const imprints = (c.lifeState.lifeImprints ?? []).map(i => i.text).join("；");
     return [
       `- id=${c.characterId}｜名=${c.characterName}｜人设=${c.personaBrief}`,
       `  上一事件=${c.lastBlock ? `${c.lastBlock.startTime}-${c.lastBlock.endTime} ${c.lastBlock.title}@${c.previousNode.name}(${c.previousNode.id})` : "无"}｜新事件起始=${formatHHMM(new Date(c.startFromMs))}`,
       `  心情=愉悦${mood.pleasure}/活力${mood.energy}｜待办锚点=${anchors || "无"}${imprints ? `｜人生烙印=${imprints}` : ""}`,
+      `  同居与在场状态=${cohabLine}`,
       c.suddenDirective ? `  突发事件裁定（必须严格服从代码裁定）：${c.suddenDirective.promptDirective}` : "",
+      intelHints.length > 0 ? `  真实情报动态（须据实衔接，严禁凭空编造未核实的结论）：${intelHints.join("；")}` : "",
       financeHints.length > 0 ? `  近期财务与市场参考素材（仅供参考，按情境自然采纳）：${financeHints.join("；")}` : "",
       shoppingHints.length > 0 ? `  购物与快递参考素材（可自然安排逛街/去商场/取快递/大促囤货）：${shoppingHints.join("；")}` : "",
       `  可选地点节点=[${nodeTable}]`,
@@ -1378,7 +1420,7 @@ function buildCompactBatchRollPrompt(
     : "无";
 
   const globalEventRule = options?.allowGlobalEvent
-    ? `6. 若认为此刻适合发生一条低频宏观/行业新闻或央行动向，可顺带在顶层输出可选字段 "globalEvent":{"type":"央行利率|行业新闻","summary":"不超过24字","industry?":"...","company?":"...","direction":"up|down|neutral","intensity":1|2|3}；无需触发时填 null。`
+    ? `7. 若认为此刻适合发生一条低频宏观/行业新闻或央行动向，可顺带在顶层输出可选字段 "globalEvent":{"type":"央行利率|行业新闻","summary":"不超过24字","industry?":"...","company?":"...","direction":"up|down|neutral","intensity":1|2|3}；无需触发时填 null。`
     : "";
 
   return [
@@ -1397,6 +1439,7 @@ function buildCompactBatchRollPrompt(
     `3. 自然承接「上一事件」，不要无故重复生成与上一事件完全同名同内容的事件。`,
     `4. 必须填写 detail（1~2句具体生活经过与细节，严禁留空）和 moodNote（简短情绪）；activityState 仅限 home|out|moving|sleeping|working|other；availability 仅限 available|busy|unreachable。`,
     `5. 严格服从每个角色的「突发事件裁定」：未触发时不要自行编造戏剧冲突；中/大事件触发、延续或收尾时填写 ongoingEventUpdate；大事件收尾时顺带输出一句 <=20 字的 lifeImprint；若事件涉及花销可提议 moneyProposal，涉及通知短信可提议 phoneNotice（均由代码校验）。`,
+    `6. 严格遵守每个角色的「同居与在场状态」：若同居且绑定用户在家未外出，角色居家时段应自然与该同居用户产生同处细节并将其姓名列入 companions；绝不串入任何其他用户。`,
     globalEventRule,
     options?.retryHint ? `【上次校验未通过，请修正】${options.retryHint}` : "",
     `只输出严格 JSON，不要解释文字，格式如下：`,
@@ -1439,6 +1482,9 @@ async function runBatchAiRoll(
     const allowGlobalEvent = attempt === 0 && !globalEventEmittedInBatch && canEmitGlobalWorldEventNow(now);
     const prompt = buildCompactBatchRollPrompt(remaining, now, windowMaxMinutes, minEventMinutes, { retryHint, allowGlobalEvent });
 
+    const batchUserName = remaining.length === 1
+      ? (resolveCohabitingUserPresence(remaining[0].characterId, now).boundUserName || "用户")
+      : "系统";
     let rawText = "";
     try {
       rawText = await enqueueWorldLlmTask({
@@ -1450,7 +1496,7 @@ async function runBatchAiRoll(
           apiBundle.preset,
           [{ role: "user", content: prompt }],
           [],
-          { characterName: "世界时间线", userName: "系统" },
+          { characterName: "世界时间线", userName: batchUserName },
           { appId: "calendar", appTags: ["calendar"], skipOutputRegex: true },
         ),
       });
@@ -1506,12 +1552,16 @@ async function runBatchAiRoll(
 
     for (const c of remaining) {
       const plan = plans.find(p => p.characterId === c.characterId) ?? (remaining.length === 1 ? plans[0] : undefined);
+      const cohabPresence = resolveCohabitingUserPresence(c.characterId, now);
+      const otherUserNames = listOtherUserIdentityNames(cohabPresence.boundUserId);
       const checked = validateAndAdjustProposedBlocks({
         cutoffMs: c.startFromMs,
         startFromMs: c.startFromMs,
         windowMaxMinutes,
         minEventMinutes,
         lifeState: c.lifeState,
+        cohabitingPresence: cohabPresence,
+        otherUserNames,
         previousNode: c.previousNode,
         nodes: c.nodes,
         proposed: plan?.blocks ?? [],
@@ -1594,6 +1644,11 @@ async function runBatchAiRoll(
               suddenEventState: nextSuddenState,
               chatDeclaredSituations: nextChatQueue,
             });
+
+            // 突发事件 → 情报系统自动联动（调查类事件自动关联/派发真实情报委托，零额外 AI 调用）
+            if (nextOngoing && nextOngoing.status === "active") {
+              syncOngoingEventToIntelCommission(c.characterId, nextOngoing, now);
+            }
 
             if (dir.action === "trigger_new" && dir.tier && dir.category) {
               const firstItem = checked.items[0];
@@ -1838,6 +1893,9 @@ async function executeMergedScheduleChange(
     ? Math.min(settings.windowMaxMinutes, Math.max(settings.minEventMinutes, Math.round(latest.durationMinutes)))
     : Math.min(settings.windowMaxMinutes, Math.max(settings.minEventMinutes, 45));
 
+  const cohabPresence = resolveCohabitingUserPresence(characterId, now);
+  const otherUserNames = listOtherUserIdentityNames(cohabPresence.boundUserId);
+
   const applyLocalDeterministicChange = (): boolean => {
     const inferredState = latest.activityState ?? normalizeActivityState(undefined, `${latest.activity} ${targetNode.name}`);
     const checked = validateAndAdjustProposedBlocks({
@@ -1846,6 +1904,8 @@ async function executeMergedScheduleChange(
       windowMaxMinutes: settings.windowMaxMinutes,
       minEventMinutes: settings.minEventMinutes,
       lifeState,
+      cohabitingPresence: cohabPresence,
+      otherUserNames,
       previousNode,
       nodes,
       proposed: [{
@@ -1902,12 +1962,16 @@ async function executeMergedScheduleChange(
 
   lastChatChangeAiAtByChar.set(characterId, now.getTime());
   const nodeTable = nodes.slice(0, 14).map(n => `${n.id}=${n.name}(${n.category})`).join("; ");
+  const cohabLine = cohabPresence.cohabiting && cohabPresence.boundUserName
+    ? `同居对象：${cohabPresence.boundUserName}（${cohabPresence.isHomeWithCharacter ? "目前大概率在家，居家/顺路可自然互动" : `当前已外出${cohabPresence.awayLocation ? `@${cohabPresence.awayLocation}` : ""}`}；仅允许提及该绑定用户，严禁混入其他用户）`
+    : (cohabPresence.boundUserName ? `绑定用户：${cohabPresence.boundUserName}（严禁混入其他用户）` : "");
   const prompt = [
     `角色「${characterName}」在${latest.source === "story" ? "剧情" : "聊天"}中改变了接下来的计划，请以「完整事件」为单位重排从此刻(${formatHHMM(now)})开始的下一件事件（按现实估算 ${settings.minEventMinutes}~${settings.windowMaxMinutes} 分钟，绝不修改过去）。`,
     `变更意向：${mergedNotes}；期望地点：${targetNode.name}(${targetNode.id})；当前所在：${previousNode.name}(${previousNode.id})。`,
+    cohabLine,
     `可选地点节点：[${nodeTable}]`,
     `只输出严格 JSON（务必填写 detail 叙述与 moodNote）：{"blocks":[{"durationMinutes":60,"locationNodeId":"...","activity":"...","detail":"1~2句自然生活经过","moodNote":"简短情绪","activityState":"out","availability":"available","companions":[],"emoji":"✨","subSteps":[],"eventTag":null}]}`,
-  ].join("\n");
+  ].filter(Boolean).join("\n");
 
   try {
     const rawText = await enqueueWorldLlmTask({
@@ -1919,7 +1983,7 @@ async function executeMergedScheduleChange(
         apiBundle.preset,
         [{ role: "user", content: prompt }],
         [],
-        { characterName: `改日程:${characterName}`, userName: "系统" },
+        { characterName: `改日程:${characterName}`, userName: cohabPresence.boundUserName || "用户" },
         { appId: "calendar", appTags: ["calendar"], skipOutputRegex: true },
       ),
     });
@@ -1930,6 +1994,8 @@ async function executeMergedScheduleChange(
       windowMaxMinutes: settings.windowMaxMinutes,
       minEventMinutes: settings.minEventMinutes,
       lifeState,
+      cohabitingPresence: cohabPresence,
+      otherUserNames,
       previousNode,
       nodes,
       proposed: parsed?.blocks ?? [],

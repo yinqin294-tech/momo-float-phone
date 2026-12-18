@@ -126,9 +126,11 @@ export type LifeOngoingEvent = {
   causalSeed?: string;
   /** 事件期间对可触达性的建议（如住院期间 busy/unreachable） */
   availability?: LifeAvailability;
+  /** 关联的情报委托 ID（调查类突发事件与情报系统双向同步） */
+  intelCommissionId?: string;
 };
 
-/** 近期发生过的事件极简记录（统一汇总突发事件 + 聊天状况 + 购物延误/丢件 + 金融逾期，用于排重与防扎堆） */
+/** 近期发生过的事件极简记录（统一汇总突发事件 + 聊天状况 + 购物延误/丢件 + 金融逾期 + 情报进展，用于排重与防扎堆） */
 export type SuddenEventHistoryEntry = {
   id: string;
   at: string;
@@ -136,7 +138,7 @@ export type SuddenEventHistoryEntry = {
   category: SuddenEventCategory;
   title: string;
   subTypeTag?: string;
-  source: "sudden" | "chat" | "shop" | "finance" | "story";
+  source: "sudden" | "chat" | "shop" | "finance" | "story" | "intel";
 };
 
 /** 聊天中角色当场口述的小状况（不经掷骰，但必须登记并织进下次日程） */

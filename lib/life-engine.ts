@@ -67,6 +67,16 @@ import {
   getFacingMapContextForLifeEngine,
   syncCalendarLocationsToFacingMap,
 } from "./facing-calendar-map-bridge";
+import { resolveSessionOwnership } from "./data-access";
+import {
+  resolveCharacterBoundUserIdentity,
+  resolveCohabitingUserPresence,
+  type CohabitingUserPresence,
+} from "./cohabitation-presence";
+import {
+  collectIntelScheduleHintsForCharacter,
+  syncOngoingEventToIntelCommission,
+} from "./world-intel-bridge";
 import type { WorldBookConfig, RegexConfig } from "./settings-types";
 
 export type LifeSimulationResult = {
@@ -251,8 +261,18 @@ function listDatesBetween(startDate: Date, endDate: Date): string[] {
 /**
  * 提取角色与用户在 [fromDate, now] 期间的真实聊天片段，作为「与用户聊天」平等活动块锚点。
  */
-function collectChatWindowsInRange(characterId: string, fromDate: Date, now: Date): ChatWindowAnchor[] {
-  const sessions = loadChatSessions().filter(s => !s.isGroup && s.contactId === characterId);
+function collectChatWindowsInRange(
+  characterId: string,
+  fromDate: Date,
+  now: Date,
+  boundUserEntityId?: string | null,
+): ChatWindowAnchor[] {
+  const sessions = loadChatSessions().filter(s => {
+    if (s.isGroup || s.chatAccountId || s.contactId !== characterId) return false;
+    if (!boundUserEntityId) return true;
+    const own = resolveSessionOwnership(s);
+    return own.ownerUserIds.includes(boundUserEntityId);
+  });
   if (sessions.length === 0) return [];
   const fromMs = fromDate.getTime();
   const nowMs = now.getTime();
@@ -335,6 +355,8 @@ function parseLifeSimulationJson(rawText: string): RawLifeSimulationPayload | nu
 function buildLifeSimulationInstruction(params: {
   characterName: string;
   userName: string;
+  cohabitingPresence: CohabitingUserPresence;
+  intelHints: string[];
   state: CharacterLifeState;
   fromDate: Date;
   now: Date;
@@ -342,7 +364,7 @@ function buildLifeSimulationInstruction(params: {
   chatWindows: ChatWindowAnchor[];
   recentSchedule: CalendarScheduleItem[];
 }): string {
-  const { characterName, userName, state, fromDate, now, decayedMood, chatWindows, recentSchedule } = params;
+  const { characterName, userName, cohabitingPresence, intelHints, state, fromDate, now, decayedMood, chatWindows, recentSchedule } = params;
   const fromIso = formatIsoDate(fromDate);
   const fromHHMM = formatHHMM(fromDate);
   const nowIso = formatIsoDate(now);
@@ -418,7 +440,7 @@ function buildLifeSimulationInstruction(params: {
     `## 现实日历背景（务必让日期类型真实影响作息与活动）`,
     ...realCalendarLines,
     `- 寒暑假规则：${state.profile.schoolBreakMode === "on" ? "该角色受寒暑假影响（寒暑假期间不上常规课/节奏明显放松或有假期安排）" : state.profile.schoolBreakMode === "off" ? "该角色不受寒暑假影响" : "请结合角色人设判断是否为学生/教师等受寒暑假影响的身份，若是则按寒暑假安排，否则按普通社会节律"}。`,
-    `- 同居状态：${state.profile.cohabiting ? `与${userName}同居，居家时段${userName}自然作为生活环境的一部分出现，不生硬。` : `未与${userName}同居，日常主要过自己的生活，聊天或见面时与${userName}自然交汇。`}`,
+    `- 同居状态：${cohabitingPresence.cohabiting ? (cohabitingPresence.isHomeWithCharacter ? `与绑定用户「${userName}」同居，且${userName}未在聊天/地图中外出，居家时段默认${userName}在家并自然作为生活环境的一部分出现（如共同用餐、居家互动等，不生硬；仅限${userName}，严禁串入其他用户）。` : `与绑定用户「${userName}」同居，但${userName}近期明确外出（${cohabitingPresence.awayLocation || cohabitingPresence.awaySnippet || "不在家"}），居家时段按独处安排。`) : `未与${userName}同居，日常主要过自己的生活，聊天或见面时与${userName}自然交汇。`}`,
     "",
     `## 角色当前生活档案`,
     `- 性格/作息底色：${state.profile.inferred ? `${state.profile.roleSummary}；${state.profile.rhythmHint}；经济层级:${state.profile.wealthTier}` : "首次模拟，请直接从角色人设推导职业身份、松散作息倾向、财富层级（决定交通/饮食/旅行质感）及是否受寒暑假影响。"}`,
@@ -426,6 +448,7 @@ function buildLifeSimulationInstruction(params: {
     `- 上一次情绪描述：${state.mood.description || "平稳"}`,
     `- 上一次记录的实时状态：${state.currentStatus ? `${state.currentStatus.activity} @${state.currentStatus.location || "未知"} (${state.currentStatus.availability})` : "无"}`,
     `- 进行中的突发事件拖尾：${state.ongoingEvent && state.ongoingEvent.status === "active" ? `【必须优先延续】${state.ongoingEvent.title}：${state.ongoingEvent.summary}｜未解线索：${state.ongoingEvent.pendingThread}` : "无（仅低概率 ~12% 在贴合人设/社会关系/生活阶层时自然触发一件小或中等突发事件，不可与近期事件重复）"}`,
+    intelHints.length > 0 ? `- 真实情报动态（须据实衔接，严禁编造未核实结论）：${intelHints.join("；")}` : "",
     `- 最近发生过的突发事件（防重复）：${state.recentSuddenEventTitles.slice(-8).join("、") || "无"}`,
     "",
     `## 地点标签库（已与面对面地图联动，新地点将自动同步至面对面地图）`,
@@ -608,8 +631,10 @@ async function runLifeSimulationInternal(
     .map(id => allRegexes.find(entry => entry.id === id))
     .filter(Boolean) as RegexConfig[];
 
-  const userIdentity = resolveUserIdentity(characterId, "calendar") ?? resolveUserIdentity(characterId, "chat");
+  const cohabitingPresence = resolveCohabitingUserPresence(characterId, now);
+  const userIdentity = cohabitingPresence.boundUser ?? resolveCharacterBoundUserIdentity(characterId);
   const userName = userIdentity?.name?.trim() || "用户";
+  const intelHints = collectIntelScheduleHintsForCharacter(characterId, now);
 
   const memConfig = loadMemoryConfig();
   const prepared = prepareShortTermContext(characterId, "calendar", { history: [] });
@@ -621,7 +646,7 @@ async function runLifeSimulationInternal(
   const longTermMemories = formatLongTermMemories(longResults);
 
   const decayedMood = applyMoodDecay(state.mood, now);
-  const chatWindows = collectChatWindowsInRange(characterId, fromDate, now);
+  const chatWindows = collectChatWindowsInRange(characterId, fromDate, now, cohabitingPresence.boundUserEntityId);
   const recentSchedule = loadRecentElapsedScheduleItems(characterId, 1, now);
 
   const baseMessages = assemblePromptPayload({
@@ -642,6 +667,8 @@ async function runLifeSimulationInternal(
   const instruction = buildLifeSimulationInstruction({
     characterName: character.name,
     userName,
+    cohabitingPresence,
+    intelHints,
     state,
     fromDate,
     now,
@@ -900,15 +927,13 @@ async function runLifeSimulationInternal(
       }
     } else if (oe.title?.trim()) {
       const title = oe.title.trim().slice(0, 50);
+      const isContinuing = nextOngoingEvent?.status === "active" && oe.action === "continue";
       nextOngoingEvent = {
-        id: nextOngoingEvent?.status === "active" && oe.action === "continue"
-          ? nextOngoingEvent.id
-          : `event_${Date.now()}`,
+        ...(isContinuing && nextOngoingEvent ? nextOngoingEvent : {}),
+        id: isContinuing && nextOngoingEvent ? nextOngoingEvent.id : `event_${Date.now()}`,
         title,
         summary: oe.summary?.trim().slice(0, 180) || title,
-        startedAt: nextOngoingEvent?.status === "active" && oe.action === "continue"
-          ? nextOngoingEvent.startedAt
-          : now.toISOString(),
+        startedAt: isContinuing && nextOngoingEvent ? nextOngoingEvent.startedAt : now.toISOString(),
         lastUpdatedAt: now.toISOString(),
         pendingThread: oe.pendingThread?.trim().slice(0, 140) || "待后续处理",
         status: "active",
@@ -1054,8 +1079,20 @@ async function runLifeSimulationInternal(
     unreachableNotice: nextUnreachableNotice,
   });
 
-  // ── 3. 成就墙里程碑解锁（极克制，永久留存，高档位自动同步长期/核心记忆） ──
+  // 突发事件 → 情报系统自动联动（调查类事件自动关联/派发真实情报委托，零额外 AI 调用）
   let finalState = saved;
+  if (saved.ongoingEvent && saved.ongoingEvent.status === "active") {
+    try {
+      const intelLinkRes = syncOngoingEventToIntelCommission(characterId, saved.ongoingEvent, now);
+      if (intelLinkRes.linked) {
+        finalState = loadCharacterLifeState(characterId);
+      }
+    } catch (err) {
+      console.warn("[LifeEngine] sync ongoingEvent to intel failed:", err);
+    }
+  }
+
+  // ── 3. 成就墙里程碑解锁（极克制，永久留存，高档位自动同步长期/核心记忆） ──
   const um = payload.unlockedMilestone;
   if (um && typeof um === "object" && um.title?.trim() && um.summary?.trim()) {
     const msTitle = um.title.trim().slice(0, 40);

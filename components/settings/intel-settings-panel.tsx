@@ -16,10 +16,12 @@ import {
 } from "@/lib/intel-storage";
 import {
     createIntelCommission,
+    estimateIntelCommissionQuote,
     listIntelExecutorCandidates,
     loadCheckPhoneIntelRecordsForCharacter,
     settleIntelCommissionsLazily,
 } from "@/lib/intel-engine";
+import { syncAllActiveOngoingEventsToIntel } from "@/lib/world-intel-bridge";
 import {
     INTEL_CHANNEL_LABELS,
     INTEL_EXECUTOR_ROLE_LABELS,
@@ -63,12 +65,21 @@ export function IntelSettingsPanel({ onNotice }: IntelSettingsPanelProps) {
     const [channel, setChannel] = useState<IntelChannel>("network");
     const [grade, setGrade] = useState<IntelGrade>("medium");
     const [checkPhoneCharId, setCheckPhoneCharId] = useState<string>("");
+    const [feedback, setFeedback] = useState<{ kind: "success" | "error"; text: string } | null>(null);
 
     useEffect(() => {
         const bump = () => setTick(v => v + 1);
         window.addEventListener(INTEL_UPDATED_EVENT, bump);
         window.addEventListener(INTEL_SETTINGS_UPDATED_EVENT, bump);
         window.addEventListener(CHARACTER_WORLDS_UPDATED_EVENT, bump);
+        // 打开面板时顺带幂等同步一次存量调查类突发事件并惰性结算到期委托（纯本地零 AI）
+        try {
+            const linked = syncAllActiveOngoingEventsToIntel();
+            const settled = settleIntelCommissionsLazily();
+            if (linked > 0 || settled.settledCount > 0) bump();
+        } catch {
+            // ignore
+        }
         return () => {
             window.removeEventListener(INTEL_UPDATED_EVENT, bump);
             window.removeEventListener(INTEL_SETTINGS_UPDATED_EVENT, bump);
@@ -85,20 +96,6 @@ export function IntelSettingsPanel({ onNotice }: IntelSettingsPanelProps) {
             setCheckPhoneCharId(characters[0].id);
         }
     }, [activeActor.ownerUserEntityId, characters, checkPhoneCharId, clientEntityId]);
-
-    const executorCandidates = useMemo(() => {
-        void tick;
-        return clientEntityId ? listIntelExecutorCandidates(clientEntityId) : [];
-    }, [clientEntityId, tick]);
-
-    useEffect(() => {
-        if (executorCandidates.length > 0 && !executorCandidates.some(c => c.characterId === executorCharId)) {
-            setExecutorCharId(executorCandidates[0].characterId);
-            setChannel(executorCandidates[0].recommendedChannel);
-        } else if (executorCandidates.length === 0) {
-            setExecutorCharId("");
-        }
-    }, [executorCandidates, executorCharId]);
 
     const targetOptions = useMemo(() => {
         const list: Array<{ id: string; label: string }> = characters
@@ -119,6 +116,33 @@ export function IntelSettingsPanel({ onNotice }: IntelSettingsPanelProps) {
         ? targetEntityId
         : (targetOptions[0]?.id ?? "");
 
+    const executorCandidates = useMemo(() => {
+        void tick;
+        if (!clientEntityId) return [];
+        return listIntelExecutorCandidates(clientEntityId)
+            .filter(c => c.entityId !== effectiveTargetId);
+    }, [clientEntityId, effectiveTargetId, tick]);
+
+    useEffect(() => {
+        if (executorCandidates.length > 0 && !executorCandidates.some(c => c.characterId === executorCharId)) {
+            setExecutorCharId(executorCandidates[0].characterId);
+            setChannel(executorCandidates[0].recommendedChannel);
+        } else if (executorCandidates.length === 0) {
+            setExecutorCharId("");
+        }
+    }, [executorCandidates, executorCharId]);
+
+    const commissionQuote = useMemo(() => {
+        void tick;
+        if (!clientEntityId || !effectiveTargetId) return null;
+        return estimateIntelCommissionQuote({
+            clientEntityId,
+            targetEntityId: effectiveTargetId,
+            channel,
+            targetGrade: grade,
+        });
+    }, [channel, clientEntityId, effectiveTargetId, grade, tick]);
+
     const checkPhoneRecords = useMemo(() => {
         void tick;
         if (!checkPhoneCharId) return [];
@@ -126,31 +150,67 @@ export function IntelSettingsPanel({ onNotice }: IntelSettingsPanelProps) {
     }, [activeActor.ownerUserEntityId, checkPhoneCharId, tick]);
 
     const handleCreateCommission = () => {
+        if (!settings.enabled) {
+            const msg = "情报系统已关闭，请先在右上角开启「启用」开关";
+            setFeedback({ kind: "error", text: msg });
+            onNotice(msg);
+            return;
+        }
         if (!clientEntityId || !effectiveTargetId) {
-            onNotice("请先选择委托人与查询目标");
+            const msg = "请先选择委托人与查询目标";
+            setFeedback({ kind: "error", text: msg });
+            onNotice(msg);
             return;
         }
-        const res = createIntelCommission({
-            clientEntityId,
-            targetEntityId: effectiveTargetId,
-            executorCharacterId: executorCharId || undefined,
-            channel,
-            targetGrade: grade,
-        });
-        if (!res.ok || !res.commission) {
-            onNotice(res.error || "委托创建失败");
+        if (executorCandidates.length === 0) {
+            const msg = "该委托人关系图中暂无可用执行者（且执行者不能是查询目标）";
+            setFeedback({ kind: "error", text: msg });
+            onNotice(msg);
             return;
         }
-        onNotice(`已创建委托：${res.commission.clientName} 托 ${res.commission.executorName} 查「${res.commission.targetName}」（报酬 ¥${res.commission.fee}，预计 ${res.commission.durationHours}h）`);
+        try {
+            const res = createIntelCommission({
+                clientEntityId,
+                targetEntityId: effectiveTargetId,
+                executorCharacterId: executorCharId || undefined,
+                channel,
+                targetGrade: grade,
+            });
+            setTick(v => v + 1);
+            if (!res.ok || !res.commission) {
+                const msg = res.error || "委托创建失败，请检查余额、冷却或关系图配置";
+                setFeedback({ kind: "error", text: msg });
+                onNotice(msg);
+                return;
+            }
+            const msg = `已派发委托：${res.commission.clientName} 托 ${res.commission.executorName} 查「${res.commission.targetName}」（已付 ¥${res.commission.fee}，预计 ${res.commission.durationHours}h）`;
+            setFeedback({ kind: "success", text: msg });
+            onNotice(msg);
+        } catch (err) {
+            const msg = `派发委托异常：${err instanceof Error ? err.message : String(err || "未知错误")}`;
+            setFeedback({ kind: "error", text: msg });
+            onNotice(msg);
+        }
     };
 
     const handleSettleNow = (commissionId?: string) => {
-        const res = settleIntelCommissionsLazily(new Date(), commissionId ? { forceCommissionId: commissionId } : { forceAll: true });
-        if (res.settledCount === 0) {
-            onNotice("当前没有进行中的委托需要推进");
-            return;
+        try {
+            const res = settleIntelCommissionsLazily(new Date(), commissionId ? { forceCommissionId: commissionId } : { forceAll: true });
+            setTick(v => v + 1);
+            if (res.settledCount === 0) {
+                const msg = "当前没有进行中的委托需要推进";
+                setFeedback({ kind: "error", text: msg });
+                onNotice(msg);
+                return;
+            }
+            const msg = `已推进结算 ${res.settledCount} 笔委托，产出 ${res.newlyAddedEntries.length} 条可追溯情报`;
+            setFeedback({ kind: "success", text: msg });
+            onNotice(msg);
+        } catch (err) {
+            const msg = `推进结算失败：${err instanceof Error ? err.message : String(err || "未知错误")}`;
+            setFeedback({ kind: "error", text: msg });
+            onNotice(msg);
         }
-        onNotice(`已推进结算 ${res.settledCount} 笔委托，产出 ${res.newlyAddedEntries.length} 条可追溯情报`);
     };
 
     return (
@@ -321,14 +381,50 @@ export function IntelSettingsPanel({ onNotice }: IntelSettingsPanelProps) {
                     </label>
                 </div>
 
+                {commissionQuote && (
+                    <div className="ts-11 text-[var(--c-text-muted)] flex items-center justify-between gap-2 px-1">
+                        <span>
+                            预计报酬：<strong className="text-[var(--c-text-title)]">¥{commissionQuote.fee}</strong>
+                            {" · "}
+                            预计耗时：<strong>{commissionQuote.durationHours}h</strong>
+                        </span>
+                        <span>
+                            {commissionQuote.cityDistance === "same" ? "同城" : CITY_DISTANCE_LABELS[commissionQuote.cityDistance]}
+                        </span>
+                    </div>
+                )}
+
                 <button
                     type="button"
                     disabled={!settings.enabled || executorCandidates.length === 0 || !effectiveTargetId}
                     onClick={handleCreateCommission}
                     className="ui-btn ui-btn-primary ts-12 py-2 flex items-center justify-center gap-1.5 disabled:opacity-45"
                 >
-                    <FileSearch size={14} /> 支付报酬并派发委托
+                    <FileSearch size={14} /> 支付报酬并派发委托{commissionQuote ? `（¥${commissionQuote.fee}）` : ""}
                 </button>
+
+                {(!settings.enabled || executorCandidates.length === 0 || !effectiveTargetId) && (
+                    <p className="m-0 ts-11 text-[var(--c-text-muted)]">
+                        {!settings.enabled
+                            ? "提示：请先开启右上角「启用」开关后再派发委托。"
+                            : !effectiveTargetId
+                                ? "提示：当前没有可选查询目标。"
+                                : "提示：该委托人关系图暂无可用执行者（执行者须与委托人连线且不能是查询目标）。"}
+                    </p>
+                )}
+
+                {feedback && (
+                    <div
+                        role="status"
+                        className="rounded-lg px-2.5 py-2 ts-11 leading-relaxed"
+                        style={{
+                            backgroundColor: feedback.kind === "success" ? "rgba(16, 185, 129, 0.12)" : "rgba(239, 68, 68, 0.12)",
+                            color: feedback.kind === "success" ? "#047857" : "#b91c1c",
+                        }}
+                    >
+                        {feedback.text}
+                    </div>
+                )}
             </div>
 
             {/* 3. 委托列表与可追溯情报条目 */}

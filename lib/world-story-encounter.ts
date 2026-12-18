@@ -2,6 +2,7 @@ import { getCharAccountId } from "./account-types";
 import { validateAndApplyAiProposal } from "./account-transactions";
 import { loadCharacters } from "./character-storage";
 import { sendLLMRequest } from "./chat-engine";
+import { resolveCohabitingUserPresence } from "./cohabitation-presence";
 import { resolveUserCurrentMapLocation } from "./facing-map-location";
 import {
   loadAllFacingAtlases,
@@ -199,9 +200,9 @@ export function detectWorldEncounterCandidates(options?: {
     : loadAllFacingAtlases();
   if (atlases.length === 0) return [];
 
-  const userIdentity = resolveUserIdentity();
-  const userName = userIdentity?.name?.trim() || "你";
-  const userLoc = options?.focusUserPlace ?? resolveUserCurrentMapLocation(userIdentity?.id ?? null);
+  const defaultUserIdentity = resolveUserIdentity();
+  const defaultUserName = defaultUserIdentity?.name?.trim() || "你";
+  const defaultUserLoc = options?.focusUserPlace ?? resolveUserCurrentMapLocation(defaultUserIdentity?.id ?? null);
 
   const candidates: WorldEncounterCandidate[] = [];
   const seenKeys = new Set<string>();
@@ -229,64 +230,100 @@ export function detectWorldEncounterCandidates(options?: {
       byPlace.set(entity.placeId, list);
     }
 
-    const userPlaceIdInAtlas =
-      userLoc && userLoc.atlasId === atlas.id && userLoc.placeId
-        ? userLoc.placeId
-        : atlas.userPlaces[userIdentity?.id || "default"] ?? atlas.userPlaces.default;
+    const defaultUserPlaceIdInAtlas =
+      defaultUserLoc && defaultUserLoc.atlasId === atlas.id && defaultUserLoc.placeId
+        ? defaultUserLoc.placeId
+        : (defaultUserIdentity?.id ? atlas.userPlaces[defaultUserIdentity.id] : atlas.userPlaces.default);
 
     for (const [placeId, members] of byPlace.entries()) {
       const place = rootPage.places.find(p => p.id === placeId);
       const placeName = place?.name || members[0]?.placeName || "某地";
-      const userHere = Boolean(userPlaceIdInAtlas && userPlaceIdInAtlas === placeId);
+      const eligibleChars = members.filter(m => m.kind === "character");
+      const eligibleFixed = members.filter(m => m.kind === "fixed_npc" && m.canTriggerStory !== false);
+      const eligibleMajor = members.filter(m => m.kind === "major_npc" && m.canTriggerStory !== false);
 
-      // A) 你与同地点的 char 或可触发剧情的固定 NPC / 主要 NPC 相遇
-      if (userHere) {
-        const eligibleChars = members.filter(m => m.kind === "character");
-        const eligibleFixed = members.filter(m => m.kind === "fixed_npc" && m.canTriggerStory !== false);
-        const eligibleMajor = members.filter(m => m.kind === "major_npc" && m.canTriggerStory !== false);
+      // A1) 逐角色检查其对应「绑定/同居用户」是否在场（严守多用户隔离，不串其他用户）
+      const matchedCharsWithBoundUser: Array<{ entity: MapPresenceEntity; userId: string | null; userName: string }> = [];
+      for (const ch of eligibleChars) {
+        const cohab = resolveCohabitingUserPresence(ch.id, now);
+        const boundId = cohab.boundUserId;
+        const boundName = cohab.boundUserName || defaultUserName;
+        let boundUserHere = false;
 
-        if (eligibleChars.length > 0) {
-          const picked = eligibleChars.slice(0, 2);
-          const npcCompanion = eligibleMajor[0] ?? eligibleFixed[0];
-          const group = npcCompanion ? [...picked, npcCompanion] : picked;
-          const actorIds = group.map(g => g.id).sort();
-          const key = `u:${atlas.id}:${placeId}:${actorIds.join(",")}`;
-          if (!seenKeys.has(key)) {
-            seenKeys.add(key);
-            candidates.push({
-              key,
-              kind: "user_char",
-              worldId: atlas.worldId,
-              atlasId: atlas.id,
-              placeId,
-              placeName,
-              actorIds,
-              actorNames: [userName, ...group.map(g => g.name)],
-              includesUser: true,
-              primaryCharacterId: picked[0].id,
-              npcIds: group.filter(g => g.kind !== "character").map(g => g.id),
-              contextSummary: group.map(g => `${g.name}正在${g.activity}`).join("；"),
-            });
+        if (options?.focusUserPlace && options.focusUserPlace.atlasId === atlas.id && options.focusUserPlace.placeId === placeId) {
+          // 显式指定当前聚焦地点时，仅在绑定用户与默认用户一致时匹配
+          boundUserHere = !boundId || !defaultUserIdentity?.id || boundId === defaultUserIdentity.id;
+        } else if (boundId) {
+          const boundLoc = resolveUserCurrentMapLocation(boundId, ch.id);
+          const boundPlaceId = boundLoc && boundLoc.atlasId === atlas.id && boundLoc.placeId
+            ? boundLoc.placeId
+            : atlas.userPlaces[boundId];
+          boundUserHere = Boolean(boundPlaceId && boundPlaceId === placeId);
+          // 同居且未外出时，若角色此刻位于家中地点，默认该绑定同居用户在场
+          if (!boundUserHere && cohab.cohabiting && cohab.isHomeWithCharacter) {
+            const isCharHome = Boolean(
+              place?.homeCharacterIds?.includes(ch.id)
+              || place?.category === "home"
+              || ch.activityState === "home",
+            );
+            if (isCharHome) boundUserHere = true;
           }
-        } else if (eligibleFixed.length > 0) {
-          const npc = eligibleFixed[0];
-          const key = `uf:${atlas.id}:${placeId}:${npc.id}`;
-          if (!seenKeys.has(key)) {
-            seenKeys.add(key);
-            candidates.push({
-              key,
-              kind: "user_fixed_npc",
-              worldId: atlas.worldId,
-              atlasId: atlas.id,
-              placeId,
-              placeName,
-              actorIds: [npc.id],
-              actorNames: [userName, npc.name],
-              includesUser: true,
-              npcIds: [npc.id],
-              contextSummary: `${userName}在营业时段到访${placeName}，遇见${npc.name}（${npc.activity}）`,
-            });
-          }
+        } else {
+          boundUserHere = Boolean(defaultUserPlaceIdInAtlas && defaultUserPlaceIdInAtlas === placeId);
+        }
+
+        if (boundUserHere) {
+          matchedCharsWithBoundUser.push({ entity: ch, userId: boundId, userName: boundName });
+        }
+      }
+
+      if (matchedCharsWithBoundUser.length > 0) {
+        // 按绑定用户分组，防止同一地点把不同用户的角色混进同一个相遇事件
+        const firstUserId = matchedCharsWithBoundUser[0].userId;
+        const firstUserName = matchedCharsWithBoundUser[0].userName;
+        const picked = matchedCharsWithBoundUser
+          .filter(item => item.userId === firstUserId)
+          .slice(0, 2)
+          .map(item => item.entity);
+        const npcCompanion = eligibleMajor[0] ?? eligibleFixed[0];
+        const group = npcCompanion ? [...picked, npcCompanion] : picked;
+        const actorIds = group.map(g => g.id).sort();
+        const key = `u:${atlas.id}:${placeId}:${firstUserId || "default"}:${actorIds.join(",")}`;
+        if (!seenKeys.has(key)) {
+          seenKeys.add(key);
+          candidates.push({
+            key,
+            kind: "user_char",
+            worldId: atlas.worldId,
+            atlasId: atlas.id,
+            placeId,
+            placeName,
+            actorIds,
+            actorNames: [firstUserName, ...group.map(g => g.name)],
+            includesUser: true,
+            primaryCharacterId: picked[0].id,
+            npcIds: group.filter(g => g.kind !== "character").map(g => g.id),
+            contextSummary: group.map(g => `${g.name}正在${g.activity}`).join("；"),
+          });
+        }
+      } else if (defaultUserPlaceIdInAtlas && defaultUserPlaceIdInAtlas === placeId && eligibleFixed.length > 0) {
+        const npc = eligibleFixed[0];
+        const key = `uf:${atlas.id}:${placeId}:${npc.id}`;
+        if (!seenKeys.has(key)) {
+          seenKeys.add(key);
+          candidates.push({
+            key,
+            kind: "user_fixed_npc",
+            worldId: atlas.worldId,
+            atlasId: atlas.id,
+            placeId,
+            placeName,
+            actorIds: [npc.id],
+            actorNames: [defaultUserName, npc.name],
+            includesUser: true,
+            npcIds: [npc.id],
+            contextSummary: `${defaultUserName}在营业时段到访${placeName}，遇见${npc.name}（${npc.activity}）`,
+          });
         }
       }
 

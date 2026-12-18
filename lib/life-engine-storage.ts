@@ -23,6 +23,7 @@ import {
 } from "./life-memory-bridge";
 import { getAccountLifeEffectSummary } from "./account-settlement";
 import { getCharAccountId } from "./account-types";
+import { loadBindingConfig, loadUserIdentities } from "./settings-storage";
 import {
   getActiveScheduleBlockAt,
   inferActivityState,
@@ -775,7 +776,17 @@ export function buildCharacterLifeContextForPrompt(
     lines.push("【聊天事件纪律】普通聊天中不要自行宣布新的重大/中等突发事件（如突然住院、裁员、车祸等），只可聊日常小状况或延续上方进行中的事件。");
 
     if (state.profile.cohabiting) {
-      lines.push("生活关系：目前与用户同居，居家时段用户自然是生活环境的一部分。");
+      const identities = loadUserIdentities();
+      const cfg = loadBindingConfig();
+      const cb = cfg.characterBindings.find(b => b.characterId === characterId);
+      const boundId = cb?.appOverrides?.chat?.userIdentityId
+        || cb?.defaults?.userIdentityId
+        || cb?.appOverrides?.calendar?.userIdentityId
+        || cfg.appDefaults?.chat?.userIdentityId
+        || cfg.globalDefaults?.userIdentityId
+        || identities[0]?.id;
+      const boundName = identities.find(u => u.id === boundId)?.name?.trim() || "用户";
+      lines.push(`生活关系：目前与「${boundName}」同居，居家时段若对方未明确外出，默认${boundName}在家并自然作为生活环境的一部分（仅限${boundName}，不涉及其他用户）。`);
     }
 
     if (!options?.compact) {
