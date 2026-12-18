@@ -112,6 +112,7 @@ export function annotateGroupHistory(
     messages: ChatMessage[],
     participantIds: string[],
     userName: string,
+    fallbackOwnerUserName?: string,
 ): ChatMessage[] {
     const chars = loadCharacters();
     const charMap = new Map(chars.map(c => [c.id, c.name]));
@@ -122,18 +123,19 @@ export function annotateGroupHistory(
 
         let senderName: string;
         if (msg.role === "user") {
-            // 阶段 B2 多用户群聊：每条用户消息按真实 senderId 解析发言人名字，不混淆成当前单一用户名
+            // 阶段 B2 多用户群聊：每条用户消息按真实 senderId 解析发言人名字；
+            // 旧群消息缺少 senderId 时，临时按会话所有者归属（精确回填留到阶段 C），不一律写成当前发言人
             if (msg.senderId) {
                 const parsed = parseEntityId(msg.senderId);
                 if (parsed.kind === "user") {
-                    senderName = userMap.get(parsed.rawId) || msg.senderName || userName;
+                    senderName = userMap.get(parsed.rawId) || msg.senderName || fallbackOwnerUserName || userName;
                 } else if (parsed.kind === "alt") {
-                    senderName = findChatAltAccount(parsed.rawId)?.nickname || msg.senderName || userName;
+                    senderName = findChatAltAccount(parsed.rawId)?.nickname || msg.senderName || fallbackOwnerUserName || userName;
                 } else {
-                    senderName = msg.senderName || userName;
+                    senderName = msg.senderName || fallbackOwnerUserName || userName;
                 }
             } else {
-                senderName = msg.senderName || userName;
+                senderName = msg.senderName || fallbackOwnerUserName || userName;
             }
         } else {
             // assistant message — use senderName or look up from senderCharacterId
@@ -439,7 +441,12 @@ async function buildGroupChatPromptMessages(
 
     const enabledTools = options?.disableTools ? [] : getEnabledTools("group_chat");
     const usesNativeActions = Boolean(nativeToolProtocolForConfig(config) && enabledTools.length > 0);
-    const annotatedHistory = annotateGroupHistory(history, participantIds, userName);
+    const sessionOwnerEntityId = session.createdByUserId || session.ownerUserIds?.[0] || sessionOwnership.ownerUserIds[0] || null;
+    const sessionOwnerUserId = sessionOwnerEntityId ? parseEntityId(sessionOwnerEntityId).rawId : null;
+    const fallbackOwnerUserName = sessionOwnerUserId
+        ? loadUserIdentities().find(u => u.id === sessionOwnerUserId)?.name || undefined
+        : undefined;
+    const annotatedHistory = annotateGroupHistory(history, participantIds, userName, fallbackOwnerUserName);
     const {
         truncatedHistory: truncatedAnnotatedHistory,
         wbActivationContext,

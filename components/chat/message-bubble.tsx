@@ -26,7 +26,8 @@ import remarkBreaks from "remark-breaks";
 import { createPortal } from "react-dom";
 import { Aperture, Blocks, FileSignature, MapPin, Maximize2, ReceiptText, Smartphone } from "lucide-react";
 import { USER_ACCOUNT_ID } from "@/lib/account-types";
-import { resolveEffectiveUserAccountId } from "@/lib/account-storage";
+import { resolveEffectiveUserAccountId, resolveStorageAccountId } from "@/lib/account-storage";
+import { claimGroupRedPacket, getGroupRedPacketTx } from "@/lib/account-transactions";
 import { getActiveChatActor } from "@/lib/chat-scope-storage";
 import { confirmIouProposal, forgiveIouContract } from "@/lib/finance-bank-engine";
 import { retryChatGeneratedImage } from "@/lib/generated-image-retry";
@@ -108,7 +109,7 @@ export const MessageBubble = memo(function MessageBubble({ msg, onUpdate, charNa
         case "listening_invite":
             return <ListeningInviteCard msg={msg} />;
         case "red_packet":
-            return <RedPacketBubble msg={msg} charName={charName} userName={userName} groupSize={groupSize} onShowDetail={onShowDetail} />;
+            return <RedPacketBubble msg={msg} charName={charName} userName={userName} currentUserAccountId={currentUserAccountId} groupSize={groupSize} onShowDetail={onShowDetail} />;
         case "transfer":
             return <TransferBubble msg={msg} charName={charName} userName={userName} onShowDetail={onShowDetail} />;
         case "gift":
@@ -1029,18 +1030,26 @@ function QuoteBubble({
 
 // ── Red Packet ─────────────────────────────
 
-function RedPacketBubble({ msg, charName, userName, groupSize, onShowDetail }: {
-    msg: ChatMessage; charName?: string; userName?: string; groupSize?: number;
+function RedPacketBubble({ msg, charName, userName, currentUserAccountId, groupSize, onShowDetail }: {
+    msg: ChatMessage; charName?: string; userName?: string; currentUserAccountId?: string; groupSize?: number;
     onShowDetail?: (msg: ChatMessage) => void;
 }) {
     const d = msg.mediaData;
-    const isDeclined = d?.status === "declined";
+    const poolTx = d?.accountTxId ? getGroupRedPacketTx(d.accountTxId) : undefined;
+    const isPoolExpired = poolTx?.status === "expired_refund";
+    const isDeclined = d?.status === "declined" || isPoolExpired;
     const claimedBy = d?.claimedBy || [];
     const claimedAmounts = d?.claimedAmounts || {};
-    const totalRecipients = d?.count || 1;
-    const allClaimed = d?.status === "opened" || claimedBy.length >= totalRecipients;
+    const totalRecipients = poolTx?.totalCount || d?.count || 1;
+    const claimedCount = poolTx ? Math.max(poolTx.claimedCount ?? 0, claimedBy.length) : claimedBy.length;
+    const allClaimed = d?.status === "opened" || poolTx?.status === "completed" || claimedCount >= totalRecipients;
     const isDone = allClaimed || isDeclined;
-    const userShare = userName ? claimedAmounts[userName] : undefined;
+    const activeAcctId = currentUserAccountId || resolveEffectiveUserAccountId(getActiveChatActor().ownerUserId);
+    const selfStorageAcctId = resolveStorageAccountId(activeAcctId);
+    const poolSelfShare = poolTx?.claimedMap && Object.prototype.hasOwnProperty.call(poolTx.claimedMap, selfStorageAcctId)
+        ? poolTx.claimedMap[selfStorageAcctId]
+        : undefined;
+    const userShare = poolSelfShare ?? (userName ? claimedAmounts[userName] : undefined);
 
     const bgClass = isDeclined
         ? "bg-declined-gradient"
@@ -1060,13 +1069,17 @@ function RedPacketBubble({ msg, charName, userName, groupSize, onShowDetail }: {
                     {userShare != null && (
                         <div className="ts-20 font-bold mt-1 ui-text-white-85">¥{userShare.toFixed(2)}</div>
                     )}
-                    {isDeclined && <div className="ts-12 mt-1 ui-text-white-70">已退回</div>}
+                    {isDeclined && (
+                        <div className="ts-12 mt-1 ui-text-white-70">
+                            {isPoolExpired ? "已超24h退回余款" : "已退回"}
+                        </div>
+                    )}
                 </div>
             </div>
             <div className="ui-media-footer px-4 py-1.5 ts-11" {...(isDeclined ? { "data-status": "declined" } : {})}>
                 <span>微信红包</span>
-                {totalRecipients > 1 && claimedBy.length > 0 && (
-                    <span className="ml-1 opacity-70">· {claimedBy.length}/{totalRecipients}已领取</span>
+                {totalRecipients > 1 && claimedCount > 0 && (
+                    <span className="ml-1 opacity-70">· {claimedCount}/{totalRecipients}已领取</span>
                 )}
             </div>
         </div>
@@ -2060,12 +2073,13 @@ interface MediaDetailModalProps {
     msg: ChatMessage;
     userName: string;
     isFromSelf?: boolean;
+    currentUserAccountId?: string;
     groupSize?: number;
     onAccept: (updatedMsg: ChatMessage, sysText: string, actionType: string) => void;
     onClose: () => void;
 }
 
-export function MediaDetailModal({ msg, userName, isFromSelf, groupSize, onAccept, onClose }: MediaDetailModalProps) {
+export function MediaDetailModal({ msg, userName, isFromSelf, currentUserAccountId, groupSize, onAccept, onClose }: MediaDetailModalProps) {
     const d = msg.mediaData;
     const isRedPacket = msg.mediaType === "red_packet";
     const isTransfer = msg.mediaType === "transfer";
@@ -2075,15 +2089,24 @@ export function MediaDetailModal({ msg, userName, isFromSelf, groupSize, onAccep
 
     const isFromUser = isFromSelf ?? (msg.role === "user");
     const senderDisplay = isFromUser ? userName : (d?.senderName || msg.senderName || "对方");
+    const activeAcctId = currentUserAccountId || resolveEffectiveUserAccountId(getActiveChatActor().ownerUserId);
+    const selfStorageAcctId = resolveStorageAccountId(activeAcctId);
 
     // ── Red packet state ──
+    const groupPoolTx = isRedPacket && d?.accountTxId ? getGroupRedPacketTx(d.accountTxId) : undefined;
+    const isGroupPool = Boolean(groupPoolTx?.isGroupPool);
+    const isPoolExpired = Boolean(groupPoolTx && groupPoolTx.status === "expired_refund");
     const claimedBy = d?.claimedBy || [];
     const claimedAmounts = d?.claimedAmounts || {};
-    const totalRecipients = d?.count || 1;
-    const allClaimed = d?.status === "opened" || claimedBy.length >= totalRecipients;
-    const alreadyClaimed = claimedBy.includes(userName);
-    const userShare = claimedAmounts[userName];
-    const isDeclined = d?.status === "declined";
+    const totalRecipients = groupPoolTx?.totalCount || d?.count || 1;
+    const claimedCount = groupPoolTx ? Math.max(groupPoolTx.claimedCount ?? 0, claimedBy.length) : claimedBy.length;
+    const allClaimed = d?.status === "opened" || groupPoolTx?.status === "completed" || claimedCount >= totalRecipients;
+    const poolSelfShare = groupPoolTx?.claimedMap && Object.prototype.hasOwnProperty.call(groupPoolTx.claimedMap, selfStorageAcctId)
+        ? groupPoolTx.claimedMap[selfStorageAcctId]
+        : undefined;
+    const alreadyClaimed = isGroupPool ? poolSelfShare !== undefined : claimedBy.includes(userName);
+    const userShare = isGroupPool ? poolSelfShare : claimedAmounts[userName];
+    const isDeclined = d?.status === "declined" || isPoolExpired;
     const isReceived = d?.status === "received";
     const isPaid = d?.status === "paid";
 
@@ -2097,8 +2120,8 @@ export function MediaDetailModal({ msg, userName, isFromSelf, groupSize, onAccep
     const canActTransfer = isTransfer && !isFromUser && !transferDone && isRecipient;
     const canActPaymentRequest = isPaymentRequest && !isFromUser && !paymentDone;
 
-    // 拼手气：随机分配（二倍均值法）
-    const calcShare = (): number => {
+    // 改造前旧式群红包兼容：保持原行为，不做迁移
+    const calcLegacyShare = (): number => {
         const total = d?.amount || 0;
         const claimedTotal = Object.values(claimedAmounts).reduce((s, v) => s + v, 0);
         const remaining = total - claimedTotal;
@@ -2110,7 +2133,42 @@ export function MediaDetailModal({ msg, userName, isFromSelf, groupSize, onAccep
     };
 
     const handleRedPacketAccept = () => {
-        const share = totalRecipients > 1 ? calcShare() : (d?.amount || 0);
+        setPaymentError("");
+        // 新式群聊拼手气红包：走统一在途账本，整数精确分配、强幂等防重领、按当前用户各自账户入账
+        if (isGroupPool && groupPoolTx) {
+            const claimRes = claimGroupRedPacket({
+                txId: groupPoolTx.id,
+                fromAccountId: groupPoolTx.fromAccountId,
+                claimerAccountId: activeAcctId,
+                claimerName: userName,
+            });
+            if (!claimRes.ok) {
+                if (claimRes.expired) {
+                    const expiredData = { ...d, status: "declined" as const };
+                    updateMessageMediaData(msg.id, expiredData);
+                } else if (claimRes.exhausted) {
+                    const doneData = { ...d, status: "opened" as const };
+                    updateMessageMediaData(msg.id, doneData);
+                }
+                setPaymentError(claimRes.error || "该红包已无法领取");
+                return;
+            }
+            const share = claimRes.claimedAmount ?? 0;
+            if (claimRes.alreadyClaimed) {
+                setPaymentError(`你已领取过该红包（¥${share}），无需重复领取`);
+                return;
+            }
+            const displayKey = claimedAmounts[userName] === undefined ? userName : `${userName}(${selfStorageAcctId.slice(-4)})`;
+            const newClaimedBy = claimedBy.includes(displayKey) ? claimedBy : [...claimedBy, displayKey];
+            const newClaimedAmounts = { ...claimedAmounts, [displayKey]: share };
+            const newAllClaimed = (claimRes.remainingCount ?? 0) <= 0 || newClaimedBy.length >= totalRecipients;
+            const newStatus = newAllClaimed ? "opened" as const : "pending" as const;
+            const updatedData = { ...d, status: newStatus, claimedBy: newClaimedBy, claimedAmounts: newClaimedAmounts };
+            updateMessageMediaData(msg.id, updatedData);
+            onAccept({ ...msg, mediaData: updatedData }, `${userName}领取了${senderDisplay}的红包，金额:${share}元`, "accept_red_packet");
+            return;
+        }
+        const share = totalRecipients > 1 ? calcLegacyShare() : (d?.amount || 0);
         const newClaimedBy = [...claimedBy, userName];
         const newClaimedAmounts = { ...claimedAmounts, [userName]: share };
         const newAllClaimed = newClaimedBy.length >= totalRecipients;
@@ -2189,10 +2247,15 @@ export function MediaDetailModal({ msg, userName, isFromSelf, groupSize, onAccep
     // Status label
     let statusText = "";
     if (isRedPacket) {
-        if (isDeclined) statusText = "已退回";
+        if (isPoolExpired) statusText = "已超过 24 小时，未领完余额已退回发送者";
+        else if (isDeclined) statusText = "已退回";
         else if (alreadyClaimed && userShare != null) statusText = `你领取了 ¥${userShare.toFixed(2)}`;
         else if (allClaimed) statusText = "红包已领完";
-        else if (isFromUser) statusText = "你发出的红包";
+        else if (isFromUser) {
+            statusText = isGroupPool && groupPoolTx
+                ? `你发出的群红包（剩余 ¥${groupPoolTx.remainingAmount ?? 0}，24h 未领完自动退回）`
+                : "你发出的红包";
+        }
     } else {
         if (isTransfer) {
             if (isReceived) statusText = "已收款";
@@ -2228,7 +2291,7 @@ export function MediaDetailModal({ msg, userName, isFromSelf, groupSize, onAccep
                         <div className="media-modal-sub">转给 {d.recipientName}</div>
                     )}
                     {isRedPacket && totalRecipients > 1 && (
-                        <div className="media-modal-sub">共{totalRecipients}个 · 拼手气红包 · {claimedBy.length}/{totalRecipients}已领取</div>
+                        <div className="media-modal-sub">共{totalRecipients}个 · 拼手气红包 · {claimedCount}/{totalRecipients}已领取</div>
                     )}
                 </div>
 
@@ -2259,7 +2322,9 @@ export function MediaDetailModal({ msg, userName, isFromSelf, groupSize, onAccep
                     {canClaimRedPacket ? (
                         <div className="media-modal-actions">
                             <button onClick={handleRedPacketAccept} className="ui-btn ui-btn-redpacket">领取</button>
-                            <button onClick={handleRedPacketDecline} className="ui-btn ui-btn-outline">退回</button>
+                            {!isGroupPool && (
+                                <button onClick={handleRedPacketDecline} className="ui-btn ui-btn-outline">退回</button>
+                            )}
                         </div>
                     ) : canActTransfer ? (
                         <div className="media-modal-actions">

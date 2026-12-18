@@ -7,10 +7,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import dynamic from "next/dynamic";
 import { BookOpen, Globe, LockKeyhole, MessageCircle, ShoppingBag, Settings, History, ChevronLeft } from "lucide-react";
 import { loadCharacters } from "@/lib/character-storage";
-import { loadShoppingState } from "@/lib/shopping-storage";
-import { loadShopAccountData } from "@/lib/shop-storage";
-import { resolveEffectiveUserAccountId } from "@/lib/account-storage";
-import { ORDER_STATUS_LABELS } from "@/lib/shop-order-engine";
+import { loadReverseShoppingViewForScope } from "@/lib/reverse-phone-actions";
 import { loadBooks } from "@/lib/reading-storage";
 import { getThemeAssetMap, readThemeProfile } from "@/lib/theme-storage";
 import { appendReverseReplay, loadReverseSession, loadReverseSettings, loadUserBrowser, resolveReversePermissions, reverseScope, isReverseRecordUnread } from "@/lib/reverse-phone-storage";
@@ -40,50 +37,8 @@ function InspectionPage({ screen, scope, characterId, onBack, onScreen }: { scre
   if (screen.app === "chat") return <div className="rp-chat-host"><PhoneChatApp key={`${scope.key}:${characterId}`} onClose={onBack} inspectionControl={screen.chat ?? { page: "messages" }} inspectionViewer={{characterId,scope}} /></div>;
   if (screen.app === "favorites") return <ReverseFavoritesPage scope={scope} characterId={characterId} screen={screen} onScreen={onScreen} onBack={onBack} />;
   const section = screen.section ?? (screen.app === "shopping" ? "cart" : screen.app === "browser" ? "history" : "shelf");
-  // 阶段 B4：反查手机购物统一接入新版 shop:user:<userId>（旧版单用户存储仅作无新数据时的只读归档兜底）
-  const shopping = screen.app === "shopping" ? (() => {
-    const newShopAcctId = resolveEffectiveUserAccountId(scope.identityId);
-    const newShop = loadShopAccountData(newShopAcctId);
-    if (newShop.cart.length > 0 || newShop.orders.length > 0) {
-      return {
-        cartItems: newShop.cart.map(ci => ({
-          id: ci.key,
-          title: ci.productName,
-          subtitle: ci.skuName,
-          detail: `${ci.storeName} · ${ci.shipFromCityName}`,
-          priceLabel: `¥${ci.currentUnitPrice}`,
-          quantityLabel: `x ${ci.quantity}`,
-          merchantLabel: ci.storeName,
-          previewIcon: ci.icon || "🛍️",
-          tagLabel: "购物车",
-          tone: "ivory" as const,
-        })),
-        orders: newShop.orders.map(ord => ({
-          id: ord.id,
-          statusLabel: ORDER_STATUS_LABELS[ord.status] || ord.status,
-          timeLabel: ord.createdAt.slice(0, 16).replace("T", " "),
-          totalLabel: `¥${ord.paidAmount}`,
-          merchantLabel: ord.storeName,
-          summary: ord.items.map(i => `${i.productName} x${i.quantity}`).join("、"),
-          note: ord.giftNote || "",
-          items: ord.items.map(i => ({
-            id: `${i.productId}:${i.skuId}`,
-            title: i.productName,
-            subtitle: i.skuName,
-            detail: `${i.storeName} · ${i.skuName}`,
-            priceLabel: `¥${i.unitPrice}`,
-            quantityLabel: `x ${i.quantity}`,
-            merchantLabel: i.storeName,
-            previewIcon: i.icon || "📦",
-            tagLabel: "订单",
-            tone: "ivory" as const,
-          })),
-          shippingTimeline: [],
-        })),
-      };
-    }
-    return newShopAcctId === "user" ? loadShoppingState() : { cartItems: [], orders: [] };
-  })() : null;
+  // 按被查会话里的用户作用域（scope.identityId）读取购物页数据，不依赖当前全局操作用户
+  const shopping = screen.app === "shopping" ? loadReverseShoppingViewForScope(scope) : null;
   const entries = screen.app === "browser" ? loadUserBrowser(scope).filter(item => p.browser[item.kind]) : [];
   const books = screen.app === "reading" ? loadBooks() : [];
   const cartItem = p.shopping.cart && shopping?.cartItems.find(item => "cart:" + item.id === screen.itemId);
@@ -112,8 +67,9 @@ function InspectionPage({ screen, scope, characterId, onBack, onScreen }: { scre
 }
 
 export function ReversePhoneApp({ initialCharacterId, resumeSessionId, autoContinue = false, initialReplayId, initialPanel, background = false, onFinished, onClose }: { initialCharacterId?: string; resumeSessionId?: string; autoContinue?: boolean; initialReplayId?:string; initialPanel?:"history"; background?:boolean; onFinished?:(record:ReverseSession)=>void; onClose: () => void }) {
-  const [scope] = useState(reverseScope), host = useRef<HTMLDivElement>(null);
+  const [scope] = useState<ReverseScope>(() => (resumeSessionId ? loadReverseSession(resumeSessionId, false)?.scope : null) ?? reverseScope()), host = useRef<HTMLDivElement>(null);
   const run = useReversePhone(scope, host, initialCharacterId, undefined, resumeSessionId, { autoContinue, background });
+  const inspectedScope = run.session?.scope ?? scope;
   const captureBusy=useRef(false);
   const [replayId,setReplayId]=useState<string|undefined>(initialReplayId); const started=useRef(false),finished=useRef(false);
   const [panel, setPanel] = useState<"settings" | "browser" | "history" | null>(initialPanel??null);
@@ -158,7 +114,7 @@ export function ReversePhoneApp({ initialCharacterId, resumeSessionId, autoConti
               <div className="rp-phone-content" inert={run.running || !!resumable}>
                 {run.screen.app === "desktop" ? <div className="rp-desktop">
                   {theme.wallpaperAssetId && assets[theme.wallpaperAssetId] && <div className="rp-wallpaper" style={{ backgroundImage: `url(${assets[theme.wallpaperAssetId]})`, backgroundPosition: `${theme.wallpaperX}% ${theme.wallpaperY}%`, backgroundSize: "cover", transform: `scale(${theme.wallpaperScale / 100})`, filter: `blur(${theme.wallpaperBlur}px)`, opacity: theme.wallpaperOpacity }} />}
-                  <div className="rp-owner"><Avatar src={scope.userAvatar} name={scope.userName} /><h2>{scope.userName}的手机</h2><p>{run.running ? run.session?.origin === "stealth" ? "角色正在自主查看" : "正在共享屏幕" : "邀请角色来看看你的手机"}</p></div>
+                  <div className="rp-owner"><Avatar src={inspectedScope.userAvatar} name={inspectedScope.userName} /><h2>{inspectedScope.userName}的手机</h2><p>{run.running ? run.session?.origin === "stealth" ? "角色正在自主查看" : "正在共享屏幕" : "邀请角色来看看你的手机"}</p></div>
                   <div className="rp-app-grid">
                     {(Object.keys(REVERSE_APPS) as ReverseApp[]).map(app => {
                       const Icon = app === "favorites" ? null : ICONS[app];
@@ -181,7 +137,7 @@ export function ReversePhoneApp({ initialCharacterId, resumeSessionId, autoConti
                     })}
                   </div>
                   {!run.running && <p className="rp-desktop-tip">应用权限在右上角设置中配置</p>}
-                </div> : <InspectionPage scope={scope} characterId={run.session?.characterId ?? run.characterId} screen={run.screen} onScreen={run.setScreen} onBack={back} />}
+                </div> : <InspectionPage scope={inspectedScope} characterId={run.session?.characterId ?? run.characterId} screen={run.screen} onScreen={run.setScreen} onBack={back} />}
               </div>
               {run.running && <div className="rp-control-shield" onPointerDown={event => { event.preventDefault(); run.setToast("手机正在被他控制～"); }} />}
               {run.running && settings.showTouch && run.touch.visible && <span aria-hidden className={`rp-touch ${run.touch.pressed ? "is-pressed" : ""}`} style={{ transform: `translate(${run.touch.x - 14}px, ${run.touch.y - 14}px)` }} />}

@@ -102,8 +102,11 @@ import { ACCOUNT_NOTICE_EVENT, type AccountNoticeDetail } from "@/lib/account-st
 import { earn as earnRealAccount } from "@/lib/account-settlement";
 import {
     acceptUnifiedTx,
+    claimGroupRedPacket as claimRealGroupRedPacket,
     declineUnifiedTx,
+    getGroupRedPacketTx,
     resolvePendingTxByFallback,
+    sendGroupRedPacket as sendRealGroupRedPacket,
     sendRedPacket as sendRealRedPacket,
     sendTransfer as sendRealTransfer,
     validateAndApplyAiProposal,
@@ -161,8 +164,12 @@ import {
 import {
     ACTIVE_USER_UPDATED_EVENT as CHAT_ACTIVE_USER_UPDATED_EVENT,
     getActiveChatActor as getRoomActiveChatActor,
+    resolveDefaultUserIdForCharacter as resolveRoomDefaultUserIdForCharacter,
 } from "@/lib/chat-scope-storage";
-import { resolveEffectiveUserAccountId as resolveRoomEffectiveUserAccountId } from "@/lib/account-storage";
+import {
+    getDefaultBoundUserIdForAccountAlias as getRoomLockedLegacyUserId,
+    resolveEffectiveUserAccountId as resolveRoomEffectiveUserAccountId,
+} from "@/lib/account-storage";
 import { loadUserIdentities as loadRoomUserIdentities } from "@/lib/settings-storage";
 import { findChatAltAccount as findRoomChatAltAccount } from "@/lib/chat-alt-account-storage";
 import {
@@ -2029,14 +2036,27 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
         return charCount + userCount;
     }, [groupUserMap, session.isGroup, session.isSpectator, session.participantIds]);
 
+    // 旧群消息缺少 senderEntityId 时临时按会话所有者归属（精确回填留到阶段 C）
+    const fallbackSessionOwnerRawId = useMemo<string | null>(() => {
+        void activeUserRevision;
+        const fallbackCreator = session.createdByUserId || session.ownerUserIds?.[0];
+        if (fallbackCreator) {
+            const parsed = parseRoomEntityId(fallbackCreator);
+            return parsed.kind === "user" ? parsed.rawId : fallbackCreator;
+        }
+        if (session.isGroup) {
+            const firstCharId = session.participantIds?.[0];
+            return resolveRoomDefaultUserIdForCharacter(firstCharId, "group_chat")
+                || getRoomLockedLegacyUserId();
+        }
+        return null;
+    }, [activeUserRevision, session.createdByUserId, session.isGroup, session.ownerUserIds, session.participantIds]);
+
     const isSelfAuthoredMessage = useCallback((msg: ChatMessage): boolean => {
         if (msg.role !== "user") return false;
         if (!msg.senderEntityId) {
-            const fallbackCreator = session.createdByUserId || session.ownerUserIds?.[0];
-            if (isUserPeerSession && currentUserId && fallbackCreator) {
-                const parsed = parseRoomEntityId(fallbackCreator);
-                const ownerRaw = parsed.kind === "user" ? parsed.rawId : fallbackCreator;
-                return ownerRaw === currentUserId;
+            if ((session.isGroup || isUserPeerSession) && currentUserId && fallbackSessionOwnerRawId) {
+                return fallbackSessionOwnerRawId === currentUserId;
             }
             return true;
         }
@@ -2044,7 +2064,7 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
         const msgOwner = resolveRoomOwnerUserEntityId(msg.senderEntityId);
         if (msgOwner && currentUserEntityId) return msgOwner === currentUserEntityId;
         return true;
-    }, [currentActorEntityId, currentUserEntityId, currentUserId, isUserPeerSession, session.createdByUserId, session.ownerUserIds]);
+    }, [currentActorEntityId, currentUserEntityId, currentUserId, fallbackSessionOwnerRawId, isUserPeerSession, session.isGroup]);
 
     const getEffectiveUiRole = useCallback((msg: ChatMessage): string => {
         const base = uiRole(msg);
@@ -2069,14 +2089,25 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                 if (alt) return { id: alt.userIdentityId, name: alt.name, avatarUrl: alt.avatarUrl };
             }
         }
+        if (session.isGroup && !msg.senderEntityId && fallbackSessionOwnerRawId) {
+            const ownerHit = groupUserMap.get(fallbackSessionOwnerRawId)
+                || groupUserMap.get(makeRoomUserEntityId(fallbackSessionOwnerRawId));
+            if (ownerHit) {
+                return { id: ownerHit.ownerUserId, name: ownerHit.name, avatarUrl: ownerHit.avatarUrl };
+            }
+            const ownerIdentity = loadRoomUserIdentities().find(u => u.id === fallbackSessionOwnerRawId);
+            if (ownerIdentity) {
+                return { id: ownerIdentity.id, name: ownerIdentity.name, avatarUrl: ownerIdentity.avatarUrl };
+            }
+        }
         if (isUserPeerSession && peerUserIdentity) {
             return { id: peerUserIdentity.id, name: peerUserIdentity.name, avatarUrl: peerUserIdentity.avatarUrl };
         }
         if (msg.senderName) {
-            return { id: msg.senderEntityId || "other-user", name: msg.senderName };
+            return { id: msg.senderEntityId || fallbackSessionOwnerRawId || "other-user", name: msg.senderName };
         }
         return null;
-    }, [groupUserMap, isSelfAuthoredMessage, isUserPeerSession, peerUserIdentity]);
+    }, [fallbackSessionOwnerRawId, groupUserMap, isSelfAuthoredMessage, isUserPeerSession, peerUserIdentity, session.isGroup]);
 
     const activeRegexes = useMemo<RegexConfig[]>(() => {
         const bindings = loadBindingConfig();
@@ -2796,7 +2827,7 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
         return Math.round(Math.min(share, remaining - 0.01 * (leftCount - 1)) * 100) / 100;
     };
 
-    const handleGroupRedPacketAction = (action: "accept" | "decline", claimerName: string, ownerName?: string) => {
+    const handleGroupRedPacketAction = (action: "accept" | "decline", claimerName: string, ownerName?: string, claimerCharacterId?: string) => {
         // 从 localStorage 读最新数据，避免 processGroupParts 循环中多人领取时闭包过期
         const freshMessages = loadChatMessages(session.id);
         const targetMsg = [...freshMessages].reverse().find(m => {
@@ -2822,11 +2853,43 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
         if ((targetMsg.mediaData?.claimedBy?.length || 0) >= totalRecipients) return;
         if (action === "accept") {
             const prevAmounts = targetMsg.mediaData?.claimedAmounts || {};
-            const share = calcRedPacketShare(targetMsg.mediaData?.amount || 0, prevAmounts, totalRecipients);
+            const poolTx = targetMsg.mediaData?.accountTxId ? getGroupRedPacketTx(targetMsg.mediaData.accountTxId) : undefined;
+            let share: number;
+            let allClaimed: boolean;
+            if (poolTx?.isGroupPool) {
+                // 新式群聊拼手气红包：按 AI 成员各自账户走统一在途账本，整数分配且严格幂等防重领
+                const resolvedCharId = claimerCharacterId || groupCharacters.find(c => c.name === claimerName)?.id;
+                if (!resolvedCharId) return;
+                const claimRes = claimRealGroupRedPacket({
+                    txId: poolTx.id,
+                    fromAccountId: poolTx.fromAccountId,
+                    claimerAccountId: getCharAccountId(resolvedCharId),
+                    claimerName,
+                });
+                if (!claimRes.ok) {
+                    if (claimRes.expired) {
+                        const expiredData = { ...targetMsg.mediaData, status: "declined" as const };
+                        updateMessageMediaData(targetMsg.id, expiredData);
+                        setMessages(prev => prev.map(m => m.id === targetMsg.id ? { ...m, mediaData: expiredData } : m));
+                    } else if (claimRes.exhausted) {
+                        const doneData = { ...targetMsg.mediaData, status: "opened" as const };
+                        updateMessageMediaData(targetMsg.id, doneData);
+                        setMessages(prev => prev.map(m => m.id === targetMsg.id ? { ...m, mediaData: doneData } : m));
+                    }
+                    return;
+                }
+                // 幂等保护：该角色账户已领过，不重复发系统消息也不重复入账
+                if (claimRes.alreadyClaimed) return;
+                share = claimRes.claimedAmount ?? 0;
+                allClaimed = (claimRes.remainingCount ?? 0) <= 0 || ((targetMsg.mediaData?.claimedBy?.length || 0) + 1) >= totalRecipients;
+            } else {
+                // 改造前已发出的旧式群红包或纯剧情红包：保持原行为，不做迁移
+                share = calcRedPacketShare(targetMsg.mediaData?.amount || 0, prevAmounts, totalRecipients);
+                allClaimed = ((targetMsg.mediaData?.claimedBy?.length || 0) + 1) >= totalRecipients;
+            }
             const claimedBy = [...(targetMsg.mediaData?.claimedBy || []), claimerName];
             const claimedAmounts = { ...prevAmounts, [claimerName]: share };
             // 所有人都领完才标记 opened，否则保持 pending 让其他人继续领
-            const allClaimed = claimedBy.length >= totalRecipients;
             const newStatus = allClaimed ? "opened" as const : "pending" as const;
             const updatedData = { ...targetMsg.mediaData, status: newStatus, claimedBy, claimedAmounts };
             updateMessageMediaData(targetMsg.id, updatedData);
@@ -3114,14 +3177,14 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                     throwIfGenerationStopped(guard);
                     const claimer = part.mediaData?.claimer || r.characterName;
                     const owner = part.mediaData?.owner;
-                    handleGroupRedPacketAction("accept", claimer, owner);
+                    handleGroupRedPacketAction("accept", claimer, owner, claimer === r.characterName ? r.characterId : undefined);
                     continue;
                 }
                 if (part.mediaType === "decline_red_packet") {
                     throwIfGenerationStopped(guard);
                     const claimer = part.mediaData?.claimer || r.characterName;
                     const owner = part.mediaData?.owner;
-                    handleGroupRedPacketAction("decline", claimer, owner);
+                    handleGroupRedPacketAction("decline", claimer, owner, claimer === r.characterName ? r.characterId : undefined);
                     continue;
                 }
                 if (part.mediaType === "accept_transfer") {
@@ -3210,13 +3273,38 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                 if (!isFirst && !revealOptions?.instantReveal) await abortableDelay(800, guard?.signal);
                 throwIfGenerationStopped(guard);
                 isFirst = false;
+                let effectivePartMediaData = part.mediaData;
+                // 群聊 AI 发拼手气红包：改走统一在途账本（正整数总和守恒、24h 超时自动退回发送角色），校验未通过则纯剧情不动钱
+                if (part.mediaType === "red_packet") {
+                    const rawAmount = Math.round(Number(part.mediaData?.amount ?? 0));
+                    const rawCount = Math.max(1, Math.round(Number(part.mediaData?.count) || 1));
+                    const poolRes = rawAmount > 0 && rawAmount >= rawCount
+                        ? sendRealGroupRedPacket({
+                            fromAccountId: getCharAccountId(r.characterId),
+                            amount: rawAmount,
+                            count: rawCount,
+                            groupId: session.id,
+                            groupName: session.groupName || "群聊",
+                            note: part.mediaData?.label,
+                        })
+                        : { ok: false };
+                    effectivePartMediaData = {
+                        ...part.mediaData,
+                        ...(rawAmount > 0 ? { amount: rawAmount } : {}),
+                        count: rawCount,
+                        senderName: part.mediaData?.senderName || r.characterName,
+                        ...(poolRes.ok && poolRes.tx
+                            ? { accountTxId: poolRes.tx.id, walletTransactionId: poolRes.tx.id }
+                            : { walletTransactionId: "story_only" }),
+                    };
+                }
                 const attachHere = !attachedState && canCarryFoldedPanel(part);
                 const draft = buildAssistantMessageDraft(part, {
                     sessionId: session.id,
                     role: "assistant",
                     content: part.content,
                     mediaType: part.mediaType,
-                    mediaData: part.mediaData,
+                    mediaData: effectivePartMediaData,
                     responseBatchId,
                     rawResponseText: takeBatchRawText(),
                     responseRoundId,
@@ -4517,6 +4605,33 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                 },
             };
         }
+        // 群聊拼手气红包：改走统一在途账本（正整数精确分份，24h 未领完余额自动退回发送者，保证钱守恒）
+        if (session.isGroup && isRedPacket) {
+            const count = Math.max(1, Math.round(Number(mediaData?.count) || 1));
+            const res = sendRealGroupRedPacket({
+                fromAccountId: activeUserAccountId,
+                amount,
+                count,
+                groupId: session.id,
+                groupName: session.groupName || "群聊",
+                note: mediaData?.label,
+            });
+            if (!res.ok || !res.tx) {
+                showChatToast(res.error ?? "现金余额不足");
+                return { ok: false };
+            }
+            return {
+                ok: true,
+                mediaData: {
+                    ...mediaData,
+                    amount,
+                    count,
+                    senderName: mediaData?.senderName || senderDisplay,
+                    accountTxId: res.tx.id,
+                    walletTransactionId: res.tx.id,
+                },
+            };
+        }
         // 群聊定向转给另一位用户：同样走统一账本在途/切换用户领取/退回机制
         if (session.isGroup && !isRedPacket && mediaData?.recipientId?.startsWith("user:")) {
             const toAccountId = resolveRoomEffectiveUserAccountId(mediaData.recipientId);
@@ -4582,13 +4697,18 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
 
     const settleIncomingMoneyMessage = (msg: ChatMessage, actionType: string): ChatMessage => {
         const data = msg.mediaData;
+        const groupPoolTx = data?.accountTxId ? getGroupRedPacketTx(data.accountTxId) : undefined;
         if (actionType === "decline_red_packet" || actionType === "decline_transfer") {
-            if (data?.accountTxId) {
+            if (data?.accountTxId && !groupPoolTx) {
                 declineUnifiedTx(data.accountTxId, activeUserAccountId);
             }
             return msg;
         }
         if (actionType !== "accept_red_packet" && actionType !== "accept_transfer") return msg;
+        // 群聊新式拼手气红包已在 MediaDetailModal 中通过 claimGroupRedPacket 按各自账户幂等入账，此处不重复记账
+        if (actionType === "accept_red_packet" && groupPoolTx?.isGroupPool) {
+            return msg;
+        }
         if (data?.walletDepositTransactionId) return msg;
         // 校验未通过的 AI 提议：视为纯剧情，不动真实账户资金
         if (data?.walletTransactionId === "story_only") {
@@ -7388,10 +7508,10 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                                                     </div>
                                                 </div>
                                             ) : (
-                                                <div key={gMsg.id} className={`flex ${gMsg.role === "user" ? "justify-end" : "justify-start"}`}>
+                                                <div key={gMsg.id} className={`flex ${isSelfAuthoredMessage(gMsg) ? "justify-end" : "justify-start"}`}>
                                                     <div className="flex flex-col min-w-0 max-w-[75%]">
-                                                        {session.isGroup && gMsg.role !== "user" && (
-                                                            <span className="chat-group-sender-name">{gMsg.senderName || ""}{renderGroupRoleBadge(gMsg.senderCharacterId)}</span>
+                                                        {session.isGroup && !isSelfAuthoredMessage(gMsg) && (
+                                                            <span className="chat-group-sender-name">{resolveOtherUserSender(gMsg)?.name || gMsg.senderName || ""}{renderGroupRoleBadge(gMsg.senderCharacterId)}</span>
                                                         )}
                                                         <div
                                                             onPointerDown={(e) => { e.stopPropagation(); handleMessagePointerDown(e, gMsg.id); }}
@@ -8519,6 +8639,7 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                     msg={mediaDetailMsg}
                     userName={userIdentity?.name || "你"}
                     isFromSelf={isSelfAuthoredMessage(mediaDetailMsg)}
+                    currentUserAccountId={activeUserAccountId}
                     groupSize={session.isGroup ? groupMemberCount : undefined}
                     onAccept={(updatedMsg, sysText, actionType) => {
                         const walletUpdatedMsg = !isSelfAuthoredMessage(updatedMsg)

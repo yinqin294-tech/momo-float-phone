@@ -1,7 +1,7 @@
 // lib/account-storage.ts
 // 冷热分离持久化：acct:<id>（热数据 ≤8KB，600ms 防抖写盘）与 prof:<id>（冷数据，仅创建/编辑写）
 
-import { kvGet, kvKeysWithPrefix, kvRemove, kvSet, registerDynamicPrefix } from "./kv-db";
+import { kvGet, kvKeysWithPrefix, kvRemove, kvSet, registerDynamicPrefix, registerKvMigration } from "./kv-db";
 import { loadBindingConfig, loadUserIdentities } from "./settings-storage";
 import {
   USER_ACCOUNT_ID,
@@ -330,32 +330,58 @@ export function emitCardDeclinedEvent(detail: {
   });
 }
 
-// ── 阶段 B 账户别名映射（默认绑定用户账户 === 旧固定 "user" 账户，避免现有余额消失或分裂） ──
+// ── 阶段 B 账户别名映射（旧固定 "user" 账户永久锁定到「升级时的默认绑定用户」，之后改全局默认用户不带走旧余额） ──
 
-/** 获取全局默认绑定用户的裸 ID（未绑定时取首个身份）。 */
+export const LEGACY_USER_ACCOUNT_OWNER_KEY = "ai_phone_legacy_user_account_owner_v1";
+registerKvMigration(LEGACY_USER_ACCOUNT_OWNER_KEY);
+
+let cachedLockedLegacyUserOwnerId: string | null | undefined;
+
+/**
+ * 获取旧固定 "user" 账户别名所绑定的用户裸 ID（全局唯一权威解析函数）：
+ * - 首次调用时读取当前全局默认绑定用户（未绑定时取首个身份）并持久化锁定到 KV；
+ * - 锁定后永久返回该升级时绑定的用户 ID，后续修改「全局默认绑定用户」不会迁移或带走旧 "user" 账户余额。
+ */
 export function getDefaultBoundUserIdForAccountAlias(): string | null {
   if (typeof window === "undefined") return null;
+  if (cachedLockedLegacyUserOwnerId) return cachedLockedLegacyUserOwnerId;
+
+  const persisted = kvGet(LEGACY_USER_ACCOUNT_OWNER_KEY)?.trim();
+  if (persisted) {
+    cachedLockedLegacyUserOwnerId = persisted;
+    return persisted;
+  }
+
   const identities = loadUserIdentities();
   if (identities.length === 0) return null;
   const boundId = loadBindingConfig().globalDefaults.userIdentityId;
-  if (boundId && identities.some(item => item.id === boundId)) {
-    return boundId;
+  const initialOwnerId = (boundId && identities.some(item => item.id === boundId))
+    ? boundId
+    : (identities[0]?.id ?? null);
+
+  if (initialOwnerId) {
+    cachedLockedLegacyUserOwnerId = initialOwnerId;
+    try {
+      kvSet(LEGACY_USER_ACCOUNT_OWNER_KEY, initialOwnerId);
+    } catch {
+      // ignore storage write failure; in-memory lock still protects current session
+    }
   }
-  return identities[0]?.id ?? null;
+  return initialOwnerId;
 }
 
 /**
  * 阶段 B 期间的存储账户 ID 归一：
- * - 若传入的账户是默认绑定用户的 "user:<defaultId>"，映射回旧固定键 "user"，
- *   确保现有余额/流水/密码原样延续不分裂，真正按用户拆分留待阶段 C；
- * - 其他用户使用独立键 "user:<otherId>"；角色保持 "char:<id>"。
+ * - 若传入的账户是「升级时锁定的默认绑定用户」的 "user:<lockedId>"，映射回旧固定键 "user"，
+ *   确保现有余额/流水/密码原样延续且后续切换全局默认用户不会带走旧余额；
+ * - 其他用户（包含后来新切换的全局默认用户）使用独立键 "user:<otherId>"；角色保持 "char:<id>"。
  */
 export function resolveStorageAccountId(accountId: string): string {
   const parsed = parseAccountId(accountId);
   if (parsed.kind !== "user") return accountId;
   if (parsed.isLegacyUser || !parsed.userId) return USER_ACCOUNT_ID;
-  const defaultUid = getDefaultBoundUserIdForAccountAlias();
-  if (defaultUid && parsed.userId === defaultUid) {
+  const lockedLegacyOwnerId = getDefaultBoundUserIdForAccountAlias();
+  if (lockedLegacyOwnerId && parsed.userId === lockedLegacyOwnerId) {
     return USER_ACCOUNT_ID;
   }
   return `user:${parsed.userId}`;

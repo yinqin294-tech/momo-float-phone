@@ -14,6 +14,7 @@ import {
   loadAccountHot,
   loadAccountProfileCold,
   resolveEffectiveUserAccountId,
+  resolveStorageAccountId,
   saveAccountHot,
   saveAccountProfileCold,
   toPositiveInt,
@@ -322,6 +323,299 @@ export function sendRedPacket(params: {
   }
 
   return { ok: true, tx, senderCashAfter: savedFrom.cash, receiverCashAfter: toHot.cash };
+}
+
+export type ClaimGroupRedPacketResult = {
+  ok: boolean;
+  error?: string;
+  alreadyClaimed?: boolean;
+  expired?: boolean;
+  exhausted?: boolean;
+  claimedAmount?: number;
+  remainingAmount?: number;
+  remainingCount?: number;
+  tx?: UnifiedTransaction;
+  claimerCashAfter?: number;
+};
+
+function findGroupRedPacketOwnerAccountId(txId: string, preferredFromAccountId?: string): string | null {
+  if (preferredFromAccountId) {
+    const preferredHot = loadAccountHot(preferredFromAccountId);
+    if (preferredHot?.pendingTxs.some(item => item.id === txId && item.isGroupPool)) {
+      return preferredHot.id;
+    }
+  }
+  for (const acctId of listAllAccountIds()) {
+    const h = loadAccountHot(acctId);
+    if (h?.pendingTxs.some(item => item.id === txId && item.isGroupPool)) {
+      return h.id;
+    }
+  }
+  return null;
+}
+
+/**
+ * 群聊拼手气红包（走统一在途账本，严格资金守恒）：
+ * - 发起时全额扣除发送者现金并冻结在发送方 pendingTxs（isGroupPool=true, remainingAmount=amount, 24h 有效期）；
+ * - 要求总额与份数均为正整数且总额 >= 份数（保证每份至少 ¥1 且整数份额总和精确等于总额）；
+ * - 超过 24 小时未领完的 remainingAmount 由 settleAccountLazily 自动退回发送者。
+ */
+export function sendGroupRedPacket(params: {
+  fromAccountId: string;
+  amount: number;
+  count: number;
+  groupId: string;
+  groupName?: string;
+  note?: string;
+  messageId?: string;
+}): SendTransactionResult {
+  const amount = toPositiveInt(params.amount);
+  const count = Math.max(1, Math.round(Number(params.count) || 1));
+  if (amount <= 0) return { ok: false, error: "红包金额必须是正整数。" };
+  if (amount < count) {
+    return { ok: false, error: `拼手气红包每人至少 ¥1，总额不能小于红包个数（${count}个）。` };
+  }
+
+  const fromHot = settleAccountLazily(params.fromAccountId);
+  if (fromHot.cash < amount) {
+    return { ok: false, error: `余额不足，当前现金 ${formatCnyInt(fromHot.cash)}。` };
+  }
+
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const expiresAt = new Date(nowMs + RED_PACKET_EXPIRE_MS).toISOString();
+  const txId = generateAccountRecordId("grp");
+  const note = (params.note || "恭喜发财，大吉大利").trim().slice(0, 40);
+  const groupLabel = (params.groupName || "群聊").trim().slice(0, 20) || "群聊";
+  const fromEntityId = resolveTxEntityId(fromHot.id);
+
+  const tx: UnifiedTransaction = {
+    id: txId,
+    fromAccountId: fromHot.id,
+    toAccountId: `group:${params.groupId}`,
+    ...(fromEntityId ? { fromEntityId, participantIds: [fromEntityId] } : {}),
+    fromName: fromHot.ownerName,
+    toName: groupLabel,
+    amount,
+    type: "red_packet",
+    note,
+    status: "pending",
+    createdAt: nowIso,
+    expiresAt,
+    isGroupPool: true,
+    totalCount: count,
+    claimedCount: 0,
+    remainingAmount: amount,
+    claimedMap: {},
+    ...(params.messageId ? { messageId: params.messageId } : {}),
+  };
+
+  const outEntry: AccountLedgerEntry = {
+    id: generateAccountRecordId("grp"),
+    t: nowIso,
+    d: "out",
+    a: amount,
+    c: "红包",
+    n: `发群红包·${groupLabel}（待领）`.slice(0, 28),
+    src: "red_packet",
+    txId,
+    ...(fromEntityId ? { participantIds: [fromEntityId] } : {}),
+  };
+
+  const savedFrom = saveAccountHot(
+    {
+      ...fromHot,
+      cash: fromHot.cash - amount,
+      ledger: [outEntry, ...fromHot.ledger],
+      pendingTxs: [tx, ...fromHot.pendingTxs],
+    },
+    { immediate: true },
+  );
+
+  return { ok: true, tx, senderCashAfter: savedFrom.cash };
+}
+
+/** 只读查询群拼手气红包最新状态（若已超 24h 会惰性触发发送方余额退回）。 */
+export function getGroupRedPacketTx(txId: string, preferredFromAccountId?: string): UnifiedTransaction | undefined {
+  const ownerId = findGroupRedPacketOwnerAccountId(txId, preferredFromAccountId);
+  if (!ownerId) return undefined;
+  const hot = loadAccountHot(ownerId);
+  const rawTx = hot?.pendingTxs.find(item => item.id === txId && item.isGroupPool);
+  if (!rawTx) return undefined;
+  const nowIso = new Date().toISOString();
+  if (rawTx.status === "pending" && rawTx.expiresAt && rawTx.expiresAt <= nowIso) {
+    const settled = settleAccountLazily(ownerId);
+    return settled.pendingTxs.find(item => item.id === txId && item.isGroupPool);
+  }
+  return rawTx;
+}
+
+/**
+ * 领取群聊拼手气红包（严格幂等 + 整数精确分配 + 资金守恒）：
+ * - 同一账户（AI 或多个用户各自账户）重复调用不会重复入账，直接返回已领金额；
+ * - 份额为正整数（二倍均值），最后一份精确等于 remainingAmount，总和严格等于总额；
+ * - 超过 24 小时自动结算退回未领完余额并拒绝继续领取。
+ */
+export function claimGroupRedPacket(params: {
+  txId: string;
+  fromAccountId?: string;
+  claimerAccountId: string;
+  claimerName?: string;
+}): ClaimGroupRedPacketResult {
+  const ownerAccountId = findGroupRedPacketOwnerAccountId(params.txId, params.fromAccountId);
+  if (!ownerAccountId) {
+    return { ok: false, error: "未找到该群红包的在途账本记录。" };
+  }
+
+  // 先触发发送方惰性结算，确保超过 24h 的群红包已自动退回剩余金额
+  const senderHot = settleAccountLazily(ownerAccountId);
+  const tx = senderHot.pendingTxs.find(item => item.id === params.txId && item.isGroupPool);
+  if (!tx) {
+    return { ok: false, error: "未找到该群红包的在途账本记录。" };
+  }
+
+  const claimerStorageId = resolveStorageAccountId(params.claimerAccountId);
+  const totalCount = Math.max(1, Math.round(tx.totalCount ?? 1));
+  const claimedCount = Math.max(0, Math.round(tx.claimedCount ?? 0));
+  const remAmount = Math.max(0, Math.round(tx.remainingAmount ?? 0));
+  const claimedMap = tx.claimedMap ?? {};
+
+  // 严格幂等：同一账户已领取过，直接返回历史金额，绝不重复入账
+  if (Object.prototype.hasOwnProperty.call(claimedMap, claimerStorageId)) {
+    const prevAmount = claimedMap[claimerStorageId];
+    return {
+      ok: true,
+      alreadyClaimed: true,
+      claimedAmount: prevAmount,
+      remainingAmount: remAmount,
+      remainingCount: Math.max(0, totalCount - claimedCount),
+      tx,
+      claimerCashAfter: loadAccountHot(claimerStorageId)?.cash,
+    };
+  }
+
+  const nowIso = new Date().toISOString();
+  if (tx.status === "expired_refund" || (tx.expiresAt && tx.expiresAt <= nowIso)) {
+    return {
+      ok: false,
+      expired: true,
+      remainingAmount: 0,
+      remainingCount: 0,
+      tx,
+      error: "该红包已超过 24 小时，未领完余额已自动退回发送者。",
+    };
+  }
+
+  const remCount = totalCount - claimedCount;
+  if (tx.status !== "pending" || remCount <= 0 || remAmount <= 0) {
+    return {
+      ok: false,
+      exhausted: true,
+      remainingAmount: 0,
+      remainingCount: 0,
+      tx,
+      error: "手慢了，红包已被领完。",
+    };
+  }
+
+  // 整数二倍均值分配：每份 >= 1，最后一份精确拿走全部 remainingAmount，总和严格等于总额
+  let share: number;
+  if (remCount <= 1) {
+    share = remAmount;
+  } else {
+    const maxAllowed = Math.max(1, remAmount - (remCount - 1));
+    const twoAvgMax = Math.max(1, Math.min(maxAllowed, Math.floor((remAmount / remCount) * 2)));
+    share = Math.min(maxAllowed, Math.max(1, 1 + Math.floor(Math.random() * twoAvgMax)));
+  }
+
+  const nextClaimedCount = claimedCount + 1;
+  const nextRemainingAmount = remAmount - share;
+  const isFinished = nextRemainingAmount <= 0 || nextClaimedCount >= totalCount;
+  const claimerEntityId = resolveTxEntityId(claimerStorageId);
+  const nextParticipants = dedupeEntityIds([...(tx.participantIds ?? []), tx.fromEntityId, claimerEntityId]);
+
+  const updatedTx: UnifiedTransaction = {
+    ...tx,
+    claimedCount: nextClaimedCount,
+    remainingAmount: nextRemainingAmount,
+    claimedMap: { ...claimedMap, [claimerStorageId]: share },
+    ...(nextParticipants.length ? { participantIds: nextParticipants } : {}),
+    status: isFinished ? "completed" : "pending",
+    ...(isFinished ? { resolvedAt: nowIso } : {}),
+  };
+
+  const inEntry: AccountLedgerEntry = {
+    id: generateAccountRecordId("grc"),
+    t: nowIso,
+    d: "in",
+    a: share,
+    c: "红包",
+    n: `抢到${tx.fromName}的群红包`.slice(0, 28),
+    src: "red_packet",
+    txId: tx.id,
+    ...(tx.fromEntityId ? { cp: tx.fromEntityId } : {}),
+    ...(nextParticipants.length ? { participantIds: nextParticipants } : {}),
+  };
+
+  const updatedSenderLedger = isFinished
+    ? senderHot.ledger.map(entry => {
+        if (entry.txId !== tx.id) return entry;
+        if (entry.n.includes("（待领）")) {
+          return { ...entry, n: entry.n.replace("（待领）", "（已领完）").slice(0, 28) };
+        }
+        return entry;
+      })
+    : senderHot.ledger;
+
+  if (senderHot.id === claimerStorageId) {
+    // 发送者本人领取自己发的群红包：单次原子写盘，保证资金守恒且无覆盖
+    const savedSelf = saveAccountHot(
+      {
+        ...senderHot,
+        cash: senderHot.cash + share,
+        ledger: [inEntry, ...updatedSenderLedger],
+        pendingTxs: senderHot.pendingTxs.map(item => (item.id === tx.id ? updatedTx : item)),
+      },
+      { immediate: true },
+    );
+    return {
+      ok: true,
+      alreadyClaimed: false,
+      claimedAmount: share,
+      remainingAmount: nextRemainingAmount,
+      remainingCount: Math.max(0, totalCount - nextClaimedCount),
+      tx: updatedTx,
+      claimerCashAfter: savedSelf.cash,
+    };
+  }
+
+  const claimerHot = settleAccountLazily(claimerStorageId);
+  saveAccountHot(
+    {
+      ...senderHot,
+      ledger: updatedSenderLedger,
+      pendingTxs: senderHot.pendingTxs.map(item => (item.id === tx.id ? updatedTx : item)),
+    },
+    { immediate: true },
+  );
+  const savedClaimer = saveAccountHot(
+    {
+      ...claimerHot,
+      cash: claimerHot.cash + share,
+      ledger: [inEntry, ...claimerHot.ledger],
+    },
+    { immediate: true },
+  );
+
+  return {
+    ok: true,
+    alreadyClaimed: false,
+    claimedAmount: share,
+    remainingAmount: nextRemainingAmount,
+    remainingCount: Math.max(0, totalCount - nextClaimedCount),
+    tx: updatedTx,
+    claimerCashAfter: savedClaimer.cash,
+  };
 }
 
 /**

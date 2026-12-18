@@ -253,6 +253,16 @@ export type UnifiedTransaction = {
   resolvedAt?: string;
   /** 关联聊天消息 ID（可选） */
   messageId?: string;
+  /** 群聊拼手气红包池标记（true 表示多人分领在途池，总金额冻结在发送方 pendingTxs 中） */
+  isGroupPool?: boolean;
+  /** 群红包总份数（正整数） */
+  totalCount?: number;
+  /** 群红包已领份数 */
+  claimedCount?: number;
+  /** 群红包当前剩余在途金额（整数元；初始等于 amount，每次领取扣减，超时退回此余额） */
+  remainingAmount?: number;
+  /** 群红包已领取记录（严格幂等防重领，key 为领取方规范存储账户 ID，value 为该人领到的整数金额） */
+  claimedMap?: Record<string, number>;
 };
 
 /** AI 向 user 发起的待确认付费/收款请求（绝不自动扣 user 现金） */

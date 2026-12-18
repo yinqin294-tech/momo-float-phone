@@ -24,7 +24,7 @@ import {
   toPositiveInt,
 } from "./account-storage";
 
-/** 按具体账户 ID 解析对应的用户身份（多用户隔离：不再无脑读旧全局默认用户）。 */
+/** 按具体账户 ID 解析对应的用户身份（多用户隔离：旧 "user" 别名严格走统一的锁定归属解析函数）。 */
 function resolveUserIdentityForAccount(accountId: string): UserIdentity | null {
   const parsed = parseAccountId(accountId);
   if (parsed.kind !== "user") return null;
@@ -33,17 +33,14 @@ function resolveUserIdentityForAccount(accountId: string): UserIdentity | null {
     const matched = identities.find(item => item.id === parsed.userId);
     if (matched) return matched;
   }
-  const activeActor = getActiveChatActor();
-  const defaultAliasId = getDefaultBoundUserIdForAccountAlias();
+  const lockedAliasOwnerId = getDefaultBoundUserIdForAccountAlias();
   if (parsed.isLegacyUser) {
-    if (activeActor.ownerIdentity && (!defaultAliasId || activeActor.ownerUserId === defaultAliasId)) {
-      return activeActor.ownerIdentity;
-    }
-    if (defaultAliasId) {
-      const aliasIdentity = identities.find(item => item.id === defaultAliasId);
+    if (lockedAliasOwnerId) {
+      const aliasIdentity = identities.find(item => item.id === lockedAliasOwnerId);
       if (aliasIdentity) return aliasIdentity;
     }
   }
+  const activeActor = getActiveChatActor();
   return activeActor.ownerIdentity ?? resolveUserIdentity();
 }
 import {

@@ -301,7 +301,9 @@ export function computeMoneyConservationSnapshot(): MoneyConservationSnapshot {
         for (const tx of hot.pendingTxs || []) {
             if (tx.status !== "pending") continue;
             pendingCount += 1;
-            const amt = Math.max(0, Math.round(Number(tx.amount) || 0));
+            // 群聊拼手气红包按剩余未领金额计入在途冻结，保证部分领取期间资金总额严格守恒
+            const rawAmt = tx.isGroupPool ? (tx.remainingAmount ?? 0) : tx.amount;
+            const amt = Math.max(0, Math.round(Number(rawAmt) || 0));
             if (tx.fromAccountId === hot.id) {
                 pendingOutgoing += amt;
             }

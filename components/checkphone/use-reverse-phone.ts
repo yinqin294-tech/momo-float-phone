@@ -12,10 +12,9 @@ import type { Character } from "@/lib/character-types";
 import { hydrateChatStorage, loadChatMessages, loadChatSessions, pushChatMessage, updateMessageMediaData, getChatMessagePreview } from "@/lib/chat-storage";
 import { CHAT_SCOPE_UPDATED_EVENT } from "@/lib/chat-scope-storage";
 import { chatDb } from "@/lib/chat-db";
-import { loadShoppingState } from "@/lib/shopping-storage";
 import { hydrateReadingStorage, loadBooks } from "@/lib/reading-storage";
 import { loadWalletState } from "@/lib/wallet-storage";
-import { recoverReversePayments, reverseAllowedSessions, reverseCharacterFunds, sendReverseMessage, renameReverseContact, topUpReverseWallet, payReverseCart } from "@/lib/reverse-phone-actions";
+import { loadReverseShoppingViewForScope, recoverReversePayments, reverseAllowedSessions, reverseCharacterFunds, sendReverseMessage, renameReverseContact, topUpReverseWallet, payReverseCart } from "@/lib/reverse-phone-actions";
 import { requestReverseSection, requestReverseChat } from "@/lib/reverse-phone-engine";
 import { allowedReverseApps, appendReverseEvent, assertReverseScope, createReverseSession, loadReverseSession, loadReverseSessionSummaries, loadReverseSettings, loadUserBrowser, rememberReverseSession, resolveReversePermissions, reverseId, saveReverseSession } from "@/lib/reverse-phone-storage";
 import { REVERSE_APPS, type ChatDecision, type ReverseApp, type ReverseChatControl, type ReverseResult, type ReverseScope, type ReverseSession, type ReverseTask } from "@/lib/reverse-phone-types";
@@ -307,7 +306,8 @@ export function useReversePhone(scope: ReverseScope, host: RefObject<HTMLDivElem
       const app = task.app; await tap(`app:${app}`, signal);
       const sectionName = app === "shopping" ? (p.shopping.cart ? "cart" : "orders") : app === "browser" ? (p.browser.history ? "history" : "bookmarks") : "shelf";
       setScreen({ app, section: sectionName }); await settle(signal);
-      const shopping = app === "shopping" ? loadShoppingState() : { cartItems: [], orders: [] }, browser = app === "browser" ? loadUserBrowser(scope) : [], books = app === "reading" ? loadBooks() : [];
+      const inspectedScope = latest.current?.scope ?? scope;
+      const shopping = app === "shopping" ? loadReverseShoppingViewForScope(inspectedScope) : { cartItems: [], orders: [] }, browser = app === "browser" ? loadUserBrowser(inspectedScope) : [], books = app === "reading" ? loadBooks() : [];
       let data: unknown, allowed = new Set<string>();
       if (app === "shopping") {
         data = { 购物车: p.shopping.cart ? shopping.cartItems : "无权查看", 订单: p.shopping.orders ? shopping.orders : "无权查看", 我的可用资产: await reverseCharacterFunds(character.id) };
@@ -341,8 +341,8 @@ export function useReversePhone(scope: ReverseScope, host: RefObject<HTMLDivElem
         const ids = result.payCartIds;
         if (!p.shopping.cart) throw new Error("购物车权限已关闭。");
         setScreen({ app, section: "cart" }); await settle(signal); await tap("buy", signal);
-        const summary = await payReverseCart(character, scope, ids, `${latest.current!.id}:${task.id}:purchase`);
-        await event("action", `我用自己的资产替${scope.userName}购买了${summary}。`, `${latest.current!.id}:${task.id}:purchase`);
+        const summary = await payReverseCart(character, inspectedScope, ids, `${latest.current!.id}:${task.id}:purchase`);
+        await event("action", `我用自己的资产替${inspectedScope.userName}购买了${summary}。`, `${latest.current!.id}:${task.id}:purchase`);
         throwIfAborted(signal); await showSpeech(result.reaction, signal, `${task.id}:speech`);
       }
     }

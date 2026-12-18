@@ -555,34 +555,52 @@ export function settleAccountLazily(accountId: string, now: Date = new Date()): 
     const expiredIds = new Set<string>();
     for (const tx of expiredPendingTxs) {
       expiredIds.add(tx.id);
-      refundCash += tx.amount;
-      const isTransfer = tx.type === "transfer";
-      refundEntries.push({
-        id: generateAccountRecordId("rf"),
-        t: nowIso,
-        d: "in",
-        a: tx.amount,
-        c: isTransfer ? "转账退回" : "红包退回",
-        n: isTransfer ? `转账超时退回·${tx.toName}` : `红包超时退回·${tx.toName}`,
-        src: isTransfer ? "transfer" : "red_packet",
-        txId: tx.id,
-        ...(tx.toEntityId ? { cp: tx.toEntityId } : {}),
-        ...(tx.participantIds?.length ? { participantIds: tx.participantIds } : {}),
-      });
-      // 同步把收款方热态里的该笔在途红包标为 expired_refund
-      const receiverHot = loadAccountHot(tx.toAccountId);
-      if (receiverHot) {
-        const nextReceiverTxs = receiverHot.pendingTxs.map(item =>
-          item.id === tx.id ? { ...item, status: "expired_refund" as const, resolvedAt: nowIso } : item,
-        );
-        saveAccountHot({ ...receiverHot, pendingTxs: nextReceiverTxs });
+      const refundAmount = tx.isGroupPool
+        ? Math.max(0, Math.round(tx.remainingAmount ?? 0))
+        : tx.amount;
+      if (refundAmount > 0) {
+        refundCash += refundAmount;
+        const isTransfer = tx.type === "transfer";
+        refundEntries.push({
+          id: generateAccountRecordId("rf"),
+          t: nowIso,
+          d: "in",
+          a: refundAmount,
+          c: isTransfer ? "转账退回" : "红包退回",
+          n: tx.isGroupPool
+            ? `群红包余额超时退回·${tx.toName}`.slice(0, 28)
+            : isTransfer
+              ? `转账超时退回·${tx.toName}`.slice(0, 28)
+              : `红包超时退回·${tx.toName}`.slice(0, 28),
+          src: isTransfer ? "transfer" : "red_packet",
+          txId: tx.id,
+          ...(tx.toEntityId ? { cp: tx.toEntityId } : {}),
+          ...(tx.participantIds?.length ? { participantIds: tx.participantIds } : {}),
+        });
+      }
+      // 同步把收款方热态里的该笔在途交易标为 expired_refund（群拼手气红包的 group: 虚拟目标不创建账户）
+      if (!tx.isGroupPool && !tx.toAccountId.startsWith("group:")) {
+        const receiverHot = loadAccountHot(tx.toAccountId);
+        if (receiverHot) {
+          const nextReceiverTxs = receiverHot.pendingTxs.map(item =>
+            item.id === tx.id ? { ...item, status: "expired_refund" as const, resolvedAt: nowIso } : item,
+          );
+          saveAccountHot({ ...receiverHot, pendingTxs: nextReceiverTxs });
+        }
       }
     }
     hot = {
       ...hot,
       cash: hot.cash + refundCash,
       pendingTxs: hot.pendingTxs.map(tx =>
-        expiredIds.has(tx.id) ? { ...tx, status: "expired_refund" as const, resolvedAt: nowIso } : tx,
+        expiredIds.has(tx.id)
+          ? {
+              ...tx,
+              status: "expired_refund" as const,
+              resolvedAt: nowIso,
+              ...(tx.isGroupPool ? { remainingAmount: 0 } : {}),
+            }
+          : tx,
       ),
       ledger: [...refundEntries, ...hot.ledger],
     };

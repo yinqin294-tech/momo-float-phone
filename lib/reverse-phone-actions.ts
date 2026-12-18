@@ -10,9 +10,135 @@ import { loadWalletState, WALLET_UPDATED_EVENT, WALLET_BALANCE_ACCOUNT_ID } from
 import type { WalletState } from "./wallet-types";
 import { loadShoppingState, SHOPPING_STATE_UPDATED_EVENT } from "./shopping-storage";
 import type { ShoppingOrder, ShoppingState } from "./shopping-types";
+import { loadShopAccountData, saveShopAccountData } from "./shop-storage";
+import { ensureShopAddresses, ORDER_STATUS_LABELS } from "./shop-order-engine";
+import { resolveEffectiveUserAccountId } from "./account-storage";
+import { getCharAccountId, USER_ACCOUNT_ID } from "./account-types";
+import { dedupeEntityIds, makeCharEntityId, makeUserEntityId } from "./entity-id";
+import type { ShopOrder, ShopOrderItem } from "./shop-types";
 import { buildShoppingShippingTimeline } from "./shopping-payment-request";
 import { assertReverseScope, readReverseJson, resolveReversePermissions, REVERSE_PREFIX } from "./reverse-phone-storage";
 import type { ReverseScope } from "./reverse-phone-types";
+
+export type ReverseShoppingCartViewItem = {
+  id: string;
+  title: string;
+  subtitle: string;
+  detail: string;
+  priceLabel: string;
+  quantityLabel: string;
+  merchantLabel: string;
+  previewIcon?: string;
+  tagLabel: string;
+  tone: "ivory";
+};
+
+export type ReverseShoppingOrderViewItem = {
+  id: string;
+  statusLabel: string;
+  timeLabel: string;
+  totalLabel: string;
+  merchantLabel: string;
+  summary: string;
+  note: string;
+  items: ReverseShoppingCartViewItem[];
+  shippingTimeline: unknown[];
+};
+
+export type ReverseShoppingView = {
+  source: "v2" | "legacy";
+  shopAccountId: string;
+  cartItems: ReverseShoppingCartViewItem[];
+  orders: ReverseShoppingOrderViewItem[];
+};
+
+/** 按被查会话里的用户（scope.identityId）读取购物页数据，不依赖当前全局操作用户。 */
+export function loadReverseShoppingViewForScope(scope: ReverseScope): ReverseShoppingView {
+  const shopAccountId = resolveEffectiveUserAccountId(scope.identityId);
+  const newShop = loadShopAccountData(shopAccountId);
+  if (newShop.cart.length > 0 || newShop.orders.length > 0) {
+    return {
+      source: "v2",
+      shopAccountId,
+      cartItems: newShop.cart.map(ci => ({
+        id: ci.key,
+        title: ci.productName,
+        subtitle: ci.skuName,
+        detail: `${ci.storeName} · ${ci.shipFromCityName}`,
+        priceLabel: `¥${ci.currentUnitPrice}`,
+        quantityLabel: `x ${ci.quantity}`,
+        merchantLabel: ci.storeName,
+        previewIcon: ci.icon || "🛍️",
+        tagLabel: "购物车",
+        tone: "ivory",
+      })),
+      orders: newShop.orders.map(ord => ({
+        id: ord.id,
+        statusLabel: ORDER_STATUS_LABELS[ord.status] || ord.status,
+        timeLabel: ord.createdAt.slice(0, 16).replace("T", " "),
+        totalLabel: `¥${ord.paidAmount}`,
+        merchantLabel: ord.storeName,
+        summary: ord.items.map(i => `${i.productName} x${i.quantity}`).join("、"),
+        note: ord.giftNote || "",
+        items: ord.items.map(i => ({
+          id: `${i.productId}:${i.skuId}`,
+          title: i.productName,
+          subtitle: i.skuName,
+          detail: `${i.storeName} · ${i.skuName}`,
+          priceLabel: `¥${i.unitPrice}`,
+          quantityLabel: `x ${i.quantity}`,
+          merchantLabel: i.storeName,
+          previewIcon: i.icon || "📦",
+          tagLabel: "订单",
+          tone: "ivory",
+        })),
+        shippingTimeline: [],
+      })),
+    };
+  }
+  if (shopAccountId === USER_ACCOUNT_ID) {
+    const legacy = loadShoppingState();
+    return {
+      source: "legacy",
+      shopAccountId,
+      cartItems: legacy.cartItems.map(item => ({
+        id: item.id,
+        title: item.title,
+        subtitle: item.subtitle || "",
+        detail: item.detail || "",
+        priceLabel: item.priceLabel,
+        quantityLabel: item.quantityLabel,
+        merchantLabel: item.merchantLabel || "",
+        previewIcon: item.previewIcon,
+        tagLabel: item.tagLabel || "购物车",
+        tone: "ivory",
+      })),
+      orders: legacy.orders.map(ord => ({
+        id: ord.id,
+        statusLabel: ord.statusLabel,
+        timeLabel: ord.timeLabel,
+        totalLabel: ord.totalLabel,
+        merchantLabel: ord.merchantLabel,
+        summary: ord.summary,
+        note: ord.note || "",
+        items: ord.items.map(item => ({
+          id: item.id,
+          title: item.title,
+          subtitle: item.subtitle || "",
+          detail: item.detail || "",
+          priceLabel: item.priceLabel,
+          quantityLabel: item.quantityLabel,
+          merchantLabel: item.merchantLabel || "",
+          previewIcon: item.previewIcon,
+          tagLabel: item.tagLabel || "订单",
+          tone: "ivory",
+        })),
+        shippingTimeline: ord.shippingTimeline ?? [],
+      })),
+    };
+  }
+  return { source: "v2", shopAccountId, cartItems: [], orders: [] };
+}
 
 export function reverseMoney(value: unknown): number {
   const text = String(value ?? "").replace(/[,\s¥￥$元]/g, "");
@@ -105,9 +231,112 @@ export async function payReverseCart(character: Character, scope: ReverseScope, 
   assertReverseScope(scope);
   const permissions = resolveReversePermissions(character.id, scope);
   if (permissions.modes.shopping !== "open" || !permissions.shopping.cart) throw new Error("购物车查看权限已关闭。");
+
+  const shopAccountId = resolveEffectiveUserAccountId(scope.identityId);
+  const newShop = loadShopAccountData(shopAccountId);
+  const existingV2 = newShop.orders.find(ord => ord.id === operationId);
+  if (existingV2) return existingV2.items.map(i => i.productName).join("、");
+
+  const pending = readReverseJson<PaymentIntent | null>(kvGet(paymentKey(operationId)), null);
+  const matchedV2Cart = newShop.cart.filter(ci => itemIds.includes(ci.key));
+  const useV2 = Boolean(pending?.shopOrderV2) || matchedV2Cart.length > 0;
+
+  if (useV2) {
+    if (!pending?.shopOrderV2 && (matchedV2Cart.length === 0 || matchedV2Cart.length !== new Set(itemIds).size)) {
+      throw new Error("购物车内容已改变，请重新查看。");
+    }
+    const now = new Date();
+    const nowIso = now.toISOString();
+    const orderItems: ShopOrderItem[] = pending?.shopOrderV2?.items ?? matchedV2Cart.map(ci => ({
+      productId: ci.productId,
+      skuId: ci.skuId,
+      storeId: ci.storeId,
+      storeName: ci.storeName,
+      categoryId: ci.categoryId,
+      productName: ci.productName,
+      skuName: ci.skuName,
+      icon: ci.icon || "🛍️",
+      toneIdx: ci.toneIdx,
+      unitPrice: Math.max(1, Math.round(ci.currentUnitPrice)),
+      quantity: Math.max(1, Math.round(ci.quantity)),
+      shipFromCityId: "city_default",
+      shipFromCityName: ci.shipFromCityName || "本地仓",
+    }));
+    const amount = pending?.amount ?? orderItems.reduce((sum, item) => sum + item.unitPrice * item.quantity, 0);
+    const addresses = ensureShopAddresses(shopAccountId);
+    const defaultAddress = addresses.find(a => a.isDefault) ?? addresses[0] ?? {
+      id: `addr_${operationId}`,
+      recipientKind: "user" as const,
+      recipientName: scope.userName || "用户",
+      cityId: "city_default",
+      cityName: "本地",
+      placeName: "默认收货地址",
+      isDefault: true,
+    };
+    const ownerUserId = scope.identityId ? makeUserEntityId(scope.identityId) : undefined;
+    const charEntityId = makeCharEntityId(character.id);
+    const summary = orderItems.map(item => item.productName).join("、");
+    const v2Order: ShopOrder = pending?.shopOrderV2 ?? {
+      id: operationId,
+      buyerAccountId: shopAccountId,
+      ...(ownerUserId ? { ownerUserId, recipientEntityId: ownerUserId } : {}),
+      participantIds: dedupeEntityIds([ownerUserId, charEntityId]),
+      storeId: orderItems[0]?.storeId || "reverse_pay_store",
+      storeName: orderItems.length > 1 ? "多店合并订单" : (orderItems[0]?.storeName || "角色代付"),
+      items: orderItems,
+      goodsAmount: amount,
+      shippingFee: 0,
+      discountAmount: 0,
+      paidAmount: amount,
+      address: defaultAddress,
+      payment: {
+        kind: "self",
+        payerAccountId: getCharAccountId(character.id),
+      },
+      shipFromCityId: orderItems[0]?.shipFromCityId || "city_default",
+      shipFromCityName: orderItems[0]?.shipFromCityName || "本地仓",
+      distanceLevel: 1,
+      status: "pending_ship",
+      timeline: [
+        {
+          id: `${operationId}:created`,
+          stage: "created",
+          at: nowIso,
+          city: orderItems[0]?.shipFromCityName || "本地仓",
+          title: "已下单（角色代付）",
+          detail: `${character.name}查岗时替${scope.userName}买单，等待商家发货`,
+        },
+      ],
+      estimatedDeliveryAt: new Date(now.getTime() + 48 * 3600_000).toISOString(),
+      giftNote: `${character.name}查岗时替你买单`,
+      giftFromName: character.name,
+      orderSource: "pay_for_me",
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+    const intent = await paymentIntent({
+      id: operationId,
+      characterId: character.id,
+      characterName: character.name,
+      scope,
+      kind: "shopping",
+      amount,
+      title: `替${scope.userName}购买${summary}`,
+      itemIds,
+      shopAccountId,
+      shopOrderV2: v2Order,
+      summaryText: summary,
+      done: false,
+    });
+    await settlePayment(intent, true);
+    return intent.summaryText || summary;
+  }
+
+  if (shopAccountId !== USER_ACCOUNT_ID) {
+    throw new Error("购物车内容已改变，请重新查看。");
+  }
   const state = loadShoppingState(), existing = state.orders.find(item => item.id === operationId);
   if (existing) return existing.summary;
-  const pending = readReverseJson<PaymentIntent | null>(kvGet(paymentKey(operationId)), null);
   const items = pending?.order?.items ?? state.cartItems.filter(item => itemIds.includes(item.id));
   if (!items.length || items.length !== new Set(itemIds).size) throw new Error("购物车内容已改变，请重新查看。");
   const amount = pending?.amount ?? reverseCartAmount(items);
@@ -117,11 +346,11 @@ export async function payReverseCart(character: Character, scope: ReverseScope, 
     items: items.map(item => ({ ...item })), shippingTimeline: buildShoppingShippingTimeline(operationId, now, state.settings),
     paymentStatus: "paid_by_character", payerCharacterId: character.id, payerCharacterName: character.name, paidAt: now.toISOString(), characterPaidAt: now.toISOString() };
   const intent = await paymentIntent({ id: operationId, characterId: character.id, characterName: character.name, scope,
-    kind: "shopping", amount, title: `替${scope.userName}购买${order.summary}`, itemIds, order: pending?.order ?? order, done: false });
+    kind: "shopping", amount, title: `替${scope.userName}购买${order.summary}`, itemIds, order: pending?.order ?? order, summaryText: order.summary, done: false });
   await settlePayment(intent, true); return intent.order!.summary;
 }
 
-type PaymentIntent = { id: string; characterId: string; characterName: string; scope: ReverseScope; kind: "topup" | "shopping"; amount: number; title: string; itemIds?: string[]; order?: ShoppingOrder; done: boolean };
+type PaymentIntent = { id: string; characterId: string; characterName: string; scope: ReverseScope; kind: "topup" | "shopping"; amount: number; title: string; itemIds?: string[]; order?: ShoppingOrder; shopAccountId?: string; shopOrderV2?: ShopOrder; summaryText?: string; done: boolean };
 const paymentKey = (id: string) => REVERSE_PREFIX + "payment:" + id;
 async function paymentIntent(value: PaymentIntent): Promise<PaymentIntent> {
   if (!Number.isFinite(value.amount) || cents(value.amount) <= 0) throw new Error("付款金额无效。");
@@ -153,6 +382,19 @@ async function settlePayment(intent: PaymentIntent, startDebit: boolean) {
       }] });
     });
     window.dispatchEvent(new Event(WALLET_UPDATED_EVENT));
+  } else if (intent.shopOrderV2 && intent.shopAccountId) {
+    const currentShop = loadShopAccountData(intent.shopAccountId);
+    if (!currentShop.orders.some(ord => ord.id === intent.id)) {
+      const removeSet = new Set(intent.itemIds ?? []);
+      saveShopAccountData(
+        {
+          ...currentShop,
+          orders: [intent.shopOrderV2, ...currentShop.orders],
+          cart: currentShop.cart.filter(ci => !removeSet.has(ci.key)),
+        },
+        { immediate: true },
+      );
+    }
   } else {
     const fallback = loadShoppingState();
     await kvUpdatePersisted("ai_phone_shopping_state_v1", raw => {
@@ -173,7 +415,7 @@ export async function recoverReversePayments(scope: ReverseScope, sessionId: str
     if (!intent || intent.scope.key !== scope.key) continue;
     if (await settlePayment(intent, false)) receipts.push({ id: intent.id, text: intent.kind === "topup"
       ? `我从自己的资产扣除${intent.amount}元，给${scope.userName}充值；余额变为${loadWalletState().balance.toFixed(2)}元。`
-      : `我用自己的资产替${scope.userName}购买了${intent.order!.summary}。` });
+      : `我用自己的资产替${scope.userName}购买了${intent.summaryText || intent.order?.summary || "购物车商品"}。` });
   }
   return receipts;
 }
