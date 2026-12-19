@@ -15,7 +15,7 @@ import { PhotoInputModal, TextPhotoModal, VoiceRecordModal, RedPacketModal, Loca
 import { proposeIou } from "@/lib/finance-bank-engine";
 import { resolveOrAutoPlaceLocationForChat } from "@/lib/facing-map-location";
 import dynamic from "next/dynamic";
-import { chatAutomationPrompt, extractChatAutomation, resolveStoryAutomation, confirmedArrival, claimStoryEpisode, releaseStoryEpisode, rearmStoryAfterDeparture, createDialogueReverse, inferReverseIntent } from "@/lib/chat-automation";
+import { chatAutomationPrompt, extractChatAutomation, resolveStoryAutomation, confirmedArrival, claimStoryEpisode, releaseStoryEpisode, rearmStoryAfterDeparture, createDialogueReverse, inferReverseIntent, sessionMatchesReverseScope } from "@/lib/chat-automation";
 import { reversePhoneBusy } from "@/lib/reverse-phone-automation";
 import { reverseScope } from "@/lib/reverse-phone-storage";
 import { REVERSE_OPEN_EVENT, type ReverseChatControl } from "@/lib/reverse-phone-types";
@@ -3237,7 +3237,7 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                                     });
                                 }
                             }
-                            if (count > 0) {
+                            if (count > 0 && mountedRef.current) {
                                 showChatToast(`📌 已记入日历备忘：${remindersToSave[0].date.slice(5)} ${remindersToSave[0].title}`);
                             }
                         }
@@ -3690,7 +3690,7 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
         const latestSession=loadChatSessions().find(item=>item.id===session.id)??session;
         if (inspection || session.isGroup || forcedStoryLaunchingRef.current || !resolveStoryAutomation(latestSession)[kind]) return;
         const scope=reverseScope();
-        if((session.chatAccountId??null)!==scope.chatAccountId)return;
+        if(!sessionMatchesReverseScope(latestSession,scope))return;
         try {
             if(!(await claimStoryEpisode(session.id,source)))return;
             forcedStoryLaunchingRef.current = true;
@@ -3699,7 +3699,8 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                 storyTransitionTimer.current=undefined;
                 void (async()=>{
                     try {
-                        if(reverseScope().key!==scope.key)throw new Error("当前身份已切换，已取消自动进入剧情。");
+                        const currentScope=reverseScope();
+                        if(!mountedRef.current || currentScope.key!==scope.key || !sessionMatchesReverseScope(latestSession,currentScope))throw new Error("当前身份已切换，已取消自动进入剧情。");
                         await hydrateStoryStorage();
                         if(!forcedStoryLaunchingRef.current)return;
                         const characterId=session.contactId,characterName=character?.name||"角色";
@@ -3712,27 +3713,33 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                         saveStoryLaunchTarget({...storySession,autoStartPrompt:launchPrompt,autoStartRequestedAt:requestedAt,facingIdentity:userIdentity});
                         window.dispatchEvent(new CustomEvent("open-app",{detail:{appId:"story"}}));
                     } catch(error) {
-                        await releaseStoryEpisode(session.id,source);showChatToast(error instanceof Error?error.message:"进入剧情失败，可稍后重试");
-                    } finally {forcedStoryLaunchingRef.current=false;setForcedStoryTransition(false);}
+                        await releaseStoryEpisode(session.id,source);
+                        if (mountedRef.current) showChatToast(error instanceof Error?error.message:"进入剧情失败，可稍后重试");
+                    } finally {
+                        forcedStoryLaunchingRef.current=false;
+                        if (mountedRef.current) setForcedStoryTransition(false);
+                    }
                 })();
             },1800);
-        } catch(error){showChatToast(error instanceof Error?error.message:"自动进入设置读取失败");}
+        } catch(error){if (mountedRef.current) showChatToast(error instanceof Error?error.message:"自动进入设置读取失败");}
     };
     const processChatAutomation = async (actions:ReturnType<typeof extractChatAutomation>,source:string) => {
-        if(inspection||session.isGroup||offlineMode)return;
+        if(inspection||session.isGroup||offlineMode||!mountedRef.current)return;
         try {
             const latestSession=loadChatSessions().find(item=>item.id===session.id)??session;
+            const currentScope=reverseScope();
+            if(!sessionMatchesReverseScope(latestSession,currentScope))return;
             await rearmStoryAfterDeparture(session.id);
             const storyOptions=resolveStoryAutomation(latestSession);
             const arrival=storyOptions.arrival?confirmedArrival(session.id):undefined;
             const story=actions.story&&storyOptions[actions.story.kind]?actions.story:arrival?{kind:"arrival" as const,description:arrival}:undefined;
             const reverseIntent=actions.reverse??inferReverseIntent(session.id,actions.text);
-            if(reverseIntent&&!reversePhoneBusy(reverseScope())){
+            if(reverseIntent&&!reversePhoneBusy(currentScope)){
                 const record=await createDialogueReverse(latestSession,source,reverseIntent);
                 if(record){if(story)pendingStoryRef.current={...story,source};setReversePhone({resumeId:record.id,autoContinue:true});return;}
             }
-            if(story&&!reversePhone&&!reverseInvitation&&!reversePhoneBusy(reverseScope()))await launchForcedOfflineStory(story.description,source,story.kind);
-        }catch(error){showChatToast(error instanceof Error?error.message:"自动操作未能启动，已保留聊天记录");}
+            if(story&&!reversePhone&&!reverseInvitation&&!reversePhoneBusy(currentScope))await launchForcedOfflineStory(story.description,source,story.kind);
+        }catch(error){if (mountedRef.current) showChatToast(error instanceof Error?error.message:"自动操作未能启动，已保留聊天记录");}
     };
     const closeReversePhone = () => {
         const record=reversePhone?.resumeId?loadReverseSession(reversePhone.resumeId, false):undefined;

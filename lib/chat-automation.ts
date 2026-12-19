@@ -1,7 +1,19 @@
 import { loadChatAppSettings, loadChatMessages, type ChatSession } from "./chat-storage";
+import { resolveSessionOwnership } from "./data-access";
+import { makeUserEntityId } from "./entity-id";
 import { kvUpdatePersisted } from "./kv-db";
 import { resolveReverseAutomation } from "./reverse-phone-automation";
 import { assertReverseScope, createReverseSession, readReverseJson, reverseScope, saveReverseSession, REVERSE_PREFIX } from "./reverse-phone-storage";
+import type { ReverseScope } from "./reverse-phone-types";
+
+export function sessionMatchesReverseScope(session: ChatSession, scope: ReverseScope = reverseScope()): boolean {
+  if ((session.chatAccountId ?? null) !== scope.chatAccountId) return false;
+  if (session.chatAccountId) return true;
+  const owners = resolveSessionOwnership(session).ownerUserIds;
+  if (owners.length === 0) return true;
+  if (!scope.identityId) return false;
+  return owners.includes(makeUserEntityId(scope.identityId));
+}
 
 export type StoryAutomation = { proactive: boolean; arrival: boolean; intensity: "low" | "medium" | "high" };
 export const DEFAULT_STORY_AUTOMATION: StoryAutomation = { proactive:false, arrival:false, intensity:"medium" };
@@ -22,7 +34,9 @@ export function extractChatAutomation(text:string) {
 }
 export function chatAutomationPrompt(session:ChatSession) {
   if(session.isGroup)return "";
-  const story=resolveStoryAutomation(session),reverse=resolveReverseAutomation(session.contactId,reverseScope());
+  const scope=reverseScope();
+  if(!sessionMatchesReverseScope(session,scope))return "";
+  const story=resolveStoryAutomation(session),reverse=resolveReverseAutomation(session.contactId,scope);
   const strength={low:"保守，仅在明确、强烈而具体的意愿或现场确认时触发。",medium:"自然推进，有明确意愿或清楚的到场证据时触发。",high:"可以更积极主动推进，但不能每轮重复触发，不能虚构用户已经到场或替用户决定行为。"}[story.intensity];
   return ["【可选隐藏控制，只判断当前这轮与最近对话，不解释控制标记】",strength,
     story.proactive&&"允许按人设主动带入剧情APP。确实决定开始当前线下互动时，回复末尾输出[强制开启线下剧情:具体地点与衔接场景]。普通未来邀约不用。",
@@ -75,7 +89,7 @@ export async function createDialogueReverse(session:ChatSession,source:string,ki
   if(!options[kind]||session.isGroup)return null;
   const user=[...loadChatMessages(session.id)].reverse().find(m=>m.role==="user");
   if(kind==="invitation"&&(!user||!explicitPhoneInvitation(user.content)))return null;
-  if((session.chatAccountId??null)!==scope.chatAccountId)return null;
+  if(!sessionMatchesReverseScope(session,scope))return null;
   const sourceId=kind==="invitation"?user!.id:source;
   let accepted=false;
   await kvUpdatePersisted(REVERSE_PREFIX+"dialogue:"+scope.key+":"+session.id+":"+sourceId,raw=>{if(raw)return raw;accepted=true;return "1";});

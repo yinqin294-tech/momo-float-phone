@@ -33,7 +33,7 @@ import {
 import { loadFollowUpConfig } from "./settings-storage";
 import { parseAIResponse } from "./rich-message-parser";
 import type { ParsedMessagePart } from "./rich-message-parser";
-import { getProactiveScheduleBlock, recordChatLifeDecision } from "./life-engine-storage";
+import { consumeJustRecoveredContext, getProactiveScheduleBlock, recordChatLifeDecision } from "./life-engine-storage";
 import { proposeScheduleChangeFromInteraction } from "./world-schedule-engine";
 import { getStatusRegionConfig, isCustomStatusRegionActive } from "./chat-status-region";
 import { isKnownStickerLabel } from "./sticker-data";
@@ -1146,6 +1146,7 @@ export async function parseAndSaveResponse(
     const { parts, stateValues, freshStateValues, statusPanel, innerMonologue, accountProposals, lifeStatusUpdate, scheduleChangeProposal } = parseAIResponse(rawText, previousState);
 
     if (sess && !sess.isGroup && sess.contactId) {
+        consumeJustRecoveredContext(sess.contactId);
         if (lifeStatusUpdate) {
             recordChatLifeDecision(sess.contactId, {
                 activity: lifeStatusUpdate.activity,
