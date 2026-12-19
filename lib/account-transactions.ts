@@ -10,6 +10,7 @@ import {
   emitCardDeclinedEvent,
   formatCnyInt,
   generateAccountRecordId,
+  getDefaultBoundUserIdForAccountAlias,
   listAllAccountIds,
   loadAccountHot,
   loadAccountProfileCold,
@@ -1110,6 +1111,76 @@ export function getSubCardTag(card: Pick<SubCard, "holderName">): string {
   return `副卡·${card.holderName}`.slice(0, 16);
 }
 
+/** 判定副卡是否已过期（显式 expired 或已超过 expiresAt）。 */
+export function isSubCardExpired(card: Pick<SubCard, "status" | "expiresAt">, nowMs: number = Date.now()): boolean {
+  if (card.status === "expired") return true;
+  if (!card.expiresAt) return false;
+  const raw = card.expiresAt.trim();
+  if (!raw) return false;
+  const parsed = /^\d{4}-\d{2}-\d{2}$/.test(raw)
+    ? Date.parse(`${raw}T23:59:59.999Z`)
+    : Date.parse(raw);
+  return Number.isFinite(parsed) && parsed <= nowMs;
+}
+
+/** 判定副卡是否已失效（已撤销或已过期，不应再出现在双方活跃副卡列表中）。 */
+export function isSubCardInactive(card: Pick<SubCard, "status" | "expiresAt">, nowMs: number = Date.now()): boolean {
+  return card.status === "revoked" || isSubCardExpired(card, nowMs);
+}
+
+/** 解析用户副卡或查询键对应的规范裸 userId（旧占位 "user"/"self" 映射到锁定别名用户）。 */
+export function resolveCanonicalSubCardUserId(rawId: string | undefined | null): string | null {
+  const clean = typeof rawId === "string" ? rawId.trim() : "";
+  if (!clean) return null;
+  if (clean.startsWith("char:") || clean.startsWith("npc:") || clean.startsWith("npc_")) return null;
+  if (clean === USER_ACCOUNT_ID || clean === "self") {
+    return getDefaultBoundUserIdForAccountAlias();
+  }
+  if (clean.startsWith("user:")) {
+    const uid = clean.slice(5).trim();
+    return uid || null;
+  }
+  return clean;
+}
+
+/** 统一判定某张副卡是否归属于指定持卡人键（兼容 user:<id> / 裸 userId / 旧 "user" / char:<id> / 裸 charId）。 */
+export function doesSubCardBelongToHolder(
+  card: Pick<SubCard, "holderType" | "holderId">,
+  holderKey: string,
+): boolean {
+  const cleanKey = (holderKey || "").trim();
+  const cleanCardId = (card.holderId || "").trim();
+  if (!cleanKey || !cleanCardId) return false;
+  if (cleanCardId === cleanKey) return true;
+
+  if (card.holderType === "character") {
+    const cardCid = cleanCardId.replace(/^char:/, "");
+    const keyCid = cleanKey.replace(/^char:/, "");
+    return Boolean(cardCid && cardCid === keyCid);
+  }
+
+  if (card.holderType === "user") {
+    const cardUid = resolveCanonicalSubCardUserId(cleanCardId);
+    const keyUid = resolveCanonicalSubCardUserId(cleanKey);
+    if (cardUid && keyUid) return cardUid === keyUid;
+    return false;
+  }
+
+  return false;
+}
+
+/** 清理冷数据周期支出条目中指向失效/已删副卡的悬空 payer 引用（置回 "self"）。 */
+function detachSubCardFromRecurringItems(ownerAccountId: string, cardId: string): void {
+  const cold = loadAccountProfileCold(ownerAccountId);
+  if (!cold || !cold.recurringItems.some(item => item.payer === cardId)) return;
+  saveAccountProfileCold({
+    ...cold,
+    recurringItems: cold.recurringItems.map(item =>
+      item.payer === cardId ? { ...item, payer: "self" } : item,
+    ),
+  });
+}
+
 /** 主账户本人直接签发一张副卡（user 给别人开卡，或副卡提议被接受后落地） */
 export function issueSubCard(params: {
   ownerAccountId: string;
@@ -1119,6 +1190,7 @@ export function issueSubCard(params: {
   monthlyLimit: number;
   singleLimit: number;
   resetDay?: number;
+  expiresAt?: string;
 }): { ok: boolean; card?: SubCard; error?: string } {
   const monthlyLimit = toPositiveInt(params.monthlyLimit);
   const singleLimit = Math.min(monthlyLimit, toPositiveInt(params.singleLimit));
@@ -1126,23 +1198,42 @@ export function issueSubCard(params: {
     return { ok: false, error: "月额度与单笔上限必须为正整数。" };
   }
   const ownerHot = settleAccountLazily(params.ownerAccountId);
-  if (ownerHot.subCards.length >= 8) {
-    return { ok: false, error: "单个主账户最多挂载 8 张副卡。" };
+  const activeCount = ownerHot.subCards.filter(c => !isSubCardInactive(c)).length;
+  if (activeCount >= 8) {
+    return { ok: false, error: "单个主账户最多挂载 8 张有效副卡。" };
   }
   const nowIso = new Date().toISOString();
   const id = generateAccountRecordId("sc");
+  const normalizedHolderId = params.holderType === "user"
+    ? (() => {
+        const uid = resolveCanonicalSubCardUserId(params.holderId);
+        return uid ? makeUserEntityId(uid) : params.holderId;
+      })()
+    : params.holderId;
+  const ownerEntity = resolveTxEntityId(ownerHot.id);
+  const holderEntity = params.holderType === "user"
+    ? (() => {
+        const uid = resolveCanonicalSubCardUserId(normalizedHolderId);
+        return uid ? makeUserEntityId(uid) : undefined;
+      })()
+    : params.holderType === "character" && params.holderId
+      ? makeCharEntityId(params.holderId.replace(/^char:/, ""))
+      : undefined;
+  const participantIds = dedupeEntityIds([ownerEntity, holderEntity]);
   const card: SubCard = {
     id,
-    cardNumber: makeMaskedCardNumber(`${ownerHot.id}:${params.holderId}:${id}`),
+    cardNumber: makeMaskedCardNumber(`${ownerHot.id}:${normalizedHolderId}:${id}`),
     holderType: params.holderType,
-    holderId: params.holderId,
+    holderId: normalizedHolderId,
     holderName: params.holderName.trim().slice(0, 16) || "持卡人",
+    ...(participantIds.length ? { participantIds } : {}),
     monthlyLimit,
     singleLimit,
     monthlyUsed: 0,
     resetDay: Math.min(28, Math.max(1, Math.round(params.resetDay ?? 1))),
     lastResetMonth: nowIso.slice(0, 7),
     status: "active",
+    ...(params.expiresAt ? { expiresAt: params.expiresAt } : {}),
     createdAt: nowIso,
   };
   saveAccountHot({ ...ownerHot, subCards: [card, ...ownerHot.subCards] }, { immediate: true });
@@ -1260,11 +1351,15 @@ export function respondToSubCardProposal(
 export function updateSubCard(
   ownerAccountId: string,
   cardId: string,
-  patch: Partial<Pick<SubCard, "status" | "monthlyLimit" | "singleLimit" | "resetDay">>,
+  patch: Partial<Pick<SubCard, "status" | "monthlyLimit" | "singleLimit" | "resetDay" | "expiresAt">>,
 ): { ok: boolean; card?: SubCard; error?: string } {
   const hot = settleAccountLazily(ownerAccountId);
   const target = hot.subCards.find(c => c.id === cardId);
   if (!target) return { ok: false, error: "未找到该副卡。" };
+  const targetInactive = isSubCardInactive(target);
+  if (targetInactive && patch.status && patch.status !== "revoked" && patch.status !== "expired") {
+    return { ok: false, error: "该副卡已停用或过期，请重新签发新卡。" };
+  }
   const nextMonthly = patch.monthlyLimit !== undefined ? toPositiveInt(patch.monthlyLimit) : target.monthlyLimit;
   const nextSingle = Math.min(
     nextMonthly,
@@ -1272,13 +1367,20 @@ export function updateSubCard(
   );
   if (nextMonthly <= 0 || nextSingle <= 0) return { ok: false, error: "额度必须为正整数。" };
 
+  const nextStatus = patch.status ?? target.status;
+  const nowIso = new Date().toISOString();
   const updated: SubCard = {
     ...target,
-    status: patch.status ?? target.status,
+    status: nextStatus,
+    ...(nextStatus === "revoked" ? { revokedAt: target.revokedAt || nowIso } : {}),
+    ...(patch.expiresAt !== undefined ? { expiresAt: patch.expiresAt || undefined } : {}),
     monthlyLimit: nextMonthly,
     singleLimit: nextSingle,
     resetDay: patch.resetDay !== undefined ? Math.min(28, Math.max(1, Math.round(patch.resetDay))) : target.resetDay,
   };
+  if (nextStatus === "revoked" || nextStatus === "expired") {
+    detachSubCardFromRecurringItems(hot.id, cardId);
+  }
   saveAccountHot(
     { ...hot, subCards: hot.subCards.map(c => (c.id === cardId ? updated : c)) },
     { immediate: true },
@@ -1286,10 +1388,53 @@ export function updateSubCard(
   return { ok: true, card: updated };
 }
 
+/** 撤销停用副卡（默认停用路径：标为 revoked 并清理悬空周期项引用，双边活跃列表立即同步退出、历史流水完整保留） */
+export function revokeSubCard(
+  ownerAccountId: string,
+  cardId: string,
+): { ok: boolean; card?: SubCard; error?: string } {
+  const hot = settleAccountLazily(ownerAccountId);
+  const target = hot.subCards.find(c => c.id === cardId);
+  if (!target) return { ok: false, error: "未找到该副卡。" };
+  if (target.status === "revoked") {
+    detachSubCardFromRecurringItems(hot.id, cardId);
+    return { ok: true, card: target };
+  }
+  const nowIso = new Date().toISOString();
+  const updated: SubCard = {
+    ...target,
+    status: "revoked",
+    revokedAt: nowIso,
+  };
+  detachSubCardFromRecurringItems(hot.id, cardId);
+  saveAccountHot(
+    { ...hot, subCards: hot.subCards.map(c => (c.id === cardId ? updated : c)) },
+    { immediate: true },
+  );
+  return { ok: true, card: updated };
+}
+
+/** 彻底移除副卡记录（同时清理冷数据周期项中的悬空引用） */
 export function removeSubCard(ownerAccountId: string, cardId: string): { ok: boolean } {
   const hot = ensureAccountInitialized(ownerAccountId);
+  detachSubCardFromRecurringItems(hot.id, cardId);
   saveAccountHot({ ...hot, subCards: hot.subCards.filter(c => c.id !== cardId) }, { immediate: true });
   return { ok: true };
+}
+
+/** 清理旧遗留/异常副卡：默认标记已撤销（revoked）同步退出双边活跃列表并保留历史记录；传 mode="remove" 可彻底移除 */
+export function cleanupLegacySubCard(
+  ownerAccountId: string,
+  cardId: string,
+  options?: { mode?: "revoke" | "remove" },
+): { ok: boolean; mode: "revoke" | "remove"; card?: SubCard; error?: string } {
+  const mode = options?.mode === "remove" ? "remove" : "revoke";
+  if (mode === "remove") {
+    const res = removeSubCard(ownerAccountId, cardId);
+    return { ok: res.ok, mode };
+  }
+  const res = revokeSubCard(ownerAccountId, cardId);
+  return { ok: res.ok, mode, card: res.card, error: res.error };
 }
 
 /** 持卡人视角：只返回自己持有的副卡信息与该卡相关流水，绝不暴露主账户余额与密码 */
@@ -1301,13 +1446,19 @@ export type HeldSubCardView = {
   cardLedger: AccountLedgerEntry[];
 };
 
-export function listSubCardsHeldBy(holderId: string): HeldSubCardView[] {
+export function listSubCardsHeldBy(
+  holderId: string,
+  options?: { includeInactive?: boolean },
+): HeldSubCardView[] {
+  const includeInactive = Boolean(options?.includeInactive);
+  const nowMs = Date.now();
   const result: HeldSubCardView[] = [];
   for (const acctId of listAllAccountIds()) {
     const hot = loadAccountHot(acctId);
     if (!hot || hot.subCards.length === 0) continue;
     for (const card of hot.subCards) {
-      if (card.holderId !== holderId) continue;
+      if (!doesSubCardBelongToHolder(card, holderId)) continue;
+      if (!includeInactive && isSubCardInactive(card, nowMs)) continue;
       const tag = getSubCardTag(card);
       result.push({
         ownerAccountId: hot.id,
@@ -1357,6 +1508,12 @@ export function payByCard(
     return { ok: false, code, error: reason };
   };
 
+  if (card.status === "revoked") {
+    return decline("CARD_REVOKED", "该副卡已撤销停用");
+  }
+  if (isSubCardExpired(card)) {
+    return decline("CARD_EXPIRED", "该副卡已过期失效");
+  }
   if (card.status === "frozen") {
     return decline("CARD_FROZEN", "该副卡已被冻结");
   }

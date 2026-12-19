@@ -617,30 +617,55 @@ function computeMigratedAccountHot(
         };
     });
 
-    // 2. 副卡持卡人规范化（holderType === "user" 且 holderId === "user"）
+    // 2. 副卡持卡人规范化（统一写作 user:<uid>，同步纠偏旧迁移错挂与历史姓名偏差）
     const nextSubCards = (hot.subCards || []).map(card => {
         let nextHolderId = card.holderId;
         let nextHolderName = card.holderName;
         const participants: Array<string | null | undefined> = [selfEntityId];
 
         if (card.holderType === "user") {
-            if (!card.holderId || card.holderId === USER_ACCOUNT_ID || card.holderId === "self") {
-                const targetOwnerEntity = defaultOwnerForChar
-                    || (defaultAliasUid ? makeUserEntityId(defaultAliasUid) : null);
+            const rawHolder = (card.holderId || "").trim();
+            if (!rawHolder || rawHolder === USER_ACCOUNT_ID || rawHolder === "self") {
+                // 优先取该角色真实绑定的归属用户；无明确绑定时不再盲目回退到全局默认别名用户，避免错挂他人
+                const targetOwnerEntity = defaultOwnerForChar;
                 const rawTargetUid = targetOwnerEntity ? extractRawUserId(targetOwnerEntity) : null;
                 if (rawTargetUid) {
-                    nextHolderId = rawTargetUid;
-                    if (!nextHolderName || nextHolderName === "用户") {
-                        nextHolderName = userNames.get(rawTargetUid) || nextHolderName;
+                    const canonicalUid = makeUserEntityId(rawTargetUid);
+                    nextHolderId = canonicalUid;
+                    const resolvedName = userNames.get(rawTargetUid);
+                    if (resolvedName) {
+                        nextHolderName = resolvedName;
                     }
-                    participants.push(makeUserEntityId(rawTargetUid));
+                    participants.push(canonicalUid);
                 }
             } else {
-                const rawUid = extractRawUserId(card.holderId);
-                if (rawUid) participants.push(makeUserEntityId(rawUid));
+                const isBareLegacyUid = !rawHolder.startsWith("user:");
+                let rawUid = extractRawUserId(rawHolder);
+                // 若是旧迁移写入的裸 defaultAliasUid，但该角色实际绑定到另一位用户，自动纠偏回真实归属用户
+                if (
+                    isBareLegacyUid
+                    && parsedAcct.kind === "character"
+                    && defaultOwnerForChar
+                    && defaultAliasUid
+                    && rawUid === defaultAliasUid
+                ) {
+                    const boundUid = extractRawUserId(defaultOwnerForChar);
+                    if (boundUid && boundUid !== rawUid) {
+                        rawUid = boundUid;
+                    }
+                }
+                if (rawUid) {
+                    const canonicalUid = makeUserEntityId(rawUid);
+                    nextHolderId = canonicalUid;
+                    const resolvedName = userNames.get(rawUid);
+                    if (resolvedName && resolvedName !== nextHolderName) {
+                        nextHolderName = resolvedName;
+                    }
+                    participants.push(canonicalUid);
+                }
             }
         } else if (card.holderType === "character" && card.holderId) {
-            participants.push(makeCharEntityId(card.holderId));
+            participants.push(makeCharEntityId(card.holderId.replace(/^char:/, "")));
         }
 
         const nextParticipants = dedupeEntityIds([...(card.participantIds || []), ...participants]);

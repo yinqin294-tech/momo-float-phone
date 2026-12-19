@@ -48,6 +48,7 @@ import {
   acceptUnifiedTx,
   declineUnifiedTx,
   getAccountAccessStatus,
+  isSubCardInactive,
   listSubCardsHeldBy,
   lockAccountNow,
   respondToPaymentRequest,
@@ -219,6 +220,10 @@ export function RealAccountWalletView({
     };
   }, [hot, hiddenStashDemand]);
   const nonCashTotal = useMemo(() => computeNonCashTotal(hot.nonCash, hot.id), [hot.nonCash, hot.id]);
+  const activeIssuedSubCards = useMemo(
+    () => hot.subCards.filter(card => !isSubCardInactive(card)),
+    [hot.subCards],
+  );
   const heldSubCards = useMemo(
     () => listSubCardsHeldBy(hot.ownerKind === "user" ? hot.id : hot.id.replace(/^char:/, "")),
     [hot.id, hot.ownerKind, hot.updatedAt],
@@ -661,7 +666,7 @@ export function RealAccountWalletView({
             >
               <CreditCard size={17} className="text-[var(--c-icon-active)]" />
               <span className="ts-12 font-semibold text-[var(--c-text-title)]">
-                副卡{hot.subCards.length + heldSubCards.length > 0 ? `(${hot.subCards.length + heldSubCards.length})` : ""}
+                副卡{activeIssuedSubCards.length + heldSubCards.length > 0 ? `(${activeIssuedSubCards.length + heldSubCards.length})` : ""}
               </span>
             </button>
           </section>
@@ -673,7 +678,7 @@ export function RealAccountWalletView({
               className="rounded-2xl bg-[var(--c-card)] py-2 px-3 flex items-center justify-center gap-2 border border-[var(--c-card-border)] ts-12 font-semibold text-[var(--c-text-title)]"
             >
               <CreditCard size={15} className="text-[var(--c-icon-active)]" />
-              副卡动态（{hot.subCards.length}）
+              副卡动态（{activeIssuedSubCards.length}）
             </button>
             <button
               type="button"
@@ -1026,6 +1031,7 @@ export function RealAccountWalletView({
         <SubCardsModal
           hot={hot}
           readOnly={readOnly}
+          isReverseInspection={isReverseInspection}
           onChanged={msg => {
             refreshState();
             flashToast(msg);

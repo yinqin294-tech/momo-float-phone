@@ -36,11 +36,12 @@ import {
   toPositiveInt,
 } from "@/lib/account-storage";
 import {
+  cleanupLegacySubCard,
+  isSubCardInactive,
   issueSubCard,
   listSubCardsHeldBy,
   payByCard,
   payByNpcSubCard,
-  removeSubCard,
   sendGift,
   sendRedPacket,
   sendTransfer,
@@ -473,11 +474,13 @@ export function QuickMoneyActionModal({
 export function SubCardsModal({
   hot,
   readOnly,
+  isReverseInspection = false,
   onChanged,
   onClose,
 }: {
   hot: AccountHotState;
   readOnly: boolean;
+  isReverseInspection?: boolean;
   onChanged: (msg?: string) => void;
   onClose: () => void;
 }) {
@@ -509,8 +512,18 @@ export function SubCardsModal({
     return list;
   }, [holderKeys, hot.updatedAt]);
   const heldNpcCards = useMemo(() => listNpcQuotaPoolCardsForHolder(hot.id), [hot.id, hot.updatedAt]);
+  const activeIssuedCards = useMemo(
+    () => hot.subCards.filter(card => !isSubCardInactive(card)),
+    [hot.subCards],
+  );
+  const inactiveIssuedCards = useMemo(
+    () => hot.subCards.filter(card => isSubCardInactive(card)),
+    [hot.subCards],
+  );
+  const canCleanupSubCards = !isReverseInspection;
 
   const [tab, setTab] = useState<"issued" | "held">("issued");
+  const [showInactiveIssued, setShowInactiveIssued] = useState(false);
   const [holderType, setHolderType] = useState<"user" | "character" | "npc">("character");
   const [selectedUserId, setSelectedUserId] = useState(otherUsers[0]?.id || "");
   const [selectedCharId, setSelectedCharId] = useState(characters[0]?.id || "");
@@ -587,7 +600,7 @@ export function SubCardsModal({
             color: tab === "issued" ? "#fff" : "var(--c-text-title)",
           }}
         >
-          我名下的副卡（{hot.subCards.length}）
+          我名下的副卡（{activeIssuedCards.length}）
         </button>
         <button
           type="button"
@@ -606,12 +619,12 @@ export function SubCardsModal({
 
       {tab === "issued" ? (
         <div className="flex flex-col gap-3">
-          {hot.subCards.length === 0 ? (
+          {activeIssuedCards.length === 0 ? (
             <div className="rounded-2xl bg-[var(--c-card)] p-5 text-center ts-12 text-[var(--c-text)] opacity-60">
-              暂未签发任何副卡
+              暂无有效签发副卡
             </div>
           ) : (
-            hot.subCards.map(card => (
+            activeIssuedCards.map(card => (
               <div key={card.id} className="rounded-2xl bg-[var(--c-card)] p-3.5 flex flex-col gap-2">
                 <div className="flex items-center justify-between gap-2">
                   <div className="flex items-center gap-2 min-w-0">
@@ -630,36 +643,113 @@ export function SubCardsModal({
                   <span>单笔上限 {formatCnyInt(card.singleLimit)}</span>
                   <span>本月已用 {formatCnyInt(card.monthlyUsed)}</span>
                   <span>每月 {card.resetDay} 日重置</span>
+                  {card.expiresAt ? <span>有效期至 {card.expiresAt.slice(0, 10)}</span> : null}
                 </div>
-                {!readOnly ? (
-                  <div className="flex items-center gap-2 pt-1">
+                {canCleanupSubCards ? (
+                  <div className="flex items-center flex-wrap gap-2 pt-1">
+                    {!readOnly ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const res = updateSubCard(hot.id, card.id, {
+                            status: card.status === "frozen" ? "active" : "frozen",
+                          });
+                          if (!res.ok) {
+                            setError(res.error || "更新副卡状态失败");
+                            return;
+                          }
+                          onChanged(card.status === "frozen" ? "副卡已解冻" : "副卡已冻结");
+                        }}
+                        className="px-3 py-1.5 rounded-xl ts-11 font-semibold bg-[var(--c-input)] text-[var(--c-text-title)]"
+                      >
+                        {card.status === "frozen" ? "解冻" : "冻结"}
+                      </button>
+                    ) : null}
                     <button
                       type="button"
                       onClick={() => {
-                        updateSubCard(hot.id, card.id, {
-                          status: card.status === "frozen" ? "active" : "frozen",
-                        });
-                        onChanged(card.status === "frozen" ? "副卡已解冻" : "副卡已冻结");
+                        const res = cleanupLegacySubCard(hot.id, card.id, { mode: "revoke" });
+                        if (!res.ok) {
+                          setError(res.error || "撤销副卡失败");
+                          return;
+                        }
+                        onChanged("副卡已撤销停用，双边活跃列表已同步退出");
                       }}
-                      className="px-3 py-1.5 rounded-xl ts-11 font-semibold bg-[var(--c-input)] text-[var(--c-text-title)]"
+                      className="px-3 py-1.5 rounded-xl ts-11 font-semibold bg-[var(--c-input)] text-[var(--c-danger)]"
                     >
-                      {card.status === "frozen" ? "解冻" : "冻结"}
+                      撤销停用
                     </button>
                     <button
                       type="button"
                       onClick={() => {
-                        removeSubCard(hot.id, card.id);
-                        onChanged("副卡已停用移除");
+                        cleanupLegacySubCard(hot.id, card.id, { mode: "remove" });
+                        onChanged("副卡已彻底移除");
                       }}
-                      className="px-3 py-1.5 rounded-xl ts-11 font-semibold text-[var(--c-danger)] bg-[var(--c-input)]"
+                      className="px-2.5 py-1.5 rounded-xl ts-11 font-medium text-[var(--c-text)] opacity-70 bg-[var(--c-input)]"
                     >
-                      停用删除
+                      彻底移除
                     </button>
                   </div>
                 ) : null}
               </div>
             ))
           )}
+
+          {inactiveIssuedCards.length > 0 ? (
+            <div className="rounded-2xl bg-[var(--c-card)] p-3 flex flex-col gap-2">
+              <button
+                type="button"
+                onClick={() => setShowInactiveIssued(v => !v)}
+                className="flex items-center justify-between gap-2 text-left"
+              >
+                <span className="ts-12 font-semibold text-[var(--c-text)] opacity-75">
+                  已停用 / 已过期副卡（{inactiveIssuedCards.length}）
+                </span>
+                <span className="ts-11 opacity-60">{showInactiveIssued ? "收起" : "展开查看"}</span>
+              </button>
+              {showInactiveIssued ? (
+                <div className="flex flex-col gap-2 pt-1">
+                  {inactiveIssuedCards.map(card => (
+                    <div
+                      key={card.id}
+                      className="rounded-xl bg-[var(--c-input)] px-3 py-2 flex flex-col gap-1.5 opacity-80"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <span className="ts-12 font-semibold text-[var(--c-text-title)] truncate">
+                            {card.holderName}
+                          </span>
+                          <span className="ts-10 px-1.5 py-0.5 rounded-full bg-[var(--c-card)] text-[var(--c-text)] opacity-80">
+                            {card.status === "revoked" ? "已撤销" : "已过期"}
+                          </span>
+                        </div>
+                        <span className="ts-10 opacity-60">{card.cardNumber}</span>
+                      </div>
+                      <div className="ts-11 text-[var(--c-text)] opacity-70 flex flex-wrap gap-x-3 gap-y-0.5">
+                        <span>原月额 {formatCnyInt(card.monthlyLimit)}</span>
+                        {card.revokedAt ? <span>撤销于 {card.revokedAt.slice(0, 10)}</span> : null}
+                        {card.expiresAt ? <span>到期 {card.expiresAt.slice(0, 10)}</span> : null}
+                      </div>
+                      {canCleanupSubCards ? (
+                        <div className="flex items-center justify-end">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              cleanupLegacySubCard(hot.id, card.id, { mode: "remove" });
+                              onChanged("已从历史记录中彻底移除该副卡");
+                            }}
+                            className="px-2.5 py-1 rounded-lg ts-10 font-semibold text-[var(--c-danger)] bg-[var(--c-card)]"
+                          >
+                            彻底移除
+                          </button>
+                        </div>
+                      ) : null}
+                    </div>
+                  ))}
+                </div>
+              ) : null}
+            </div>
+          ) : null}
 
           {!readOnly ? (
             <div className="rounded-2xl bg-[var(--c-card)] p-3.5 flex flex-col gap-2.5">

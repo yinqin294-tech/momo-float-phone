@@ -294,6 +294,7 @@ const CHAT_VISUAL_MEDIA_TYPES = new Set([
     "listening_invite",
     "xiaohongshu_note_share",
     "moment_share",
+    "shop_product_share",
     "app_card",
     "audio",
     "video",
@@ -345,6 +346,7 @@ const CHAT_MEDIA_BUBBLE_TYPES = new Set([
     "listening_invite",
     "xiaohongshu_note_share",
     "moment_share",
+    "shop_product_share",
     "app_card",
     "media_file",
 ]);
@@ -5089,7 +5091,7 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
             const block = getActiveUnreachableBlock(session.contactId);
             if (block.blocked && block.status) {
                 setLifeState(loadCharacterLifeState(session.contactId));
-                showChatToast(`${character?.name || "对方"}正在${block.status.activity}，暂时没看到手机，可点击上方「跳过等待」`);
+                showChatToast(`${character?.name || "对方"}正在${block.status.activity}，暂时没看到手机，可点击下方「跳过等待」`);
                 return;
             }
         }
@@ -7184,121 +7186,6 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
         setMessages(nextMessages);
     }, [session.id, stopLoadMoreAnchorTracking]);
 
-    const showTopUnreachableBanner = Boolean(
-        !inspection && !offlineMode && !isMultiSelectMode && isUnreachableBlocked && effectiveLifeStatus
-    );
-
-    const handleSkipUnreachableWait = () => {
-        const updated = recoverFromUnreachableNow(session.contactId);
-        setLifeState(updated);
-        setShowLifeStatusModal(false);
-        if (isGeneratingRef.current) {
-            showChatToast("已跳过等待，对方正在回复中…");
-            return;
-        }
-        showChatToast("已跳过等待，正在请对方回复…");
-        void triggerAIResponse({ bypassUnreachable: true });
-    };
-
-    // 动态同步顶栏与顶部忙碌横幅的真实高度，兼容自定义美化 CSS 修改顶栏高度/内边距/定位
-    useLayoutEffect(() => {
-        if (typeof window === "undefined") return;
-        const wrapper = wrapperRef.current;
-        if (!wrapper) return;
-
-        let frame = 0;
-        let observer: ResizeObserver | null = null;
-
-        const findDirectChild = (predicate: (el: HTMLElement) => boolean): HTMLElement | null => {
-            for (const child of Array.from(wrapper.children)) {
-                if (child instanceof HTMLElement && predicate(child)) return child;
-            }
-            return null;
-        };
-
-        const measure = () => {
-            frame = 0;
-            const wrapperRect = wrapper.getBoundingClientRect();
-            const header = findDirectChild(el => el.dataset.ui === "header" || el.classList.contains("page-header"));
-            const topBanner = findDirectChild(el => el.dataset.ui === "top-banner");
-
-            if (header) {
-                let headerBottom = header.getBoundingClientRect().bottom;
-                const extraTargets = header.querySelectorAll<HTMLElement>(
-                    ".page-header-content, .imessage-contact-card, .chat-life-status-pill"
-                );
-                extraTargets.forEach(node => {
-                    const rect = node.getBoundingClientRect();
-                    if (rect.height > 0 && rect.bottom > headerBottom) {
-                        headerBottom = rect.bottom;
-                    }
-                });
-                const measuredHeaderHeight = Math.max(
-                    Math.ceil(header.offsetHeight || 0),
-                    Math.ceil(headerBottom - wrapperRect.top),
-                );
-                if (measuredHeaderHeight > 0) {
-                    wrapper.style.setProperty("--chat-header-actual-height", `${measuredHeaderHeight}px`);
-                }
-            } else {
-                wrapper.style.removeProperty("--chat-header-actual-height");
-            }
-
-            if (topBanner) {
-                const bannerHeight = Math.ceil(topBanner.offsetHeight || topBanner.getBoundingClientRect().height);
-                if (bannerHeight > 0) {
-                    wrapper.style.setProperty("--chat-life-banner-height", `${bannerHeight}px`);
-                } else {
-                    wrapper.style.removeProperty("--chat-life-banner-height");
-                }
-            } else {
-                wrapper.style.removeProperty("--chat-life-banner-height");
-            }
-        };
-
-        const requestMeasure = () => {
-            if (frame) window.cancelAnimationFrame(frame);
-            frame = window.requestAnimationFrame(measure);
-        };
-
-        if (typeof ResizeObserver !== "undefined") {
-            observer = new ResizeObserver(requestMeasure);
-            const header = findDirectChild(el => el.dataset.ui === "header" || el.classList.contains("page-header"));
-            const topBanner = findDirectChild(el => el.dataset.ui === "top-banner");
-            if (header) {
-                observer.observe(header);
-                const card = header.querySelector<HTMLElement>(".imessage-contact-card");
-                if (card) observer.observe(card);
-            }
-            if (topBanner) observer.observe(topBanner);
-        }
-
-        measure();
-        const delayedTimer = window.setTimeout(requestMeasure, 120);
-        window.addEventListener("resize", requestMeasure);
-        window.visualViewport?.addEventListener("resize", requestMeasure);
-
-        return () => {
-            window.clearTimeout(delayedTimer);
-            if (frame) window.cancelAnimationFrame(frame);
-            observer?.disconnect();
-            window.removeEventListener("resize", requestMeasure);
-            window.visualViewport?.removeEventListener("resize", requestMeasure);
-            wrapper.style.removeProperty("--chat-header-actual-height");
-            wrapper.style.removeProperty("--chat-life-banner-height");
-        };
-    }, [
-        session.id,
-        isIMessage,
-        offlineMode,
-        showTopUnreachableBanner,
-        Boolean(effectiveLifeStatus),
-        effectiveLifeStatus?.activity,
-        effectiveLifeStatus?.availability,
-        liveCSS,
-        globalChatCSS,
-    ]);
-
     // Shared handler: reload messages + re-trigger scroll-to-bottom after call ends
     const returnFromCall = (hide: () => void) => {
         hide();
@@ -7412,24 +7299,22 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                 {isIMessage ? (
                     <div className="page-header-content imessage-private-header">
                         <ChatUnreadPill sessionId={session.id} onBack={handleChatBack} />
-                        <div className="imessage-contact-card">
-                            <button className="imessage-contact-avatar" type="button" onClick={() => setShowSettings(true)} aria-label={session.isGroup ? "群聊设置" : "联系人详情"}>
+                        <button className="imessage-contact-card" type="button" onClick={() => setShowSettings(true)} aria-label={session.isGroup ? "群聊设置" : "联系人详情"}>
+                            <span className="imessage-contact-avatar">
                                 {effectivePeerAvatar ? <img src={effectivePeerAvatar} alt="" /> : <ChatFallbackAvatar />}
-                            </button>
-                            <button className="imessage-contact-name" type="button" onClick={() => setShowSettings(true)} aria-label={session.isGroup ? "群聊设置" : "联系人详情"}>
-                                <span className="imessage-contact-name-text">
-                                    {session.isGroup ? (session.groupName || "群聊") : peerDisplayName}
-                                </span>
+                            </span>
+                            <span className="imessage-contact-name">
+                                {session.isGroup ? (session.groupName || "群聊") : peerDisplayName}
                                 <span className="imessage-contact-chevron" aria-hidden="true">›</span>
-                            </button>
-                            {!session.isGroup && !isUserPeerSession && effectiveLifeStatus && (
-                                <ChatLifeStatusPill
-                                    status={effectiveLifeStatus}
-                                    compact
-                                    onClick={() => setShowLifeStatusModal(true)}
-                                />
-                            )}
-                        </div>
+                            </span>
+                        </button>
+                        {!session.isGroup && !isUserPeerSession && effectiveLifeStatus && (
+                            <ChatLifeStatusPill
+                                status={effectiveLifeStatus}
+                                compact
+                                onClick={() => setShowLifeStatusModal(true)}
+                            />
+                        )}
                         {!isUserPeerSession && <div className="imessage-header-call-control">
                             <button
                                 className="imessage-header-button imessage-header-video"
@@ -7484,8 +7369,8 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                         <button className="page-back-btn" type="button" data-reverse-target="back" onClick={handleChatBack} aria-label="返回">
                             <ChevronLeft size={24} strokeWidth={1.5} />
                         </button>
-                        <span className="page-title chat-header-title-group">
-                            <span className="chat-header-title-text">
+                        <span className="page-title" style={{ position: 'relative', display: 'inline-flex', alignItems: 'center', gap: '6px', maxWidth: '72%' }}>
+                            <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                                 {offlineMode ? "线下 · " : ""}
                                 {session.isGroup
                                     ? `${session.groupName || "群聊"}(${groupMemberCount})`
@@ -7516,17 +7401,6 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                 slotProps={{ sessionId: session.id, isGroup: !!session.isGroup }}
                 className="chat-plugin-header chat-room-main-pane"
             />
-            {showTopUnreachableBanner && effectiveLifeStatus && (
-                <div className="chat-top-banner-stack chat-room-main-pane" data-ui="top-banner">
-                    <ChatLifeUnreachableBanner
-                        characterName={session.alias || character?.name || "对方"}
-                        status={effectiveLifeStatus}
-                        pendingCount={lifeState?.unreachableNotice.pendingCount || 0}
-                        onOpenDetail={() => setShowLifeStatusModal(true)}
-                        onSkipWait={handleSkipUnreachableWait}
-                    />
-                </div>
-            )}
 
             {/* Message List */}
             <div
@@ -8144,7 +8018,7 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                                                 },
                                                 onContextMenu: (e: React.MouseEvent) => { e.preventDefault(); openMessageContextMenu(msg.id, { x: e.clientX, y: e.clientY }); },
                                             } : {})}
-                                            className={`chat-bubble-role-${isSelfMsg ? "user" : "assistant"} ${isMediaBubble ? "chat-bubble-media" : ""} ${isStandaloneHtmlPreview ? "chat-bubble-html-preview" : ""} ${renderMsg.mediaType === "music_share" ? "chat-bubble-music-share" : ""} ${renderMsg.mediaType === "gift" || renderMsg.mediaType === "image" || isStandaloneHtmlPreview ? "rounded-none" : "rounded-md"} break-words relative cursor-pointer select-none`}
+                                            className={`chat-bubble-role-${isSelfMsg ? "user" : "assistant"} ${isMediaBubble ? "chat-bubble-media" : ""} ${isStandaloneHtmlPreview ? "chat-bubble-html-preview" : ""} ${renderMsg.mediaType === "music_share" ? "chat-bubble-music-share" : ""} ${renderMsg.mediaType === "gift" || renderMsg.mediaType === "image" || renderMsg.mediaType === "shop_product_share" || isStandaloneHtmlPreview ? "rounded-none" : "rounded-md"} break-words relative cursor-pointer select-none`}
                                             style={isStandaloneHtmlPreview ? STANDALONE_CARD_BUBBLE_STYLE : undefined}
                                             data-ui={isSelfMsg ? "bubble-user" : "bubble-bot"}
                                             data-msg-id={msg.id}
@@ -8364,6 +8238,20 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
             )}
             {reverseInvitation && !inspection && <ReversePhoneInvitation key={reverseInvitation.resumeId ?? "new-invitation"} characterId={session.contactId} chatSessionId={session.id} resumeSessionId={reverseInvitation.resumeId}
                 onAccepted={resumeId => { setReverseInvitation(null); setReversePhone({ resumeId, autoContinue: true }); }} onClose={() => setReverseInvitation(null)} />}
+            {!inspection && !offlineMode && !isMultiSelectMode && isUnreachableBlocked && effectiveLifeStatus && (
+                <ChatLifeUnreachableBanner
+                    characterName={session.alias || character?.name || "对方"}
+                    status={effectiveLifeStatus}
+                    pendingCount={lifeState?.unreachableNotice.pendingCount || 0}
+                    onOpenDetail={() => setShowLifeStatusModal(true)}
+                    onSkipWait={() => {
+                        const updated = recoverFromUnreachableNow(session.contactId);
+                        setLifeState(updated);
+                        setShowLifeStatusModal(false);
+                        void triggerAIResponse({ bypassUnreachable: true });
+                    }}
+                />
+            )}
             {showLifeStatusModal && !session.isGroup && lifeState && (
                 <ChatLifeStatusModal
                     characterName={session.alias || character?.name || "对方"}
@@ -8378,7 +8266,12 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                             showChatToast(res.error);
                         }
                     }}
-                    onRecoverNow={handleSkipUnreachableWait}
+                    onRecoverNow={() => {
+                        const updated = recoverFromUnreachableNow(session.contactId);
+                        setLifeState(updated);
+                        setShowLifeStatusModal(false);
+                        void triggerAIResponse({ bypassUnreachable: true });
+                    }}
                     onClose={() => setShowLifeStatusModal(false)}
                 />
             )}

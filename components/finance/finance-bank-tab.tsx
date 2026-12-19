@@ -28,7 +28,12 @@ import { loadCharacters } from "@/lib/character-storage";
 import { loadUserIdentities } from "@/lib/settings-storage";
 import { resolveEffectiveUserAccountId } from "@/lib/account-storage";
 import { getCharAccountId, USER_ACCOUNT_ID } from "@/lib/account-types";
-import { listSubCardsHeldBy, sendTransfer } from "@/lib/account-transactions";
+import {
+  cleanupLegacySubCard,
+  isSubCardInactive,
+  listSubCardsHeldBy,
+  sendTransfer,
+} from "@/lib/account-transactions";
 import {
   addBankCardToAccount,
   applyForBankLoan,
@@ -162,14 +167,19 @@ export function FinanceBankTab({
     return [...users, ...chars.filter(c => c.accountId !== accountId)];
   }, [accountId]);
 
-  // 副卡展示（我发出的 + 我持有的（含 NPC 额度池））
+  // 副卡展示（我发出的有效卡 + 历史失效卡折叠 + 我持有的有效卡（含 NPC 额度池））
+  const activeIssuedSubCards = useMemo(
+    () => hot.subCards.filter(sc => !isSubCardInactive(sc)),
+    [hot.subCards],
+  );
+  const inactiveIssuedSubCards = useMemo(
+    () => hot.subCards.filter(sc => isSubCardInactive(sc)),
+    [hot.subCards],
+  );
+  const [showInactiveSubCards, setShowInactiveSubCards] = useState(false);
   const heldSubCards = useMemo(() => {
     const holderKey = hot.ownerKind === "user" ? hot.id : hot.id.replace(/^char:/, "");
-    const list = listSubCardsHeldBy(holderKey);
-    if (hot.ownerKind === "user" && hot.id !== USER_ACCOUNT_ID) {
-      return list;
-    }
-    return list;
+    return listSubCardsHeldBy(holderKey);
   }, [hot.id, hot.ownerKind, hot.updatedAt]);
   const heldNpcCards = useMemo(() => listNpcQuotaPoolCardsForHolder(accountId), [accountId, fin.updatedAt, hot.updatedAt]);
 
@@ -976,21 +986,30 @@ export function FinanceBankTab({
         </div>
       ) : null}
 
-      {/* ── 副卡区（我发出的 + 我持有的，含 NPC 轻量额度池） ── */}
-      {(hot.subCards.length > 0 || heldSubCards.length > 0 || heldNpcCards.length > 0) ? (
+      {/* ── 副卡区（我发出的有效卡 + 我持有的有效卡，含 NPC 轻量额度池；已撤销/已过期不滞留活跃列表） ── */}
+      {(activeIssuedSubCards.length > 0 || inactiveIssuedSubCards.length > 0 || heldSubCards.length > 0 || heldNpcCards.length > 0) ? (
         <section className="rounded-3xl bg-[var(--c-card)] border border-[var(--c-card-border)] p-4 flex flex-col gap-2.5">
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-1.5 ts-14 font-bold text-[var(--c-text-title)]">
               <CreditCard size={15} className="text-[var(--c-icon-active)]" />
-              副卡网络（发出 {hot.subCards.length} · 持有 {heldSubCards.length + heldNpcCards.length}）
+              副卡网络（发出 {activeIssuedSubCards.length} · 持有 {heldSubCards.length + heldNpcCards.length}）
             </div>
+            {inactiveIssuedSubCards.length > 0 ? (
+              <button
+                type="button"
+                onClick={() => setShowInactiveSubCards(v => !v)}
+                className="ts-10 px-2 py-0.5 rounded-full bg-[var(--c-input)] text-[var(--c-text)] opacity-75"
+              >
+                {showInactiveSubCards ? "收起" : `已失效 ${inactiveIssuedSubCards.length}`}
+              </button>
+            ) : null}
           </div>
 
-          {hot.subCards.length > 0 ? (
+          {activeIssuedSubCards.length > 0 ? (
             <div className="flex flex-col gap-1.5">
               <div className="ts-11 font-semibold opacity-65">发出的副卡</div>
-              {hot.subCards.map(sc => (
-                <div key={sc.id} className="rounded-2xl bg-[var(--c-input)] px-3 py-2 flex flex-col gap-1">
+              {activeIssuedSubCards.map(sc => (
+                <div key={sc.id} className="rounded-2xl bg-[var(--c-input)] px-3 py-2 flex flex-col gap-1.5">
                   <div className="flex items-center justify-between gap-2">
                     <span className="ts-12 font-bold text-[var(--c-text-title)]">
                       {sc.holderName}
@@ -1003,6 +1022,68 @@ export function FinanceBankTab({
                   <div className="ts-11 opacity-75 flex flex-wrap gap-x-3">
                     <span>已用 {formatCnyInt(sc.monthlyUsed)} / {formatCnyInt(sc.monthlyLimit)}</span>
                     <span>单笔上限 {formatCnyInt(sc.singleLimit)}</span>
+                    {sc.expiresAt ? <span>到期 {sc.expiresAt.slice(0, 10)}</span> : null}
+                  </div>
+                  {!isReverseInspection ? (
+                    <div className="flex items-center justify-end gap-2 pt-0.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const res = cleanupLegacySubCard(hot.id, sc.id, { mode: "revoke" });
+                          onChanged(res.ok ? `已撤销停用「${sc.holderName}」的副卡` : res.error || "撤销副卡失败");
+                        }}
+                        className="ts-10 px-2.5 py-1 rounded-lg bg-[var(--c-card)] text-[var(--c-danger)] font-semibold"
+                      >
+                        撤销停用
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          cleanupLegacySubCard(hot.id, sc.id, { mode: "remove" });
+                          onChanged(`已彻底移除「${sc.holderName}」的副卡`);
+                        }}
+                        className="ts-10 px-2 py-1 rounded-lg bg-[var(--c-card)] text-[var(--c-text)] opacity-70"
+                      >
+                        彻底移除
+                      </button>
+                    </div>
+                  ) : null}
+                </div>
+              ))}
+            </div>
+          ) : null}
+
+          {showInactiveSubCards && inactiveIssuedSubCards.length > 0 ? (
+            <div className="flex flex-col gap-1.5">
+              <div className="ts-11 font-semibold opacity-65">已停用 / 已过期副卡</div>
+              {inactiveIssuedSubCards.map(sc => (
+                <div key={sc.id} className="rounded-2xl bg-[var(--c-input)] px-3 py-2 flex flex-col gap-1 opacity-75">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="ts-12 font-semibold text-[var(--c-text-title)]">
+                      {sc.holderName}
+                    </span>
+                    <span className="ts-10 px-1.5 py-0.5 rounded-full bg-[var(--c-card)]">
+                      {sc.status === "revoked" ? "已撤销" : "已过期"}
+                    </span>
+                  </div>
+                  <div className="ts-11 opacity-75 flex items-center justify-between gap-2 flex-wrap">
+                    <span>
+                      原月额 {formatCnyInt(sc.monthlyLimit)}
+                      {sc.revokedAt ? ` · 撤销于 ${sc.revokedAt.slice(0, 10)}` : ""}
+                      {sc.expiresAt ? ` · 到期 ${sc.expiresAt.slice(0, 10)}` : ""}
+                    </span>
+                    {!isReverseInspection ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          cleanupLegacySubCard(hot.id, sc.id, { mode: "remove" });
+                          onChanged(`已彻底移除历史副卡「${sc.holderName}」`);
+                        }}
+                        className="ts-10 px-2 py-0.5 rounded-lg bg-[var(--c-card)] text-[var(--c-danger)] font-semibold"
+                      >
+                        彻底移除
+                      </button>
+                    ) : null}
                   </div>
                 </div>
               ))}

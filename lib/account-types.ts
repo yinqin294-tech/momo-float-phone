@@ -186,12 +186,14 @@ export type AccountLedgerEntry = {
 
 export type SubCardHolderType = "user" | "character" | "npc";
 
+export type SubCardStatus = "active" | "frozen" | "revoked" | "expired";
+
 export type SubCard = {
   id: string;
   /** 脱敏卡号，如 "6222 **** 8801" */
   cardNumber: string;
   holderType: SubCardHolderType;
-  /** 持卡人 ID：新数据对用户记真实 userId（或 user:<id>），角色为 characterId，NPC 为 slug；兼容旧数据 "user" */
+  /** 持卡人 ID：新数据对用户记真实 user:<id>（兼容裸 userId 与旧数据 "user"），角色为 characterId，NPC 为 slug */
   holderId: string;
   holderName: string;
   /** 阶段 A 多用户隔离：参与方实体 ID 列表（主卡人 + 持卡人） */
@@ -206,7 +208,11 @@ export type SubCard = {
   resetDay: number;
   /** 上次重置月份 YYYY-MM */
   lastResetMonth: string;
-  status: "active" | "frozen";
+  status: SubCardStatus;
+  /** 可选：副卡到期时间（ISO 时间戳或 YYYY-MM-DD；到期后自动视为 expired 并退出双方活跃列表） */
+  expiresAt?: string;
+  /** 可选：副卡撤销/停用时间（ISO 时间戳） */
+  revokedAt?: string;
   /** 可选：持卡人与主卡人的关系/用途标签（如 "保姆采买"、"助理公务"、"配偶"） */
   roleLabel?: string;
   /** 可选：关联的主卡银行卡 ID（若不填默认优先扣现金并可按规则从日常卡自动补扣） */
@@ -451,7 +457,7 @@ export type AccountEarnInput = {
 export type AccountMutationResult = {
   ok: boolean;
   error?: string;
-  code?: "INVALID_AMOUNT" | "INSUFFICIENT_CASH" | "CARD_FROZEN" | "CARD_SINGLE_LIMIT" | "CARD_MONTHLY_LIMIT" | "CARD_NOT_FOUND" | "PROPOSAL_REJECTED" | "LOCKED";
+  code?: "INVALID_AMOUNT" | "INSUFFICIENT_CASH" | "CARD_FROZEN" | "CARD_REVOKED" | "CARD_EXPIRED" | "CARD_SINGLE_LIMIT" | "CARD_MONTHLY_LIMIT" | "CARD_NOT_FOUND" | "PROPOSAL_REJECTED" | "LOCKED";
   entry?: AccountLedgerEntry;
   cashAfter?: number;
 };

@@ -8,7 +8,7 @@ import {
   resolveEffectiveUserAccountId,
 } from "./account-storage";
 import { getAccountLifeEffectSummary, settleAccountLazily } from "./account-settlement";
-import { listSubCardsHeldBy } from "./account-transactions";
+import { doesSubCardBelongToHolder, isSubCardInactive } from "./account-transactions";
 import { getCharAccountId, USER_ACCOUNT_ID, type AccountHotState } from "./account-types";
 import { getActiveUserEntityId } from "./chat-scope-storage";
 import { extractRawUserId, makeUserEntityId } from "./entity-id";
@@ -137,13 +137,13 @@ function buildRecentFinanceEventNote(
   // 用户若使用了角色签发的副卡，角色必定能看到这部分副卡消费流水（独立注入，避免被截断）
   // 阶段 B1 多用户隔离：仅匹配当前对话目标用户持有的副卡，不把其他用户的副卡消费混进提示词
   const sevenDaysAgo = Date.now() - 7 * 86_400_000;
-  const targetRawUid = targetUserEntityId ? extractRawUserId(targetUserEntityId) : null;
+  const nowMs = Date.now();
+  const holderKey = targetUserEntityId || targetUserAccountId;
   const userSubCards = charHot.subCards.filter(c => {
+    if (c.status !== "active" || isSubCardInactive(c, nowMs)) return false;
     if (c.holderType !== "user" && c.holderId !== USER_ACCOUNT_ID && !c.holderId.startsWith("user:")) return false;
-    if (targetUserAccountId === USER_ACCOUNT_ID && c.holderId === USER_ACCOUNT_ID) return true;
-    if (targetUserEntityId && c.holderId === targetUserEntityId) return true;
-    if (targetRawUid && c.holderId === targetRawUid) return true;
-    return false;
+    return doesSubCardBelongToHolder(c, holderKey)
+      || (targetUserAccountId !== holderKey && doesSubCardBelongToHolder(c, targetUserAccountId));
   });
   if (userSubCards.length > 0) {
     const userTags = new Set(userSubCards.map(c => `副卡·${c.holderName}`.slice(0, 16)));

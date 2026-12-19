@@ -301,7 +301,10 @@ function trimHotStateToBudget(state: AccountHotState): AccountHotState {
       topCategories: m.topCategories.slice(0, 3),
       ...(m.aiComment ? { aiComment: m.aiComment.slice(0, 180) } : {}),
     })),
-    subCards: state.subCards.slice(0, 8),
+    subCards: [
+      ...state.subCards.filter(c => c.status !== "revoked" && c.status !== "expired").slice(0, 8),
+      ...state.subCards.filter(c => c.status === "revoked" || c.status === "expired").slice(0, 6),
+    ],
     subCardProposals: keepRecentResolved(state.subCardProposals, 6),
     pendingTxs: keepRecentResolved(state.pendingTxs, 12),
     paymentRequests: keepRecentResolved(state.paymentRequests, 8),

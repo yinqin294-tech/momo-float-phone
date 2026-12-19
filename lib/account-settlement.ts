@@ -64,10 +64,26 @@ function advanceDueDate(dueIso: string, period: RecurringItem["period"]): string
   return formatIsoDate(d);
 }
 
-function resetSubCardsIfCrossedMonth(subCards: SubCard[], todayIso: string): SubCard[] {
+function isSubCardPastExpiresAt(expiresAt: string | undefined, nowMs: number): boolean {
+  if (!expiresAt) return false;
+  const raw = expiresAt.trim();
+  if (!raw) return false;
+  const parsed = /^\d{4}-\d{2}-\d{2}$/.test(raw)
+    ? Date.parse(`${raw}T23:59:59.999Z`)
+    : Date.parse(raw);
+  return Number.isFinite(parsed) && parsed <= nowMs;
+}
+
+function resetSubCardsIfCrossedMonth(subCards: SubCard[], todayIso: string, nowMs: number = Date.now()): SubCard[] {
   const ym = todayIso.slice(0, 7);
   const day = Number(todayIso.slice(8, 10)) || 1;
   return subCards.map(card => {
+    if (card.status === "revoked" || card.status === "expired") {
+      return card;
+    }
+    if (isSubCardPastExpiresAt(card.expiresAt, nowMs)) {
+      return { ...card, status: "expired" as const };
+    }
     if (card.lastResetMonth !== ym && day >= Math.min(28, Math.max(1, card.resetDay))) {
       return { ...card, monthlyUsed: 0, lastResetMonth: ym };
     }
@@ -533,9 +549,16 @@ export function settleAccountLazily(accountId: string, now: Date = new Date()): 
   const generatedEntries: AccountLedgerEntry[] = [];
   const nextAlerts: string[] = [];
 
-  // 0. 跨月副卡额度重置
-  const resetCards = resetSubCardsIfCrossedMonth(hot.subCards, todayIso);
-  if (resetCards.some((c, idx) => c.monthlyUsed !== hot.subCards[idx]?.monthlyUsed || c.lastResetMonth !== hot.subCards[idx]?.lastResetMonth)) {
+  // 0. 副卡过期自动失效 + 跨月副卡额度重置
+  const resetCards = resetSubCardsIfCrossedMonth(hot.subCards, todayIso, now.getTime());
+  if (
+    resetCards.some(
+      (c, idx) =>
+        c.status !== hot.subCards[idx]?.status
+        || c.monthlyUsed !== hot.subCards[idx]?.monthlyUsed
+        || c.lastResetMonth !== hot.subCards[idx]?.lastResetMonth,
+    )
+  ) {
     hot = { ...hot, subCards: resetCards };
     changed = true;
   }

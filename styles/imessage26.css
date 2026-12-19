@@ -130,6 +130,31 @@
   color: #ffffff;
 }
 
+/* 独立商品分享卡片保持自身语义配色，不被用户蓝气泡的白字安全屏障冲白 */
+.chat-room-wrapper[data-imessage-private] .chat-bubble-role-user .chat-shop-product-card:not(:where(.character-phone-chat, .character-phone-chat *)):not(:where([data-chat-inspection], [data-chat-inspection] *)),
+.chat-room-wrapper[data-imessage-private] .chat-bubble-role-user .chat-shop-product-card .chat-shop-product-card-title:not(:where(.character-phone-chat, .character-phone-chat *)):not(:where([data-chat-inspection], [data-chat-inspection] *)) {
+  color: #18181b;
+}
+.chat-room-wrapper[data-imessage-private] .chat-bubble-role-user .chat-shop-product-card .chat-shop-product-card-sku:not(:where(.character-phone-chat, .character-phone-chat *)):not(:where([data-chat-inspection], [data-chat-inspection] *)) {
+  color: #52525b;
+}
+.chat-room-wrapper[data-imessage-private] .chat-bubble-role-user .chat-shop-product-card .chat-shop-product-card-price:not(:where(.character-phone-chat, .character-phone-chat *)):not(:where([data-chat-inspection], [data-chat-inspection] *)),
+.chat-room-wrapper[data-imessage-private] .chat-bubble-role-user .chat-shop-product-card .chat-shop-product-card-currency:not(:where(.character-phone-chat, .character-phone-chat *)):not(:where([data-chat-inspection], [data-chat-inspection] *)),
+.chat-room-wrapper[data-imessage-private] .chat-bubble-role-user .chat-shop-product-card .chat-shop-product-card-store-icon:not(:where(.character-phone-chat, .character-phone-chat *)):not(:where([data-chat-inspection], [data-chat-inspection] *)) {
+  color: #d9581a;
+}
+.chat-room-wrapper[data-imessage-private] .chat-bubble-role-user .chat-shop-product-card .chat-shop-product-card-ship:not(:where(.character-phone-chat, .character-phone-chat *)):not(:where([data-chat-inspection], [data-chat-inspection] *)) {
+  color: #8b8b94;
+}
+.chat-room-wrapper[data-imessage-private] .chat-bubble-role-user .chat-shop-product-card .chat-shop-product-card-store:not(:where(.character-phone-chat, .character-phone-chat *)):not(:where([data-chat-inspection], [data-chat-inspection] *)),
+.chat-room-wrapper[data-imessage-private] .chat-bubble-role-user .chat-shop-product-card .chat-shop-product-card-store-name:not(:where(.character-phone-chat, .character-phone-chat *)):not(:where([data-chat-inspection], [data-chat-inspection] *)) {
+  color: #3f3f46;
+}
+.chat-room-wrapper[data-imessage-private] .chat-bubble-role-user .chat-shop-product-card .chat-shop-product-card-cta:not(:where(.character-phone-chat, .character-phone-chat *)):not(:where([data-chat-inspection], [data-chat-inspection] *)),
+.chat-room-wrapper[data-imessage-private] .chat-bubble-role-user .chat-shop-product-card .chat-shop-product-card-cta svg:not(:where(.character-phone-chat, .character-phone-chat *)):not(:where([data-chat-inspection], [data-chat-inspection] *)) {
+  color: #c2410c;
+}
+
 .chat-room-wrapper[data-imessage-private] .imessage-bubble-surface:not(:where(.character-phone-chat, .character-phone-chat *)):not(:where([data-chat-inspection], [data-chat-inspection] *))::before {
  position:absolute; bottom:-7px; left:7px; width:18px; height:18px; background:inherit;
  -webkit-mask:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='45 29 18 18'%3E%3Cpath d='M47.78 40c.99 0 1.64.31 2.97 1.24.71.5 3.45 2.6 5.72 3.85 1.96 1.08 3.64 1.82 4.06 1.85 1.26.1 1.42-1.09.93-1.73-.49-.64-1.05-1.47-1.27-1.92-.48-1.01-.63-1.54-.63-3.05 0-1.86 1.32-3.24 2.36-4.16.09-.08.21-.18.35-.29.24-.19.47-.38.7-.57V29H45.98v11h1.8Z' fill='black'/%3E%3C/svg%3E") center / 100% 100% no-repeat; mask:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='45 29 18 18'%3E%3Cpath d='M47.78 40c.99 0 1.64.31 2.97 1.24.71.5 3.45 2.6 5.72 3.85 1.96 1.08 3.64 1.82 4.06 1.85 1.26.1 1.42-1.09.93-1.73-.49-.64-1.05-1.47-1.27-1.92-.48-1.01-.63-1.54-.63-3.05 0-1.86 1.32-3.24 2.36-4.16.09-.08.21-.18.35-.29.24-.19.47-.38.7-.57V29H45.98v11h1.8Z' fill='black'/%3E%3C/svg%3E") center / 100% 100% no-repeat; transform:scaleX(-1);
@@ -372,6 +397,42 @@
 }
 .chat-room-wrapper[data-imessage-private][data-chat-dark] .chat-gift-card:not(:where(.character-phone-chat, .character-phone-chat *)):not(:where([data-chat-inspection], [data-chat-inspection] *)) { box-shadow: 0 2px 10px rgba(0,0,0,.24); }
 .chat-room-wrapper[data-imessage-private][data-chat-dark] .chat-gift-card-status:not(:where(.character-phone-chat, .character-phone-chat *)):not(:where([data-chat-inspection], [data-chat-inspection] *)) { background: rgba(255,255,255,.1); }
+.chat-room-wrapper[data-imessage-private][data-chat-dark] .chat-shop-product-card:not(:where(.character-phone-chat, .character-phone-chat *)):not(:where([data-chat-inspection], [data-chat-inspection] *)) {
+  background: #242428;
+  border-color: rgba(255,255,255,.1);
+  box-shadow: 0 6px 20px rgba(0,0,0,.28);
+  color: #f5f5f7;
+}
+.chat-room-wrapper[data-imessage-private][data-chat-dark] .chat-shop-product-card .chat-shop-product-card-title:not(:where(.character-phone-chat, .character-phone-chat *)):not(:where([data-chat-inspection], [data-chat-inspection] *)) {
+  color: #f5f5f7;
+}
+.chat-room-wrapper[data-imessage-private][data-chat-dark] .chat-shop-product-card .chat-shop-product-card-sku:not(:where(.character-phone-chat, .character-phone-chat *)):not(:where([data-chat-inspection], [data-chat-inspection] *)) {
+  background: rgba(255,255,255,.09);
+  color: #d4d4dc;
+}
+.chat-room-wrapper[data-imessage-private][data-chat-dark] .chat-shop-product-card .chat-shop-product-card-price:not(:where(.character-phone-chat, .character-phone-chat *)):not(:where([data-chat-inspection], [data-chat-inspection] *)),
+.chat-room-wrapper[data-imessage-private][data-chat-dark] .chat-shop-product-card .chat-shop-product-card-currency:not(:where(.character-phone-chat, .character-phone-chat *)):not(:where([data-chat-inspection], [data-chat-inspection] *)),
+.chat-room-wrapper[data-imessage-private][data-chat-dark] .chat-shop-product-card .chat-shop-product-card-store-icon:not(:where(.character-phone-chat, .character-phone-chat *)):not(:where([data-chat-inspection], [data-chat-inspection] *)) {
+  color: #fb923c;
+}
+.chat-room-wrapper[data-imessage-private][data-chat-dark] .chat-shop-product-card .chat-shop-product-card-ship:not(:where(.character-phone-chat, .character-phone-chat *)):not(:where([data-chat-inspection], [data-chat-inspection] *)) {
+  color: #a1a1aa;
+}
+.chat-room-wrapper[data-imessage-private][data-chat-dark] .chat-shop-product-card .chat-shop-product-card-footer:not(:where(.character-phone-chat, .character-phone-chat *)):not(:where([data-chat-inspection], [data-chat-inspection] *)) {
+  border-top-color: rgba(255,255,255,.08);
+  background: rgba(255,255,255,.035);
+}
+.chat-room-wrapper[data-imessage-private][data-chat-dark] .chat-shop-product-card .chat-shop-product-card-store:not(:where(.character-phone-chat, .character-phone-chat *)):not(:where([data-chat-inspection], [data-chat-inspection] *)),
+.chat-room-wrapper[data-imessage-private][data-chat-dark] .chat-shop-product-card .chat-shop-product-card-store-name:not(:where(.character-phone-chat, .character-phone-chat *)):not(:where([data-chat-inspection], [data-chat-inspection] *)) {
+  color: #e4e4e7;
+}
+.chat-room-wrapper[data-imessage-private][data-chat-dark] .chat-shop-product-card .chat-shop-product-card-cta:not(:where(.character-phone-chat, .character-phone-chat *)):not(:where([data-chat-inspection], [data-chat-inspection] *)) {
+  background: rgba(251,146,60,.16);
+  color: #fdba74;
+}
+.chat-room-wrapper[data-imessage-private][data-chat-dark] .chat-shop-product-card .chat-shop-product-card-cta svg:not(:where(.character-phone-chat, .character-phone-chat *)):not(:where([data-chat-inspection], [data-chat-inspection] *)) {
+  color: #fdba74;
+}
 
 /* Local development route: real ChatRoom, isolated from the desktop shell. */
 .imessage26-dev-shell:not(:where(.character-phone-chat, .character-phone-chat *)):not(:where([data-chat-inspection], [data-chat-inspection] *)),
@@ -405,7 +466,7 @@
 
 /* ── Header ─────────────────────────────────────────────── */
 .chat-app .chat-room-wrapper[data-imessage-private] > .page-header:not(:where(.character-phone-chat, .character-phone-chat *)):not(:where([data-chat-inspection], [data-chat-inspection] *)) {
-  height: auto;
+  height: var(--im26-header-height);
   min-height: var(--im26-header-height);
   overflow: visible;
   border: 0;
@@ -416,7 +477,7 @@
 }
 
 .chat-room-wrapper[data-imessage-private] .page-header-safe-area:not(:where(.character-phone-chat, .character-phone-chat *)):not(:where([data-chat-inspection], [data-chat-inspection] *)) {
-  height: var(--page-header-safe-top, env(safe-area-inset-top, 48px));
+  height: var(--page-header-safe-top, 48px);
   position: relative;
   flex-shrink: 0;
   background: transparent;
@@ -432,10 +493,6 @@
   display: block;
   min-height: 92px;
   padding: 0;
-}
-
-.chat-room-wrapper[data-imessage-private] .imessage-private-header:has(.chat-life-status-pill):not(:where(.character-phone-chat, .character-phone-chat *)):not(:where([data-chat-inspection], [data-chat-inspection] *)) {
-  min-height: 118px;
 }
 
 .chat-room-wrapper[data-imessage-private] .imessage-header-button:not(:where(.character-phone-chat, .character-phone-chat *)):not(:where([data-chat-inspection], [data-chat-inspection] *)) {
@@ -564,19 +621,8 @@
   pointer-events: none;
 }
 
-.chat-room-wrapper[data-imessage-private] .imessage-contact-card > :is(.imessage-contact-avatar, .imessage-contact-name, .chat-life-status-pill):not(:where(.character-phone-chat, .character-phone-chat *)):not(:where([data-chat-inspection], [data-chat-inspection] *)) {
+.chat-room-wrapper[data-imessage-private] .imessage-contact-card > :is(.imessage-contact-avatar, .imessage-contact-name):not(:where(.character-phone-chat, .character-phone-chat *)):not(:where([data-chat-inspection], [data-chat-inspection] *)) {
   pointer-events: auto;
-}
-
-.chat-room-wrapper[data-imessage-private] .imessage-contact-card > .chat-life-status-pill:not(:where(.character-phone-chat, .character-phone-chat *)):not(:where([data-chat-inspection], [data-chat-inspection] *)) {
-  margin-top: 4px;
-  max-width: 100%;
-  color: var(--im26-ink);
-  background: var(--im26-glass-strong);
-  border-color: var(--im26-glass-edge);
-  box-shadow: 0 3px 10px rgba(44,50,60,.08), inset 0 1px 0 rgba(255,255,255,.75);
-  -webkit-backdrop-filter: blur(18px) saturate(155%);
-  backdrop-filter: blur(18px) saturate(155%);
 }
 
 .chat-room-wrapper[data-imessage-private] .imessage-contact-avatar:not(:where(.character-phone-chat, .character-phone-chat *)):not(:where([data-chat-inspection], [data-chat-inspection] *)) {
@@ -586,14 +632,12 @@
   place-items: center;
   width: 62px;
   height: 62px;
-  padding: 0;
   overflow: hidden;
   border: 1px solid rgba(60,60,67,.09);
   border-radius: 50%;
   color: #fff;
   background: linear-gradient(145deg, #c5cad4, #9299a8);
   box-shadow: 0 5px 16px rgba(38,44,54,.16), inset 0 1px 0 rgba(255,255,255,.55);
-  cursor: pointer;
 }
 
 .chat-room-wrapper[data-imessage-private] .imessage-contact-avatar img:not(:where(.character-phone-chat, .character-phone-chat *)):not(:where([data-chat-inspection], [data-chat-inspection] *)),
@@ -610,7 +654,6 @@
   align-items: center;
   justify-content: center;
   max-width: 100%;
-  min-width: 0;
   min-height: 30px;
   margin-top: -8px;
   padding: 5px 12px 5px 14px;
@@ -625,14 +668,6 @@
   font-size: calc(13px * var(--app-text-scale, 1));
   font-weight: 600;
   line-height: 1;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  cursor: pointer;
-}
-
-.chat-room-wrapper[data-imessage-private] .imessage-contact-name-text:not(:where(.character-phone-chat, .character-phone-chat *)):not(:where([data-chat-inspection], [data-chat-inspection] *)) {
-  min-width: 0;
-  overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -660,11 +695,11 @@
 /* ── Message viewport ───────────────────────────────────── */
 .chat-app .chat-room-wrapper[data-imessage-private] > .page-body:not(:where(.character-phone-chat, .character-phone-chat *)):not(:where([data-chat-inspection], [data-chat-inspection] *)) {
   gap: 0;
-  padding-top: calc(max(var(--im26-header-height), var(--chat-header-actual-height, 0px)) + var(--chat-plugin-header-height, 0px) + var(--chat-life-banner-height, 0px) + 20px);
+  padding-top: calc(var(--im26-header-height) + 20px);
   padding-right: var(--im26-edge);
   padding-left: var(--im26-edge);
   padding-bottom: 18px;
-  scroll-padding-top: calc(max(var(--im26-header-height), var(--chat-header-actual-height, 0px)) + var(--chat-plugin-header-height, 0px) + var(--chat-life-banner-height, 0px) + 18px);
+  scroll-padding-top: calc(var(--im26-header-height) + 18px);
   scroll-padding-bottom: calc(var(--chat-bottom-reserve) + 18px);
   color: var(--im26-ink);
   background: transparent;

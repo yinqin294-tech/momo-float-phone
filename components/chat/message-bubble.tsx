@@ -2890,80 +2890,34 @@ function ShopProductShareBubble({
         <button
             type="button"
             onClick={handleOpen}
-            style={{
-                width: "238px",
-                maxWidth: "100%",
-                padding: 0,
-                border: "1px solid rgba(0,0,0,0.08)",
-                borderRadius: "16px",
-                background: "#fff",
-                overflow: "hidden",
-                textAlign: "left",
-                cursor: "pointer",
-                boxShadow: "0 4px 14px rgba(0,0,0,0.06)",
-                display: "flex",
-                flexDirection: "column",
-            }}
+            className="chat-shop-product-card"
         >
-            {/* 顶部视觉条 */}
-            <div
-                style={{
-                    padding: "11px 12px",
-                    display: "flex",
-                    alignItems: "center",
-                    gap: "10px",
-                }}
-            >
+            <div className="chat-shop-product-card-main">
                 <div
+                    className="chat-shop-product-card-thumb"
                     style={{
-                        width: "54px",
-                        height: "54px",
-                        borderRadius: "12px",
                         background: swatch.bg,
                         color: swatch.fg,
-                        display: "flex",
-                        alignItems: "center",
-                        justifyContent: "center",
-                        fontSize: "28px",
-                        flexShrink: 0,
                     }}
                 >
-                    {snap.icon || "🛍️"}
+                    <span className="chat-shop-product-card-icon" aria-hidden="true">
+                        {snap.icon || "🛍️"}
+                    </span>
                 </div>
-                <div style={{ minWidth: 0, flex: 1, display: "flex", flexDirection: "column", gap: "3px" }}>
-                    <div
-                        style={{
-                            fontSize: "13px",
-                            fontWeight: 700,
-                            color: "#18181b",
-                            lineHeight: 1.35,
-                            display: "-webkit-box",
-                            WebkitLineClamp: 2,
-                            WebkitBoxOrient: "vertical",
-                            overflow: "hidden",
-                        }}
-                    >
-                        {snap.name}
-                    </div>
+                <div className="chat-shop-product-card-info">
+                    <div className="chat-shop-product-card-title">{snap.name}</div>
                     {snap.selectedSkuName && (
-                        <span
-                            style={{
-                                fontSize: "10.5px",
-                                color: "#71717a",
-                                overflow: "hidden",
-                                textOverflow: "ellipsis",
-                                whiteSpace: "nowrap",
-                            }}
-                        >
-                            已选：{snap.selectedSkuName}
-                        </span>
+                        <div className="chat-shop-product-card-meta">
+                            <span className="chat-shop-product-card-sku">{snap.selectedSkuName}</span>
+                        </div>
                     )}
-                    <div style={{ display: "flex", alignItems: "baseline", gap: "6px" }}>
-                        <strong style={{ fontSize: "15px", color: "#ea580c", lineHeight: 1 }}>
-                            ¥{snap.price}
+                    <div className="chat-shop-product-card-price-row">
+                        <strong className="chat-shop-product-card-price">
+                            <span className="chat-shop-product-card-currency">¥</span>
+                            {snap.price}
                         </strong>
                         {snap.shipFromCityName && (
-                            <span style={{ fontSize: "10.5px", color: "#a1a1aa" }}>
+                            <span className="chat-shop-product-card-ship">
                                 {snap.shipFromCityName}发货
                             </span>
                         )}
@@ -2971,39 +2925,16 @@ function ShopProductShareBubble({
                 </div>
             </div>
 
-            {/* 底部店铺来源条 */}
-            <div
-                style={{
-                    borderTop: "1px solid #f4f4f5",
-                    background: "#fafafa",
-                    padding: "7px 12px",
-                    display: "flex",
-                    alignItems: "center",
-                    justifyContent: "space-between",
-                    gap: "6px",
-                    fontSize: "11px",
-                    color: "#71717a",
-                }}
-            >
-                <span
-                    style={{
-                        display: "inline-flex",
-                        alignItems: "center",
-                        gap: "4px",
-                        minWidth: 0,
-                        overflow: "hidden",
-                        textOverflow: "ellipsis",
-                        whiteSpace: "nowrap",
-                    }}
-                >
-                    <ShoppingBag size={12} color="#ea580c" style={{ flexShrink: 0 }} />
-                    <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
+            <div className="chat-shop-product-card-footer">
+                <span className="chat-shop-product-card-store">
+                    <ShoppingBag size={12} className="chat-shop-product-card-store-icon" />
+                    <span className="chat-shop-product-card-store-name">
                         {snap.storeName || "在线商城"}
                     </span>
                 </span>
-                <span style={{ display: "inline-flex", alignItems: "center", gap: "2px", color: "#ea580c", fontWeight: 600, flexShrink: 0 }}>
-                    去看看
-                    <ChevronRight size={12} />
+                <span className="chat-shop-product-card-cta">
+                    查看详情
+                    <ChevronRight size={12} strokeWidth={2.2} />
                 </span>
             </div>
         </button>
