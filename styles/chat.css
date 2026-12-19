@@ -69,9 +69,10 @@
   padding-bottom: 30px;
 }
 
-/* ── 聊天室：page-body 自己滚动，header absolute 浮在上方，输入栏在滚动区外 ── */
+/* ── 聊天室：page-body 自己滚动，header 与顶部横幅浮在上方，输入栏在滚动区外 ── */
 .chat-app .chat-room-wrapper.page-shell {
   overflow: hidden;
+  isolation: isolate;
   --chat-bottom-reserve: 120px;
 }
 
@@ -80,20 +81,37 @@
   top: 0;
   left: 0;
   right: 0;
-  z-index: 10;
+  z-index: 12;
 }
 
 /* 聊天插件 chat.header 坑位：头部与消息区都是 absolute 浮层，坑位必须自己定位，
-   贴在固定头部正下方。消息区 padding-top 额外加了插件条高度变量，避免遮住首条消息。 */
+   动态贴在头部实测高度下方。消息区 padding-top 额外加了插件条高度变量，避免遮住首条消息。 */
 .chat-app .chat-room-wrapper .chat-plugin-header {
   position: absolute;
-  top: calc(var(--safe-area-top, 48px) + var(--page-header-content-height, 42px));
+  top: var(--chat-header-actual-height, calc(var(--page-header-safe-top, env(safe-area-inset-top, 48px)) + var(--page-header-content-height, 42px)));
   left: 0;
   right: 0;
-  z-index: 9;
+  z-index: 11;
   pointer-events: auto;
 }
 .chat-app .chat-room-wrapper .chat-plugin-header:empty {
+  display: none;
+}
+
+/* 顶栏正下方的状态/忙碌提示横幅容器：动态跟随顶栏实测高度，层级严格高于消息列表与时间戳 */
+.chat-app .chat-room-wrapper .chat-top-banner-stack {
+  position: absolute;
+  top: calc(var(--chat-header-actual-height, calc(var(--page-header-safe-top, env(safe-area-inset-top, 48px)) + var(--page-header-content-height, 42px))) + var(--chat-plugin-header-height, 0px));
+  left: 0;
+  right: 0;
+  z-index: 11;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 6px 10px 4px;
+  pointer-events: none;
+}
+.chat-app .chat-room-wrapper .chat-top-banner-stack:empty {
   display: none;
 }
 
@@ -114,13 +132,15 @@
   left: 0;
   right: 0;
   bottom: 0;
+  z-index: 1;
   flex: none;
   min-height: 0;
   overflow-y: auto;
-  padding-top: calc(var(--safe-area-top, 48px) + var(--page-header-content-height, 42px) + 36px + var(--chat-plugin-header-height, 0px));
+  padding-top: calc(var(--chat-header-actual-height, calc(var(--safe-area-top, 48px) + var(--page-header-content-height, 42px))) + 36px + var(--chat-plugin-header-height, 0px) + var(--chat-life-banner-height, 0px));
   padding-left: 16px;
   padding-right: 16px;
   padding-bottom: 18px;
+  scroll-padding-top: calc(var(--chat-header-actual-height, calc(var(--safe-area-top, 48px) + var(--page-header-content-height, 42px))) + 12px + var(--chat-plugin-header-height, 0px) + var(--chat-life-banner-height, 0px));
   scroll-padding-bottom: calc(var(--chat-bottom-reserve, 120px) + 18px);
 }
 
@@ -7424,3 +7444,175 @@
 .chat-history-selection { position: sticky; bottom: 0; z-index: 3; padding: 8px 0; background: var(--c-page-body-bg); }
 
 .chat-quote-classic{display:flex;flex-direction:column;gap:6px;min-width:0;overflow-wrap:anywhere}.chat-quote-classic-preview{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;padding:5px 9px;border-radius:6px;border-left:3px solid currentColor;background:#0001;font-size:.85em;opacity:.85;cursor:pointer}
+
+/* ── 聊天室顶栏标题、生活状态胶囊与不可触达忙碌横幅（自适应且兼容自定义美化 CSS） ── */
+.chat-header-title-group {
+  position: relative;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 3px 6px;
+  min-width: 0;
+  max-width: 100%;
+  padding: 2px 4px;
+}
+
+.chat-header-title-text {
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.chat-life-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  max-width: min(156px, 100%);
+  flex-shrink: 1;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  line-height: 1.35;
+  font-weight: 500;
+  border: 1px solid rgba(128, 128, 140, 0.24);
+  background: rgba(34, 197, 94, 0.12);
+  color: inherit;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  vertical-align: middle;
+  pointer-events: auto;
+  touch-action: manipulation;
+}
+
+.chat-life-status-pill[data-compact="true"] {
+  max-width: min(144px, 100%);
+  padding: 2px 7px;
+}
+
+.chat-life-status-pill[data-availability="busy"] {
+  background: rgba(245, 158, 11, 0.14);
+  border-color: rgba(245, 158, 11, 0.28);
+}
+
+.chat-life-status-pill[data-availability="unreachable"] {
+  background: rgba(239, 68, 68, 0.14);
+  border-color: rgba(239, 68, 68, 0.30);
+}
+
+.chat-life-status-pill-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.chat-life-status-pill-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.chat-life-unreachable-banner {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-width: 0;
+  width: 100%;
+  padding: 8px 12px;
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--c-card-bg, #ffffff) 88%, #ef4444 12%);
+  border: 1px solid rgba(239, 68, 68, 0.28);
+  color: var(--c-text-title, #1f2937);
+  backdrop-filter: blur(16px) saturate(160%);
+  -webkit-backdrop-filter: blur(16px) saturate(160%);
+  box-shadow: 0 4px 14px rgba(15, 23, 42, 0.08);
+  font-size: 12px;
+  line-height: 1.4;
+  pointer-events: auto;
+}
+
+.chat-room-wrapper:is([data-chat-dark], [data-dark-wallpaper]) .chat-life-unreachable-banner {
+  background: color-mix(in srgb, rgba(28, 28, 34, 0.92) 86%, #ef4444 14%);
+  border-color: rgba(248, 113, 113, 0.34);
+  color: #f5f5f7;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.28);
+}
+
+.chat-life-unreachable-info {
+  flex: 1;
+  min-width: 0;
+  text-align: left;
+  background: none;
+  border: none;
+  padding: 0;
+  color: inherit;
+  cursor: pointer;
+  pointer-events: auto;
+}
+
+.chat-life-unreachable-title {
+  font-weight: 600;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.chat-life-unreachable-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #ef4444;
+  flex-shrink: 0;
+}
+
+.chat-life-unreachable-title-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.chat-life-unreachable-meta {
+  opacity: 0.78;
+  font-size: 11px;
+  margin-top: 2px;
+  overflow-wrap: anywhere;
+}
+
+.chat-life-unreachable-skip-btn {
+  flex-shrink: 0;
+  white-space: nowrap;
+  padding: 5px 11px;
+  min-height: 28px;
+  border-radius: 999px;
+  border: 1px solid rgba(239, 68, 68, 0.38);
+  background: rgba(255, 255, 255, 0.92);
+  color: #b91c1c;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.2;
+  cursor: pointer;
+  pointer-events: auto;
+  touch-action: manipulation;
+}
+
+.chat-life-unreachable-skip-btn:active {
+  transform: scale(0.96);
+}
+
+.chat-room-wrapper:is([data-chat-dark], [data-dark-wallpaper]) .chat-life-unreachable-skip-btn {
+  background: rgba(239, 68, 68, 0.22);
+  border-color: rgba(248, 113, 113, 0.45);
+  color: #fecaca;
+}

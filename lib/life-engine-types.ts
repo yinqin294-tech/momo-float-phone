@@ -275,6 +275,10 @@ export type LifeUnreachableNoticeState = {
   /** 进入不可触达前用户尚未被角色看到的最后一条消息时间 */
   pendingSince?: string;
   pendingCount: number;
+  /** 手动「跳过等待」的绕过截止时间（ISO），到期或切换到下一段日程后自动失效 */
+  bypassUntil?: string;
+  /** 被手动跳过等待的活动标题，避免误跳过后续无关日程 */
+  bypassActivity?: string;
   /** 状态恢复后，用于给下一轮聊天注入「刚才在忙没看到」语境的一次性提示 */
   justRecoveredContext?: {
     activity: string;

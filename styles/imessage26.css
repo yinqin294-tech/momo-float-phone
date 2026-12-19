@@ -405,7 +405,7 @@
 
 /* ── Header ─────────────────────────────────────────────── */
 .chat-app .chat-room-wrapper[data-imessage-private] > .page-header:not(:where(.character-phone-chat, .character-phone-chat *)):not(:where([data-chat-inspection], [data-chat-inspection] *)) {
-  height: var(--im26-header-height);
+  height: auto;
   min-height: var(--im26-header-height);
   overflow: visible;
   border: 0;
@@ -416,7 +416,7 @@
 }
 
 .chat-room-wrapper[data-imessage-private] .page-header-safe-area:not(:where(.character-phone-chat, .character-phone-chat *)):not(:where([data-chat-inspection], [data-chat-inspection] *)) {
-  height: var(--page-header-safe-top, 48px);
+  height: var(--page-header-safe-top, env(safe-area-inset-top, 48px));
   position: relative;
   flex-shrink: 0;
   background: transparent;
@@ -432,6 +432,10 @@
   display: block;
   min-height: 92px;
   padding: 0;
+}
+
+.chat-room-wrapper[data-imessage-private] .imessage-private-header:has(.chat-life-status-pill):not(:where(.character-phone-chat, .character-phone-chat *)):not(:where([data-chat-inspection], [data-chat-inspection] *)) {
+  min-height: 118px;
 }
 
 .chat-room-wrapper[data-imessage-private] .imessage-header-button:not(:where(.character-phone-chat, .character-phone-chat *)):not(:where([data-chat-inspection], [data-chat-inspection] *)) {
@@ -560,8 +564,19 @@
   pointer-events: none;
 }
 
-.chat-room-wrapper[data-imessage-private] .imessage-contact-card > :is(.imessage-contact-avatar, .imessage-contact-name):not(:where(.character-phone-chat, .character-phone-chat *)):not(:where([data-chat-inspection], [data-chat-inspection] *)) {
+.chat-room-wrapper[data-imessage-private] .imessage-contact-card > :is(.imessage-contact-avatar, .imessage-contact-name, .chat-life-status-pill):not(:where(.character-phone-chat, .character-phone-chat *)):not(:where([data-chat-inspection], [data-chat-inspection] *)) {
   pointer-events: auto;
+}
+
+.chat-room-wrapper[data-imessage-private] .imessage-contact-card > .chat-life-status-pill:not(:where(.character-phone-chat, .character-phone-chat *)):not(:where([data-chat-inspection], [data-chat-inspection] *)) {
+  margin-top: 4px;
+  max-width: 100%;
+  color: var(--im26-ink);
+  background: var(--im26-glass-strong);
+  border-color: var(--im26-glass-edge);
+  box-shadow: 0 3px 10px rgba(44,50,60,.08), inset 0 1px 0 rgba(255,255,255,.75);
+  -webkit-backdrop-filter: blur(18px) saturate(155%);
+  backdrop-filter: blur(18px) saturate(155%);
 }
 
 .chat-room-wrapper[data-imessage-private] .imessage-contact-avatar:not(:where(.character-phone-chat, .character-phone-chat *)):not(:where([data-chat-inspection], [data-chat-inspection] *)) {
@@ -571,12 +586,14 @@
   place-items: center;
   width: 62px;
   height: 62px;
+  padding: 0;
   overflow: hidden;
   border: 1px solid rgba(60,60,67,.09);
   border-radius: 50%;
   color: #fff;
   background: linear-gradient(145deg, #c5cad4, #9299a8);
   box-shadow: 0 5px 16px rgba(38,44,54,.16), inset 0 1px 0 rgba(255,255,255,.55);
+  cursor: pointer;
 }
 
 .chat-room-wrapper[data-imessage-private] .imessage-contact-avatar img:not(:where(.character-phone-chat, .character-phone-chat *)):not(:where([data-chat-inspection], [data-chat-inspection] *)),
@@ -593,6 +610,7 @@
   align-items: center;
   justify-content: center;
   max-width: 100%;
+  min-width: 0;
   min-height: 30px;
   margin-top: -8px;
   padding: 5px 12px 5px 14px;
@@ -607,6 +625,14 @@
   font-size: calc(13px * var(--app-text-scale, 1));
   font-weight: 600;
   line-height: 1;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.chat-room-wrapper[data-imessage-private] .imessage-contact-name-text:not(:where(.character-phone-chat, .character-phone-chat *)):not(:where([data-chat-inspection], [data-chat-inspection] *)) {
+  min-width: 0;
+  overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -634,11 +660,11 @@
 /* ── Message viewport ───────────────────────────────────── */
 .chat-app .chat-room-wrapper[data-imessage-private] > .page-body:not(:where(.character-phone-chat, .character-phone-chat *)):not(:where([data-chat-inspection], [data-chat-inspection] *)) {
   gap: 0;
-  padding-top: calc(var(--im26-header-height) + 20px);
+  padding-top: calc(max(var(--im26-header-height), var(--chat-header-actual-height, 0px)) + var(--chat-plugin-header-height, 0px) + var(--chat-life-banner-height, 0px) + 20px);
   padding-right: var(--im26-edge);
   padding-left: var(--im26-edge);
   padding-bottom: 18px;
-  scroll-padding-top: calc(var(--im26-header-height) + 18px);
+  scroll-padding-top: calc(max(var(--im26-header-height), var(--chat-header-actual-height, 0px)) + var(--chat-plugin-header-height, 0px) + var(--chat-life-banner-height, 0px) + 18px);
   scroll-padding-bottom: calc(var(--chat-bottom-reserve) + 18px);
   color: var(--im26-ink);
   background: transparent;

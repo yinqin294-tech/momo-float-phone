@@ -29,56 +29,27 @@ export function ChatLifeStatusPill({
 }) {
   if (!status) return null;
   const dotColor = availabilityDotColor(status.availability);
-  const label = status.activity.length > (compact ? 8 : 12)
-    ? `${status.activity.slice(0, compact ? 8 : 12)}…`
-    : status.activity;
 
   return (
     <button
       type="button"
       className="chat-life-status-pill"
       data-availability={status.availability}
+      data-compact={compact ? "true" : undefined}
+      onPointerDown={(e) => e.stopPropagation()}
       onClick={(e) => {
         e.stopPropagation();
         onClick();
       }}
       title={`${formatAvailabilityLabel(status.availability)} · ${status.activity}${status.location ? ` @${status.location}` : ""}`}
-      style={{
-        display: "inline-flex",
-        alignItems: "center",
-        gap: "4px",
-        maxWidth: compact ? "118px" : "152px",
-        padding: compact ? "1px 7px" : "2px 8px",
-        borderRadius: "999px",
-        fontSize: "11px",
-        lineHeight: 1.35,
-        fontWeight: 500,
-        border: "1px solid rgba(128, 128, 140, 0.22)",
-        background: status.availability === "unreachable"
-          ? "rgba(239, 68, 68, 0.12)"
-          : status.availability === "busy"
-            ? "rgba(245, 158, 11, 0.12)"
-            : "rgba(34, 197, 94, 0.10)",
-        color: "inherit",
-        cursor: "pointer",
-        whiteSpace: "nowrap",
-        overflow: "hidden",
-        textOverflow: "ellipsis",
-        verticalAlign: "middle",
-      }}
     >
       <span
+        className="chat-life-status-pill-dot"
         aria-hidden="true"
-        style={{
-          width: "6px",
-          height: "6px",
-          borderRadius: "50%",
-          backgroundColor: dotColor,
-          flexShrink: 0,
-        }}
+        style={{ backgroundColor: dotColor }}
       />
-      <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
-        {status.emoji ? `${status.emoji} ` : ""}{label}
+      <span className="chat-life-status-pill-text">
+        {status.emoji ? `${status.emoji} ` : ""}{status.activity}
       </span>
     </button>
   );
@@ -103,57 +74,35 @@ export function ChatLifeUnreachableBanner({
   return (
     <div
       className="chat-life-unreachable-banner"
-      style={{
-        display: "flex",
-        alignItems: "center",
-        justifyContent: "space-between",
-        gap: "10px",
-        padding: "8px 12px",
-        margin: "0 10px 6px",
-        borderRadius: "12px",
-        background: "rgba(239, 68, 68, 0.10)",
-        border: "1px solid rgba(239, 68, 68, 0.24)",
-        fontSize: "12px",
-        lineHeight: 1.4,
-      }}
+      role="status"
+      aria-live="polite"
+      onPointerDown={(e) => e.stopPropagation()}
     >
       <button
         type="button"
-        onClick={onOpenDetail}
-        style={{
-          flex: 1,
-          minWidth: 0,
-          textAlign: "left",
-          background: "none",
-          border: "none",
-          padding: 0,
-          color: "inherit",
-          cursor: "pointer",
+        className="chat-life-unreachable-info"
+        onClick={(e) => {
+          e.stopPropagation();
+          onOpenDetail();
         }}
       >
-        <div style={{ fontWeight: 600, display: "flex", alignItems: "center", gap: "6px" }}>
-          <span style={{ width: "7px", height: "7px", borderRadius: "50%", background: "#ef4444", flexShrink: 0 }} />
-          <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+        <div className="chat-life-unreachable-title">
+          <span className="chat-life-unreachable-dot" aria-hidden="true" />
+          <span className="chat-life-unreachable-title-text">
             {characterName} 正在{status.activity}{reason}
           </span>
         </div>
-        <div style={{ opacity: 0.78, fontSize: "11px", marginTop: "2px" }}>
+        <div className="chat-life-unreachable-meta">
           暂时没看到手机{pendingCount > 0 ? ` · ${pendingCount} 条消息待查看` : ""}{untilText ? ` · 预计 ${untilText} 后有空` : ""}
         </div>
       </button>
       <button
         type="button"
-        onClick={onSkipWait}
-        style={{
-          flexShrink: 0,
-          padding: "5px 10px",
-          borderRadius: "999px",
-          border: "1px solid rgba(239, 68, 68, 0.36)",
-          background: "rgba(255, 255, 255, 0.78)",
-          color: "#b91c1c",
-          fontSize: "11px",
-          fontWeight: 600,
-          cursor: "pointer",
+        className="chat-life-unreachable-skip-btn"
+        onPointerDown={(e) => e.stopPropagation()}
+        onClick={(e) => {
+          e.stopPropagation();
+          onSkipWait();
         }}
       >
         跳过等待

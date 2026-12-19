@@ -251,6 +251,28 @@ export function resolveEffectiveCurrentStatus(
   if (state.enabled) {
     const derived = deriveLifeStatusFromScheduleBlock(state.characterId, now);
     if (derived) {
+      if (derived.availability === "unreachable") {
+        const bypassUntilMs = state.unreachableNotice.bypassUntil
+          ? new Date(state.unreachableNotice.bypassUntil).getTime()
+          : NaN;
+        const bypassActivity = state.unreachableNotice.bypassActivity;
+        const isManualBypassActive =
+          Number.isFinite(bypassUntilMs) &&
+          now.getTime() < bypassUntilMs &&
+          (!bypassActivity || bypassActivity === derived.activity);
+        if (isManualBypassActive) {
+          return {
+            status: {
+              ...derived,
+              availability: "available",
+              reason: "",
+              expectedEndAt: undefined,
+            },
+            autoRecovered: false,
+          };
+        }
+      }
+
       const cur = state.currentStatus;
       // 若之前标记为不可触达，而时间线已自然切到可触达块，则触发一次自动恢复语境清算
       if (cur?.availability === "unreachable" && derived.availability !== "unreachable") {
@@ -262,6 +284,8 @@ export function resolveEffectiveCurrentStatus(
             unreachableNotice: {
               pendingCount: 0,
               pendingSince: undefined,
+              bypassUntil: undefined,
+              bypassActivity: undefined,
               justRecoveredContext: missed > 0
                 ? {
                   activity: cur.activity,
@@ -361,26 +385,34 @@ export function noteUserMessageWhileUnreachable(characterId: string, now = new D
 /** 手动跳过等待/提前恢复可触达，并保留「刚才在忙没看到」语境。 */
 export function recoverFromUnreachableNow(characterId: string, now = new Date()): CharacterLifeState {
   return updateCharacterLifeState(characterId, current => {
-    const cur = current.currentStatus;
+    const effective = resolveEffectiveCurrentStatus(current, now).status ?? current.currentStatus;
     const missed = Math.max(1, current.unreachableNotice.pendingCount || 0);
+    const expectedEndMs = effective?.expectedEndAt ? new Date(effective.expectedEndAt).getTime() : NaN;
+    const fallbackEndMs = now.getTime() + 15 * 60_000;
+    const bypassUntil = Number.isFinite(expectedEndMs) && expectedEndMs > now.getTime()
+      ? new Date(expectedEndMs).toISOString()
+      : new Date(fallbackEndMs).toISOString();
     return {
       ...current,
-      currentStatus: cur
+      currentStatus: effective
         ? {
-          ...cur,
+          ...effective,
           availability: "available",
           reason: "",
           expectedEndAt: undefined,
+          source: "manual",
         }
         : null,
       unreachableNotice: {
         pendingCount: 0,
         pendingSince: undefined,
-        justRecoveredContext: cur
+        bypassUntil,
+        bypassActivity: effective?.activity,
+        justRecoveredContext: effective
           ? {
-            activity: cur.activity,
-            location: cur.location,
-            reason: cur.reason,
+            activity: effective.activity,
+            location: effective.location,
+            reason: effective.reason,
             missedCount: missed,
             recoveredAt: now.toISOString(),
           }
