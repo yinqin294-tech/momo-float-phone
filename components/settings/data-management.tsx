@@ -7,7 +7,9 @@ import {
   Brain,
   Database,
   Download,
+  Globe,
   HardDrive,
+  Landmark,
   Loader2,
   MessageCircle,
   Minimize2,
@@ -16,6 +18,7 @@ import {
   Share2,
   ShieldCheck,
   Settings2,
+  ShoppingBag,
   Smartphone,
   Sparkles,
   Store,
@@ -110,6 +113,9 @@ const MODULE_ICONS: Record<DataModuleId, LucideIcon> = {
   memory: Brain,
   social: UsersRound,
   favorites: Archive,
+  finance: Landmark,
+  shopping: ShoppingBag,
+  world_intel: Globe,
   apps: Smartphone,
   resource_hub: Store,
   creative: Sparkles,
@@ -124,8 +130,11 @@ const MODULE_ACCENTS: Record<DataModuleId, string> = {
   memory: BINDING_ACCENTS.memory,
   social: CONTENT_APP_ACCENTS.moments,
   favorites: CONTENT_APP_ACCENTS.chat,
+  finance: "#D97706",
+  shopping: CONTENT_APP_ACCENTS.shopping,
+  world_intel: "#0D9488",
   apps: CONTENT_APP_ACCENTS.calendar,
-  resource_hub: CONTENT_APP_ACCENTS.shopping,
+  resource_hub: CONTENT_APP_ACCENTS.forum,
   creative: CONTENT_APP_ACCENTS.story,
   cache: BINDING_ACCENTS.regex,
 };
@@ -698,7 +707,7 @@ export function DataManagement({ onNotice }: DataManagementProps) {
             <div className="menu-label-group">
               <span className="menu-label">数据一键瘦身（不删内容）</span>
               <span className="menu-desc">
-                保留全部聊天、图片、主题与设置，仅优化存储格式：静态图片转 WebP 并启用 SHA-256 去重、主题素材从 Base64 转为原生 Blob、内联大图外置、大体积配置与记录启用无损 gzip 落盘压缩（GIF/SVG/APNG 动图原样保留）。
+                保留全部核心业务、资金资产、聊天、商品卡片、主题与回滚备份，仅优化存储格式与清理过期冗余缓存：静态图片转 WebP 并去重、主题素材转原生 Blob、内联大图外置、钱包/金融/购物/世界与情报等文本记录启用无损 gzip 落盘压缩（GIF/SVG/APNG 动图原样保留）。
               </span>
             </div>
           </div>
@@ -791,7 +800,7 @@ export function DataManagement({ onNotice }: DataManagementProps) {
                   ? (spaceScanDetail ?? "扫描中…")
                   : spaceStats
                     ? `共约 ${formatBytes(spaceStats.reduce((sum, item) => sum + item.bytes, 0))}。各软件记录清理前会自动沉淀进独立短期记忆，删除本体不会丢失记忆。`
-                    : "扫描各软件记录（聊天、剧情、反查手机、漫卷、面对面等）与多媒体占用，按需自主清理"}
+                    : "扫描各软件记录（聊天、剧情、钱包与金融、新版购物、情报、世界与突发事件、反查手机等）与多媒体占用，按需自主清理"}
               </span>
             </div>
             <div className="menu-right data-inline-actions">
@@ -1275,7 +1284,7 @@ export function DataManagement({ onNotice }: DataManagementProps) {
                   ? `覆盖导入会用备份中的数据覆盖已选模块：${confirmRequest.labels}。建议先导出当前数据。是否继续？`
                   : `将合并导入以下模块：${confirmRequest.labels}。列表型数据会按 ID 去重合并，同 ID 项以备份为准。是否继续？`
                 : confirmRequest.type === "lossless-optimize"
-                  ? "本次瘦身不会删除任何聊天记录、图片、主题素材或设置，仅执行：静态图转 WebP、主题素材 Base64 转原生 Blob、聊天/朋友圈内联大图外置、大体积 KV 配置无损 gzip 压缩（GIF/SVG/APNG 动图原样保留）。数据较多时可能需要数十秒，期间请勿关闭页面。是否开始？"
+                  ? "本次瘦身不删除任何核心业务、账户资金、银行卡、聊天商品卡片快照或回滚备份，仅执行：静态图转 WebP、主题素材转原生 Blob、内联大图外置、清理已过期商城浏览缓存与 7 天前短信去重索引、对钱包/金融/购物/世界与情报等文本记录做无损 gzip 落盘压缩（GIF/SVG/APNG 动图原样保留）。数据较多时可能需要数十秒，期间请勿关闭页面。是否开始？"
                   : confirmRequest.type === "media-maintenance"
                     ? "将按规则压缩/清理过期动态媒体：4 天以上压缩图片，7 天以上清理聊天图片、朋友圈/小红书真实图和本地音乐，并清理确定无引用的旧主题素材。壁纸、图标、dock、字体等仍在引用的常驻资源不会删除。是否继续？"
                     : confirmRequest.type === "orphan-theme"

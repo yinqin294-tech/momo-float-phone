@@ -146,6 +146,10 @@ export function loadCharacterLifeState(characterId: string): CharacterLifeState 
   };
 }
 
+export function listAllLifeStateCharacterIds(): string[] {
+  return Object.keys(loadStore().byCharacterId);
+}
+
 export function hasCharacterLifeState(characterId: string): boolean {
   const store = loadStore();
   return Boolean(store.byCharacterId[characterId]?.lastSimulatedAt || store.byCharacterId[characterId]?.currentStatus);

@@ -884,6 +884,132 @@ export function clearShopCache(): void {
   saveShopCache(empty, { immediate: true });
 }
 
+/** 立即刷出购物存储防抖队列（导出/云端备份前调用，确保 600ms 窗口内变更不漏）。 */
+export function flushShopStorage(): void {
+  if (typeof window === "undefined") return;
+  if (cacheWriteTimer) {
+    clearTimeout(cacheWriteTimer);
+    cacheWriteTimer = null;
+    if (shopCacheMem) kvSet(SHOP_CACHE_KEY, JSON.stringify(shopCacheMem));
+  }
+  for (const [key, timer] of Array.from(accountWriteTimers.entries())) {
+    clearTimeout(timer);
+    accountWriteTimers.delete(key);
+    const accountId = key.startsWith(SHOP_ACCOUNT_PREFIX) ? key.slice(SHOP_ACCOUNT_PREFIX.length) : key;
+    const latest = accountDataCache.get(accountId);
+    if (latest) kvSet(key, JSON.stringify(latest));
+  }
+}
+
+/**
+ * 安全清理 shop:cache：
+ * - mode="expired"（一键瘦身）：仅清过期查询槽、孤立评价/客服与未受保护的过期商品；
+ * - mode="non_protected"（自主清理缓存）：清全部查询槽、评价、客服及未受保护的商品；
+ * 无论哪种模式，始终强制保留 pinnedProductIds 与外部传入的 protectedProductIds（聊天商品卡片/购物车/收藏引用）及其关联店铺。
+ */
+export function pruneShopCacheSafely(options: {
+  mode: "expired" | "non_protected";
+  protectedProductIds?: Iterable<string>;
+}): { removedItems: number; freedBytes: number } {
+  const current = loadShopCache();
+  const beforeBytes = utf8Bytes(JSON.stringify(current));
+  const protectedSet = new Set<string>(current.pinnedProductIds ?? []);
+  if (options.protectedProductIds) {
+    for (const id of options.protectedProductIds) {
+      if (typeof id === "string" && id.trim()) protectedSet.add(id.trim());
+    }
+  }
+
+  let removedItems = 0;
+  const nextSlots: ShopCacheStore["slots"] = {};
+  const nextProducts: ShopCacheStore["products"] = {};
+  const nextStores: ShopCacheStore["stores"] = {};
+  const nextReviews: ShopCacheStore["reviews"] = {};
+  const nextThreads: ShopCacheStore["serviceThreads"] = {};
+
+  if (options.mode === "expired") {
+    const todayIso = formatIsoDate(new Date());
+    const cutoffMs = Date.now() - SHOP_CACHE_TTL_DAYS * 86_400_000;
+    const activeSlotProductIds = new Set<string>();
+    for (const [key, slot] of Object.entries(current.slots)) {
+      if (isSlotExpired(slot.date, todayIso)) {
+        removedItems += 1;
+        continue;
+      }
+      nextSlots[key] = slot;
+      for (const pid of slot.productIds) activeSlotProductIds.add(pid);
+    }
+    for (const [pid, prod] of Object.entries(current.products)) {
+      const lastSeenMs = Date.parse(prod.lastSeenAt || "");
+      const expired = Number.isFinite(lastSeenMs) && lastSeenMs < cutoffMs;
+      if (protectedSet.has(pid) || activeSlotProductIds.has(pid) || !expired) {
+        nextProducts[pid] = prod;
+      } else {
+        removedItems += 1;
+      }
+    }
+    for (const [pid, rev] of Object.entries(current.reviews)) {
+      const usedMs = Date.parse(rev.lastUsedAt || "");
+      const expired = Number.isFinite(usedMs) && usedMs < cutoffMs;
+      if (nextProducts[pid] && !expired) {
+        nextReviews[pid] = rev;
+      } else {
+        removedItems += 1;
+      }
+    }
+    for (const [sid, thread] of Object.entries(current.serviceThreads)) {
+      const updatedMs = Date.parse(thread.updatedAt || "");
+      const expired = Number.isFinite(updatedMs) && updatedMs < cutoffMs;
+      if (!expired) {
+        nextThreads[sid] = thread;
+      } else {
+        removedItems += 1;
+      }
+    }
+  } else {
+    removedItems += Object.keys(current.slots).length;
+    removedItems += Object.keys(current.reviews).length;
+    removedItems += Object.keys(current.serviceThreads).length;
+    for (const [pid, prod] of Object.entries(current.products)) {
+      if (protectedSet.has(pid)) {
+        nextProducts[pid] = prod;
+      } else {
+        removedItems += 1;
+      }
+    }
+  }
+
+  const keepStoreIds = new Set<string>();
+  for (const prod of Object.values(nextProducts)) {
+    if (prod.storeId) keepStoreIds.add(prod.storeId);
+  }
+  for (const sid of Object.keys(nextThreads)) keepStoreIds.add(sid);
+  for (const [sid, store] of Object.entries(current.stores)) {
+    if (keepStoreIds.has(sid)) {
+      nextStores[sid] = store;
+    } else {
+      removedItems += 1;
+    }
+  }
+
+  const nextPinned = (current.pinnedProductIds ?? []).filter(id => Boolean(nextProducts[id]));
+  const nextCache: ShopCacheStore = {
+    slots: nextSlots,
+    stores: nextStores,
+    products: nextProducts,
+    reviews: nextReviews,
+    serviceThreads: nextThreads,
+    pinnedProductIds: nextPinned,
+    updatedAt: new Date().toISOString(),
+  };
+  const saved = saveShopCache(nextCache, { immediate: true });
+  const afterBytes = utf8Bytes(JSON.stringify(saved));
+  return {
+    removedItems,
+    freedBytes: Math.max(0, beforeBytes - afterBytes),
+  };
+}
+
 /**
  * 将被分享到聊天的商品固定在 shop:cache 中（刷新 lastSeenAt 并加入 pinnedProductIds，上限 40 条）。
  * 若传入 store 则一并写入店铺记录，保证后续点击卡片打开详情时数据完整。

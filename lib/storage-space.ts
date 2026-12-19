@@ -12,7 +12,28 @@ import {
 import { loadChatOfflineTurns, saveChatOfflineTurns } from "./chat-offline-storage";
 import { estimateValueBytes } from "./data-management/serializers";
 import { collectRoomImageRefs, listDwellingLayouts, saveDwellingLayout } from "./dwelling-storage";
-import { kvGet, kvKeysWithPrefix, kvRemove } from "./kv-db";
+import { kvGet, kvKeysWithPrefix, kvRemove, kvSet } from "./kv-db";
+import { flushAccountStorage, listAllAccountIds, loadAccountHot, saveAccountHot } from "./account-storage";
+import { loadOwnerCalendarPlans, removeEmptyCalendarWeekPlan, replaceCalendarWeekItems } from "./calendar-storage";
+import { loadCharacters } from "./character-storage";
+import { FIN_SMS_DEDUP_PREFIX, flushFinanceStorage } from "./finance-storage";
+import { loadIntelStore, saveIntelStore } from "./intel-storage";
+import { listAllLifeStateCharacterIds, loadCharacterLifeState, saveCharacterLifeState } from "./life-engine-storage";
+import { isPermanentCalendarItem } from "./life-memory-bridge";
+import {
+  SHOP_ACCOUNT_PREFIX,
+  SHOP_CACHE_KEY,
+  SHOP_CONFIG_KEY,
+  SHOP_GEO_KEY,
+  flushShopStorage,
+  loadShopAccountData,
+  loadShopCache,
+  pruneShopCacheSafely,
+  saveShopAccountData,
+} from "./shop-storage";
+import { collectProtectedShopProductIds } from "./storage-optimizer";
+import { WORLD_EVENT_MAX_COUNT, loadRecentWorldEvents, pruneWorldEventsBefore } from "./world-event-bus";
+import { loadWorldEncounterCards, pruneWorldEncounterCardsBefore } from "./world-story-encounter";
 import {
   cleanChatImage,
   cleanChatXiaohongshuShareImage,
@@ -97,7 +118,11 @@ export type StorageCategoryId =
   | "interview_cocreate_records"
   | "theater_game_records"
   | "mixology_records"
-  | "world_builder_records";
+  | "world_builder_records"
+  | "shopping_v2_records"
+  | "finance_wallet_logs"
+  | "intel_records"
+  | "world_life_records";
 
 export type StorageCategoryGroup = "media" | "app_records";
 
@@ -197,7 +222,7 @@ const CATEGORY_META: Record<StorageCategoryId, { group: StorageCategoryGroup; la
   reverse_phone_records: {
     group: "app_records",
     label: "反查手机（查岗）记录",
-    description: "角色查岗的历史记录与回放画面帧（体积较大）。清理前会确保内容已写入角色短期记忆。",
+    description: "角色查岗（含聊天/钱包/金融/购物）的历史记录与回放画面帧（体积较大）。清理前会确保内容已写入角色短期记忆。",
     supportsKeepDays: true,
   },
   checkphone_snapshots: {
@@ -266,7 +291,51 @@ const CATEGORY_META: Record<StorageCategoryId, { group: StorageCategoryGroup; la
     description: "本地保存的 3D 场景与导入的用户模型文件（体积较大）。清理后可重新搭建或导入。",
     supportsKeepDays: false,
   },
+  shopping_v2_records: {
+    group: "app_records",
+    label: "新版购物商城（缓存与历史）",
+    description: "商城商品/店铺浏览缓存、旧浏览足迹、已完结历史订单、已过期优惠券与短信去重索引。清理后完整保留收货地址、购物车、收藏、进行中订单及聊天商品卡片快照。",
+    supportsKeepDays: true,
+  },
+  finance_wallet_logs: {
+    group: "app_records",
+    label: "钱包与金融（历史流水与缓存）",
+    description: "历史收支流水、访问日志、旧提醒、已完结交易记录与公司详情缓存。绝对保护现金余额、在途资金、银行卡、理财借条、股市股权、副卡与审计备份，严守资金守恒。",
+    supportsKeepDays: true,
+  },
+  intel_records: {
+    group: "app_records",
+    label: "情报系统（已完结委托与往来）",
+    description: "已完结的情报委托、对应情报条目与执行者往来记录。清理前会沉淀短期记忆，完整保留进行中委托、目标档案与情报设置。",
+    supportsKeepDays: true,
+  },
+  world_life_records: {
+    group: "app_records",
+    label: "世界事件、日程与突发事件",
+    description: "历史世界事件、偶遇事件卡、已结束突发事件历史与过期普通日常日程。清理前会沉淀短期记忆，完整保留进行中突发事件、人生烙印、约定备忘、重大事项与里程碑。",
+    supportsKeepDays: true,
+  },
 };
+
+const SHOP_SPACE_META_KEYS = new Set<string>([
+  SHOP_CACHE_KEY,
+  SHOP_GEO_KEY,
+  SHOP_CONFIG_KEY,
+  "shop:flash_sales",
+]);
+const FIN_COMPANY_DETAIL_PREFIX = "fin:codetail:";
+const SHOP_SMS_DEDUP_PREFIX = "shop_sms:";
+const FINISHED_SHOP_ORDER_STATUSES = new Set<string>(["completed", "canceled", "refunded"]);
+
+function listShopAccountStorageIds(): string[] {
+  const ids: string[] = [];
+  for (const key of kvKeysWithPrefix(SHOP_ACCOUNT_PREFIX)) {
+    if (SHOP_SPACE_META_KEYS.has(key)) continue;
+    const id = key.slice(SHOP_ACCOUNT_PREFIX.length);
+    if (id) ids.push(id);
+  }
+  return ids;
+}
 
 function makeStat(id: StorageCategoryId, bytes: number, count: number): StorageCategoryStat {
   return { id, ...CATEGORY_META[id], bytes, count };
@@ -546,6 +615,189 @@ export async function scanStorageSpace(onProgress?: (detail: string) => void): P
     wbBytes += modelStats.bytes;
   } catch { /* ignore */ }
   stats.push(makeStat("world_builder_records", wbBytes, wbCount));
+
+  onProgress?.("统计钱包、购物、情报与世界系统…");
+  try {
+    flushAccountStorage();
+    flushFinanceStorage();
+    flushShopStorage();
+  } catch { /* ignore */ }
+
+  // 1) 新版购物商城（缓存与历史）
+  let shopBytes = 0;
+  let shopCount = 0;
+  try {
+    const cache = loadShopCache();
+    const cacheItems = Object.keys(cache.slots).length
+      + Object.keys(cache.products).length
+      + Object.keys(cache.reviews).length
+      + Object.keys(cache.serviceThreads).length;
+    if (cacheItems > 0) {
+      shopCount += cacheItems;
+      shopBytes += estimateValueBytes(cache);
+    }
+    const todayIso = new Date().toISOString().slice(0, 10);
+    for (const acctId of listShopAccountStorageIds()) {
+      const acct = loadShopAccountData(acctId);
+      for (const item of acct.browsingHistory) {
+        shopCount += 1;
+        shopBytes += estimateValueBytes(item);
+      }
+      for (const ord of acct.orders) {
+        if (FINISHED_SHOP_ORDER_STATUSES.has(ord.status)) {
+          shopCount += 1;
+          shopBytes += estimateValueBytes(ord);
+        }
+      }
+      for (const cp of acct.coupons) {
+        if (cp.status !== "available" || (cp.expiresDate && cp.expiresDate < todayIso)) {
+          shopCount += 1;
+          shopBytes += estimateValueBytes(cp);
+        }
+      }
+      for (const req of acct.payForMeRequests) {
+        if (req.status !== "pending") {
+          shopCount += 1;
+          shopBytes += estimateValueBytes(req);
+        }
+      }
+      for (const ev of acct.recentEvents) {
+        shopCount += 1;
+        shopBytes += estimateValueBytes(ev);
+      }
+    }
+    for (const key of kvKeysWithPrefix(SHOP_SMS_DEDUP_PREFIX)) {
+      const raw = kvGet(key);
+      if (!raw) continue;
+      shopBytes += estimateValueBytes(raw);
+      try {
+        const parsed = JSON.parse(raw);
+        shopCount += Array.isArray(parsed) ? parsed.length : 1;
+      } catch { shopCount += 1; }
+    }
+  } catch { /* ignore */ }
+  stats.push(makeStat("shopping_v2_records", shopBytes, shopCount));
+
+  // 2) 钱包与金融（历史流水与可重建缓存，不含核心资产）
+  let financeLogBytes = 0;
+  let financeLogCount = 0;
+  try {
+    for (const acctId of listAllAccountIds()) {
+      const hot = loadAccountHot(acctId);
+      if (!hot) continue;
+      for (const entry of hot.ledger) {
+        financeLogCount += 1;
+        financeLogBytes += estimateValueBytes(entry);
+      }
+      for (const log of hot.accessLogs) {
+        financeLogCount += 1;
+        financeLogBytes += estimateValueBytes(log);
+      }
+      for (const alert of hot.alerts) {
+        financeLogCount += 1;
+        financeLogBytes += estimateValueBytes(alert);
+      }
+      for (const tx of hot.pendingTxs) {
+        if (tx.status !== "pending") {
+          financeLogCount += 1;
+          financeLogBytes += estimateValueBytes(tx);
+        }
+      }
+      for (const req of hot.paymentRequests) {
+        if (req.status !== "pending") {
+          financeLogCount += 1;
+          financeLogBytes += estimateValueBytes(req);
+        }
+      }
+      for (const prop of hot.subCardProposals) {
+        if (prop.status !== "pending") {
+          financeLogCount += 1;
+          financeLogBytes += estimateValueBytes(prop);
+        }
+      }
+    }
+    for (const key of kvKeysWithPrefix(FIN_COMPANY_DETAIL_PREFIX)) {
+      const raw = kvGet(key);
+      if (!raw) continue;
+      financeLogCount += 1;
+      financeLogBytes += estimateValueBytes(raw);
+    }
+    for (const key of kvKeysWithPrefix(FIN_SMS_DEDUP_PREFIX)) {
+      const raw = kvGet(key);
+      if (!raw) continue;
+      financeLogBytes += estimateValueBytes(raw);
+      try {
+        const parsed = JSON.parse(raw);
+        financeLogCount += Array.isArray(parsed) ? parsed.length : 1;
+      } catch { financeLogCount += 1; }
+    }
+  } catch { /* ignore */ }
+  stats.push(makeStat("finance_wallet_logs", financeLogBytes, financeLogCount));
+
+  // 3) 情报系统（已完结委托、条目与往来）
+  let intelBytes = 0;
+  let intelCount = 0;
+  try {
+    const intelStore = loadIntelStore();
+    const activeCommissionIds = new Set(
+      intelStore.commissions.filter((c) => c.status === "in_progress").map((c) => c.id),
+    );
+    for (const comm of intelStore.commissions) {
+      if (comm.status !== "in_progress") {
+        intelCount += 1;
+        intelBytes += estimateValueBytes(comm);
+      }
+    }
+    for (const entry of intelStore.entries) {
+      if (!activeCommissionIds.has(entry.commissionId)) {
+        intelCount += 1;
+        intelBytes += estimateValueBytes(entry);
+      }
+    }
+    for (const inter of intelStore.interactions) {
+      if (!activeCommissionIds.has(inter.commissionId)) {
+        intelCount += 1;
+        intelBytes += estimateValueBytes(inter);
+      }
+    }
+  } catch { /* ignore */ }
+  stats.push(makeStat("intel_records", intelBytes, intelCount));
+
+  // 4) 世界事件、日程与突发事件历史
+  let worldLifeBytes = 0;
+  let worldLifeCount = 0;
+  try {
+    const events = loadRecentWorldEvents(WORLD_EVENT_MAX_COUNT);
+    for (const ev of events) {
+      worldLifeCount += 1;
+      worldLifeBytes += estimateValueBytes(ev);
+    }
+    const cards = loadWorldEncounterCards();
+    for (const card of cards) {
+      worldLifeCount += 1;
+      worldLifeBytes += estimateValueBytes(card);
+    }
+    for (const cid of listAllLifeStateCharacterIds()) {
+      const life = loadCharacterLifeState(cid);
+      const history = life.suddenEventState?.recentHistory ?? [];
+      for (const h of history) {
+        worldLifeCount += 1;
+        worldLifeBytes += estimateValueBytes(h);
+      }
+    }
+    const todayIso = new Date().toISOString().slice(0, 10);
+    for (const ch of loadCharacters()) {
+      for (const plan of loadOwnerCalendarPlans("character", ch.id)) {
+        for (const item of plan.items) {
+          if (item.date < todayIso && !isPermanentCalendarItem(item)) {
+            worldLifeCount += 1;
+            worldLifeBytes += estimateValueBytes(item);
+          }
+        }
+      }
+    }
+  } catch { /* ignore */ }
+  stats.push(makeStat("world_life_records", worldLifeBytes, worldLifeCount));
 
   onProgress?.("扫描残留媒体（全库引用检查，需要一点时间）…");
   const orphans = await collectOrphanMedia().catch(() => []);
@@ -1065,5 +1317,407 @@ export async function clearStorageCategory(
     case "theater_game_records": return clearTheaterGameRecords(options.keepDays);
     case "mixology_records": return clearMixologyRecords(options.keepDays);
     case "world_builder_records": return clearWorldBuilderRecords();
+    case "shopping_v2_records": return clearShoppingV2Records(options.keepDays);
+    case "finance_wallet_logs": return clearFinanceWalletLogs(options.keepDays);
+    case "intel_records": return clearIntelRecords(options.keepDays);
+    case "world_life_records": return clearWorldLifeRecords(options.keepDays);
   }
+}
+
+function pruneSmsDedupByCutoff(prefix: string, cutoff: number): StorageClearResult {
+  let cleared = 0;
+  let freedBytes = 0;
+  const cutoffIso = Number.isFinite(cutoff) ? new Date(cutoff).toISOString().slice(0, 10) : null;
+  for (const key of kvKeysWithPrefix(prefix)) {
+    const raw = kvGet(key);
+    if (!raw) continue;
+    if (!cutoffIso) {
+      freedBytes += estimateValueBytes(raw);
+      try {
+        const parsed = JSON.parse(raw);
+        cleared += Array.isArray(parsed) ? Math.max(1, parsed.length) : 1;
+      } catch { cleared += 1; }
+      kvRemove(key);
+      continue;
+    }
+    try {
+      const parsed = JSON.parse(raw);
+      if (!Array.isArray(parsed)) continue;
+      const kept = parsed.filter((entry): entry is string => {
+        if (typeof entry !== "string") return false;
+        const datePart = entry.slice(0, 10);
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(datePart)) return true;
+        return datePart >= cutoffIso;
+      });
+      if (kept.length === parsed.length) continue;
+      cleared += parsed.length - kept.length;
+      const nextRaw = JSON.stringify(kept);
+      freedBytes += Math.max(0, estimateValueBytes(raw) - (kept.length === 0 ? 0 : estimateValueBytes(nextRaw)));
+      if (kept.length === 0) kvRemove(key);
+      else kvSet(key, nextRaw);
+    } catch { /* ignore */ }
+  }
+  return { cleared, freedBytes };
+}
+
+async function clearShoppingV2Records(keepDays?: number): Promise<StorageClearResult> {
+  const cutoff = cutoffMs(keepDays);
+  const todayIso = new Date().toISOString().slice(0, 10);
+  flushShopStorage();
+
+  let cleared = 0;
+  let freedBytes = 0;
+
+  // 1) 安全清理 shop:cache（严格保护聊天商品卡片、购物车、收藏与未完结订单引用的商品快照）
+  const protectedIds = await collectProtectedShopProductIds().catch(() => new Set<string>());
+  const cacheRes = pruneShopCacheSafely({
+    mode: keepDays && keepDays > 0 ? "expired" : "non_protected",
+    protectedProductIds: protectedIds,
+  });
+  cleared += cacheRes.removedItems;
+  freedBytes += cacheRes.freedBytes;
+
+  // 2) 安全清理各账户历史（完整保留收货地址、购物车、收藏、进行中订单与月度汇总）
+  for (const acctId of listShopAccountStorageIds()) {
+    const acct = loadShopAccountData(acctId);
+    let changed = false;
+
+    const keptBrowsing = acct.browsingHistory.filter((item) => {
+      if (isBeforeCutoff(item.viewedAt, cutoff)) {
+        cleared += 1;
+        freedBytes += estimateValueBytes(item);
+        changed = true;
+        return false;
+      }
+      return true;
+    });
+
+    const keptOrders = acct.orders.filter((ord) => {
+      if (FINISHED_SHOP_ORDER_STATUSES.has(ord.status) && isBeforeCutoff(ord.updatedAt || ord.createdAt, cutoff)) {
+        cleared += 1;
+        freedBytes += estimateValueBytes(ord);
+        changed = true;
+        return false;
+      }
+      return true;
+    });
+
+    const keptCoupons = acct.coupons.filter((cp) => {
+      const inactive = cp.status !== "available" || (cp.expiresDate && cp.expiresDate < todayIso);
+      if (inactive && isBeforeCutoff(cp.expiresDate || cp.issuedAt, cutoff)) {
+        cleared += 1;
+        freedBytes += estimateValueBytes(cp);
+        changed = true;
+        return false;
+      }
+      return true;
+    });
+
+    const keptPayReqs = acct.payForMeRequests.filter((req) => {
+      if (req.status !== "pending" && isBeforeCutoff(req.resolvedAt || req.createdAt, cutoff)) {
+        cleared += 1;
+        freedBytes += estimateValueBytes(req);
+        changed = true;
+        return false;
+      }
+      return true;
+    });
+
+    const keptEvents = acct.recentEvents.filter((ev) => {
+      if (isBeforeCutoff(ev.createdAt, cutoff)) {
+        cleared += 1;
+        freedBytes += estimateValueBytes(ev);
+        changed = true;
+        return false;
+      }
+      return true;
+    });
+
+    if (changed) {
+      saveShopAccountData({
+        ...acct,
+        browsingHistory: keptBrowsing,
+        orders: keptOrders,
+        coupons: keptCoupons,
+        payForMeRequests: keptPayReqs,
+        recentEvents: keptEvents,
+      }, { immediate: true });
+    }
+  }
+
+  // 3) 清理购物短信去重索引
+  const smsRes = pruneSmsDedupByCutoff(SHOP_SMS_DEDUP_PREFIX, cutoff);
+  cleared += smsRes.cleared;
+  freedBytes += smsRes.freedBytes;
+
+  return { cleared, freedBytes };
+}
+
+async function clearFinanceWalletLogs(keepDays?: number): Promise<StorageClearResult> {
+  const cutoff = cutoffMs(keepDays);
+  flushAccountStorage();
+  flushFinanceStorage();
+
+  let cleared = 0;
+  let freedBytes = 0;
+
+  // 严守资金守恒：绝不触碰 cash、nonCash、subCards、在途 pendingTxs、bankCards、contracts、holdings、prof:*、fin_backup:*
+  for (const acctId of listAllAccountIds()) {
+    const hot = loadAccountHot(acctId);
+    if (!hot) continue;
+    let changed = false;
+
+    const keptLedger = hot.ledger.filter((entry) => {
+      if (isBeforeCutoff(entry.t, cutoff)) {
+        cleared += 1;
+        freedBytes += estimateValueBytes(entry);
+        changed = true;
+        return false;
+      }
+      return true;
+    });
+
+    const keptLogs = hot.accessLogs.filter((log) => {
+      if (isBeforeCutoff(log.t, cutoff)) {
+        cleared += 1;
+        freedBytes += estimateValueBytes(log);
+        changed = true;
+        return false;
+      }
+      return true;
+    });
+
+    const keptAlerts = !Number.isFinite(cutoff)
+      ? (() => {
+          for (const alert of hot.alerts) {
+            cleared += 1;
+            freedBytes += estimateValueBytes(alert);
+            changed = true;
+          }
+          return [] as string[];
+        })()
+      : hot.alerts;
+
+    const keptPendingTxs = hot.pendingTxs.filter((tx) => {
+      if (tx.status !== "pending" && isBeforeCutoff(tx.resolvedAt || tx.createdAt, cutoff)) {
+        cleared += 1;
+        freedBytes += estimateValueBytes(tx);
+        changed = true;
+        return false;
+      }
+      return true;
+    });
+
+    const keptPayReqs = hot.paymentRequests.filter((req) => {
+      if (req.status !== "pending" && isBeforeCutoff(req.resolvedAt || req.createdAt, cutoff)) {
+        cleared += 1;
+        freedBytes += estimateValueBytes(req);
+        changed = true;
+        return false;
+      }
+      return true;
+    });
+
+    const keptProposals = hot.subCardProposals.filter((prop) => {
+      if (prop.status !== "pending" && isBeforeCutoff(prop.createdAt, cutoff)) {
+        cleared += 1;
+        freedBytes += estimateValueBytes(prop);
+        changed = true;
+        return false;
+      }
+      return true;
+    });
+
+    if (changed) {
+      saveAccountHot({
+        ...hot,
+        ledger: keptLedger,
+        accessLogs: keptLogs,
+        alerts: keptAlerts,
+        pendingTxs: keptPendingTxs,
+        paymentRequests: keptPayReqs,
+        subCardProposals: keptProposals,
+      }, { immediate: true });
+    }
+  }
+
+  // NPC 公司详情缓存可按需重新生成，清理不影响公司注册表与持仓估值
+  for (const key of kvKeysWithPrefix(FIN_COMPANY_DETAIL_PREFIX)) {
+    const raw = kvGet(key);
+    if (!raw) continue;
+    let updatedAt: string | undefined;
+    try {
+      const parsed = JSON.parse(raw) as { updatedAt?: string; generatedAt?: string };
+      updatedAt = parsed.updatedAt || parsed.generatedAt;
+    } catch { /* allow cleanup */ }
+    if (!isBeforeCutoff(updatedAt, cutoff)) continue;
+    freedBytes += estimateValueBytes(raw);
+    cleared += 1;
+    kvRemove(key);
+  }
+
+  const smsRes = pruneSmsDedupByCutoff(FIN_SMS_DEDUP_PREFIX, cutoff);
+  cleared += smsRes.cleared;
+  freedBytes += smsRes.freedBytes;
+
+  return { cleared, freedBytes };
+}
+
+async function clearIntelRecords(keepDays?: number): Promise<StorageClearResult> {
+  const cutoff = cutoffMs(keepDays);
+  await preserveBeforeAppRecordClear();
+
+  const store = loadIntelStore();
+  let cleared = 0;
+  let freedBytes = 0;
+  let changed = false;
+
+  const activeCommissionIds = new Set(
+    store.commissions.filter((c) => c.status === "in_progress").map((c) => c.id),
+  );
+
+  const keptCommissions = store.commissions.filter((comm) => {
+    if (comm.status !== "in_progress" && isBeforeCutoff(comm.resolvedAt || comm.createdAt, cutoff)) {
+      cleared += 1;
+      freedBytes += estimateValueBytes(comm);
+      changed = true;
+      return false;
+    }
+    return true;
+  });
+
+  const removedEntryIds = new Set<string>();
+  const keptEntries = store.entries.filter((entry) => {
+    if (!activeCommissionIds.has(entry.commissionId) && isBeforeCutoff(entry.createdAt, cutoff)) {
+      removedEntryIds.add(entry.id);
+      cleared += 1;
+      freedBytes += estimateValueBytes(entry);
+      changed = true;
+      return false;
+    }
+    return true;
+  });
+
+  const keptInteractions = store.interactions.filter((inter) => {
+    if (!activeCommissionIds.has(inter.commissionId) && isBeforeCutoff(inter.createdAt, cutoff)) {
+      cleared += 1;
+      freedBytes += estimateValueBytes(inter);
+      changed = true;
+      return false;
+    }
+    return true;
+  });
+
+  // 完整保留目标档案（summaryLine 等核心认知），仅剔除已删条目的失效 ID 引用
+  const nextDossiers = { ...store.dossiers };
+  if (removedEntryIds.size > 0) {
+    for (const [dKey, dossier] of Object.entries(nextDossiers)) {
+      const nextIds = dossier.entryIds.filter((id) => !removedEntryIds.has(id));
+      if (nextIds.length !== dossier.entryIds.length) {
+        nextDossiers[dKey] = { ...dossier, entryIds: nextIds };
+        changed = true;
+      }
+    }
+  }
+
+  const nextRiskMap: Record<string, string> = {};
+  for (const [pairKey, at] of Object.entries(store.lastRiskEventAtByPair)) {
+    if (isBeforeCutoff(at, cutoff)) {
+      changed = true;
+      continue;
+    }
+    nextRiskMap[pairKey] = at;
+  }
+
+  if (changed) {
+    saveIntelStore({
+      ...store,
+      commissions: keptCommissions,
+      entries: keptEntries,
+      dossiers: nextDossiers,
+      interactions: keptInteractions,
+      lastRiskEventAtByPair: nextRiskMap,
+    });
+  }
+
+  return { cleared, freedBytes };
+}
+
+async function clearWorldLifeRecords(keepDays?: number): Promise<StorageClearResult> {
+  const cutoff = cutoffMs(keepDays);
+  await preserveBeforeAppRecordClear();
+
+  let cleared = 0;
+  let freedBytes = 0;
+
+  // 1) 世界事件总线历史
+  const eventsBefore = loadRecentWorldEvents(WORLD_EVENT_MAX_COUNT);
+  for (const ev of eventsBefore) {
+    if (isBeforeCutoff(ev.timestamp, cutoff)) freedBytes += estimateValueBytes(ev);
+  }
+  const evRes = pruneWorldEventsBefore(cutoff);
+  cleared += evRes.cleared;
+
+  // 2) 世界偶遇卡片
+  const cardsBefore = loadWorldEncounterCards();
+  for (const card of cardsBefore) {
+    if (isBeforeCutoff(card.createdAt, cutoff)) freedBytes += estimateValueBytes(card);
+  }
+  const cardRes = pruneWorldEncounterCardsBefore(cutoff);
+  cleared += cardRes.cleared;
+
+  // 3) 各角色已结束突发事件历史（严格保留 ongoingEvent、lifeImprints、心情与生活档案）
+  for (const cid of listAllLifeStateCharacterIds()) {
+    const life = loadCharacterLifeState(cid);
+    const st = life.suddenEventState;
+    if (!st) continue;
+    const history = st.recentHistory ?? [];
+    const keptHistory = history.filter((h) => {
+      if (isBeforeCutoff(h.at, cutoff)) {
+        cleared += 1;
+        freedBytes += estimateValueBytes(h);
+        return false;
+      }
+      return true;
+    });
+    const clearRecentTitles = !Number.isFinite(cutoff) && life.recentSuddenEventTitles.length > 0;
+    if (keptHistory.length !== history.length || clearRecentTitles) {
+      saveCharacterLifeState({
+        ...life,
+        recentSuddenEventTitles: clearRecentTitles ? [] : life.recentSuddenEventTitles,
+        suddenEventState: {
+          ...st,
+          recentHistory: keptHistory,
+        },
+      });
+    }
+  }
+
+  // 4) 过期非永久普通日常日程（完整保留手动日程、约定备忘、重大事项、里程碑与今日及未来日程）
+  const todayIso = new Date().toISOString().slice(0, 10);
+  const cutoffDateIso = Number.isFinite(cutoff) ? new Date(cutoff).toISOString().slice(0, 10) : todayIso;
+  for (const ch of loadCharacters()) {
+    const plans = loadOwnerCalendarPlans("character", ch.id);
+    for (const plan of plans) {
+      const keptItems = plan.items.filter((item) => {
+        if (item.date >= todayIso || isPermanentCalendarItem(item)) return true;
+        if (!Number.isFinite(cutoff) || item.date < cutoffDateIso) {
+          cleared += 1;
+          freedBytes += estimateValueBytes(item);
+          return false;
+        }
+        return true;
+      });
+      if (keptItems.length !== plan.items.length) {
+        if (keptItems.length === 0) {
+          replaceCalendarWeekItems("character", ch.id, plan.weekStart, []);
+          removeEmptyCalendarWeekPlan("character", ch.id, plan.weekStart);
+        } else {
+          replaceCalendarWeekItems("character", ch.id, plan.weekStart, keptItems);
+        }
+      }
+    }
+  }
+
+  return { cleared, freedBytes };
 }

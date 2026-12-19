@@ -178,6 +178,23 @@ export function markAllWorldEncounterCardsRead(): void {
   persistWorldEncounterCards(cards.map(c => ({ ...c, read: true })));
 }
 
+/** 清理早于 cutoffMs 的世界偶遇卡片（cutoffMs = Infinity 表示清空）。 */
+export function pruneWorldEncounterCardsBefore(cutoffMs: number): { cleared: number; remaining: number } {
+  const cards = loadWorldEncounterCards();
+  if (cards.length === 0) return { cleared: 0, remaining: 0 };
+  if (!Number.isFinite(cutoffMs)) {
+    persistWorldEncounterCards([]);
+    return { cleared: cards.length, remaining: 0 };
+  }
+  const kept = cards.filter((card) => {
+    const ts = Date.parse(card.createdAt || "");
+    return Number.isFinite(ts) && ts >= cutoffMs;
+  });
+  const cleared = cards.length - kept.length;
+  if (cleared > 0) persistWorldEncounterCards(kept);
+  return { cleared, remaining: kept.length };
+}
+
 export function openWorldEncounterDrawer(cardId?: string): void {
   if (typeof window === "undefined") return;
   window.dispatchEvent(new CustomEvent(WORLD_STORY_OPEN_DRAWER_EVENT, { detail: { cardId } }));

@@ -1,17 +1,27 @@
 "use client";
 
+import { flushAccountStorage } from "./account-storage";
 import { chatDb } from "./chat-db";
 import { hydrateChatStorage, updateChatMessage } from "./chat-storage";
 import { estimateValueBytes } from "./data-management/serializers";
-import { compressExistingKvEntries, hydrateKvDb, kvGet, kvSet, registerKvMigration } from "./kv-db";
+import { FIN_SMS_DEDUP_PREFIX, flushFinanceStorage } from "./finance-storage";
+import { compressExistingKvEntries, hydrateKvDb, kvGet, kvKeysWithPrefix, kvRemove, kvSet, registerKvMigration } from "./kv-db";
 import { optimizeExistingMediaCacheImages, storeMediaBlob } from "./media-cache-storage";
 import { momentsDb } from "./moments-db";
 import { hydrateMomentsStorage, updateMomentPost } from "./moments-storage";
+import {
+  SHOP_ACCOUNT_PREFIX,
+  SHOP_CACHE_KEY,
+  SHOP_CONFIG_KEY,
+  SHOP_GEO_KEY,
+  flushShopStorage,
+  pruneShopCacheSafely,
+} from "./shop-storage";
 import { dataUrlToBlobChunked } from "./storage-compression";
 import { optimizeExistingThemeAssets, saveThemeAssetFromBlob } from "./theme-storage";
 
 export type StorageOptimizeProgress = {
-  stage: "theme" | "media" | "inline" | "kv" | "done";
+  stage: "theme" | "media" | "inline" | "cache" | "kv" | "done";
   detail: string;
   percent: number;
 };
@@ -26,6 +36,8 @@ export type StorageOptimizeResult = {
   mediaFreedBytes: number;
   inlineImagesExtracted: number;
   inlineFreedBytes: number;
+  redundantCacheCleaned?: number;
+  redundantCacheFreedBytes?: number;
   kvEntriesCompressed: number;
   kvFreedBytes: number;
   totalFreedBytes: number;
@@ -71,11 +83,148 @@ function formatBytesCompact(bytes: number): string {
   return `${value >= 10 || idx === 0 ? value.toFixed(0) : value.toFixed(1)} ${units[idx]}`;
 }
 
+const SHOP_META_KEYS = new Set<string>([
+  SHOP_CACHE_KEY,
+  SHOP_GEO_KEY,
+  SHOP_CONFIG_KEY,
+  "shop:flash_sales",
+]);
+
+/**
+ * 收集全库受保护的新版商城商品 ID（绝不从 shop:cache 误删）：
+ * 1. 所有聊天消息中 shop_product_share 商品卡片引用的 productId；
+ * 2. 所有用户/角色购物账户（shop:<id>）购物车、收藏夹与未完结订单引用的 productId。
+ */
+export async function collectProtectedShopProductIds(): Promise<Set<string>> {
+  const protectedIds = new Set<string>();
+  await chatDb.messages.each((msg) => {
+    const share = msg.mediaData?.shopProductShare as { productId?: unknown } | undefined;
+    if (share && typeof share.productId === "string" && share.productId.trim()) {
+      protectedIds.add(share.productId.trim());
+    }
+  }).catch(() => undefined);
+
+  for (const key of kvKeysWithPrefix(SHOP_ACCOUNT_PREFIX)) {
+    if (SHOP_META_KEYS.has(key)) continue;
+    const raw = kvGet(key);
+    if (!raw) continue;
+    try {
+      const parsed = JSON.parse(raw) as {
+        cart?: Array<{ productId?: string }>;
+        favoriteProductIds?: string[];
+        orders?: Array<{ status?: string; items?: Array<{ productId?: string }> }>;
+      };
+      for (const item of parsed.cart ?? []) {
+        if (typeof item?.productId === "string" && item.productId.trim()) protectedIds.add(item.productId.trim());
+      }
+      for (const pid of parsed.favoriteProductIds ?? []) {
+        if (typeof pid === "string" && pid.trim()) protectedIds.add(pid.trim());
+      }
+      for (const ord of parsed.orders ?? []) {
+        if (ord?.status && !["completed", "canceled", "refunded"].includes(ord.status)) {
+          for (const item of ord.items ?? []) {
+            if (typeof item?.productId === "string" && item.productId.trim()) protectedIds.add(item.productId.trim());
+          }
+        }
+      }
+    } catch { /* ignore */ }
+  }
+  return protectedIds;
+}
+
+function pruneOldSmsDedupPrefix(prefix: string, keepDays = 7): { cleaned: number; freedBytes: number } {
+  const cutoffIso = new Date(Date.now() - keepDays * 86_400_000).toISOString().slice(0, 10);
+  let cleaned = 0;
+  let freedBytes = 0;
+  for (const key of kvKeysWithPrefix(prefix)) {
+    const raw = kvGet(key);
+    if (!raw) continue;
+    try {
+      const list = JSON.parse(raw) as unknown;
+      if (!Array.isArray(list)) continue;
+      const kept = list.filter((entry): entry is string => {
+        if (typeof entry !== "string") return false;
+        const datePart = entry.slice(0, 10);
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(datePart)) return true;
+        return datePart >= cutoffIso;
+      });
+      if (kept.length === list.length) continue;
+      cleaned += list.length - kept.length;
+      const nextRaw = JSON.stringify(kept);
+      freedBytes += Math.max(0, estimateValueBytes(raw) - (kept.length === 0 ? 0 : estimateValueBytes(nextRaw)));
+      if (kept.length === 0) kvRemove(key);
+      else kvSet(key, nextRaw);
+    } catch { /* ignore */ }
+  }
+  return { cleaned, freedBytes };
+}
+
+function pruneExpiredWorldFinanceGuard(keepDays = 7): { cleaned: number; freedBytes: number } {
+  const key = "ai_phone_world_finance_guard_v1";
+  const raw = kvGet(key);
+  if (!raw) return { cleaned: 0, freedBytes: 0 };
+  try {
+    const parsed = JSON.parse(raw) as {
+      buckets?: Record<string, { cumulative?: number; updatedAtMs?: number; lastEventAtMs?: number }>;
+      lastGlobalEventAtMs?: number;
+      handledEventIds?: string[];
+    };
+    if (!parsed || typeof parsed !== "object" || !parsed.buckets || typeof parsed.buckets !== "object") {
+      return { cleaned: 0, freedBytes: 0 };
+    }
+    const cutoffMs = Date.now() - keepDays * 86_400_000;
+    const nextBuckets: Record<string, { cumulative?: number; updatedAtMs?: number; lastEventAtMs?: number }> = {};
+    let cleaned = 0;
+    for (const [bKey, bucket] of Object.entries(parsed.buckets)) {
+      const updatedMs = Number(bucket?.updatedAtMs ?? bucket?.lastEventAtMs ?? 0);
+      const isZero = Math.abs(Number(bucket?.cumulative ?? 0)) < 0.0001;
+      if (isZero && Number.isFinite(updatedMs) && updatedMs > 0 && updatedMs < cutoffMs) {
+        cleaned += 1;
+        continue;
+      }
+      nextBuckets[bKey] = bucket;
+    }
+    if (cleaned === 0) return { cleaned: 0, freedBytes: 0 };
+    const nextRaw = JSON.stringify({ ...parsed, buckets: nextBuckets });
+    kvSet(key, nextRaw);
+    return { cleaned, freedBytes: Math.max(0, estimateValueBytes(raw) - estimateValueBytes(nextRaw)) };
+  } catch {
+    return { cleaned: 0, freedBytes: 0 };
+  }
+}
+
+async function cleanupSafeRedundantCaches(): Promise<{ cleanedCount: number; freedBytes: number }> {
+  let cleanedCount = 0;
+  let freedBytes = 0;
+
+  try {
+    const protectedProductIds = await collectProtectedShopProductIds();
+    const shopPrune = pruneShopCacheSafely({ mode: "expired", protectedProductIds });
+    cleanedCount += shopPrune.removedItems;
+    freedBytes += shopPrune.freedBytes;
+  } catch { /* ignore */ }
+
+  const shopSms = pruneOldSmsDedupPrefix("shop_sms:", 7);
+  cleanedCount += shopSms.cleaned;
+  freedBytes += shopSms.freedBytes;
+
+  const finSms = pruneOldSmsDedupPrefix(FIN_SMS_DEDUP_PREFIX, 7);
+  cleanedCount += finSms.cleaned;
+  freedBytes += finSms.freedBytes;
+
+  const guardRes = pruneExpiredWorldFinanceGuard(7);
+  cleanedCount += guardRes.cleaned;
+  freedBytes += guardRes.freedBytes;
+
+  return { cleanedCount, freedBytes };
+}
+
 export function formatStorageOptimizeResult(result: StorageOptimizeResult): string {
   const actions = result.themeMigratedToBlob
     + result.themeImagesCompressed
     + result.mediaImagesCompressed
     + result.inlineImagesExtracted
+    + (result.redundantCacheCleaned ?? 0)
     + result.kvEntriesCompressed;
   if (actions === 0 && result.totalFreedBytes === 0) {
     return "当前数据已处于最紧凑状态，无需额外压缩。";
@@ -90,8 +239,11 @@ export function formatStorageOptimizeResult(result: StorageOptimizeResult): stri
   if (result.inlineImagesExtracted > 0) {
     parts.push(`聊天/朋友圈内联大图外置 ${result.inlineImagesExtracted} 张`);
   }
+  if ((result.redundantCacheCleaned ?? 0) > 0) {
+    parts.push(`过期冗余缓存清理 ${result.redundantCacheCleaned} 项`);
+  }
   if (result.kvEntriesCompressed > 0) {
-    parts.push(`配置与记录无损 gzip 压缩 ${result.kvEntriesCompressed} 项`);
+    parts.push(`配置与业务记录无损 gzip 压缩 ${result.kvEntriesCompressed} 项`);
   }
   parts.push(`累计节省约 ${formatBytesCompact(result.totalFreedBytes)}`);
   return parts.join("；");
@@ -244,19 +396,29 @@ export async function runLosslessStorageOptimization(
         });
       });
 
-      onProgress?.({ stage: "kv", detail: "正在无损 gzip 压缩配置与文本记录…", percent: 80 });
+      try {
+        flushAccountStorage();
+        flushFinanceStorage();
+        flushShopStorage();
+      } catch { /* ignore flush errors */ }
+
+      onProgress?.({ stage: "cache", detail: "正在清理过期商城/短信去重缓存（保留全部业务与商品卡片）…", percent: 78 });
+      const cacheRes = await cleanupSafeRedundantCaches();
+
+      onProgress?.({ stage: "kv", detail: "正在无损 gzip 压缩钱包、金融、购物、世界与情报等记录…", percent: 84 });
       const kvRes = await compressExistingKvEntries((done, total) => {
         const ratio = total > 0 ? done / total : 1;
         onProgress?.({
           stage: "kv",
           detail: `无损压缩 KV 数据（${done}/${total}）…`,
-          percent: Math.round(80 + ratio * 18),
+          percent: Math.round(84 + ratio * 14),
         });
-      });
+      }, { minBytes: 2048, maxKeepRatio: 0.85 });
 
       const totalFreedBytes = themeRes.freedBytes
         + mediaRes.freedBytes
         + inlineRes.freedBytes
+        + cacheRes.freedBytes
         + kvRes.freedBytes;
 
       const result: StorageOptimizeResult = {
@@ -269,6 +431,8 @@ export async function runLosslessStorageOptimization(
         mediaFreedBytes: mediaRes.freedBytes,
         inlineImagesExtracted: inlineRes.extractedCount,
         inlineFreedBytes: inlineRes.freedBytes,
+        redundantCacheCleaned: cacheRes.cleanedCount,
+        redundantCacheFreedBytes: cacheRes.freedBytes,
         kvEntriesCompressed: kvRes.compressedCount,
         kvFreedBytes: kvRes.freedBytes,
         totalFreedBytes,

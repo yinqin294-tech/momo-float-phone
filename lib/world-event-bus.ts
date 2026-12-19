@@ -98,6 +98,23 @@ export function clearWorldEvents(): void {
   writeStoredEvents([]);
 }
 
+/** 清理早于 cutoffMs 的历史世界事件（cutoffMs = Infinity 表示清空），返回清理条数与估算字节。 */
+export function pruneWorldEventsBefore(cutoffMs: number): { cleared: number; remaining: number } {
+  const all = readStoredEvents();
+  if (all.length === 0) return { cleared: 0, remaining: 0 };
+  if (!Number.isFinite(cutoffMs)) {
+    writeStoredEvents([]);
+    return { cleared: all.length, remaining: 0 };
+  }
+  const kept = all.filter((event) => {
+    const ts = Date.parse(event.timestamp || "");
+    return Number.isFinite(ts) && ts >= cutoffMs;
+  });
+  const cleared = all.length - kept.length;
+  if (cleared > 0) writeStoredEvents(kept);
+  return { cleared, remaining: kept.length };
+}
+
 /**
  * 订阅世界事件总线（各模块如金融/剧情/购物可独立订阅，不互相直接调用）。
  * 返回取消订阅函数。

@@ -97,6 +97,27 @@ export function invalidateAccountFinanceCache(accountId?: string): void {
   npcQuotaPoolCache = null;
 }
 
+/** 立即刷出金融存储防抖队列（导出/云端备份前调用，确保 600ms 窗口内变更不漏）。 */
+export function flushFinanceStorage(): void {
+  if (typeof window === "undefined") return;
+  for (const [storageId, timer] of Array.from(finHotTimers.entries())) {
+    clearTimeout(timer);
+    finHotTimers.delete(storageId);
+    const latest = finHotCache.get(storageId);
+    if (latest) kvSet(FIN_ACCOUNT_PREFIX + storageId, JSON.stringify(latest));
+  }
+  if (coTimer) {
+    clearTimeout(coTimer);
+    coTimer = null;
+    if (companyRegistryCache) kvSet(FIN_COMPANY_KEY, JSON.stringify(companyRegistryCache));
+  }
+  if (mktTimer) {
+    clearTimeout(mktTimer);
+    mktTimer = null;
+    if (stockMarketCache) kvSet(FIN_MARKET_KEY, JSON.stringify(stockMarketCache));
+  }
+}
+
 function utf8Bytes(str: string): number {
   if (typeof TextEncoder !== "undefined") {
     return new TextEncoder().encode(str).length;

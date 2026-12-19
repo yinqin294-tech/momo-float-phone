@@ -52,16 +52,23 @@ async function readAllBytes(stream: ReadableStream<Uint8Array>): Promise<Uint8Ar
   return merged;
 }
 
-export async function gzipString(text: string): Promise<Uint8Array | null> {
+export type KvGzipOptions = {
+  minBytes?: number;
+  maxKeepRatio?: number;
+};
+
+export async function gzipString(text: string, options?: KvGzipOptions): Promise<Uint8Array | null> {
   if (!supportsNativeGzip() || !textEncoder) return null;
   try {
+    const minBytes = options?.minBytes ?? KV_GZIP_MIN_BYTES;
+    const maxKeepRatio = options?.maxKeepRatio ?? KV_GZIP_MAX_KEEP_RATIO;
     const rawBytes = textEncoder.encode(text);
-    if (rawBytes.byteLength < KV_GZIP_MIN_BYTES) return null;
+    if (rawBytes.byteLength < minBytes) return null;
     const cs = new CompressionStream("gzip");
     const writer = cs.writable.getWriter();
     const writePromise = writer.write(rawBytes as unknown as BufferSource).then(() => writer.close());
     const [compressed] = await Promise.all([readAllBytes(cs.readable), writePromise]);
-    if (compressed.byteLength >= rawBytes.byteLength * KV_GZIP_MAX_KEEP_RATIO) {
+    if (compressed.byteLength >= rawBytes.byteLength * maxKeepRatio) {
       return null;
     }
     return compressed;
@@ -92,9 +99,10 @@ export async function gunzipToString(data: Uint8Array | ArrayBuffer | Blob): Pro
 }
 
 /** 将一条 KV 明文编码为适合落盘的记录：大文本自动 gzip，小文本或压缩收益低则保留明文。 */
-export async function encodeKvEntry(key: string, value: string): Promise<KvStoredEntry> {
-  if (value.length >= KV_GZIP_MIN_BYTES / 3 && supportsNativeGzip()) {
-    const compressed = await gzipString(value);
+export async function encodeKvEntry(key: string, value: string, options?: KvGzipOptions): Promise<KvStoredEntry> {
+  const minBytes = options?.minBytes ?? KV_GZIP_MIN_BYTES;
+  if (value.length >= Math.floor(minBytes / 3) && supportsNativeGzip()) {
+    const compressed = await gzipString(value, options);
     if (compressed) {
       return { key, value: compressed, encoding: "gzip" };
     }

@@ -236,6 +236,24 @@ function countSourceRecords(sourcePayload: SourceBackup): number {
  * “内容应用” group several unrelated databases; treating that group as the
  * streaming unit still lets all of them pile up in memory at once.
  */
+async function flushPendingModuleWrites(moduleId: DataModuleId): Promise<void> {
+  if (moduleId === "finance") {
+    try {
+      const [{ flushAccountStorage }, { flushFinanceStorage }] = await Promise.all([
+        import("../account-storage"),
+        import("../finance-storage"),
+      ]);
+      flushAccountStorage();
+      flushFinanceStorage();
+    } catch { /* ignore flush errors before backup */ }
+  } else if (moduleId === "shopping") {
+    try {
+      const { flushShopStorage } = await import("../shop-storage");
+      flushShopStorage();
+    } catch { /* ignore flush errors before backup */ }
+  }
+}
+
 export async function buildSingleSourcePayload(
   dataModule: ReturnType<typeof getSelectedModules>[number],
   sourceIndex: number,
@@ -244,6 +262,7 @@ export async function buildSingleSourcePayload(
 ): Promise<{ payload: ModulePayload; records: number; warnings: string[] }> {
   const source = dataModule.sources[sourceIndex];
   if (!source) throw new Error(`找不到 ${dataModule.label} 的第 ${sourceIndex + 1} 个数据源`);
+  if (sourceIndex === 0) await flushPendingModuleWrites(dataModule.id);
   const stripping = Boolean(options.excludeMedia) && !MEDIA_KEEP_MODULE_IDS.has(dataModule.id);
   const moduleCollector = stripping && !options.contentImagePlan ? undefined : collector;
   const imageCutoffMs = options.dynamicImageDays
@@ -612,7 +631,7 @@ export async function importBackupBlob(blob: Blob, moduleIds?: DataModuleId[], o
   return total;
 }
 
-const MEMORY_SOURCE_CLEAR_MODULES = new Set<DataModuleId>(["chat", "social", "apps", "creative"]);
+const MEMORY_SOURCE_CLEAR_MODULES = new Set<DataModuleId>(["chat", "social", "world_intel", "apps", "creative"]);
 
 export async function clearModules(moduleIds: DataModuleId[]): Promise<ClearResult> {
   const selected = getSelectedModules(moduleIds);

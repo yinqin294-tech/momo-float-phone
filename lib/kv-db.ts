@@ -353,19 +353,21 @@ export async function kvUpdatePersistedEntries(updates: Record<string, (value: s
 }
 
 /**
- * 存量 KV 记录无损压缩：把仍以明文 string 存盘且 >= 8KB 的记录转为 gzip 落盘。
+ * 存量 KV 记录无损压缩：把仍以明文 string 存盘的大文本/JSON 记录转为 gzip 落盘。
  * 内存缓存与明文语义保持 100% 不变，仅减小 IndexedDB 磁盘占用。
  */
 export async function compressExistingKvEntries(
     onProgress?: (done: number, total: number) => void,
+    options?: { minBytes?: number; maxKeepRatio?: number },
 ): Promise<{ compressedCount: number; freedBytes: number }> {
     if (typeof window === "undefined" || !supportsNativeGzip()) {
         return { compressedCount: 0, freedBytes: 0 };
     }
+    const minBytes = options?.minBytes ?? KV_GZIP_MIN_BYTES;
     const all = await kvDb.entries.toArray();
     const candidates = all.filter(
         (row): row is { key: string; value: string } =>
-            typeof row.value === "string" && row.value.length >= KV_GZIP_MIN_BYTES / 3,
+            typeof row.value === "string" && row.value.length >= Math.floor(minBytes / 3),
     );
     let compressedCount = 0;
     let freedBytes = 0;
@@ -378,7 +380,7 @@ export async function compressExistingKvEntries(
         const liveValue = _cache.get(row.key) ?? row.value;
         const seqBefore = _writeSeq.get(row.key) ?? 0;
         const beforeBytes = estimateKvEntryDiskBytes({ key: row.key, value: liveValue });
-        const encoded = await encodeKvEntry(row.key, liveValue);
+        const encoded = await encodeKvEntry(row.key, liveValue, options);
         if (encoded.encoding !== "gzip") continue;
         const afterBytes = estimateKvEntryDiskBytes(encoded);
         if (afterBytes >= beforeBytes) continue;
