@@ -1027,6 +1027,85 @@ Deno.serve(async (req: Request) => {
         }
       }
     }
+    // 抽出冷场重连续排助手：无论走微信还是普通推送都能正确排下一发，
+    // 且把刚发出的这一轮正文追加进下一发请求上下文，避免连续几发复读相同内容。
+    const appendFollowUpTurnToBody = (
+      body: Record<string, unknown>,
+      providerKind: ProviderKind,
+      assistantText: string,
+      elapsedMin: number,
+    ): void => {
+      const silenceHint = `[系统提示：你刚才已经主动发过一次消息，对方又过了约${Math.max(1, elapsedMin)}分钟仍未回复。请换一个更自然的角度再联系一次，绝不要重复刚才说过的话。]`;
+      if (providerKind === "gemini") {
+        if (Array.isArray(body.contents)) {
+          body.contents.push(
+            { role: "model", parts: [{ text: assistantText }] },
+            { role: "user", parts: [{ text: silenceHint }] },
+          );
+        }
+        return;
+      }
+      if (Array.isArray(body.messages)) {
+        body.messages.push(
+          { role: "assistant", content: assistantText },
+          { role: "user", content: silenceHint },
+        );
+      }
+    };
+
+    const scheduleNextIdleRepeat = async (): Promise<void> => {
+      const idleRepeat = payload.merge?.idleRepeat as
+        | { intervalMs?: number; remaining?: number; quietWin?: { startMin: number; endMin: number; tzOffsetMin: number } | null }
+        | undefined;
+      if (!idleRepeat || !(Number(idleRepeat.remaining) > 0) || !(Number(idleRepeat.intervalMs) > 0)) return;
+      const intervalMs = Number(idleRepeat.intervalMs);
+      let nextFire = Date.now() + intervalMs;
+      // 落在安静时段内则顺延到时段结束
+      const quiet = idleRepeat.quietWin;
+      if (quiet && Number.isFinite(quiet.startMin) && Number.isFinite(quiet.endMin)) {
+        const localMinutes = (Math.floor(nextFire / 60000) + quiet.tzOffsetMin) % 1440;
+        const inQuiet = quiet.startMin < quiet.endMin
+          ? localMinutes >= quiet.startMin && localMinutes < quiet.endMin
+          : localMinutes >= quiet.startMin || localMinutes < quiet.endMin;
+        if (inQuiet) {
+          const untilEnd = (quiet.endMin - localMinutes + 1440) % 1440;
+          nextFire += untilEnd * 60000;
+        }
+      }
+      const nextRequestBody = JSON.parse(JSON.stringify(payload.request.body)) as Record<string, unknown>;
+      appendFollowUpTurnToBody(
+        nextRequestBody,
+        payload.request.providerKind,
+        rawText,
+        Math.round((nextFire - Date.now()) / 60_000),
+      );
+      const nextMerge = {
+        ...payload.merge,
+        armAt: new Date(nextFire).toISOString(),
+        idleReconnect: { ...(payload.merge?.idleReconnect as Record<string, unknown> ?? {}), firedAt: nextFire },
+        idleRepeat: Number(idleRepeat.remaining) - 1 > 0
+          ? { ...idleRepeat, remaining: Number(idleRepeat.remaining) - 1 }
+          : undefined,
+      };
+      const nextPayload = {
+        ...payload,
+        request: { ...payload.request, body: nextRequestBody },
+        merge: nextMerge,
+      };
+      await rest("push_jobs", {
+        method: "POST",
+        body: JSON.stringify([{
+          id: `job_${crypto.randomUUID()}`,
+          user_id: job.user_id,
+          trigger_key: `${job.trigger_key}+`,
+          kind: "timed_task",
+          execute_at: new Date(nextFire + 15_000).toISOString(),
+          status: "pending",
+          payload: await encryptPayload(JSON.stringify(nextPayload), payloadKey),
+        }]),
+      }).catch(() => undefined);
+    };
+
     if (deliveredViaWeixin) {
       if (shortcutStoragePath) {
         await fetch(`${supabaseUrl}/storage/v1/object/shortcut-command-media/${shortcutStoragePath}`, {
@@ -1036,6 +1115,7 @@ Deno.serve(async (req: Request) => {
       }
       await deliverDeferredShortcut();
       await writeShortcutDeliveryDiagnostic();
+      await scheduleNextIdleRepeat();
       await finish("done", `sent via weixin${shortcutActionNote ? `, ${shortcutActionNote}` : ""}`);
       return;
     }
@@ -1158,46 +1238,7 @@ Deno.serve(async (req: Request) => {
     await writeShortcutDeliveryDiagnostic();
 
     // 冷场重连的下一发：连发上限内自动排队（用户回来后客户端会撤销并按新周期重挂）
-    const idleRepeat = payload.merge?.idleRepeat as
-      | { intervalMs?: number; remaining?: number; quietWin?: { startMin: number; endMin: number; tzOffsetMin: number } | null }
-      | undefined;
-    if (idleRepeat && Number(idleRepeat.remaining) > 0 && Number(idleRepeat.intervalMs) > 0) {
-      const intervalMs = Number(idleRepeat.intervalMs);
-      let nextFire = Date.now() + intervalMs;
-      // 落在安静时段内则顺延到时段结束
-      const quiet = idleRepeat.quietWin;
-      if (quiet && Number.isFinite(quiet.startMin) && Number.isFinite(quiet.endMin)) {
-        const localMinutes = (Math.floor(nextFire / 60000) + quiet.tzOffsetMin) % 1440;
-        const inQuiet = quiet.startMin < quiet.endMin
-          ? localMinutes >= quiet.startMin && localMinutes < quiet.endMin
-          : localMinutes >= quiet.startMin || localMinutes < quiet.endMin;
-        if (inQuiet) {
-          const untilEnd = (quiet.endMin - localMinutes + 1440) % 1440;
-          nextFire += untilEnd * 60000;
-        }
-      }
-      const nextMerge = {
-        ...payload.merge,
-        armAt: new Date(nextFire).toISOString(),
-        idleReconnect: { ...(payload.merge?.idleReconnect as Record<string, unknown> ?? {}), firedAt: nextFire },
-        idleRepeat: Number(idleRepeat.remaining) - 1 > 0
-          ? { ...idleRepeat, remaining: Number(idleRepeat.remaining) - 1 }
-          : undefined,
-      };
-      const nextPayload = { ...payload, merge: nextMerge };
-      await rest("push_jobs", {
-        method: "POST",
-        body: JSON.stringify([{
-          id: `job_${crypto.randomUUID()}`,
-          user_id: job.user_id,
-          trigger_key: `${job.trigger_key}+`,
-          kind: "timed_task",
-          execute_at: new Date(nextFire + 15_000).toISOString(),
-          status: "pending",
-          payload: await encryptPayload(JSON.stringify(nextPayload), payloadKey),
-        }]),
-      }).catch(() => undefined);
-    }
+    await scheduleNextIdleRepeat();
 
     await finish("done", `generated, pushed ${pushed}${shortcutActionNote ? `, ${shortcutActionNote}` : ""}${pushErrors.length ? `, errors: ${pushErrors.slice(0, 3).join(" | ")}` : ""}`);
   } catch (err) {

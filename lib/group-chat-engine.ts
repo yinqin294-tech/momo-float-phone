@@ -282,6 +282,7 @@ function scheduleGroupMemorySummarization(
     chars: ReturnType<typeof loadCharacters>,
     history: ChatMessage[],
     replyCount: number,
+    targetUserId?: string | null,
 ): void {
     const lastMessage = history[history.length - 1];
     const userEventCount = lastMessage?.role === "user" ? 1 : 0;
@@ -297,8 +298,11 @@ function scheduleGroupMemorySummarization(
             incrementEventCounter(characterId);
         }
 
-        maybeRunSummarization(characterId, character.name)
-            .catch(err => console.warn("[GroupChat] Memory counter/summarization failed:", err));
+        maybeRunSummarization(
+            characterId,
+            character.name,
+            targetUserId ? { targetUserId } : undefined,
+        ).catch(err => console.warn("[GroupChat] Memory counter/summarization failed:", err));
     }
 }
 
@@ -317,7 +321,7 @@ async function buildGroupChatPromptMessages(
     session: ChatSession,
     history: ChatMessage[],
     options?: GroupChatPromptBuildOptions,
-): Promise<{ llmMessages: LLMMessage[]; config: ApiConfig; preset: PresetConfig | null; regexes: RegexConfig[]; nameToId: Map<string, string>; memberNames: string[]; enabledTools: import("./tool-storage").EnabledTool[]; userName: string; appTags: string[] }> {
+): Promise<{ llmMessages: LLMMessage[]; config: ApiConfig; preset: PresetConfig | null; regexes: RegexConfig[]; nameToId: Map<string, string>; memberNames: string[]; enabledTools: import("./tool-storage").EnabledTool[]; userName: string; targetUserEntityId: string | null; appTags: string[] }> {
     session = loadChatSessions().find(item => item.id === session.id) ?? session;
     const chars = loadCharacters();
     const charMap = new Map(chars.map(c => [c.id, c]));
@@ -348,16 +352,28 @@ async function buildGroupChatPromptMessages(
     const activeActor = getActiveChatActor();
     const sessionOwnership = resolveSessionOwnership(session);
     const activeUserEntityId = getActiveUserEntityId();
+    // 群聊目标用户：若当前操作用户本来就在该群归属内，优先用当前操作用户（支持多用户群）；
+    // 若当前操作用户不在群归属内（例如后台群聊回复时用户已切号），严格锁定回群原归属用户，不串户。
+    const activeInGroup = Boolean(
+        activeUserEntityId
+        && (sessionOwnership.ownerUserIds.length === 0 || sessionOwnership.ownerUserIds.includes(activeUserEntityId)),
+    );
     const targetUserEntityId = session.chatAccountId
         ? (sessionOwnership.ownerUserIds[0] || activeActor.ownerUserEntityId)
-        : (activeUserEntityId || sessionOwnership.ownerUserIds[0] || null);
+        : (activeInGroup
+            ? (activeUserEntityId || sessionOwnership.ownerUserIds[0] || null)
+            : (sessionOwnership.ownerUserIds[0] || activeUserEntityId || null));
     const allowedUserIds = dedupeEntityIds([
         ...sessionOwnership.ownerUserIds,
         ...(targetUserEntityId ? [targetUserEntityId] : []),
     ]);
+    const targetRawUid = targetUserEntityId ? parseEntityId(targetUserEntityId).rawId : null;
+    const lockedOwnerIdentity = targetRawUid
+        ? (loadUserIdentities().find(u => u.id === targetRawUid) ?? null)
+        : null;
     const userIdentity = session.chatAccountId
         ? resolveChatAccountUserIdentity(session.chatAccountId, undefined, "group_chat")
-        : (activeActor.ownerIdentity || resolveChatAccountUserIdentity(session.chatAccountId, undefined, "group_chat"));
+        : (lockedOwnerIdentity || activeActor.ownerIdentity || resolveChatAccountUserIdentity(session.chatAccountId, undefined, "group_chat"));
     const userName = userIdentity?.name ?? "用户";
     const baseAppTags = options?.appTags ?? ["group_chat", "text"];
     // 围观群：追加 spectator tag 激活围观语境条目（tags 子集过滤，老条目不受影响）。
@@ -382,8 +398,9 @@ async function buildGroupChatPromptMessages(
         if (!character) return null;
         const memberTimeContext = buildCharacterTimeContext(character.timeZone, now);
         memberTimeContexts[charId] = memberTimeContext;
-        const scheduleSummary = buildCalendarScheduleMarker("character", charId, getWeekStartIso(now));
-        const currentSchedule = getCurrentCalendarScheduleForPrompt("character", charId, now);
+        const calendarLinked = isCalendarLinkedToApps();
+        const scheduleSummary = calendarLinked ? buildCalendarScheduleMarker("character", charId, getWeekStartIso(now)) : "";
+        const currentSchedule = calendarLinked ? getCurrentCalendarScheduleForPrompt("character", charId, now) : "";
         const charSlot = resolveBinding(bindings, charId, "group_chat");
         const worldBooks = promptProfile?.enableWorldBooks === false
             ? []
@@ -593,7 +610,7 @@ async function buildGroupChatPromptMessages(
     }
     appendEmptyGenerateGuardMessage(llmMessages, config, history);
 
-    return { llmMessages, config, preset, regexes, nameToId, memberNames, enabledTools, userName, appTags: activeAppTags };
+    return { llmMessages, config, preset, regexes, nameToId, memberNames, enabledTools, userName, targetUserEntityId, appTags: activeAppTags };
 }
 
 function nativeGroupToolCallToTextCall(call: LlmToolCall, bundle: NativeChatToolBundle): ToolCall {
@@ -886,7 +903,7 @@ export async function generateGroupChatCompletion(
     callbacks?: ChatCompletionCallbacks,
     options?: GroupChatPromptBuildOptions & { signal?: AbortSignal; skipMemorySummarization?: boolean },
 ): Promise<{ characterId: string; characterName: string; responseText: string }[]> {
-    const { llmMessages, config, preset, regexes, nameToId, memberNames, enabledTools, userName, appTags } = await buildGroupChatPromptMessages(session, history, {
+    const { llmMessages, config, preset, regexes, nameToId, memberNames, enabledTools, userName, targetUserEntityId, appTags } = await buildGroupChatPromptMessages(session, history, {
         appTags: options?.appTags,
         disableTools: options?.disableTools,
         promptProfile: options?.promptProfile,
@@ -1158,6 +1175,7 @@ export async function generateGroupChatCompletion(
             dispatchActions(actions, {
                 characterId: r.characterId,
                 sessionId: session.id,
+                ownerUserId: targetUserEntityId,
                 sourceEngine: "group_chat",
                 signal: options?.signal,
             }).catch(err => console.warn("[GroupChat] Action dispatch failed:", err));
@@ -1168,7 +1186,7 @@ export async function generateGroupChatCompletion(
     }
 
     if (!options?.skipMemorySummarization) {
-        scheduleGroupMemorySummarization(participantIds, chars, history, finalResults.length);
+        scheduleGroupMemorySummarization(participantIds, chars, history, finalResults.length, targetUserEntityId);
     }
 
     return finalResults;

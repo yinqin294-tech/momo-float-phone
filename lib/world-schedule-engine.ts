@@ -628,8 +628,10 @@ export function isStableRenewableBlock(
 ): { renewable: boolean; extendMinutes: number; targetEndMs?: number; reason?: string } {
   if (!lastBlock) return { renewable: false, extendMinutes: 0 };
 
-  // 有未消化的聊天锚点、聊天口述状况或活跃突发事件时，交由 AI 决定转折而非盲目续约
-  if (lifeState.pendingAnchors.length > 0 || (lifeState.chatDeclaredSituations?.length ?? 0) > 0) {
+  // 有未消化的聊天锚点、聊天口述状况（兼容旧字段与 v2 队列）或活跃突发事件时，交由 AI 决定转折而非盲目续约
+  const hasChatDeclared = (lifeState.chatDeclaredSituations?.length ?? 0) > 0
+    || (lifeState.suddenEventState?.chatDeclaredQueue?.length ?? 0) > 0;
+  if (lifeState.pendingAnchors.length > 0 || hasChatDeclared) {
     return { renewable: false, extendMinutes: 0, reason: "has_pending_anchor" };
   }
   if (lifeState.ongoingEvent?.status === "active") {

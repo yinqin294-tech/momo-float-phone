@@ -93,6 +93,7 @@ import { getActiveAppTags } from "./content-tag-utils";
 import { isNeteaseConfigured, getUserPlaylists, getPlaylistTracks, checkLoginStatus, loadMusicApiConfig } from "./music-service";
 import { buildCalendarScheduleMarker, getCurrentCalendarScheduleForPrompt, isCalendarLinkedToApps } from "./calendar-storage";
 import { buildCharacterLifeContextForPrompt, buildEffectiveCurrentScheduleText, loadCharacterLifeState } from "./life-engine-storage";
+import { resolveCohabitingUserPresence } from "./cohabitation-presence";
 import { buildCalendarReminderPromptRule } from "./life-memory-bridge";
 import { getWeekStartIso } from "./calendar-utils";
 import { buildCharacterTimeContext } from "./character-time";
@@ -2044,8 +2045,12 @@ export async function buildChatPromptMessages(
     const longTermMemories = memResults ? formatLongTermMemories(memResults) : "";
     const coreMemories = coreResults ? formatCoreMemories(coreResults) : "";
     const calendarLinked = isCalendarLinkedToApps();
+    const cohabitingPresence = calendarLinked ? resolveCohabitingUserPresence(character.id, now) : undefined;
     const scheduleSummary = calendarLinked
-        ? (buildCharacterLifeContextForPrompt(character.id, now) || buildCalendarScheduleMarker("character", character.id, getWeekStartIso(now)))
+        ? (buildCharacterLifeContextForPrompt(character.id, now, {
+            targetUserId: targetUserEntityId,
+            cohabitingPresence,
+        }) || buildCalendarScheduleMarker("character", character.id, getWeekStartIso(now)))
         : "";
     const currentSchedule = calendarLinked
         ? (buildEffectiveCurrentScheduleText(character.id, now) || getCurrentCalendarScheduleForPrompt("character", character.id, now))
@@ -2377,13 +2382,14 @@ async function generateNativeChatCompletion(
         preset: PresetConfig | null;
         regexes: RegexConfig[];
         userIdentity: ReturnType<typeof resolveUserIdentity>;
+        targetUserEntityId: string | null;
         options?: ChatPromptBuildOptions & { signal?: AbortSignal };
         callbacks?: ChatCompletionCallbacks;
         bailoutRef: ReplyBailoutRef;
         coverRequest?: CoverRequest;
     },
 ): Promise<ChatCompletionResult> {
-    const { session, llmMessages, character, config, preset, regexes, userIdentity, options, callbacks, bailoutRef, coverRequest } = params;
+    const { session, llmMessages, character, config, preset, regexes, userIdentity, targetUserEntityId, options, callbacks, bailoutRef, coverRequest } = params;
     const enabledTools = getEnabledTools(options?.appId ?? "chat");
     const requestAppTags = mergeAppTags(options?.appTags, options?.promptProfile?.appTags, options?.appId ?? "chat");
     const persistedSession = loadChatSessions().find(item => item.id === session.id);
@@ -2400,7 +2406,7 @@ async function generateNativeChatCompletion(
     const parts: ChatCompletionPart[] = [];
     let coverChange: ChatCompletionResult["coverChange"];
     const meta = { characterName: character.name, userName: userIdentity?.name };
-    const actionContext = { characterId: session.contactId, sessionId: session.id, sourceEngine: "chat" as const, signal: options?.signal };
+    const actionContext = { characterId: session.contactId, sessionId: session.id, ownerUserId: targetUserEntityId, sourceEngine: "chat" as const, signal: options?.signal };
     const expandableSourceKeys = new Set(enabledTools.filter(tool => !isNativeSingleTool(tool)).map(nativeToolSourceKey));
 
     const maxToolRounds = getMaxToolRounds();
@@ -2878,6 +2884,7 @@ async function generateChatCompletionCore(
             preset,
             regexes,
             userIdentity,
+            targetUserEntityId,
             options,
             callbacks,
             bailoutRef,
@@ -2891,7 +2898,7 @@ async function generateChatCompletionCore(
     const parts: ChatCompletionPart[] = [];
     let coverChange: ChatCompletionResult["coverChange"];
     const meta = { characterName: character.name, userName: userIdentity?.name };
-    const actionContext = { characterId: session.contactId, sessionId: session.id, sourceEngine: "chat" as const, signal: options?.signal };
+    const actionContext = { characterId: session.contactId, sessionId: session.id, ownerUserId: targetUserEntityId, sourceEngine: "chat" as const, signal: options?.signal };
 
     const maxToolRounds = getMaxToolRounds();
     const onlineThinking = {

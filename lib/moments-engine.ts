@@ -45,6 +45,8 @@ import type { RegexConfig } from "./settings-types";
 import { prepareShortTermContext } from "./short-term-assembler";
 import { parseActionTags, dispatchActions } from "./action-parser";
 import { buildCalendarScheduleMarker } from "./calendar-storage";
+import { makeUserEntityId } from "./entity-id";
+import { getProactiveScheduleBlock } from "./life-engine-storage";
 import { getWeekStartIso } from "./calendar-utils";
 import { getCustomStickerNames, getCustomStickerExample } from "./custom-sticker-storage";
 import { previewMessagesForApi, sendLLMRequest } from "./chat-engine";
@@ -120,6 +122,8 @@ function pollScheduledPosts() {
         if (disabledIds.has(contact.characterId)) continue;
         const schedule = getOrCreateSchedule(contact.characterId);
         if (schedule.nextPostAfter <= now) {
+            // 睡觉或暂不可触达日程中不自动发朋友圈，等醒后再自然触发
+            if (getProactiveScheduleBlock(contact.characterId, new Date(now)).blocked) continue;
             isGenerating = true;
             triggerAIPost(contact.characterId)
                 .catch(err => console.error("[Moments] AI post error:", err))
@@ -217,6 +221,7 @@ async function resolveAssemblerInput(
 
     // 6. Resolve user identity via character default binding (do not let active chat actor hijack background moments)
     const userIdentity = resolveUserIdentity(characterId, "chat");
+    const targetUserId = userIdentity?.id ? makeUserEntityId(userIdentity.id) : null;
 
     // 7. Load long-term memories (NPC doesn't share the character's memory)
     let coreMemories = "";
@@ -224,13 +229,15 @@ async function resolveAssemblerInput(
     const memConfig = loadMemoryConfig();
     if (task !== "npc") {
         try {
-            const coreResultsPromise = retrieveCoreMemoriesForPrompt(characterId, memConfig);
+            const coreResultsPromise = retrieveCoreMemoriesForPrompt(characterId, memConfig, { targetUserId });
             // Use native timeline as retrieval context (same cross-app data as short-term memory)
-            const { wbActivationContext: recentCtx } = prepareShortTermContext(characterId, "moments");
+            const { wbActivationContext: recentCtx } = prepareShortTermContext(characterId, "moments", {
+                ...(targetUserId ? { targetUserId } : {}),
+            });
             const [coreResults, results] = await Promise.all([
                 coreResultsPromise,
                 recentCtx.trim()
-                    ? retrieveMemoriesForPrompt(characterId, recentCtx, memConfig)
+                    ? retrieveMemoriesForPrompt(characterId, recentCtx, memConfig, { targetUserId })
                     : Promise.resolve([]),
             ]);
                 coreMemories = formatCoreMemories(coreResults);
@@ -257,7 +264,9 @@ async function resolveAssemblerInput(
 
     // 9. Build AssemblerInput — unified short-term context
     const isNPC = task === "npc" || task === "npc_reply";
-    const { recentBlocks, wbActivationContext, unifiedRecentItems } = prepareShortTermContext(characterId, "moments");
+    const { recentBlocks, wbActivationContext, unifiedRecentItems } = prepareShortTermContext(characterId, "moments", {
+        ...(targetUserId ? { targetUserId } : {}),
+    });
 
     // Calendar schedule (NPC doesn't get character's schedule)
     const scheduleSummary = isNPC ? undefined : buildCalendarScheduleMarker("character", characterId, getWeekStartIso(new Date()));
@@ -269,6 +278,7 @@ async function resolveAssemblerInput(
         worldBooks,
         regexes,
         userIdentity,
+        targetUserId,
         appId: "moments",
         appTags,
         coreMemories,
@@ -326,7 +336,7 @@ async function triggerAIPost(characterId: string): Promise<void> {
         // Extract cross-engine actions before moments-specific parsing
         const { cleanText: postText, actions } = parseActionTags(responseText);
         if (actions.length > 0) {
-            dispatchActions(actions, { characterId, sourceEngine: "moments" })
+            dispatchActions(actions, { characterId, ownerUserId: input.targetUserId, sourceEngine: "moments" })
                 .catch(err => console.warn("[Moments] Action dispatch failed:", err));
         }
 
@@ -370,7 +380,7 @@ async function triggerAIPost(characterId: string): Promise<void> {
 
         // Increment event counter for auto-summarization (native data read at summarization time)
         incrementEventCounter(characterId);
-        maybeRunSummarization(characterId, character.name)
+        maybeRunSummarization(characterId, character.name, input.targetUserId ? { targetUserId: input.targetUserId } : undefined)
             .catch(err => console.warn("[Moments] Summarization check failed:", err));
 
         dispatchMomentsUpdated();
@@ -764,7 +774,7 @@ async function generateAIComment(post: MomentPost, character: Character): Promis
     // Extract cross-engine actions before comment-specific parsing
     const { cleanText: commentText, actions } = parseActionTags(responseText);
     if (actions.length > 0) {
-        dispatchActions(actions, { characterId: character.id, sourceEngine: "moments" })
+        dispatchActions(actions, { characterId: character.id, ownerUserId: input.targetUserId, sourceEngine: "moments" })
             .catch(err => console.warn("[Moments] Action dispatch failed:", err));
     }
 
@@ -844,7 +854,7 @@ async function generateAIComment(post: MomentPost, character: Character): Promis
 
     // Increment event counter for auto-summarization (native data read at summarization time)
     incrementEventCounter(character.id);
-    maybeRunSummarization(character.id, character.name)
+    maybeRunSummarization(character.id, character.name, input.targetUserId ? { targetUserId: input.targetUserId } : undefined)
         .catch(err => console.warn("[Moments] Summarization check failed:", err));
 
     dispatchMomentsUpdated();
@@ -886,7 +896,7 @@ async function generateTargetedNPCReply(
 
     const { cleanText, actions } = parseActionTags(responseText);
     if (actions.length > 0) {
-        dispatchActions(actions, { characterId: character.id, sourceEngine: "moments" })
+        dispatchActions(actions, { characterId: character.id, ownerUserId: input.targetUserId, sourceEngine: "moments" })
             .catch(err => console.warn("[Moments] NPC reply action dispatch failed:", err));
     }
 
@@ -966,7 +976,7 @@ async function triggerCharacterReply(
     // Extract cross-engine actions before reply-specific parsing
     const { cleanText: replyText, actions } = parseActionTags(responseText);
     if (actions.length > 0) {
-        dispatchActions(actions, { characterId, sourceEngine: "moments" })
+        dispatchActions(actions, { characterId, ownerUserId: input.targetUserId, sourceEngine: "moments" })
             .catch(err => console.warn("[Moments] Action dispatch failed:", err));
     }
 
@@ -1050,7 +1060,7 @@ async function triggerCharacterReply(
 
         // Increment event counter for auto-summarization
         incrementEventCounter(characterId);
-        maybeRunSummarization(characterId, character.name)
+        maybeRunSummarization(characterId, character.name, input.targetUserId ? { targetUserId: input.targetUserId } : undefined)
             .catch(err => console.warn("[Moments] Summarization check failed:", err));
     }
     return repliedToUser;
@@ -1443,6 +1453,11 @@ function pollPendingReactions() {
     const tasks = loadPendingReactions();
     for (const task of tasks) {
         if (task.fireAt > now || firingSet.has(task.id)) continue;
+        // 角色自身评论/回复遵循「睡觉/不可触达」日程拦截（NPC 路人互动不受角色睡眠限制）
+        if ((task.type === "ai_comment" || task.type === "character_reply")
+            && getProactiveScheduleBlock(task.characterId, new Date(now)).blocked) {
+            continue;
+        }
         firingSet.add(task.id);
         executeReactionTask(task)
             .then(() => removePendingReaction(task.id))       // remove only on success

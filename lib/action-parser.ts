@@ -13,6 +13,8 @@ import {
     loadMomentsConfig,
 } from "./moments-storage";
 import { loadChatContacts, loadChatSessions, loadChatMessages, findOrCreateCharacterSessionForOwner } from "./chat-storage";
+import { resolveSessionOwnership } from "./data-access";
+import { extractRawUserId, makeUserEntityId } from "./entity-id";
 import { parseAndSaveResponse } from "./follow-up-service";
 import { loadCharacters } from "./character-storage";
 import { clearRequestsForCharacter, dispatchFriendRequestUpdated } from "./friend-request-storage";
@@ -34,6 +36,8 @@ export type ActionTag = {
 export type ActionContext = {
     characterId: string;
     sessionId?: string;
+    /** 锁定的目标主用户 ID（裸 ID 或 user:<id>），跨引擎主动发私信/群消息时用于防串户 */
+    ownerUserId?: string | null;
     sourceEngine: "chat" | "moments" | "group_chat" | "followup";
     signal?: AbortSignal;
 };
@@ -272,10 +276,26 @@ function resolveActorContext(action: ActionTag, context: ActionContext): ActionC
 
 // ── Action Handlers ──
 
-function ensureCharacterChatSession(characterId: string) {
+function resolveActionOwnerUserEntityId(context: ActionContext): string | null {
+    if (context.ownerUserId) {
+        const raw = extractRawUserId(context.ownerUserId) || context.ownerUserId.trim();
+        if (raw) return makeUserEntityId(raw);
+    }
+    if (context.sessionId) {
+        const src = loadChatSessions().find(s => s.id === context.sessionId);
+        if (src) {
+            const owners = resolveSessionOwnership(src).ownerUserIds;
+            if (owners.length > 0) return owners[0];
+        }
+    }
+    return null;
+}
+
+function ensureCharacterChatSession(characterId: string, ownerUserId?: string | null) {
     const hadAnyContact = loadChatContacts().some(contact => contact.characterId === characterId);
     const characterExists = loadCharacters().some(character => character.id === characterId);
     const session = findOrCreateCharacterSessionForOwner(characterId, {
+        ...(ownerUserId ? { ownerUserId } : {}),
         ensureContact: characterExists,
     });
     if (!hadAnyContact && characterExists) {
@@ -408,7 +428,8 @@ function dispatchMomentsReply(action: ActionTag, context: ActionContext): void {
 async function dispatchChatMessage(action: ActionTag, context: ActionContext): Promise<void> {
     if (!action.content) return;
 
-    const session = ensureCharacterChatSession(context.characterId);
+    const ownerUserEntityId = resolveActionOwnerUserEntityId(context);
+    const session = ensureCharacterChatSession(context.characterId, ownerUserEntityId);
     // 统一后台保存流程：分条、拍一拍、状态栏、生图、横幅+系统弹窗全与聊天一致
     await parseAndSaveResponse(action.content, session.id, 0, undefined, loadChatMessages(session.id));
 
@@ -421,7 +442,8 @@ async function dispatchChatMessage(action: ActionTag, context: ActionContext): P
 async function dispatchPrivateMessage(action: ActionTag, context: ActionContext): Promise<void> {
     if (!action.content) return;
 
-    const session = ensureCharacterChatSession(context.characterId);
+    const ownerUserEntityId = resolveActionOwnerUserEntityId(context);
+    const session = ensureCharacterChatSession(context.characterId, ownerUserEntityId);
     await parseAndSaveResponse(action.content, session.id, 0, undefined, loadChatMessages(session.id));
 
     console.log(`[ActionParser] Sent private message from "${action.actor}" via ${context.sourceEngine} engine`);
@@ -436,13 +458,26 @@ async function dispatchGroupChatMessage(action: ActionTag, context: ActionContex
     if (!action.target) { console.log("[ActionParser]", "SKIP: no target group name"); return; }
 
     const sessions = loadChatSessions();
-    const allGroups = sessions.filter(s => s.isGroup);
-    console.log("[ActionParser]", `groups found: ${allGroups.map(s => s.groupName || "unnamed").join(", ")}`);
+    const sourceSession = context.sessionId ? sessions.find(s => s.id === context.sessionId) : undefined;
+    const ownerUserEntityId = resolveActionOwnerUserEntityId(context);
+    const sourceChatAccountId = sourceSession?.chatAccountId || null;
+    // 仅允许发送到「该角色确实是群成员、同小号空间、且归属匹配（或围观群）」的目标群，防止跨户或发往无关群
+    const candidateGroups = sessions.filter(s => {
+        if (!s.isGroup) return false;
+        if (!Array.isArray(s.participantIds) || !s.participantIds.includes(context.characterId)) return false;
+        if (sourceSession && (s.chatAccountId || null) !== sourceChatAccountId) return false;
+        if (ownerUserEntityId && !s.isSpectator) {
+            const groupOwners = resolveSessionOwnership(s).ownerUserIds;
+            if (groupOwners.length > 0 && !groupOwners.includes(ownerUserEntityId)) return false;
+        }
+        return true;
+    });
+    console.log("[ActionParser]", `groups found: ${candidateGroups.map(s => s.groupName || "unnamed").join(", ")}`);
     // Exact match first, then fallback to contains
-    const groupSession = allGroups.find(s => s.groupName === action.target)
-        || allGroups.find(s => s.groupName && s.groupName.includes(action.target!));
+    const groupSession = candidateGroups.find(s => s.groupName === action.target)
+        || candidateGroups.find(s => s.groupName && s.groupName.includes(action.target!));
     if (!groupSession) {
-        console.log("[ActionParser]", `FAIL: no group matching "${action.target}"`);
+        console.log("[ActionParser]", `FAIL: no eligible group matching "${action.target}" for character ${context.characterId}`);
         return;
     }
 

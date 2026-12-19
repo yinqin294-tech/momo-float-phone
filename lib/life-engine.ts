@@ -77,6 +77,12 @@ import {
   collectIntelScheduleHintsForCharacter,
   syncOngoingEventToIntelCommission,
 } from "./world-intel-bridge";
+import {
+  resolveEffectiveSuddenEventConfig,
+  rollSuddenEventForSchedule,
+  recordCrossSystemRecentIncident,
+  type SuddenEventRollDirective,
+} from "./sudden-event-engine";
 import type { WorldBookConfig, RegexConfig } from "./settings-types";
 
 export type LifeSimulationResult = {
@@ -357,6 +363,7 @@ function buildLifeSimulationInstruction(params: {
   userName: string;
   cohabitingPresence: CohabitingUserPresence;
   intelHints: string[];
+  suddenDirective?: SuddenEventRollDirective;
   state: CharacterLifeState;
   fromDate: Date;
   now: Date;
@@ -364,7 +371,7 @@ function buildLifeSimulationInstruction(params: {
   chatWindows: ChatWindowAnchor[];
   recentSchedule: CalendarScheduleItem[];
 }): string {
-  const { characterName, userName, cohabitingPresence, intelHints, state, fromDate, now, decayedMood, chatWindows, recentSchedule } = params;
+  const { characterName, userName, cohabitingPresence, intelHints, suddenDirective, state, fromDate, now, decayedMood, chatWindows, recentSchedule } = params;
   const fromIso = formatIsoDate(fromDate);
   const fromHHMM = formatHHMM(fromDate);
   const nowIso = formatIsoDate(now);
@@ -447,7 +454,7 @@ function buildLifeSimulationInstruction(params: {
     `- 衰减后的四轴心情（-100~100）：愉悦 ${decayedMood.pleasure} / 活力 ${decayedMood.energy} / 安定 ${decayedMood.stability} / 连接感 ${decayedMood.connection}`,
     `- 上一次情绪描述：${state.mood.description || "平稳"}`,
     `- 上一次记录的实时状态：${state.currentStatus ? `${state.currentStatus.activity} @${state.currentStatus.location || "未知"} (${state.currentStatus.availability})` : "无"}`,
-    `- 进行中的突发事件拖尾：${state.ongoingEvent && state.ongoingEvent.status === "active" ? `【必须优先延续】${state.ongoingEvent.title}：${state.ongoingEvent.summary}｜未解线索：${state.ongoingEvent.pendingThread}` : "无（仅低概率 ~12% 在贴合人设/社会关系/生活阶层时自然触发一件小或中等突发事件，不可与近期事件重复）"}`,
+    `- 突发事件裁定（必须严格服从代码裁定，严禁违背开关或擅自编造）：${suddenDirective ? suddenDirective.promptDirective : (state.ongoingEvent && state.ongoingEvent.status === "active" ? `【必须优先延续】${state.ongoingEvent.title}：${state.ongoingEvent.summary}｜未解线索：${state.ongoingEvent.pendingThread}` : "当前无新突发事件，按平稳日常补全。")}`,
     intelHints.length > 0 ? `- 真实情报动态（须据实衔接，严禁编造未核实结论）：${intelHints.join("；")}` : "",
     `- 最近发生过的突发事件（防重复）：${state.recentSuddenEventTitles.slice(-8).join("、") || "无"}`,
     "",
@@ -636,18 +643,34 @@ async function runLifeSimulationInternal(
   const userName = userIdentity?.name?.trim() || "用户";
   const intelHints = collectIntelScheduleHintsForCharacter(characterId, now);
 
+  const boundTargetUserId = cohabitingPresence.boundUserEntityId;
   const memConfig = loadMemoryConfig();
-  const prepared = prepareShortTermContext(characterId, "calendar", { history: [] });
+  const prepared = prepareShortTermContext(characterId, "calendar", {
+    history: [],
+    targetUserId: boundTargetUserId,
+  });
   const [coreResults, longResults] = await Promise.all([
-    retrieveCoreMemoriesForPrompt(characterId, memConfig).catch(() => []),
-    retrieveMemoriesForPrompt(characterId, prepared.wbActivationContext, memConfig).catch(() => []),
+    retrieveCoreMemoriesForPrompt(characterId, memConfig, { targetUserId: boundTargetUserId }).catch(() => []),
+    retrieveMemoriesForPrompt(characterId, prepared.wbActivationContext, memConfig, { targetUserId: boundTargetUserId }).catch(() => []),
   ]);
   const coreMemories = formatCoreMemories(coreResults);
   const longTermMemories = formatLongTermMemories(longResults);
 
   const decayedMood = applyMoodDecay(state.mood, now);
-  const chatWindows = collectChatWindowsInRange(characterId, fromDate, now, cohabitingPresence.boundUserEntityId);
+  const chatWindows = collectChatWindowsInRange(characterId, fromDate, now, boundTargetUserId);
   const recentSchedule = loadRecentElapsedScheduleItems(characterId, 1, now);
+  const suddenCfg = resolveEffectiveSuddenEventConfig(characterId);
+  const suddenDirective = rollSuddenEventForSchedule({
+    life: state,
+    cfg: suddenCfg,
+    now,
+    currentLocationName: state.currentStatus?.location || undefined,
+  });
+  // 记录本次请求前待消化的锚点 ID，返回落盘时只清理这批，不抹掉异步等待期间新写入的锚点
+  const consumedAnchorIds = new Set(state.pendingAnchors.map(a => a.id));
+  const requestStartOngoingId = state.ongoingEvent?.id ?? null;
+  const requestStartOngoingUpdatedAt = state.ongoingEvent?.lastUpdatedAt ?? null;
+  const requestStartBypassUntil = state.unreachableNotice.bypassUntil;
 
   const baseMessages = assemblePromptPayload({
     character,
@@ -656,6 +679,7 @@ async function runLifeSimulationInternal(
     worldBooks,
     regexes,
     userIdentity,
+    targetUserId: boundTargetUserId,
     appId: "calendar",
     coreMemories,
     longTermMemories,
@@ -669,6 +693,7 @@ async function runLifeSimulationInternal(
     userName,
     cohabitingPresence,
     intelHints,
+    suddenDirective,
     state,
     fromDate,
     now,
@@ -910,12 +935,19 @@ async function runLifeSimulationInternal(
     };
   }
 
-  // 突发事件拖尾更新
-  let nextOngoingEvent: LifeOngoingEvent | null = state.ongoingEvent;
-  const recentSuddenTitles = [...state.recentSuddenEventTitles];
+  // 落盘前重读最新角色状态，避免用请求发起前的旧快照覆盖并发期间情报结算/跳过等待/聊天锚点写入
+  const latestState = loadCharacterLifeState(characterId);
+  const ongoingChangedConcurrently = (latestState.ongoingEvent?.id ?? null) !== requestStartOngoingId
+    || (latestState.ongoingEvent?.lastUpdatedAt ?? null) !== requestStartOngoingUpdatedAt;
+
+  // 突发事件拖尾更新（严格受 suddenDirective 开关/冷却约束，且不踩掉并发期间情报桥刚写入的更新）
+  let nextOngoingEvent: LifeOngoingEvent | null = latestState.ongoingEvent;
+  const recentSuddenTitles = [...latestState.recentSuddenEventTitles];
   const oe = payload.ongoingEvent;
-  if (oe && oe.action && oe.action !== "none") {
-    if (oe.action === "resolve") {
+  const allowStartNewOngoing = suddenDirective.action === "trigger_new"
+    && (suddenDirective.tier === "medium" || suddenDirective.tier === "major");
+  if (!ongoingChangedConcurrently && oe && oe.action && oe.action !== "none") {
+    if (oe.action === "resolve" || suddenDirective.action === "resolve_ongoing") {
       if (nextOngoingEvent) {
         nextOngoingEvent = {
           ...nextOngoingEvent,
@@ -925,21 +957,32 @@ async function runLifeSimulationInternal(
           lastUpdatedAt: now.toISOString(),
         };
       }
-    } else if (oe.title?.trim()) {
+    } else if (oe.title?.trim() && (oe.action === "continue" || allowStartNewOngoing)) {
       const title = oe.title.trim().slice(0, 50);
       const isContinuing = nextOngoingEvent?.status === "active" && oe.action === "continue";
-      nextOngoingEvent = {
-        ...(isContinuing && nextOngoingEvent ? nextOngoingEvent : {}),
-        id: isContinuing && nextOngoingEvent ? nextOngoingEvent.id : `event_${Date.now()}`,
-        title,
-        summary: oe.summary?.trim().slice(0, 180) || title,
-        startedAt: isContinuing && nextOngoingEvent ? nextOngoingEvent.startedAt : now.toISOString(),
-        lastUpdatedAt: now.toISOString(),
-        pendingThread: oe.pendingThread?.trim().slice(0, 140) || "待后续处理",
-        status: "active",
-      };
-      if (!recentSuddenTitles.includes(title)) {
-        recentSuddenTitles.push(title);
+      if (isContinuing || allowStartNewOngoing) {
+        const durDays = suddenDirective.tier === "major" ? 10 : 3;
+        nextOngoingEvent = {
+          ...(isContinuing && nextOngoingEvent ? nextOngoingEvent : {}),
+          id: isContinuing && nextOngoingEvent ? nextOngoingEvent.id : `event_${Date.now()}`,
+          title,
+          summary: oe.summary?.trim().slice(0, 180) || title,
+          startedAt: isContinuing && nextOngoingEvent ? nextOngoingEvent.startedAt : now.toISOString(),
+          lastUpdatedAt: now.toISOString(),
+          pendingThread: oe.pendingThread?.trim().slice(0, 140) || "待后续处理",
+          status: "active",
+          ...(!isContinuing ? {
+            tier: suddenDirective.tier,
+            category: suddenDirective.category,
+            expectedEndAt: new Date(now.getTime() + durDays * 86_400_000).toISOString(),
+            progressStage: 1,
+          } : {
+            progressStage: (nextOngoingEvent?.progressStage ?? 1) + 1,
+          }),
+        };
+        if (!recentSuddenTitles.includes(title)) {
+          recentSuddenTitles.push(title);
+        }
       }
     }
   }
@@ -1043,34 +1086,56 @@ async function runLifeSimulationInternal(
     }
   }
 
-  // 若本次之前处于不可触达而现在变成了可触达，写入刚恢复语境
-  let nextUnreachableNotice = { ...state.unreachableNotice };
+  // 若并发期间用户点了「跳过等待」或聊天产生了新决定，保留最新状态不被旧快照踩掉
+  const bypassChangedConcurrently = latestState.unreachableNotice.bypassUntil !== requestStartBypassUntil;
+  const survivingPendingAnchors = latestState.pendingAnchors.filter(a => !consumedAnchorIds.has(a.id));
+  const mergedCurrentStatus = bypassChangedConcurrently || survivingPendingAnchors.length > 0
+    ? latestState.currentStatus
+    : nextCurrentStatus;
+
+  // 若本次之前处于不可触达而现在变成了可触达，写入刚恢复语境（保留并发期间的 bypassUntil）
+  let nextUnreachableNotice = { ...latestState.unreachableNotice };
   if (
-    state.currentStatus?.availability === "unreachable" &&
-    nextCurrentStatus?.availability !== "unreachable" &&
-    (state.unreachableNotice.pendingCount || 0) > 0
+    !bypassChangedConcurrently &&
+    latestState.currentStatus?.availability === "unreachable" &&
+    mergedCurrentStatus?.availability !== "unreachable" &&
+    (latestState.unreachableNotice.pendingCount || 0) > 0
   ) {
     nextUnreachableNotice = {
+      ...latestState.unreachableNotice,
       pendingCount: 0,
       pendingSince: undefined,
       justRecoveredContext: {
-        activity: state.currentStatus.activity,
-        location: state.currentStatus.location,
-        reason: state.currentStatus.reason,
-        missedCount: state.unreachableNotice.pendingCount,
+        activity: latestState.currentStatus.activity,
+        location: latestState.currentStatus.location,
+        reason: latestState.currentStatus.reason,
+        missedCount: latestState.unreachableNotice.pendingCount,
         recoveredAt: now.toISOString(),
       },
     };
   }
 
+  // 合并突发事件 v2 节律状态（保留并发写入的 recentHistory / chatDeclaredQueue 新项）
+  const latestSudden = latestState.suddenEventState;
+  const mergedSuddenState = {
+    ...suddenDirective.nextState,
+    recentHistory: latestSudden?.recentHistory && latestSudden.recentHistory.length > suddenDirective.nextState.recentHistory.length
+      ? latestSudden.recentHistory
+      : suddenDirective.nextState.recentHistory,
+    chatDeclaredQueue: latestSudden?.chatDeclaredQueue && latestSudden.chatDeclaredQueue.length > (suddenDirective.nextState.chatDeclaredQueue?.length ?? 0)
+      ? latestSudden.chatDeclaredQueue
+      : suddenDirective.nextState.chatDeclaredQueue,
+  };
+
   const saved = saveCharacterLifeState({
-    ...state,
+    ...latestState,
     lastSimulatedAt: now.toISOString(),
     profile: nextProfile,
     mood: nextMood,
-    currentStatus: nextCurrentStatus,
-    pendingAnchors: [], // 已在本次补全中织入
+    currentStatus: mergedCurrentStatus,
+    pendingAnchors: survivingPendingAnchors, // 只清空本次已消化的锚点，保留并发新增锚点
     ongoingEvent: nextOngoingEvent?.status === "resolved" ? null : nextOngoingEvent,
+    suddenEventState: mergedSuddenState,
     recentSuddenEventTitles: recentSuddenTitles.slice(-20),
     placePool: Array.from(poolMap.values()).slice(0, 40),
     dislikedPlaces: Array.from(dislikedSet).slice(-30),
@@ -1078,6 +1143,19 @@ async function runLifeSimulationInternal(
     commitments: nextCommitments.slice(0, 30),
     unreachableNotice: nextUnreachableNotice,
   });
+
+  if (suddenDirective.action === "trigger_new" && suddenDirective.tier && suddenDirective.category) {
+    recordCrossSystemRecentIncident(
+      characterId,
+      {
+        tier: suddenDirective.tier,
+        category: suddenDirective.category,
+        title: nextOngoingEvent?.title || normalizedItems.find(i => i.isSuddenEvent)?.title || "突发事件",
+        source: "sudden",
+      },
+      now,
+    );
+  }
 
   // 突发事件 → 情报系统自动联动（调查类事件自动关联/派发真实情报委托，零额外 AI 调用）
   let finalState = saved;

@@ -21,6 +21,7 @@ import { prepareShortTermContext } from "./short-term-assembler";
 import { getCustomStickerExample, getCustomStickerNames } from "./custom-sticker-storage";
 import { previewMessagesForApi, sendLLMRequest, type ChatEngineError } from "./chat-engine";
 import { buildCalendarScheduleMarker, clearGeneratedWeekItems, cloneWeekPlanWithManualEdits, normalizeGeneratedScheduleItems, restoreCalendarWeekItems } from "./calendar-storage";
+import { makeUserEntityId } from "./entity-id";
 import {
   getWeekDates,
   getWeekStartIso,
@@ -186,14 +187,18 @@ async function resolveCalendarAssemblerInput(
   let unifiedRecentItems: import("./short-term-assembler").UnifiedRecentItem[] = [];
   let wbActivationContext = "";
 
+  const targetUserId = userIdentity?.id ? makeUserEntityId(userIdentity.id) : null;
   if (ownerType === "character") {
-    const prepared = prepareShortTermContext(ownerId, "calendar", { history: [] });
+    const prepared = prepareShortTermContext(ownerId, "calendar", {
+      history: [],
+      ...(targetUserId ? { targetUserId } : {}),
+    });
     recentBlocks = prepared.recentBlocks;
     unifiedRecentItems = prepared.unifiedRecentItems;
     wbActivationContext = prepared.wbActivationContext;
     const [coreResults, longResults] = await Promise.all([
-      retrieveCoreMemoriesForPrompt(ownerId, memConfig).catch(() => []),
-      retrieveMemoriesForPrompt(ownerId, wbActivationContext, memConfig).catch(() => []),
+      retrieveCoreMemoriesForPrompt(ownerId, memConfig, { targetUserId }).catch(() => []),
+      retrieveMemoriesForPrompt(ownerId, wbActivationContext, memConfig, { targetUserId }).catch(() => []),
     ]);
     coreMemories = formatCoreMemories(coreResults);
     longTermMemories = formatLongTermMemories(longResults);
@@ -207,6 +212,7 @@ async function resolveCalendarAssemblerInput(
     worldBooks,
     regexes,
     userIdentity,
+    targetUserId,
     appId: "calendar",
     scheduleSummary,
     coreMemories,

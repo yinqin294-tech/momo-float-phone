@@ -798,6 +798,17 @@ export function buildCharacterLifeContextForPrompt(
   options?: {
     ignoreLinkSwitch?: boolean;
     compact?: boolean;
+    /** 当前对话目标主用户 ID（裸 ID 或 user:<id>），用于阻止同居信息跨户泄露 */
+    targetUserId?: string | null;
+    /** 可选：已计算好的同居在场判定（与日程引擎保持一致） */
+    cohabitingPresence?: {
+      cohabiting: boolean;
+      boundUserId: string | null;
+      boundUserName: string;
+      isHomeWithCharacter: boolean;
+      awayLocation?: string;
+      awaySnippet?: string;
+    };
   },
 ): string {
   if (!options?.ignoreLinkSwitch && !isCalendarLinkedToApps()) return "";
@@ -854,29 +865,38 @@ export function buildCharacterLifeContextForPrompt(
     if (state.ongoingEvent && state.ongoingEvent.status === "active") {
       lines.push(`未处理完的进行中事件：${state.ongoingEvent.title}——${state.ongoingEvent.summary}（悬念/待办：${state.ongoingEvent.pendingThread}）`);
     }
-    if (state.lifeImprints && state.lifeImprints.length > 0) {
+    if (Array.isArray(state.lifeImprints) && state.lifeImprints.length > 0) {
       lines.push(`近期人生烙印（行为/态度微调，不改变核心性格）：${state.lifeImprints.map(i => i.text).join("；")}`);
     }
     lines.push("【聊天突发事件硬约束】普通聊天中严禁角色自行宣布新的中波折或大事件（如重病、裁员、车祸等）；只允许自然提及日常小状况，或延续上方已有的进行中事件。");
-
-    if (Array.isArray(state.lifeImprints) && state.lifeImprints.length > 0) {
-      lines.push(`经历留下的行为习惯微调（人生烙印，不违背核心人设）：${state.lifeImprints.map(i => i.text).join("；")}`);
-    }
-
-    lines.push("【聊天事件纪律】普通聊天中不要自行宣布新的重大/中等突发事件（如突然住院、裁员、车祸等），只可聊日常小状况或延续上方进行中的事件。");
 
     if (state.profile.cohabiting) {
       const identities = loadUserIdentities();
       const cfg = loadBindingConfig();
       const cb = cfg.characterBindings.find(b => b.characterId === characterId);
-      const boundId = cb?.appOverrides?.chat?.userIdentityId
+      const boundId = options?.cohabitingPresence?.boundUserId
+        || cb?.appOverrides?.chat?.userIdentityId
         || cb?.defaults?.userIdentityId
         || cb?.appOverrides?.calendar?.userIdentityId
         || cfg.appDefaults?.chat?.userIdentityId
         || cfg.globalDefaults?.userIdentityId
         || identities[0]?.id;
-      const boundName = identities.find(u => u.id === boundId)?.name?.trim() || "用户";
-      lines.push(`生活关系：目前与「${boundName}」同居，居家时段若对方未明确外出，默认${boundName}在家并自然作为生活环境的一部分（仅限${boundName}，不涉及其他用户）。`);
+      const rawTargetUid = options?.targetUserId
+        ? options.targetUserId.replace(/^user:/, "").trim()
+        : null;
+      // 多用户隔离：仅当当前对话用户与同居绑定用户一致（或未指定目标用户）时才注入同居语境，防止跨户泄露同居对象姓名
+      const allowCohabitationHint = !rawTargetUid || !boundId || rawTargetUid === boundId;
+      if (allowCohabitationHint) {
+        const boundName = options?.cohabitingPresence?.boundUserName
+          || identities.find(u => u.id === boundId)?.name?.trim()
+          || "用户";
+        if (options?.cohabitingPresence && !options.cohabitingPresence.isHomeWithCharacter) {
+          const awayHint = options.cohabitingPresence.awayLocation || options.cohabitingPresence.awaySnippet || "暂不在家";
+          lines.push(`生活关系：目前与「${boundName}」同居，但${boundName}当前明确外出（${awayHint}），居家时段按独处状态处理。`);
+        } else {
+          lines.push(`生活关系：目前与「${boundName}」同居，居家时段若对方未明确外出，默认${boundName}在家并自然作为生活环境的一部分（仅限${boundName}，不涉及其他用户）。`);
+        }
+      }
     }
 
     if (!options?.compact) {

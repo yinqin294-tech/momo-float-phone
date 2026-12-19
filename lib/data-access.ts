@@ -109,6 +109,8 @@ export type ScopedRecordLike = {
     fallbackCharacterId?: string | null;
     fallbackCharacterIds?: ReadonlyArray<string> | null;
     fallbackAppId?: string;
+    /** 明确无用户参与方的记录（如围观群）禁止走旧数据默认绑定用户兜底 */
+    disableLegacyOwnerFallback?: boolean;
 };
 
 export type ResolvedParticipants = {
@@ -218,7 +220,7 @@ export function resolveRecordParticipants(record: ScopedRecordLike): ResolvedPar
     ]);
 
     let isLegacyFallback = false;
-    if (ownerUserIds.length === 0) {
+    if (ownerUserIds.length === 0 && !record.disableLegacyOwnerFallback) {
         // 阶段 A/B 旧数据兜底：无主用户归属时归到关联角色的默认绑定用户
         const allChars = Array.from(new Set([
             ...extractCharacterIdsFromParticipants(participantIds),
@@ -435,7 +437,7 @@ export function buildSessionScope(session: ChatSession): ScopedRecordLike {
         }
     }
 
-    // 围观群不含用户参与方
+    // 围观群不含用户参与方（禁止回退补入默认绑定用户，防止角色视角误按其他用户隐私屏蔽）
     if (session.isGroup && session.isSpectator) {
         return {
             participantIds: dedupeEntityIds(explicitParticipants.filter(id => {
@@ -445,6 +447,7 @@ export function buildSessionScope(session: ChatSession): ScopedRecordLike {
             ownerUserIds: [],
             fallbackCharacterIds: fallbackChars,
             fallbackAppId: "group_chat",
+            disableLegacyOwnerFallback: true,
         };
     }
 
