@@ -1904,6 +1904,7 @@ export async function buildChatPromptMessages(
     preset: PresetConfig | null;
     regexes: RegexConfig[];
     userIdentity: ReturnType<typeof resolveUserIdentity>;
+    targetUserEntityId: string | null;
     toolsEnabled: boolean;
     coverRequest?: CoverRequest;
 }> {
@@ -2220,7 +2221,7 @@ export async function buildChatPromptMessages(
     }
     appendEmptyGenerateGuardMessage(llmMessages, config, historyForPrompt);
 
-    return { llmMessages, character, config, preset, regexes, userIdentity, toolsEnabled, coverRequest };
+    return { llmMessages, character, config, preset, regexes, userIdentity, targetUserEntityId, toolsEnabled, coverRequest };
 }
 
 export type ChatCompletionCallbacks = {
@@ -2782,6 +2783,37 @@ export async function generateChatCompletion(
     }
 }
 
+function schedulePostReplyMemorySummarization(
+    sessionId: string,
+    characterId: string,
+    characterName: string,
+    targetUserId: string | null,
+): void {
+    enqueuePostReplyTask({
+        id: `memory-summarize:${characterId}`,
+        dedupeKey: `memory-summarize:${characterId}`,
+        delayMs: 1400,
+        scope: {
+            sessionId,
+            characterId,
+            targetUserId: targetUserId || "",
+        },
+        run: async (scope) => {
+            try {
+                incrementEventCounter(scope.characterId); // user message
+                incrementEventCounter(scope.characterId); // AI reply
+                await maybeRunSummarization(
+                    scope.characterId,
+                    characterName,
+                    scope.targetUserId ? { targetUserId: scope.targetUserId } : undefined,
+                );
+            } catch (err) {
+                console.warn("[ChatEngine] Memory counter/summarization failed:", err);
+            }
+        },
+    });
+}
+
 async function generateChatCompletionCore(
     session: ChatSession,
     history: ChatMessage[],
@@ -2789,7 +2821,7 @@ async function generateChatCompletionCore(
     callbacks: ChatCompletionCallbacks | undefined,
     bailoutRef: ReplyBailoutRef,
 ): Promise<ChatCompletionResult> {
-    const { llmMessages, character, config, preset, regexes, userIdentity, toolsEnabled, coverRequest } = await buildChatPromptMessages(session, history, options);
+    const { llmMessages, character, config, preset, regexes, userIdentity, targetUserEntityId, toolsEnabled, coverRequest } = await buildChatPromptMessages(session, history, options);
     const requestAppTags = mergeAppTags(options?.appTags, options?.promptProfile?.appTags, options?.appId ?? "chat");
 
     // 追问有自己的排期时兜底（followup:key），这里只为普通回复生成挂单。
@@ -2838,7 +2870,7 @@ async function generateChatCompletionCore(
     }
 
     if (toolsEnabled && nativeToolProtocolForConfig(config) && getEnabledTools(options?.appId ?? "chat").length > 0) {
-        return generateNativeChatCompletion({
+        const nativeResult = await generateNativeChatCompletion({
             session,
             llmMessages,
             character,
@@ -2851,6 +2883,8 @@ async function generateChatCompletionCore(
             bailoutRef,
             coverRequest,
         });
+        schedulePostReplyMemorySummarization(session.id, character.id, character.name, targetUserEntityId);
+        return nativeResult;
     }
 
     // ── Tool calling loop with real-time callbacks ──
@@ -3149,30 +3183,8 @@ async function generateChatCompletionCore(
     }
 
     // Memory: 通过回复后错峰队列延迟执行，避免与回复渲染同帧并发引发 iOS 内存峰值
-    // 入队瞬间锁定 sessionId / characterId / targetUserId，防止延迟窗口内切会话或切用户串户
-    const lockedSessionId = session.id;
-    const lockedCharacterId = character.id;
-    const lockedCharacterName = character.name;
-    const lockedTargetUserId = (session as { userId?: string }).userId || "";
-    enqueuePostReplyTask({
-        id: `memory-summarize:${lockedCharacterId}`,
-        dedupeKey: `memory-summarize:${lockedCharacterId}`,
-        delayMs: 1400,
-        scope: {
-            sessionId: lockedSessionId,
-            characterId: lockedCharacterId,
-            targetUserId: lockedTargetUserId,
-        },
-        run: async (scope) => {
-            try {
-                incrementEventCounter(scope.characterId); // user message
-                incrementEventCounter(scope.characterId); // AI reply
-                await maybeRunSummarization(scope.characterId, lockedCharacterName);
-            } catch (err) {
-                console.warn("[ChatEngine] Memory counter/summarization failed:", err);
-            }
-        },
-    });
+    // 入队瞬间锁定 sessionId / characterId / targetUserEntityId，防止延迟窗口内切会话或切用户串户
+    schedulePostReplyMemorySummarization(session.id, character.id, character.name, targetUserEntityId);
 
     return { parts, coverChange };
 }

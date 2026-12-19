@@ -37,7 +37,8 @@ const summarizingSet = new Set<string>();
  */
 export async function maybeRunSummarization(
     characterId: string,
-    characterName: string
+    characterName: string,
+    options?: { targetUserId?: string | null },
 ): Promise<void> {
     const config = loadMemoryConfig();
     if (!config.autoSummarizeEnabled) return;
@@ -48,7 +49,7 @@ export async function maybeRunSummarization(
     if (summarizingSet.has(characterId)) return;
     summarizingSet.add(characterId);
     try {
-        await runSummarizationPipeline(characterId, characterName);
+        await runSummarizationPipeline(characterId, characterName, options);
     } finally {
         summarizingSet.delete(characterId);
     }

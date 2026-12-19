@@ -7,7 +7,7 @@ import type { RegexConfig } from "./settings-types";
 import { stripHallucinatedTimestamps } from "./llm-provider-adapter";
 import { MacroEngine } from "./macro-engine";
 import { getActiveAppTags } from "./content-tag-utils";
-import { loadChatMessages, loadChatSessions, reindexSessionMessageOrdersByTime } from "./chat-storage";
+import { clearFollowUpSchedule, loadChatMessages, loadChatSessions, reindexSessionMessageOrdersByTime } from "./chat-storage";
 import { hasAccountPushSubscription } from "./push-client";
 import { isPersonalPushCloudActive, loadPersonalPushCloudState, personalPushFetch } from "./personal-push-cloud";
 import { removeTimedWakeSchedule } from "./timed-wake-storage";
@@ -189,7 +189,21 @@ export async function consumeServerOutbox(options?: { silent?: boolean; force?: 
 
                     const followUpIndex = typeof meta.followUpIndex === "number" ? meta.followUpIndex : undefined;
                     const existingMessages = loadChatMessages(sessionId);
-                    if (followUpIndex && existingMessages.some(m => m.role === "assistant" && m.followUpIndex === followUpIndex)) {
+                    // 仅在「最近一条用户消息之后」的当前追问链内去重：
+                    // 每次用户回复都会开启新一轮追问（followUpIndex 重新从 1 开始），
+                    // 扫全量历史会把历史上曾经发过的 followUpIndex=1 误判为重复并静默吞掉。
+                    let lastUserIdx = -1;
+                    for (let idx = existingMessages.length - 1; idx >= 0; idx -= 1) {
+                        if (existingMessages[idx].role === "user") {
+                            lastUserIdx = idx;
+                            break;
+                        }
+                    }
+                    const currentFollowUpChain = lastUserIdx >= 0
+                        ? existingMessages.slice(lastUserIdx + 1)
+                        : existingMessages;
+                    if (followUpIndex && currentFollowUpChain.some(m => m.role === "assistant" && m.followUpIndex === followUpIndex)) {
+                        clearFollowUpSchedule(sessionId);
                         clearTimedWakeIfHandled(entry.trigger_key);
                         consumedIds.push(entry.id);
                         if (entry.trigger_key) handledTriggerKeys.add(entry.trigger_key);
@@ -239,6 +253,7 @@ export async function consumeServerOutbox(options?: { silent?: boolean; force?: 
                         { silent: options?.silent !== false, ...(shortcutMarker ? { shortcutMarker } : {}) },
                     );
                     if (hasVisible && newCount < 10) scheduleFollowUp(sessionId, newCount, stateValues);
+                    else if (followUpIndex) clearFollowUpSchedule(sessionId);
                     clearTimedWakeIfHandled(entry.trigger_key);
                     consumedIds.push(entry.id);
                     if (entry.trigger_key) handledTriggerKeys.add(entry.trigger_key);

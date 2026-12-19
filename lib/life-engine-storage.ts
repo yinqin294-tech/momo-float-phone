@@ -370,6 +370,60 @@ export function getActiveUnreachableBlock(
   return { blocked: false, status, pendingCount: 0 };
 }
 
+/**
+ * 判断角色在指定时刻是否因「不可触达 / 睡觉」而不应发出主动消息（追问、冷场重连、定时唤醒、经期关心及对应离线预约）。
+ * 仅在全局日历联动开启、角色生活引擎开启且启用「不可触达时暂缓」时生效；
+ * 若用户对当前时段点击了「跳过等待」（bypassUntil 有效），则不拦截。
+ */
+export function getProactiveScheduleBlock(
+  characterId: string,
+  at = new Date(),
+): {
+  blocked: boolean;
+  untilMs: number | null;
+  reason?: string;
+} {
+  if (!isCalendarLinkedToApps()) {
+    return { blocked: false, untilMs: null };
+  }
+  const state = loadCharacterLifeState(characterId);
+  if (!state.enabled || !state.blockReplyWhenUnreachable) {
+    return { blocked: false, untilMs: null };
+  }
+  const atMs = at.getTime();
+  const isNearNow = Math.abs(atMs - Date.now()) < 60_000;
+  const { status } = resolveEffectiveCurrentStatus(state, at, { persistAutoRecovery: isNearNow });
+  const activeBlock = getActiveScheduleBlockAt(characterId, at);
+  const isSleepingBlock = Boolean(activeBlock && inferActivityState(activeBlock) === "sleeping");
+
+  const bypassUntilMs = state.unreachableNotice.bypassUntil
+    ? new Date(state.unreachableNotice.bypassUntil).getTime()
+    : NaN;
+  const bypassActivity = state.unreachableNotice.bypassActivity;
+  const isManualBypassActive =
+    Number.isFinite(bypassUntilMs) &&
+    atMs < bypassUntilMs &&
+    (!bypassActivity || bypassActivity === (status?.activity || activeBlock?.title));
+
+  if (isManualBypassActive) {
+    return { blocked: false, untilMs: null };
+  }
+
+  if (status?.availability === "unreachable" || isSleepingBlock) {
+    const expectedEndMs = status?.expectedEndAt ? Date.parse(status.expectedEndAt) : NaN;
+    const blockRange = activeBlock ? resolveBlockTimeRangeMs(activeBlock) : null;
+    const untilMs = Number.isFinite(expectedEndMs) && expectedEndMs > atMs
+      ? expectedEndMs
+      : (blockRange && blockRange.endMs > atMs ? blockRange.endMs : null);
+    return {
+      blocked: true,
+      untilMs,
+      reason: status?.activity || activeBlock?.title || (isSleepingBlock ? "睡觉中" : "暂不可触达"),
+    };
+  }
+  return { blocked: false, untilMs: null };
+}
+
 /** 用户在角色不可触达期间发了消息：累加待查看计数。 */
 export function noteUserMessageWhileUnreachable(characterId: string, now = new Date()): void {
   updateCharacterLifeState(characterId, current => ({

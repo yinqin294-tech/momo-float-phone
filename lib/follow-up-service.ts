@@ -33,7 +33,7 @@ import {
 import { loadFollowUpConfig } from "./settings-storage";
 import { parseAIResponse } from "./rich-message-parser";
 import type { ParsedMessagePart } from "./rich-message-parser";
-import { recordChatLifeDecision } from "./life-engine-storage";
+import { getProactiveScheduleBlock, recordChatLifeDecision } from "./life-engine-storage";
 import { proposeScheduleChangeFromInteraction } from "./world-schedule-engine";
 import { getStatusRegionConfig, isCustomStatusRegionActive } from "./chat-status-region";
 import { isKnownStickerLabel } from "./sticker-data";
@@ -53,7 +53,7 @@ import { earn as earnRealAccount } from "./account-settlement";
 import { resolveEffectiveUserAccountId } from "./account-storage";
 import { getCharAccountId, USER_ACCOUNT_ID } from "./account-types";
 import { resolveSessionOwnership } from "./data-access";
-import { resolveDefaultUserIdForCharacter } from "./chat-scope-storage";
+import { getActiveUserEntityId, resolveDefaultUserIdForCharacter } from "./chat-scope-storage";
 import { makeUserEntityId } from "./entity-id";
 import {
     createPendingChatGeneratedImageData,
@@ -112,17 +112,29 @@ const backgroundReplyFiringSet = new Set<string>();
 const backgroundGeneratingSessions = new Set<string>();
 const cancelledBackgroundSessions = new Set<string>();
 const backgroundAbortControllers = new Map<string, AbortController>();
+// 记录因日程「睡觉/不可触达」而撤销过云端兜底的 key，避免轮询期间重复发 DELETE
+const blockedBailoutCancelledKeys = new Set<string>();
+
+function isSessionBackgroundBusy(sessionId: string): boolean {
+    return backgroundGeneratingSessions.has(sessionId)
+        || firingSet.has(sessionId)
+        || backgroundReplyFiringSet.has(sessionId);
+}
 
 function beginBackgroundApiRun(sessionId: string): AbortController {
     backgroundAbortControllers.get(sessionId)?.abort();
     const controller = new AbortController();
     backgroundAbortControllers.set(sessionId, controller);
+    cancelledBackgroundSessions.delete(sessionId);
+    backgroundGeneratingSessions.add(sessionId);
     return controller;
 }
 
 function finishBackgroundApiRun(sessionId: string, controller: AbortController | null): void {
     if (controller && backgroundAbortControllers.get(sessionId) === controller) {
         backgroundAbortControllers.delete(sessionId);
+        backgroundGeneratingSessions.delete(sessionId);
+        cancelledBackgroundSessions.delete(sessionId);
     }
 }
 
@@ -259,7 +271,6 @@ export async function requestBackgroundChatReply(sessionId: string): Promise<{ o
     try {
         const latestMessages = loadChatMessages(session.id);
         backgroundController = beginBackgroundApiRun(session.id);
-        backgroundGeneratingSessions.add(session.id);
         window.dispatchEvent(new CustomEvent("followup-started", { detail: { sessionId: session.id } }));
 
         if (session.isGroup) {
@@ -324,8 +335,6 @@ export async function requestBackgroundChatReply(sessionId: string): Promise<{ o
         return { ok: false };
     } finally {
         finishBackgroundApiRun(sessionId, backgroundController);
-        backgroundGeneratingSessions.delete(sessionId);
-        cancelledBackgroundSessions.delete(sessionId);
         backgroundReplyFiringSet.delete(sessionId);
     }
 }
@@ -340,6 +349,10 @@ export function cancelFollowUp(sessionId: string) {
     // If an API call is already in-flight, mark it for cancellation
     if (firingSet.has(sessionId)) {
         cancelledWhileFiring.add(sessionId);
+    }
+    // 用户刚发新消息时，顺带中止仍在飞行中的冷场重连/定时唤醒/经期关心（不动显式后台回复）
+    if (!backgroundReplyFiringSet.has(sessionId) && backgroundGeneratingSessions.has(sessionId)) {
+        cancelBackgroundGeneration(sessionId);
     }
 }
 
@@ -438,13 +451,25 @@ function pollSchedules() {
     try {
         const schedules = loadAllFollowUpSchedules();
         const now = Date.now();
+        const allSessions = schedules.length > 0 ? loadChatSessions() : [];
         for (const sched of schedules) {
             if (sched.fireAt > now) {
                 const remainSec = Math.round((sched.fireAt - now) / 1000);
                 if (remainSec % 10 === 0) console.log(`[FollowUp] Waiting: session=${sched.sessionId}, ${remainSec}s remaining`);
                 continue;
             }
-            if (firingSet.has(sched.sessionId)) continue; // already in-flight
+            if (now < scheduledOutboxGraceUntil) continue;
+            if (isSessionBackgroundBusy(sched.sessionId)) continue; // 同会话已有后台生成在跑
+            const schedSession = allSessions.find(s => s.id === sched.sessionId);
+            const blockKey = `followup:${sched.sessionId}:${sched.count + 1}`;
+            if (schedSession && !schedSession.isGroup && getProactiveScheduleBlock(schedSession.contactId, new Date(now)).blocked) {
+                if (!blockedBailoutCancelledKeys.has(blockKey)) {
+                    blockedBailoutCancelledKeys.add(blockKey);
+                    cancelFollowUpBailout(sched.sessionId, sched.count + 1);
+                }
+                continue;
+            }
+            blockedBailoutCancelledKeys.delete(blockKey);
             console.log(`[FollowUp] Firing now for session=${sched.sessionId}, count=${sched.count}`);
             fireFollowUp(sched); // intentionally not awaited — fire & forget
         }
@@ -462,6 +487,16 @@ function pollTimedWakeSchedules(now: number) {
         if (sched.fireAt > now) continue;
         if (timedWakeFiringSet.has(sched.id)) continue;
         if (now < scheduledOutboxGraceUntil) continue;
+        if (isSessionBackgroundBusy(sched.sessionId)) continue;
+        const blockKey = `timedwake:${sched.id}`;
+        if (getProactiveScheduleBlock(sched.characterId, new Date(now)).blocked) {
+            if (!blockedBailoutCancelledKeys.has(blockKey)) {
+                blockedBailoutCancelledKeys.add(blockKey);
+                cancelBailoutKey(blockKey);
+            }
+            continue;
+        }
+        blockedBailoutCancelledKeys.delete(blockKey);
         console.log(`[TimedWake] Firing now for session=${sched.sessionId}`);
         fireTimedWake(sched);
     }
@@ -482,16 +517,21 @@ function pollMenstrualPeriodCare(now: number) {
     const sessions = loadChatSessions()
         .filter(session => !session.isGroup && !session.chatAccountId && selectedIds.has(session.contactId))
         .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+    const activeUserEntityId = getActiveUserEntityId();
     const latestSessionByCharacter = new Map<string, (typeof sessions)[number]>();
     for (const characterId of selectedIds) {
         const candidates = sessions.filter(s => s.contactId === characterId);
         if (candidates.length === 0) continue;
         const defaultUid = resolveDefaultUserIdForCharacter(characterId, "chat");
-        const expectedOwner = defaultUid ? makeUserEntityId(defaultUid) : null;
+        const expectedOwner = defaultUid ? makeUserEntityId(defaultUid) : activeUserEntityId;
+        // 严格锁定归属用户（仅允许匹配归属用户或无归属历史会话，绝不兜底落入其他用户的会话）
         const ownerMatched = expectedOwner
-            ? candidates.find(s => resolveSessionOwnership(s).ownerUserIds.includes(expectedOwner))
-            : undefined;
-        latestSessionByCharacter.set(characterId, ownerMatched || candidates[0]);
+            ? (candidates.find(s => resolveSessionOwnership(s).ownerUserIds.includes(expectedOwner))
+                ?? candidates.find(s => resolveSessionOwnership(s).ownerUserIds.length === 0))
+            : candidates[0];
+        if (ownerMatched) {
+            latestSessionByCharacter.set(characterId, ownerMatched);
+        }
     }
 
     for (const characterId of selectedIds) {
@@ -500,6 +540,16 @@ function pollMenstrualPeriodCare(now: number) {
         if (!session) continue;
         const firingKey = `${characterId}:${event.cycleKey}`;
         if (periodCareFiringSet.has(firingKey)) continue;
+        if (isSessionBackgroundBusy(session.id)) continue;
+        const blockKey = `periodcare:${characterId}:${event.cycleKey}`;
+        if (getProactiveScheduleBlock(characterId, new Date(now)).blocked) {
+            if (!blockedBailoutCancelledKeys.has(blockKey)) {
+                blockedBailoutCancelledKeys.add(blockKey);
+                cancelBailoutKey(blockKey);
+            }
+            continue;
+        }
+        blockedBailoutCancelledKeys.delete(blockKey);
         console.log(`[PeriodCare] Firing now for session=${session.id}, cycle=${event.cycleKey}`);
         fireMenstrualPeriodCare({
             sessionId: session.id,
@@ -572,7 +622,6 @@ async function fireFollowUp(sched: { sessionId: string; count: number; delaySec?
         // Notify UI that follow-up generation is starting (typing indicator)
         console.log("[FollowUp] Dispatching followup-started for session:", session.id);
         backgroundController = beginBackgroundApiRun(session.id);
-        backgroundGeneratingSessions.add(session.id);
         window.dispatchEvent(new CustomEvent("followup-started", { detail: { sessionId: session.id } }));
 
         // 本地生成期间给本轮兜底预约续命：慢生成不会被服务端误判为"客户端已死"
@@ -592,6 +641,7 @@ async function fireFollowUp(sched: { sessionId: string; count: number; delaySec?
         if (cancelledWhileFiring.has(sched.sessionId) || isBackgroundGenerationCancelled(sched.sessionId)) {
             console.log(`[FollowUp] Cancelled during API call, discarding result for session=${sched.sessionId}`);
             cancelledWhileFiring.delete(sched.sessionId);
+            window.dispatchEvent(new CustomEvent("followup-fired", { detail: { sessionId: sched.sessionId } }));
             return;
         }
 
@@ -623,8 +673,6 @@ async function fireFollowUp(sched: { sessionId: string; count: number; delaySec?
         window.dispatchEvent(new CustomEvent("followup-fired", { detail: { sessionId: sched.sessionId } }));
     } finally {
         finishBackgroundApiRun(sched.sessionId, backgroundController);
-        backgroundGeneratingSessions.delete(sched.sessionId);
-        cancelledBackgroundSessions.delete(sched.sessionId);
         firingSet.delete(sched.sessionId);
         cancelledWhileFiring.delete(sched.sessionId);
     }
@@ -642,7 +690,7 @@ function pollIdleReconnect(now: number) {
 
     for (const rule of loadIdleReconnectRules()) {
         if (idleReconnectFiringSet.has(rule.id)) continue;
-        if (firingSet.has(rule.sessionId)) continue;
+        if (isSessionBackgroundBusy(rule.sessionId)) continue;
         // 追问链正在管这个会话时不叠加打扰
         if (loadAllFollowUpSchedules().some(sched => sched.sessionId === rule.sessionId)) continue;
 
@@ -663,6 +711,15 @@ function pollIdleReconnect(now: number) {
         if (now < nextDueAt) continue;
         if (now < scheduledOutboxGraceUntil) continue;
         if (isWithinPushQuietHours(now)) continue; // 安静时段本地也不打扰，出时段后自然触发
+        const blockKey = `idle:${rule.id}`;
+        if (getProactiveScheduleBlock(rule.characterId, new Date(now)).blocked) {
+            if (!blockedBailoutCancelledKeys.has(blockKey)) {
+                blockedBailoutCancelledKeys.add(blockKey);
+                void cancelBailoutPrefix(`idle:${rule.id}:`);
+            }
+            continue;
+        }
+        blockedBailoutCancelledKeys.delete(blockKey);
 
         console.log(`[IdleReconnect] Firing for session=${rule.sessionId}, idle=${Math.round((now - lastUserAt) / 60000)}min`);
         void fireIdleReconnect(rule, lastUserAt);
@@ -672,6 +729,11 @@ function pollIdleReconnect(now: number) {
 async function fireIdleReconnect(rule: IdleReconnectRule, lastUserAt: number) {
     idleReconnectFiringSet.add(rule.id);
     let backgroundController: AbortController | null = null;
+    const suppressAfterCancel = () => {
+        const intervalMs = Math.max(1, rule.intervalMinutes) * 60_000;
+        const suppressed = suppressIdleReconnectUntil(rule.id, Date.now() + intervalMs);
+        if (suppressed) void armIdleReconnectBailout(suppressed);
+    };
     try {
         const session = loadChatSessions().find(s => s.id === rule.sessionId);
         if (!session || session.isGroup || session.contactId !== rule.characterId) return;
@@ -683,7 +745,6 @@ async function fireIdleReconnect(rule: IdleReconnectRule, lastUserAt: number) {
         const elapsedMinutes = Math.max(1, Math.round((Date.now() - lastUserAt) / 60000));
 
         backgroundController = beginBackgroundApiRun(session.id);
-        backgroundGeneratingSessions.add(session.id);
         window.dispatchEvent(new CustomEvent("followup-started", { detail: { sessionId: session.id } }));
 
         const rounds = await generateBackgroundCompletionRounds(
@@ -697,9 +758,7 @@ async function fireIdleReconnect(rule: IdleReconnectRule, lastUserAt: number) {
         );
 
         if (isBackgroundGenerationCancelled(session.id)) {
-            const intervalMs = Math.max(1, rule.intervalMinutes) * 60_000;
-            const suppressed = suppressIdleReconnectUntil(rule.id, Date.now() + intervalMs);
-            if (suppressed) void armIdleReconnectBailout(suppressed);
+            suppressAfterCancel();
             window.dispatchEvent(new CustomEvent("followup-fired", { detail: { sessionId: session.id } }));
             return;
         }
@@ -720,6 +779,7 @@ async function fireIdleReconnect(rule: IdleReconnectRule, lastUserAt: number) {
         if (refreshed) void armIdleReconnectBailout(refreshed);
     } catch (error: unknown) {
         if (isAbortLikeError(error) || isBackgroundGenerationCancelled(rule.sessionId)) {
+            suppressAfterCancel();
             window.dispatchEvent(new CustomEvent("followup-fired", { detail: { sessionId: rule.sessionId } }));
             return;
         }
@@ -727,8 +787,6 @@ async function fireIdleReconnect(rule: IdleReconnectRule, lastUserAt: number) {
         window.dispatchEvent(new CustomEvent("followup-fired", { detail: { sessionId: rule.sessionId } }));
     } finally {
         finishBackgroundApiRun(rule.sessionId, backgroundController);
-        backgroundGeneratingSessions.delete(rule.sessionId);
-        cancelledBackgroundSessions.delete(rule.sessionId);
         idleReconnectFiringSet.delete(rule.id);
     }
 }
@@ -750,7 +808,6 @@ async function fireTimedWake(sched: TimedWakeSchedule) {
 
         console.log("[TimedWake] Dispatching followup-started for session:", session.id);
         backgroundController = beginBackgroundApiRun(session.id);
-        backgroundGeneratingSessions.add(session.id);
         window.dispatchEvent(new CustomEvent("followup-started", { detail: { sessionId: session.id } }));
 
         // 用户创建的定时只提供沉默时长语境；角色工具约的保留"你当时想着"视角。
@@ -800,8 +857,6 @@ async function fireTimedWake(sched: TimedWakeSchedule) {
         window.dispatchEvent(new CustomEvent("followup-fired", { detail: { sessionId: sched.sessionId } }));
     } finally {
         finishBackgroundApiRun(sched.sessionId, backgroundController);
-        backgroundGeneratingSessions.delete(sched.sessionId);
-        cancelledBackgroundSessions.delete(sched.sessionId);
         timedWakeFiringSet.delete(sched.id);
     }
 }
@@ -825,7 +880,6 @@ async function fireMenstrualPeriodCare(input: {
 
         console.log("[PeriodCare] Dispatching followup-started for session:", session.id);
         backgroundController = beginBackgroundApiRun(session.id);
-        backgroundGeneratingSessions.add(session.id);
         window.dispatchEvent(new CustomEvent("followup-started", { detail: { sessionId: session.id } }));
 
         const rounds = await generateBackgroundCompletionRounds(
@@ -877,8 +931,6 @@ async function fireMenstrualPeriodCare(input: {
         window.dispatchEvent(new CustomEvent("followup-fired", { detail: { sessionId: input.sessionId } }));
     } finally {
         finishBackgroundApiRun(input.sessionId, backgroundController);
-        backgroundGeneratingSessions.delete(input.sessionId);
-        cancelledBackgroundSessions.delete(input.sessionId);
         periodCareFiringSet.delete(firingKey);
     }
 }

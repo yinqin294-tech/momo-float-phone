@@ -28,6 +28,10 @@ import {
     type IdleReconnectRule,
 } from "./idle-reconnect-storage";
 import { loadCharacters } from "./character-storage";
+import { getActiveUserEntityId, resolveDefaultUserIdForCharacter } from "./chat-scope-storage";
+import { resolveSessionOwnership } from "./data-access";
+import { makeUserEntityId } from "./entity-id";
+import { getProactiveScheduleBlock } from "./life-engine-storage";
 import type { RegexConfig } from "./settings-types";
 import type { LLMMessage } from "./llm-prompt-assembler";
 
@@ -262,9 +266,14 @@ export async function armFollowUpBailout(
     if (!bailoutEnabled()) return;
     try {
         if (!(await hasAccountPushSubscription())) return;
-        if (isWithinPushQuietHours(fireAt + FOLLOWUP_BAILOUT_GRACE_MS)) return; // 安静时段不打扰
+        const targetExecuteMs = fireAt + FOLLOWUP_BAILOUT_GRACE_MS;
+        if (isWithinPushQuietHours(targetExecuteMs)) return; // 安静时段不打扰
         const session = loadChatSessions().find(s => s.id === sessionId);
         if (!session || session.isGroup) return; // 第一期只覆盖单聊追问
+        if (getProactiveScheduleBlock(session.contactId, new Date(targetExecuteMs)).blocked) {
+            cancelFollowUpBailout(sessionId, prevCount + 1);
+            return;
+        }
         const latestMessages = loadChatMessages(sessionId);
         const count = prevCount + 1;
         const messagesWithHint = buildFollowUpSilenceMessages(session, latestMessages, fireAt);
@@ -314,6 +323,7 @@ export async function armFollowUpBailout(
                         appId: "chat",
                         appTags: ["chat", "text", "followup"],
                         followUpCount: count,
+                        armAt: new Date().toISOString(),
                     },
                 },
             }),
@@ -418,11 +428,24 @@ export async function armIdleReconnectBailout(rule: IdleReconnectRule): Promise<
             rule.lastFiredAt ? rule.lastFiredAt + intervalMs : 0,
             rule.suppressedUntil ?? 0,
         );
-        const fireAt = Math.max(nextDueAt, Date.now() + 30_000);
+        let fireAt = Math.max(nextDueAt, Date.now() + 30_000);
+        const scheduleBlock = getProactiveScheduleBlock(rule.characterId, new Date(fireAt));
+        if (scheduleBlock.blocked) {
+            if (scheduleBlock.untilMs && scheduleBlock.untilMs > fireAt) {
+                fireAt = scheduleBlock.untilMs + 60_000;
+            } else {
+                await cancelBailoutPrefix(`idle:${rule.id}:`);
+                return { ok: false, reason: `触发时间角色处于「${scheduleBlock.reason || "暂不可触达"}」日程中` };
+            }
+        }
         if (isWithinPushQuietHours(fireAt)) {
             // 首发落在安静时段就不挂（本地醒着时会择机触发），存量任务一并清掉
             await cancelBailoutPrefix(`idle:${rule.id}:`);
             return { ok: false, reason: "触发时间落在推送安静时段内" };
+        }
+        if (getProactiveScheduleBlock(rule.characterId, new Date(fireAt)).blocked) {
+            await cancelBailoutPrefix(`idle:${rule.id}:`);
+            return { ok: false, reason: "触发时间角色处于睡觉或暂不可触达日程中" };
         }
 
         const elapsedMinutes = Math.max(1, Math.round((fireAt - lastUserAt) / 60000));
@@ -488,6 +511,11 @@ export async function armTimedWakeBailout(schedule: TimedWakeSchedule): Promise<
         if (isWithinPushQuietHours(schedule.fireAt)) return { ok: false, reason: "触发时间落在推送安静时段内" };
         const session = loadChatSessions().find(s => s.id === schedule.sessionId);
         if (!session || session.isGroup || session.contactId !== schedule.characterId) return { ok: false, reason: "找不到对应的单聊会话" };
+        const wakeBlock = getProactiveScheduleBlock(schedule.characterId, new Date(schedule.fireAt));
+        if (wakeBlock.blocked) {
+            cancelBailoutKey(`timedwake:${schedule.id}`);
+            return { ok: false, reason: `触发时间角色处于「${wakeBlock.reason || "暂不可触达"}」日程中` };
+        }
         const history = loadChatMessages(session.id);
         const elapsedMinutes = resolveTimedWakeElapsedMinutes(schedule, history);
 
@@ -552,14 +580,38 @@ export async function armPeriodCareBailouts(): Promise<void> {
             const executeAtMs = Math.max(fireAt, Date.now() + 10 * 60_000);
             if (isWithinPushQuietHours(executeAtMs)) return;
 
-            const sessions = loadChatSessions()
-                .filter(session => !session.isGroup && config.periodCareCharacterIds.includes(session.contactId))
+            const selectedIds = Array.from(new Set(config.periodCareCharacterIds));
+            const allMainSessions = loadChatSessions()
+                .filter(session => !session.isGroup && !session.chatAccountId && selectedIds.includes(session.contactId))
                 .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
-            const seen = new Set<string>();
-            for (const session of sessions) {
-                if (seen.has(session.contactId)) continue;
-                seen.add(session.contactId);
-                if (hasMenstrualPeriodCareTriggered(session.contactId, event.cycleKey)) continue;
+            const activeUserEntityId = getActiveUserEntityId();
+            for (const characterId of selectedIds) {
+                if (hasMenstrualPeriodCareTriggered(characterId, event.cycleKey)) continue;
+                const candidates = allMainSessions.filter(s => s.contactId === characterId);
+                if (candidates.length === 0) continue;
+                const defaultUid = resolveDefaultUserIdForCharacter(characterId, "chat");
+                const expectedOwner = defaultUid ? makeUserEntityId(defaultUid) : activeUserEntityId;
+                const session = expectedOwner
+                    ? (candidates.find(s => resolveSessionOwnership(s).ownerUserIds.includes(expectedOwner))
+                        ?? candidates.find(s => resolveSessionOwnership(s).ownerUserIds.length === 0))
+                    : candidates[0];
+                if (!session) continue;
+
+                let effectiveExecuteAtMs = executeAtMs;
+                const periodBlock = getProactiveScheduleBlock(characterId, new Date(effectiveExecuteAtMs));
+                if (periodBlock.blocked) {
+                    if (periodBlock.untilMs && periodBlock.untilMs > effectiveExecuteAtMs && !isWithinPushQuietHours(periodBlock.untilMs + 60_000)) {
+                        effectiveExecuteAtMs = periodBlock.untilMs + 60_000;
+                    } else {
+                        cancelBailoutKey(`periodcare:${characterId}:${event.cycleKey}`);
+                        continue;
+                    }
+                }
+                if (getProactiveScheduleBlock(characterId, new Date(effectiveExecuteAtMs)).blocked) {
+                    cancelBailoutKey(`periodcare:${characterId}:${event.cycleKey}`);
+                    continue;
+                }
+
                 const characterName = loadCharacters().find(c => c.id === session.contactId)?.name ?? "小手机";
                 const history = loadChatMessages(session.id);
                 const { llmMessages, config: apiConfig, preset, regexes, userIdentity } = await buildChatPromptMessages(
@@ -576,7 +628,7 @@ export async function armPeriodCareBailouts(): Promise<void> {
                 await postBailoutJob({
                     triggerKey: `periodcare:${session.contactId}:${event.cycleKey}`,
                     kind: "timed_task",
-                    executeAtMs,
+                    executeAtMs: effectiveExecuteAtMs,
                     request,
                     notifyTitle: characterName,
                     shortcutContinuation,
@@ -588,7 +640,7 @@ export async function armPeriodCareBailouts(): Promise<void> {
                         userName: userIdentity?.name ?? "用户",
                         appId: "chat",
                         appTags: ["chat", "text", "period_care"],
-                        armAt: new Date(executeAtMs).toISOString(),
+                        armAt: new Date(effectiveExecuteAtMs).toISOString(),
                         periodCare: { characterId: session.contactId, cycleKey: event.cycleKey },
                     },
                 });
