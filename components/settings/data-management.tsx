@@ -74,6 +74,7 @@ import {
   type StorageOptimizeState,
 } from "@/lib/storage-optimizer";
 import { isAndroidBrowser, isIOSBrowser } from "@/lib/download-utils";
+import { isLowMemoryProtectionEnabled, loadChatAppSettings, saveChatAppSettings } from "@/lib/chat-storage";
 import type { BackupManifest, DataModuleId, DataSnapshot, ImportResult, ModuleStats } from "@/lib/data-management/types";
 
 type PendingImport = {
@@ -303,6 +304,17 @@ function buildRestartMessage(summary: string): string {
 
 export function DataManagement({ onNotice }: DataManagementProps) {
   const [snapshot, setSnapshot] = useState<DataSnapshot | null>(null);
+  const [lowMemoryProtection, setLowMemoryProtection] = useState<boolean>(() => isLowMemoryProtectionEnabled());
+  const chatModuleBytes = useMemo(
+    () => snapshot?.modules.find((m) => m.moduleId === "chat")?.bytes ?? 0,
+    [snapshot],
+  );
+  const handleToggleLowMemoryProtection = (enabled: boolean) => {
+    setLowMemoryProtection(enabled);
+    const current = loadChatAppSettings();
+    saveChatAppSettings({ ...current, lowMemoryProtectionEnabled: enabled });
+    onNotice?.(enabled ? "已开启聊天低内存保护模式（防 iOS 闪退）" : "已关闭聊天低内存保护模式");
+  };
   const [selectedExportModules, setSelectedExportModules] = useState<DataModuleId[]>(ALL_MODULE_IDS);
   const [imageSelection, setImageSelection] = useState<ImageBackupSelection>(DEFAULT_IMAGE_SELECTION);
   const [attachImages, setAttachImages] = useState(false);
@@ -784,6 +796,33 @@ export function DataManagement({ onNotice }: DataManagementProps) {
             >
               {busy === "孤儿素材清理中" ? <><Loader2 size={16} className="animate-spin" /> 清理中…</> : <><Trash2 size={16} /> 清理未引用主题素材</>}
             </button>
+          </div>
+        </div>
+      </div>
+
+      <div className="data-section">
+        <DataSectionTitle>Chat Memory Guard</DataSectionTitle>
+        <div className="menu-group">
+          <div className="menu-item">
+            <DataSettingsIcon icon={ShieldCheck} color={BINDING_ACCENTS.api} />
+            <div className="menu-label-group">
+              <span className="menu-label">聊天低内存保护模式（防 iOS 闪退）</span>
+              <span className="menu-desc">
+                {lowMemoryProtection
+                  ? "已开启：聊天列表 DOM 封顶 80 条（回底自动保留最新 60 条，不删数据库消息）、流式回复 100ms 节流隔离渲染、生成期间临时关闭毛玻璃、回复后重任务错峰执行。"
+                  : "已关闭：聊天室将不限制 DOM 上限且保持全特效渲染。"}
+                {!lowMemoryProtection && chatModuleBytes >= 20 * 1024 * 1024
+                  ? ` 当前聊天数据已达 ${formatBytes(chatModuleBytes)}，强烈建议开启以防止 iOS 闪退。`
+                  : ""}
+              </span>
+            </div>
+            <div className="menu-right">
+              <Toggle
+                checked={lowMemoryProtection}
+                onChange={handleToggleLowMemoryProtection}
+                aria-label="聊天低内存保护模式"
+              />
+            </div>
           </div>
         </div>
       </div>

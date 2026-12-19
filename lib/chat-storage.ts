@@ -485,7 +485,14 @@ export type ChatAppSettings = {
     globalChatUiStyle?: "classic" | "imessage";
     /** 全局美化预设：classic=经典实色，glass=拟态半透玻璃 */
     globalBeautyPreset?: "classic" | "glass";
+    /** 低内存保护模式（默认 true）：限制聊天 DOM 上限、流式节流、生成期关闭毛玻璃并错峰执行重任务，防 iOS 闪退 */
+    lowMemoryProtectionEnabled?: boolean;
 };
+
+export function isLowMemoryProtectionEnabled(settings?: ChatAppSettings): boolean {
+    const s = settings ?? loadChatAppSettings();
+    return s.lowMemoryProtectionEnabled !== false;
+}
 
 // ── 聊天提示音配置 ────────────────────────────────────────────────
 
@@ -622,14 +629,22 @@ function resolvePendingAvatarRecommendation(message: ChatMessage): void {
 
     const session = _sessionsCache.find(item => item.id === message.sessionId);
     if (!session || session.isGroup) return;
-    const legacyRecommendation = [..._messagesCache].reverse().find(item =>
-        item.sessionId === message.sessionId
-        && item.role === "user"
-        && item.mediaType === "image"
-        && item.mediaData?.avatarRecommendationForCharacterId === session.contactId
-        && item.mediaData?.avatarRecommendationStatus === "pending"
-        && Boolean(item.mediaUrl),
-    );
+    // 倒序索引遍历，避免 [..._messagesCache].reverse() 拷贝全量消息数组触发内存峰值
+    let legacyRecommendation: ChatMessage | undefined;
+    for (let i = _messagesCache.length - 1; i >= 0; i -= 1) {
+        const item = _messagesCache[i];
+        if (
+            item.sessionId === message.sessionId
+            && item.role === "user"
+            && item.mediaType === "image"
+            && item.mediaData?.avatarRecommendationForCharacterId === session.contactId
+            && item.mediaData?.avatarRecommendationStatus === "pending"
+            && Boolean(item.mediaUrl)
+        ) {
+            legacyRecommendation = item;
+            break;
+        }
+    }
     const recommendation = legacyRecommendation
         || findUserAvatarChangeIntent(_messagesCache, message.sessionId, session.contactId)?.image;
     if (!recommendation) return;

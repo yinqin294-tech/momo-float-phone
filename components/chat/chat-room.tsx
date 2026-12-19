@@ -87,7 +87,9 @@ import { cancelBailoutKey } from "@/lib/push-bailout-client";
 import { PENDING_REPLY_PREFIX } from "@/lib/friend-request-engine";
 import type { UserIdentity } from "@/components/settings/user-identity";
 import { AlertCircle, Blocks, Bookmark, Check, FileSignature, Trash2, User, ChevronLeft, ChevronRight, Clapperboard, Clock, Gift, Languages, Loader2, MessageCircle, MoreHorizontal, PhoneCall, X } from "lucide-react";
-import { setDebugChatState } from "@/lib/debug-store";
+import { setDebugChatState, clearDebugChatState } from "@/lib/debug-store";
+import { ChatStreamPreview, updateChatStreamPreview, clearChatStreamPreview } from "./chat-stream-preview";
+import { enqueuePostReplyTask } from "@/lib/post-reply-queue";
 import { SessionCustomCSS } from "@/components/ui/session-custom-css";
 import { setChatActive } from "@/lib/music-action-queue";
 import { getMusicControlBridge } from "@/lib/music-control-bridge";
@@ -99,7 +101,7 @@ import { parseActionTags } from "@/lib/action-parser";
 import { kvGet, kvSet, kvRemove } from "@/lib/kv-db";
 import { creditWalletBalance, payWithWalletBalance } from "@/lib/wallet-storage";
 import { ACCOUNT_NOTICE_EVENT, resolveEffectiveUserAccountId, type AccountNoticeDetail } from "@/lib/account-storage";
-import { resolveSessionTargetOwnerEntityId } from "@/lib/chat-storage";
+import { resolveSessionTargetOwnerEntityId, isLowMemoryProtectionEnabled } from "@/lib/chat-storage";
 import {
     createCharPayForMeRequest,
     executeCharCancelOrderProposal,
@@ -1308,12 +1310,9 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
     const [offlineVisibleCount, setOfflineVisibleCount] = useState(OFFLINE_INITIAL_LOAD);
     const [pendingOfflineUserText, setPendingOfflineUserText] = useState("");
     const [isOfflineGenerating, setIsOfflineGenerating] = useState(false);
-    // 流式生成预览：线上（单聊/群聊）与线下各一份，生成中实时刷新，结束后清空
-    const [streamPreview, setStreamPreview] = useState<null | {
-        /** 单聊：按空行定型的分段气泡列表，最后一段在打字 */
-        texts?: string[];
-        parts?: { characterId: string; characterName: string; texts: string[] }[];
-    }>(null);
+    // 低内存保护模式开关（默认开启）：限制 DOM 封顶、流式节流、生成期关闭毛玻璃
+    const [lowMemoryProtection, setLowMemoryProtection] = useState(() => isLowMemoryProtectionEnabled());
+    // 线上流式生成预览已抽离到独立外部 store（ChatStreamPreview），避免每 16ms 带动 ChatRoom 整页重绘
     const [offlineStreamPreview, setOfflineStreamPreview] = useState<null | { content: string; summary: string }>(null);
     const streamAccumRef = useRef("");
     const offlineStreamAccumRef = useRef("");
@@ -1453,6 +1452,7 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
             const latest = loadChatAppSettings();
             setEnterToSendEnabled(latest.enterToSendEnabled === true);
             setStoryEntryEnabled(latest.storyAsOfflineMode === true);
+            setLowMemoryProtection(isLowMemoryProtectionEnabled(latest));
             setChatAppSettingsRevision(value => value + 1);
         };
         window.addEventListener(CHAT_APP_SETTINGS_UPDATED_EVENT, syncEnterToSend);
@@ -2637,13 +2637,49 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
         });
     }, []);
     useLayoutEffect(() => {
-        if (!streamPreview && !offlineStreamPreview) return;
+        if (!offlineStreamPreview) return;
         followStreamScroll();
-    }, [streamPreview, offlineStreamPreview, offlineMode, followStreamScroll]);
+    }, [offlineStreamPreview, offlineMode, followStreamScroll]);
 
-    // 卸载时清理挂起的流式预览 rAF 帧，防止切会话后回调残留触发 setState
+    // 低内存保护模式：当列表 DOM 超过 80 条且用户滑回底部（距底 ≤ 120px）时，自动裁剪为最新 60 条并重设 hasMore=true
+    const LOW_MEMORY_DOM_CAP = 80;
+    const LOW_MEMORY_TRIM_KEEP = 60;
+    const trimVisibleMessagesIfNeeded = useCallback(() => {
+        if (!lowMemoryProtection) return;
+        if (!isNearBottomRef.current) return;
+        if (visibleMessagesRef.current.length <= LOW_MEMORY_DOM_CAP) return;
+        const trimmed = visibleMessagesRef.current.slice(-LOW_MEMORY_TRIM_KEEP);
+        visibleMessagesRef.current = trimmed;
+        hasMoreRef.current = true;
+        setHasMore(true);
+        setMessages(trimmed);
+    }, [lowMemoryProtection]);
+
+    useEffect(() => {
+        const el = scrollRef.current;
+        if (!el || !lowMemoryProtection) return;
+        let trimTimer: ReturnType<typeof setTimeout> | null = null;
+        const onScrollTrim = () => {
+            if (!isNearBottomRef.current) return;
+            if (visibleMessagesRef.current.length <= LOW_MEMORY_DOM_CAP) return;
+            if (trimTimer !== null) clearTimeout(trimTimer);
+            trimTimer = setTimeout(() => {
+                trimTimer = null;
+                trimVisibleMessagesIfNeeded();
+            }, 220);
+        };
+        el.addEventListener("scroll", onScrollTrim, { passive: true });
+        return () => {
+            el.removeEventListener("scroll", onScrollTrim);
+            if (trimTimer !== null) clearTimeout(trimTimer);
+        };
+    }, [lowMemoryProtection, trimVisibleMessagesIfNeeded]);
+
+    // 卸载/切会话时清理流式预览、调试 store 引用与挂起的 rAF 帧，防止内存滞留
     useEffect(() => {
         return () => {
+            clearChatStreamPreview(session.id);
+            clearDebugChatState();
             if (streamParseFrameRef.current) cancelAnimationFrame(streamParseFrameRef.current);
             if (offlineStreamFrameRef.current) cancelAnimationFrame(offlineStreamFrameRef.current);
             if (streamFollowRef.current) cancelAnimationFrame(streamFollowRef.current);
@@ -3137,54 +3173,74 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                 }
             }
             if (isCalendarLinkedToApps()) {
-                if (groupLifeStatusUpdate) {
-                    recordChatLifeDecision(r.characterId, groupLifeStatusUpdate);
-                }
-                const groupChange = groupScheduleChangeProposal ?? groupLifeStatusUpdate;
-                if (groupChange?.activity) {
-                    proposeScheduleChangeFromInteraction({
-                        characterId: r.characterId,
-                        source: "chat",
-                        activity: groupChange.activity,
-                        location: groupChange.location,
-                        availability: groupChange.availability,
-                        durationMinutes: groupChange.durationMinutes,
-                        note: groupScheduleChangeProposal?.note,
-                    });
-                }
-                const remindersToSave = [...(groupCalendarReminders || [])];
-                if (groupCommitmentUpdate?.kind === "once" && groupCommitmentUpdate.targetDate) {
-                    remindersToSave.push({
-                        date: groupCommitmentUpdate.targetDate,
-                        startTime: "10:00",
-                        endTime: "11:30",
-                        title: groupCommitmentUpdate.title,
-                        location: "",
-                    });
-                }
-                if (remindersToSave.length > 0) {
-                    const targetIds = (session.participantIds || [r.characterId]).filter(Boolean);
-                    const count = recordCalendarRemindersFromInteraction({
-                        characterIds: targetIds,
-                        reminders: remindersToSave,
-                        source: "group_chat",
-                        alsoWriteUserCalendar: true,
-                        sourceLabel: `群聊「${session.groupName || "群聊"}」约定`,
-                    });
-                    for (const cid of targetIds) {
-                        for (const rem of remindersToSave) {
-                            upsertLifeCommitment(cid, {
-                                kind: "once",
-                                title: rem.title,
-                                targetDate: rem.date,
-                                detail: rem.location ? `地点：${rem.location}` : undefined,
+                // 群聊回复后的日程/备忘录重活入错峰队列，并锁定当次回复的 sessionId / characterId / targetUserId
+                const lockedGroupSessionId = session.id;
+                const lockedGroupCharId = r.characterId;
+                const lockedGroupTargetUserId = resolveSessionTargetOwnerEntityId(session) || currentUserId || "";
+                const lockedGroupName = session.groupName || "群聊";
+                const lockedParticipantIds = [...(session.participantIds || [r.characterId])].filter(Boolean);
+                const lockedLifeStatus = groupLifeStatusUpdate;
+                const lockedScheduleProposal = groupScheduleChangeProposal;
+                const lockedCalendarReminders = [...(groupCalendarReminders || [])];
+                const lockedCommitment = groupCommitmentUpdate;
+                enqueuePostReplyTask({
+                    id: `group-calendar-sync:${lockedGroupSessionId}:${lockedGroupCharId}`,
+                    delayMs: 1200,
+                    scope: {
+                        sessionId: lockedGroupSessionId,
+                        characterId: lockedGroupCharId,
+                        targetUserId: lockedGroupTargetUserId,
+                    },
+                    run: (scope) => {
+                        if (lockedLifeStatus) {
+                            recordChatLifeDecision(scope.characterId, lockedLifeStatus);
+                        }
+                        const groupChange = lockedScheduleProposal ?? lockedLifeStatus;
+                        if (groupChange?.activity) {
+                            proposeScheduleChangeFromInteraction({
+                                characterId: scope.characterId,
+                                source: "chat",
+                                activity: groupChange.activity,
+                                location: groupChange.location,
+                                availability: groupChange.availability,
+                                durationMinutes: groupChange.durationMinutes,
+                                note: lockedScheduleProposal?.note,
                             });
                         }
-                    }
-                    if (count > 0) {
-                        showChatToast(`📌 已记入日历备忘：${remindersToSave[0].date.slice(5)} ${remindersToSave[0].title}`);
-                    }
-                }
+                        const remindersToSave = [...lockedCalendarReminders];
+                        if (lockedCommitment?.kind === "once" && lockedCommitment.targetDate) {
+                            remindersToSave.push({
+                                date: lockedCommitment.targetDate,
+                                startTime: "10:00",
+                                endTime: "11:30",
+                                title: lockedCommitment.title,
+                                location: "",
+                            });
+                        }
+                        if (remindersToSave.length > 0) {
+                            const count = recordCalendarRemindersFromInteraction({
+                                characterIds: lockedParticipantIds,
+                                reminders: remindersToSave,
+                                source: "group_chat",
+                                alsoWriteUserCalendar: true,
+                                sourceLabel: `群聊「${lockedGroupName}」约定`,
+                            });
+                            for (const cid of lockedParticipantIds) {
+                                for (const rem of remindersToSave) {
+                                    upsertLifeCommitment(cid, {
+                                        kind: "once",
+                                        title: rem.title,
+                                        targetDate: rem.date,
+                                        detail: rem.location ? `地点：${rem.location}` : undefined,
+                                    });
+                                }
+                            }
+                            if (count > 0) {
+                                showChatToast(`📌 已记入日历备忘：${remindersToSave[0].date.slice(5)} ${remindersToSave[0].title}`);
+                            }
+                        }
+                    },
+                });
             }
             const parts = [...stripInvalidStickerParts(rawParts, r.characterId), ...groupShopShareParts];
             let attachedState = false;
@@ -4557,7 +4613,8 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                                         characterName: item.characterName,
                                         texts: splitStreamPreviewSegments(cleanStreamText(item.responseText, { stripXmlTags: streamPreviewTagConfig.online, stripLiterals: streamPreviewTagConfig.stripTexts })),
                                     }));
-                                setStreamPreview({ parts });
+                                updateChatStreamPreview(session.id, { parts }, lowMemoryProtection);
+                                followStreamScroll();
                             });
                         },
                         onTextPart: () => {
@@ -4566,7 +4623,7 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                                 streamParseFrameRef.current = 0;
                             }
                             streamAccumRef.current = "";
-                            setStreamPreview(null);
+                            clearChatStreamPreview(session.id);
                         },
                     },
                     {
@@ -4596,7 +4653,12 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                             streamParseFrameRef.current = window.requestAnimationFrame(() => {
                                 streamParseFrameRef.current = 0;
                                 if (!isCurrentGeneration()) return;
-                                setStreamPreview({ texts: splitStreamPreviewSegments(cleanStreamText(stripForcedStoryPreview(streamAccumRef.current), { stripXmlTags: streamPreviewTagConfig.online, stripLiterals: streamPreviewTagConfig.stripTexts })) });
+                                updateChatStreamPreview(
+                                    session.id,
+                                    { texts: splitStreamPreviewSegments(cleanStreamText(stripForcedStoryPreview(streamAccumRef.current), { stripXmlTags: streamPreviewTagConfig.online, stripLiterals: streamPreviewTagConfig.stripTexts })) },
+                                    lowMemoryProtection,
+                                );
+                                followStreamScroll();
                             });
                         },
                         onTextPart: () => {
@@ -4605,7 +4667,7 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                                 streamParseFrameRef.current = 0;
                             }
                             streamAccumRef.current = "";
-                            setStreamPreview(null);
+                            clearChatStreamPreview(session.id);
                         },
                     },
                 );
@@ -7211,6 +7273,7 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
             {...(bgLoading ? { "data-loading": "" } : {})}
             {...(bgImageResolved ? { "data-has-bg-image": "" } : {})}
             {...(showSettings ? { "data-settings-open": "" } : {})}
+            {...(lowMemoryProtection && (isGenerating || isOfflineGenerating) ? { "data-low-memory-generating": "true" } : {})}
             onPointerDown={(e) => {
                 const target = e.target as HTMLElement;
                 if (showHeaderCallMenu && !target.closest(".imessage-header-call-control")) {
@@ -8106,57 +8169,23 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                         </div>
                     );
                 })}
-                {/* 流式生成预览：生成中实时显示原文增量，结束后由正式消息替换 */}
-                {!offlineMode && streamPreview && (
-                    <div className="chat-stream-preview" data-ui="stream-preview">
-                        {session.isGroup && streamPreview.parts && streamPreview.parts.length > 0 ? (
-                            /* 按空行定型：写完的段落立即成为独立气泡（与最终拆条同规则），只有最后一段带光标打字 */
-                            streamPreview.parts.map((part, i) => {
-                                const senderChar = groupCharMap.get(part.characterId) || character;
-                                const isLastPart = i === (streamPreview.parts?.length ?? 0) - 1;
-                                return part.texts.map((segText, j) => {
-                                    const isTyping = isLastPart && j === part.texts.length - 1;
-                                    return (
-                                        <div key={`stream-${part.characterId}-${i}-${j}`} className="chat-msg-wrapper" data-role="assistant">
-                                            <div className="chat-msg-avatar flex flex-col items-center gap-1 shrink-0">
-                                                <div className="w-[40px] h-[40px] rounded-[20px] bg-[var(--c-input)] overflow-hidden">
-                                                    {resolveChatCharacterAvatar(senderChar) ? <img src={resolveChatCharacterAvatar(senderChar)} className="w-full h-full object-cover" alt="" /> : <ChatFallbackAvatar />}
-                                                </div>
-                                            </div>
-                                            <div className="chat-msg-content-wrap flex flex-col min-w-0 max-w-[70%]">
-                                                <span className="chat-group-sender-name">{part.characterName}</span>
-                                                <div className="chat-bubble-role-assistant chat-stream-bubble break-words rounded-md px-3 py-2">
-                                                    {/* 流式预览用轻量 pre-wrap 渲染：避免每帧跑 markdown/双语解析导致闪烁卡顿 */}
-                                                    <div className="chat-stream-text whitespace-pre-wrap break-words">{segText}</div>
-                                                    {isTyping && <span className="chat-stream-cursor" aria-hidden="true" />}
-                                                </div>
-                                            </div>
-                                        </div>
-                                    );
-                                });
-                            })
-                        ) : streamPreview.texts && streamPreview.texts.length > 0 ? (
-                            streamPreview.texts.map((segText, j) => {
-                                const isTyping = j === (streamPreview.texts?.length ?? 0) - 1;
-                                return (
-                                    <div key={`stream-seg-${j}`} className="chat-msg-wrapper" data-role="assistant">
-                                        <div className="chat-msg-avatar flex flex-col items-center gap-1 shrink-0">
-                                            {character && !session.isGroup ? renderCharacterAvatar("chat-avatar-moments-btn w-[40px] h-[40px] rounded-[20px] bg-[var(--c-input)] overflow-hidden") : <div className="w-[40px] h-[40px] rounded-[20px] bg-[var(--c-input)] overflow-hidden">
-                                                {effectiveCharacterAvatar ? <img src={effectiveCharacterAvatar} className="w-full h-full object-cover" alt="" /> : <ChatFallbackAvatar />}
-                                            </div>}
-                                        </div>
-                                        <div className="chat-msg-content-wrap flex flex-col min-w-0 max-w-[70%]">
-                                            <div className="chat-bubble-role-assistant chat-stream-bubble break-words rounded-md px-3 py-2">
-                                                {/* 流式预览用轻量 pre-wrap 渲染：避免每帧跑 markdown/双语解析导致闪烁卡顿 */}
-                                                <div className="chat-stream-text whitespace-pre-wrap break-words">{segText}</div>
-                                                {isTyping && <span className="chat-stream-cursor" aria-hidden="true" />}
-                                            </div>
-                                        </div>
+                {/* 独立隔离的流式生成预览：通过外部 store 订阅，流式吐字期间 ChatRoom 与历史列表 0 重绘 */}
+                {!offlineMode && (
+                    <ChatStreamPreview
+                        sessionId={session.id}
+                        isGroup={session.isGroup}
+                        resolveGroupAvatar={(charId) => resolveChatCharacterAvatar(groupCharMap.get(charId) || character)}
+                        renderSingleAvatar={() =>
+                            character && !session.isGroup
+                                ? renderCharacterAvatar("chat-avatar-moments-btn w-[40px] h-[40px] rounded-[20px] bg-[var(--c-input)] overflow-hidden")
+                                : (
+                                    <div className="w-[40px] h-[40px] rounded-[20px] bg-[var(--c-input)] overflow-hidden">
+                                        {effectiveCharacterAvatar ? <img src={effectiveCharacterAvatar} className="w-full h-full object-cover" alt="" /> : <ChatFallbackAvatar />}
                                     </div>
-                                );
-                            })
-                        ) : null}
-                    </div>
+                                )
+                        }
+                        fallbackAvatar={<ChatFallbackAvatar />}
+                    />
                 )}
                 {/* Scroll anchor: browser keeps this in view when content above changes height */}
                 <div style={{ overflowAnchor: 'auto', height: 1 }} />

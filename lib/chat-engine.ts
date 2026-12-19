@@ -1,6 +1,7 @@
 // lib/chat-engine.ts
 
 import { createSseJsonParser } from "./sse-json";
+import { enqueuePostReplyTask } from "./post-reply-queue";
 import { maybeAppendShortcutCapability } from "./offline-shortcut-capability";
 import { loadCharacters } from "./character-storage";
 import { videoCallActionInstruction } from "./call-action-text";
@@ -3147,16 +3148,31 @@ async function generateChatCompletionCore(
         }
     }
 
-    // Memory: increment event counter + check if summarization needed (non-blocking)
-    (async () => {
-        try {
-            incrementEventCounter(character.id); // user message
-            incrementEventCounter(character.id); // AI reply
-            await maybeRunSummarization(character.id, character.name);
-        } catch (err) {
-            console.warn("[ChatEngine] Memory counter/summarization failed:", err);
-        }
-    })();
+    // Memory: 通过回复后错峰队列延迟执行，避免与回复渲染同帧并发引发 iOS 内存峰值
+    // 入队瞬间锁定 sessionId / characterId / targetUserId，防止延迟窗口内切会话或切用户串户
+    const lockedSessionId = session.id;
+    const lockedCharacterId = character.id;
+    const lockedCharacterName = character.name;
+    const lockedTargetUserId = (session as { userId?: string }).userId || "";
+    enqueuePostReplyTask({
+        id: `memory-summarize:${lockedCharacterId}`,
+        dedupeKey: `memory-summarize:${lockedCharacterId}`,
+        delayMs: 1400,
+        scope: {
+            sessionId: lockedSessionId,
+            characterId: lockedCharacterId,
+            targetUserId: lockedTargetUserId,
+        },
+        run: async (scope) => {
+            try {
+                incrementEventCounter(scope.characterId); // user message
+                incrementEventCounter(scope.characterId); // AI reply
+                await maybeRunSummarization(scope.characterId, lockedCharacterName);
+            } catch (err) {
+                console.warn("[ChatEngine] Memory counter/summarization failed:", err);
+            }
+        },
+    });
 
     return { parts, coverChange };
 }

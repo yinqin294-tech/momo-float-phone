@@ -47,16 +47,71 @@ const QA_LOGS_KEY = "ai_phone_qa_api_logs_v1";
 registerKvMigration(API_LOGS_KEY);
 registerKvMigration(QA_LOGS_KEY);
 
+// 内存缓存 + 延迟异步落盘：避免每次 AI 回复完成瞬间对 8MB 日志做同步 JSON.parse + JSON.stringify + gzip，
+// 消除 iOS WebKit 40-60MB 堆内存尖峰。
+const _logsMemoryCache = new Map<string, DebugInfo[]>();
+const _flushTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const LOG_FLUSH_DELAY_MS = 1800;
+
 function _loadLogs(key: string): DebugInfo[] {
+    const cached = _logsMemoryCache.get(key);
+    if (cached) return cached;
     try {
         const raw = typeof window !== "undefined" ? kvGet(key) : null;
-        if (!raw) return [];
+        if (!raw) {
+            _logsMemoryCache.set(key, []);
+            return _logsMemoryCache.get(key)!;
+        }
         const parsed: unknown = JSON.parse(raw);
-        return Array.isArray(parsed) ? parsed as DebugInfo[] : [];
-    } catch { return []; }
+        const list = Array.isArray(parsed) ? parsed as DebugInfo[] : [];
+        _logsMemoryCache.set(key, list);
+        return list;
+    } catch {
+        _logsMemoryCache.set(key, []);
+        return _logsMemoryCache.get(key)!;
+    }
 }
-function _saveLogs(key: string, logs: DebugInfo[]): void {
-    try { kvSet(key, JSON.stringify(logs)); } catch { /* 日志失败不影响主流程 */ }
+
+function _flushLogsNow(key: string): void {
+    const timer = _flushTimers.get(key);
+    if (timer !== undefined) {
+        clearTimeout(timer);
+        _flushTimers.delete(key);
+    }
+    const logs = _logsMemoryCache.get(key);
+    if (!logs) return;
+    try {
+        kvSet(key, JSON.stringify(logs));
+    } catch { /* 日志失败不影响主流程 */ }
+}
+
+function _scheduleSaveLogs(key: string, logs: DebugInfo[]): void {
+    _logsMemoryCache.set(key, logs);
+    const existing = _flushTimers.get(key);
+    if (existing !== undefined) {
+        clearTimeout(existing);
+    }
+    const timer = setTimeout(() => {
+        _flushTimers.delete(key);
+        _flushLogsNow(key);
+    }, LOG_FLUSH_DELAY_MS);
+    _flushTimers.set(key, timer);
+}
+
+if (typeof window !== "undefined") {
+    const flushAllPendingLogs = () => {
+        for (const key of Array.from(_flushTimers.keys())) {
+            _flushLogsNow(key);
+        }
+    };
+    window.addEventListener("pagehide", flushAllPendingLogs);
+    if (typeof document !== "undefined") {
+        document.addEventListener("visibilitychange", () => {
+            if (document.visibilityState === "hidden") {
+                flushAllPendingLogs();
+            }
+        });
+    }
 }
 
 function truncateForLog(text: string, limit: number): string {
@@ -125,12 +180,28 @@ function trimLogsForStorage(logs: DebugInfo[], maxCount: number, maxSerializedCh
     return newestFirst.reverse();
 }
 
-export function getApiLogs(): DebugInfo[] { return _loadLogs(API_LOGS_KEY); }
-export function clearApiLogs(): void { try { kvRemove(API_LOGS_KEY); } catch { } }
+export function getApiLogs(): DebugInfo[] { return [..._loadLogs(API_LOGS_KEY)]; }
+export function clearApiLogs(): void {
+    const timer = _flushTimers.get(API_LOGS_KEY);
+    if (timer !== undefined) {
+        clearTimeout(timer);
+        _flushTimers.delete(API_LOGS_KEY);
+    }
+    _logsMemoryCache.set(API_LOGS_KEY, []);
+    try { kvRemove(API_LOGS_KEY); } catch { }
+}
 
 /** 工坊专用调用记录（仅工坊 UI 读取，与底层日志完全隔离）。 */
-export function getQaApiLogs(): DebugInfo[] { return _loadLogs(QA_LOGS_KEY); }
-export function clearQaApiLogs(): void { try { kvRemove(QA_LOGS_KEY); } catch { } }
+export function getQaApiLogs(): DebugInfo[] { return [..._loadLogs(QA_LOGS_KEY)]; }
+export function clearQaApiLogs(): void {
+    const timer = _flushTimers.get(QA_LOGS_KEY);
+    if (timer !== undefined) {
+        clearTimeout(timer);
+        _flushTimers.delete(QA_LOGS_KEY);
+    }
+    _logsMemoryCache.set(QA_LOGS_KEY, []);
+    try { kvRemove(QA_LOGS_KEY); } catch { }
+}
 
 /** 追加一条调用日志（id/timestamp 自动生成、超限文本截断），超出数量/体积上限时裁掉最旧的记录。 */
 export function pushApiLog(entry: Omit<DebugInfo, "id" | "timestamp">): void {
@@ -147,6 +218,7 @@ export function pushApiLog(entry: Omit<DebugInfo, "id" | "timestamp">): void {
             id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
             timestamp: new Date().toISOString(),
         });
-        _saveLogs(key, trimLogsForStorage(logs, maxCount, maxSerializedChars));
+        const trimmed = trimLogsForStorage(logs, maxCount, maxSerializedChars);
+        _scheduleSaveLogs(key, trimmed);
     } catch { /* 日志写入失败不影响主流程 */ }
 }

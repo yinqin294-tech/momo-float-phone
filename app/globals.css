@@ -230,3 +230,17 @@
 .story-multi-select-bar button:disabled { opacity: .42; }
 .story-multi-select-bar button.is-danger { color: #b84e4e; }
 .story-multi-select-bar .story-multi-select-icon { width: 36px; padding: 0; color: var(--c-story-text, #594d40); background: transparent; }
+
+/* ── 聊天 APP 低内存保护模式：生成期间临时关闭高耗能毛玻璃与阴影动画，降低 iOS WebKit 显存与合成层峰值 ── */
+[data-low-memory-generating="true"] *,
+[data-low-memory-generating="true"] *::before,
+[data-low-memory-generating="true"] *::after {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+[data-low-memory-generating="true"] .glass-bubble,
+[data-low-memory-generating="true"] .chat-bubble-glass {
+  box-shadow: none !important;
+  transition: none !important;
+}

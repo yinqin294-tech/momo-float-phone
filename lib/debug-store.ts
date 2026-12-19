@@ -26,8 +26,24 @@ const _listeners = new Set<() => void>();
 let _promptSnapshot: DebugPromptSnapshot | null = null;
 const _promptListeners = new Set<() => void>();
 
+// 低内存保护：仅保留最近 40 条消息供调试面板查看，避免全局 store 长期持有旧会话全量消息引用导致无法 GC。
+const DEBUG_CHAT_MAX_MESSAGES = 40;
+
 export function setDebugChatState(s: DebugChatState): void {
-    _state = s;
+    if (s && Array.isArray(s.messages) && s.messages.length > DEBUG_CHAT_MAX_MESSAGES) {
+        _state = {
+            session: s.session,
+            messages: s.messages.slice(-DEBUG_CHAT_MAX_MESSAGES),
+        };
+    } else {
+        _state = s;
+    }
+    _listeners.forEach(fn => fn());
+}
+
+export function clearDebugChatState(): void {
+    if (_state === null) return;
+    _state = null;
     _listeners.forEach(fn => fn());
 }
 
