@@ -4,7 +4,7 @@ import { useState, useEffect, useCallback, useRef, useMemo, memo } from "react";
 import { findCustomStickerByName, resolveCustomStickerUrl } from "@/lib/custom-sticker-storage";
 import { isMediaStoreRef, loadMediaObjectUrl } from "@/lib/media-cache-storage";
 import { getChatImageFromIndexedDB } from "@/lib/chat-asset-storage";
-import { ChatMessage, createOrGetSession, loadChatAppSettings, resolveChatCharacterAvatar, resolveMeetingInviteCardConfig, updateMessageMediaStatus, updateMessageMediaData } from "@/lib/chat-storage";
+import { ChatMessage, createOrGetSession, isLowMemoryProtectionEnabled, loadChatAppSettings, resolveChatCharacterAvatar, resolveMeetingInviteCardConfig, updateMessageMediaStatus, updateMessageMediaData } from "@/lib/chat-storage";
 import { resolveContactCard } from "@/lib/contact-card";
 import { loadCharacters } from "@/lib/character-storage";
 import { CHAT_OPEN_SESSION_EVENT, dispatchOpenAddContact } from "@/lib/chat-notification-events";
@@ -2023,9 +2023,14 @@ function StickerBubble({ msg, characterId }: { msg: ChatMessage; characterId?: s
         // 2. 精确匹配内置表情包时直接走同步渲染，无需语义兜底
         if (findStickerByName(label)) return;
 
-        // 3. 精确匹配不到时，启用表情包语义向量兜底（如角色发「开心」匹配到图集里的「高兴」）
+        // 3. 精确匹配不到时，启用表情包语义向量兜底（如角色发「开心」匹配到图集里的「高兴」）。
+        // 低内存保护模式下，若向量库尚未水合则跳过气泡渲染期的全表向量拉起，避免群聊上屏瞬间暴涨 20-30MB；
+        // 不删除任何向量数据，也不影响用户输入搜表情包或已水合后的语义匹配。
         import("@/lib/sticker-embedding")
-            .then(({ findSemanticStickerForLabel }) => findSemanticStickerForLabel(label, characterId))
+            .then(({ findSemanticStickerForLabel, isStickerEmbeddingsHydrated }) => {
+                if (isLowMemoryProtectionEnabled() && !isStickerEmbeddingsHydrated()) return null;
+                return findSemanticStickerForLabel(label, characterId);
+            })
             .then(async (match) => {
                 if (cancelled || !match) return;
                 if (match.type === "custom") {

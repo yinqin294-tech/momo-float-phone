@@ -7784,3 +7784,16 @@
   border-color: rgba(248, 113, 113, 0.48);
   color: #fecaca;
 }
+
+/* 低内存保护模式：仅关闭消息气泡本体的 backdrop-filter，保留顶栏、底栏与所有其他自定义 CSS 美化 */
+.chat-app .chat-room-wrapper[data-low-memory-mode="true"] .chat-msg-wrapper :is(
+  .bubble,
+  .chat-bubble-role-user,
+  .chat-bubble-role-assistant,
+  .chat-stream-bubble,
+  .chat-quote-reply,
+  .imessage-bubble-surface
+) {
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
+}

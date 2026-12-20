@@ -89,6 +89,7 @@ import { PENDING_REPLY_PREFIX } from "@/lib/friend-request-engine";
 import type { UserIdentity } from "@/components/settings/user-identity";
 import { AlertCircle, Blocks, Bookmark, Check, FileSignature, Trash2, User, ChevronLeft, ChevronRight, Clapperboard, Clock, Gift, Languages, Loader2, MessageCircle, MoreHorizontal, PhoneCall, X } from "lucide-react";
 import { setDebugChatState, clearDebugChatState } from "@/lib/debug-store";
+import { recordBlackbox } from "@/lib/crash-blackbox";
 import { ChatStreamPreview, updateChatStreamPreview, clearChatStreamPreview } from "./chat-stream-preview";
 import { enqueuePostReplyTask } from "@/lib/post-reply-queue";
 import { SessionCustomCSS } from "@/components/ui/session-custom-css";
@@ -2347,8 +2348,9 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
 
     const availableShoppingGifts = useMemo(() => {
         void activeUserRevision;
+        if (richModal !== "gift") return [];
         return loadDeliveredShoppingGifts();
-    }, [messages, activeUserRevision]);
+    }, [richModal, activeUserRevision]);
 
     useEffect(() => {
         setUserIdentity(resolveRoomUserIdentity());
@@ -3236,13 +3238,30 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
         const pendingPersistItems: PendingGroupPersistItem[] = [];
         const queuedForReveal: Array<{ msg: ChatMessage; noticeBody?: string }> = [];
 
+        let totalPersistedCount = 0;
+
         const appendUniqueToState = (items: ChatMessage[]) => {
             if (items.length === 0) return;
+            let didTrim = false;
             msgsSetter(prev => {
                 const existingIds = new Set(prev.map(m => m.id));
                 const nextAdditions = items.filter(m => !existingIds.has(m.id));
-                return nextAdditions.length > 0 ? [...prev, ...nextAdditions] : prev;
+                if (nextAdditions.length === 0) return prev;
+                const merged = [...prev, ...nextAdditions];
+                // 低内存保护：追加新气泡时当场执行 DOM 封顶裁剪（不再等用户手动滑动才裁）
+                if (lowMemoryProtection && isNearBottomRef.current && merged.length > LOW_MEMORY_DOM_CAP) {
+                    didTrim = true;
+                    const trimmed = merged.slice(-LOW_MEMORY_TRIM_KEEP);
+                    visibleMessagesRef.current = trimmed;
+                    return trimmed;
+                }
+                visibleMessagesRef.current = merged;
+                return merged;
             });
+            if (didTrim && !hasMoreRef.current) {
+                hasMoreRef.current = true;
+                setHasMore(true);
+            }
         };
 
         // 一次性批量落盘当前攒好的草稿：1 次 bulkPut、1 次 session 更新、1 次事件广播；
@@ -3251,6 +3270,7 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
             if (pendingPersistItems.length === 0) return;
             const batchSnapshot = pendingPersistItems.splice(0, pendingPersistItems.length);
             const savedList = pushChatMessagesBatch(batchSnapshot.map(item => item.draft));
+            totalPersistedCount += savedList.length;
             for (let i = 0; i < savedList.length; i += 1) {
                 const saved = savedList[i];
                 const meta = batchSnapshot[i];
@@ -3624,8 +3644,12 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
 
         // 本轮全部消息一次性批量落盘（0 逐条写盘风暴）
         flushPendingPersistItems(false);
+        recordBlackbox(
+            "group:save_done",
+            `msgs=${totalPersistedCount},reveal=${queuedForReveal.length},instant=${revealOptions?.instantReveal ? 1 : 0}`,
+        );
 
-        // 前端轻量显现：所有消息已安全落盘，仅用轻量定时器按步展示；
+        // 前端轻量显现：低内存模式下一步合并上屏（避免 5-9 次整页重算与同步回流），普通模式保留按步显现；
         // 绝不再写盘、不再广播事件、不再触发后台列表重绘；即使中途停止也会把已落盘消息补全上屏不丢消息。
         if (queuedForReveal.length > 0) {
             const lastNoticeBody = [...queuedForReveal].reverse().find(item => item.noticeBody)?.noticeBody;
@@ -3660,6 +3684,11 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                 });
             }
         }
+
+        recordBlackbox(
+            "group:render_done",
+            `dom=${visibleMessagesRef.current.length},imgTasks=${imageReplacementTasks.length}`,
+        );
 
         if (imageReplacementTasks.length > 0) {
             await Promise.allSettled(imageReplacementTasks);
@@ -4872,8 +4901,8 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                     },
                 );
                 if (!isCurrentGeneration()) return;
-                // 群聊统一稳态非流式生成 + 一次性批量落盘 + 前端轻量显现
-                await processGroupParts(results, setMessages, generationGuard, roundReasoning, { instantReveal: false });
+                // 群聊统一稳态非流式生成 + 一次性批量落盘；低内存模式一步合并上屏，避免连续多次整页重算与回流
+                await processGroupParts(results, setMessages, generationGuard, roundReasoning, { instantReveal: lowMemoryProtection });
             } else {
                 let capturedReasoning: string | undefined;
                 const cr = await generateChatCompletion(
@@ -7719,6 +7748,7 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
             {...(bgLoading ? { "data-loading": "" } : {})}
             {...(bgImageResolved ? { "data-has-bg-image": "" } : {})}
             {...(showSettings ? { "data-settings-open": "" } : {})}
+            {...(lowMemoryProtection ? { "data-low-memory-mode": "true" } : {})}
             {...(lowMemoryProtection && (isGenerating || isOfflineGenerating) ? { "data-low-memory-generating": "true" } : {})}
             onPointerDown={(e) => {
                 const target = e.target as HTMLElement;

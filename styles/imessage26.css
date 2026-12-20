@@ -3388,6 +3388,16 @@
   backdrop-filter: blur(6px) saturate(112%);
   box-shadow: none;
 }
+/* 低内存保护模式：仅关闭消息气泡本身的 backdrop-filter（消除生成结束瞬间数十个气泡 GPU 模糊层并发建层导致的 iOS 显存尖峰），顶栏/底栏及其他美化全部保留 */
+.chat-room-wrapper.chat-room-wrapper[data-low-memory-mode="true"][data-imessage-private][data-glass-bubbles] :is(
+  .chat-bubble-role-user,
+  .chat-bubble-role-assistant,
+  .chat-stream-bubble,
+  .chat-quote-reply
+) > .imessage-bubble-surface:not(:where(.character-phone-chat, .character-phone-chat *)):not(:where([data-chat-inspection], [data-chat-inspection] *)) {
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
 .chat-room-wrapper[data-imessage-private][data-glass-bubbles] :is(
   .chat-bubble-role-assistant[data-media-type="text"], .chat-stream-bubble,
   .chat-bubble-role-assistant[data-media-type="audio"], .chat-quote-message-assistant .chat-quote-reply

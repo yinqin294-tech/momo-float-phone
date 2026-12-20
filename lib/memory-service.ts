@@ -14,6 +14,10 @@ export type RetrieveMemoriesOptions = {
     targetUserId?: string | null;
     /** 仅特殊管理视图使用：显式跳过跨用户隔离过滤 */
     bypassUserIsolation?: boolean;
+    /** 群聊共享查询向量：传入懒计算函数或已有向量，避免 N 个成员各自发 N 次 Embedding HTTP 请求 */
+    resolveQueryEmbedding?: () => Promise<number[] | null>;
+    /** 向量请求超时（毫秒），默认 8000ms */
+    embeddingTimeoutMs?: number;
 };
 
 /**
@@ -58,10 +62,14 @@ export async function retrieveMemoriesForPrompt(
     // Strategy 2: vector recall enabled + embedding API configured → vector search, fill by relevance
     const embeddingApiConfig = config.vectorRecallEnabled ? resolveAuxiliaryApiConfig("embeddingApiConfigId") : null;
     if (embeddingApiConfig && resolveEmbeddingModel(embeddingApiConfig)) {
-        const queryEmbedding = await generateEmbedding(currentContext, embeddingApiConfig);
-        if (queryEmbedding) {
-            const withEmbeddings = longTermEntries.filter(m => m.embedding && m.embedding.length > 0);
-            if (withEmbeddings.length > 0) {
+        const withEmbeddings = longTermEntries.filter(m => m.embedding && m.embedding.length > 0);
+        if (withEmbeddings.length > 0) {
+            const queryEmbedding = options?.resolveQueryEmbedding
+                ? await options.resolveQueryEmbedding()
+                : await generateEmbedding(currentContext, embeddingApiConfig, {
+                    timeoutMs: options?.embeddingTimeoutMs ?? 6000,
+                });
+            if (queryEmbedding) {
                 const scored = withEmbeddings.map(entry => ({
                     entry,
                     score: cosineSimilarity(queryEmbedding, entry.embedding!),
@@ -166,10 +174,14 @@ export async function retrieveCharacterMemoriesBundle(
         } else {
             const embeddingApiConfig = config.vectorRecallEnabled ? resolveAuxiliaryApiConfig("embeddingApiConfigId") : null;
             if (embeddingApiConfig && resolveEmbeddingModel(embeddingApiConfig)) {
-                const queryEmbedding = await generateEmbedding(currentContext, embeddingApiConfig);
-                if (queryEmbedding) {
-                    const withEmbeddings = rawLongTermEntries.filter(m => m.embedding && m.embedding.length > 0);
-                    if (withEmbeddings.length > 0) {
+                const withEmbeddings = rawLongTermEntries.filter(m => m.embedding && m.embedding.length > 0);
+                if (withEmbeddings.length > 0) {
+                    const queryEmbedding = options?.resolveQueryEmbedding
+                        ? await options.resolveQueryEmbedding()
+                        : await generateEmbedding(currentContext, embeddingApiConfig, {
+                            timeoutMs: options?.embeddingTimeoutMs ?? 6000,
+                        });
+                    if (queryEmbedding) {
                         const scored = withEmbeddings.map(entry => ({
                             entry,
                             score: cosineSimilarity(queryEmbedding, entry.embedding!),

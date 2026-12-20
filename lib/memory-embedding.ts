@@ -35,10 +35,12 @@ export function resolveEmbeddingModel(apiConfig: Pick<ApiConfig, "provider" | "d
 
 // ── Embedding API ──
 
+const DEFAULT_EMBEDDING_TIMEOUT_MS = 8000;
+
 export async function generateEmbedding(
     text: string,
     apiConfig: ApiConfig,
-    options: { throwOnError?: boolean } = {}
+    options: { throwOnError?: boolean; timeoutMs?: number; signal?: AbortSignal } = {}
 ): Promise<number[] | null> {
     const fail = (message: string): null => {
         if (options.throwOnError) throw new Error(message);
@@ -58,11 +60,25 @@ export async function generateEmbedding(
         : `${baseUrl.replace(/\/$/, "")}/embeddings`;
 
     const headers = buildRequestHeaders(apiConfig, baseUrl);
+    const timeoutMs = typeof options.timeoutMs === "number" && options.timeoutMs > 0
+        ? options.timeoutMs
+        : DEFAULT_EMBEDDING_TIMEOUT_MS;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    const onExternalAbort = () => controller.abort();
+    if (options.signal) {
+        if (options.signal.aborted) {
+            clearTimeout(timer);
+            return fail("向量请求已取消");
+        }
+        options.signal.addEventListener("abort", onExternalAbort, { once: true });
+    }
 
     try {
         const res = await fetch(url, {
             method: "POST",
             headers,
+            signal: controller.signal,
             body: JSON.stringify({
                 model: embeddingModel,
                 input: text,
@@ -81,6 +97,9 @@ export async function generateEmbedding(
         if (options.throwOnError) throw err;
         console.warn("[MemoryEmbedding] fetch error:", err);
         return null;
+    } finally {
+        clearTimeout(timer);
+        options.signal?.removeEventListener("abort", onExternalAbort);
     }
 }
 

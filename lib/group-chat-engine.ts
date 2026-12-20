@@ -76,6 +76,8 @@ import {
 } from "./chat-status-region";
 import { loadMemoryConfig, incrementEventCounter } from "./memory-storage";
 import { retrieveCharacterMemoriesBundle } from "./memory-service";
+import { generateEmbedding, resolveEmbeddingModel } from "./memory-embedding";
+import { resolveAuxiliaryApiConfig } from "./settings-storage";
 import { formatCoreMemories, formatLongTermMemories } from "./memory-injector";
 import { maybeRunSummarization } from "./memory-summarizer";
 import { loadNativeTimelineAsync, prepareGroupShortTermContext, type NativeTimelineEntry } from "./short-term-assembler";
@@ -436,6 +438,30 @@ async function buildGroupChatPromptMessages(
         .filter(Boolean)
         .join("\n");
 
+    // 群聊共享单次 Embedding 懒查询：全员共用同一份最近群聊上下文向量（4 次请求 → 最多 1 次，且 6s 超时自动降级时间排序）
+    let sharedQueryEmbeddingPromise: Promise<number[] | null> | null = null;
+    let didCallSharedEmbedding = false;
+    const resolveSharedGroupQueryEmbedding = (): Promise<number[] | null> => {
+        if (sharedQueryEmbeddingPromise) return sharedQueryEmbeddingPromise;
+        const embeddingApiConfig = effectiveMemberMemConfig.vectorRecallEnabled
+            ? resolveAuxiliaryApiConfig("embeddingApiConfigId")
+            : null;
+        if (!embeddingApiConfig || !resolveEmbeddingModel(embeddingApiConfig) || !recentHistoryActivation.trim()) {
+            sharedQueryEmbeddingPromise = Promise.resolve(null);
+            return sharedQueryEmbeddingPromise;
+        }
+        didCallSharedEmbedding = true;
+        sharedQueryEmbeddingPromise = generateEmbedding(recentHistoryActivation, embeddingApiConfig, {
+            timeoutMs: 6000,
+        }).catch(() => null);
+        return sharedQueryEmbeddingPromise;
+    };
+
+    // 低内存模式下对单个成员的原始时间线只保留最近尾部窗口，防止 4 人全量历史在 timelines Map 中长期滞留
+    const MEMBER_TIMELINE_TAIL_CAP = lowMemoryMode ? 120 : 400;
+    const genStartAt = Date.now();
+    let totalTimelineEntries = 0;
+
     const buildMemberData = async (charId: string): Promise<GroupMemberData | null> => {
         const character = charMap.get(charId);
         if (!character) return null;
@@ -447,13 +473,18 @@ async function buildGroupChatPromptMessages(
         const worldBooks = promptProfile?.enableWorldBooks === false
             ? []
             : (charSlot.worldBookIds || []).map(id => allWorldBooks.find(w => w.id === id)).filter(Boolean) as typeof allWorldBooks;
-        const timeline = await loadNativeTimelineAsync(charId, {
+        const rawTimeline = await loadNativeTimelineAsync(charId, {
             appId: "group_chat", userName,
+            excludeGroupSessionId: isOfflineMode ? undefined : session.id,
             excludeOfflineSessionId: options?.excludeOfflineSessionId,
             promptTimestampOptions: getPromptTimestampOptionsForTimeContext(memberTimeContext),
             targetUserId: targetUserEntityId,
             allowedUserIds,
         });
+        const timeline = rawTimeline.length > MEMBER_TIMELINE_TAIL_CAP
+            ? rawTimeline.slice(-MEMBER_TIMELINE_TAIL_CAP)
+            : rawTimeline;
+        totalTimelineEntries += timeline.length;
         timelines.set(charId, timeline);
         // 直接从时间线末尾提取检索上下文，消除此前每人重复跑完整 prepareShortTermContext 的冗余分配
         const memberActivationContext = [
@@ -462,12 +493,16 @@ async function buildGroupChatPromptMessages(
         ].filter(Boolean).join("\n");
         let coreMemories = "", longTermMemories = "";
         try {
-            // 单次打开 IndexedDB 同时读取 core + long_term，避免每人并发反序列化两遍全量向量
+            // 单次打开 IndexedDB 同时读取 core + long_term，且复用共享群聊 queryEmbedding（最多 1 次请求 + 6s 超时）
             const { coreMemories: coreResults, longTermMemories: results } = await retrieveCharacterMemoriesBundle(
                 charId,
                 memberActivationContext,
                 effectiveMemberMemConfig,
-                { targetUserId: targetUserEntityId },
+                {
+                    targetUserId: targetUserEntityId,
+                    resolveQueryEmbedding: resolveSharedGroupQueryEmbedding,
+                    embeddingTimeoutMs: 6000,
+                },
             );
             coreMemories = formatCoreMemories(coreResults);
             longTermMemories = formatLongTermMemories(results);
@@ -484,8 +519,8 @@ async function buildGroupChatPromptMessages(
     };
 
     recordBlackbox("group:gen_start", `members=${validParticipantIds.length},hist=${history.length},lm=${lowMemoryMode ? 1 : 0}`);
-    // 受控小并发（最多 2 个成员并行）拉取，平抑多人同时扫全站时间线与 IDB 造成的瞬时内存峰值
-    const MEMBER_LOAD_CONCURRENCY = 2;
+    // 低内存模式下串行逐人加载（并发=1），确保前一个成员的 1536 维全量记忆数组立刻出作用域释放，不再双份并发驻留
+    const MEMBER_LOAD_CONCURRENCY = lowMemoryMode ? 1 : 2;
     const memberResults: Array<GroupMemberData | null> = new Array(validParticipantIds.length).fill(null);
     for (let start = 0; start < validParticipantIds.length; start += MEMBER_LOAD_CONCURRENCY) {
         const chunk = validParticipantIds.slice(start, start + MEMBER_LOAD_CONCURRENCY);
@@ -495,7 +530,9 @@ async function buildGroupChatPromptMessages(
         }
     }
     const members = memberResults.filter(Boolean) as GroupMemberData[];
-    recordBlackbox("group:mem_done", `members=${members.length},tls=${timelines.size}`);
+    const memElapsedMs = Date.now() - genStartAt;
+    recordBlackbox("group:tl_done", `members=${members.length},entries=${totalTimelineEntries},ms=${memElapsedMs}`);
+    recordBlackbox("group:mem_done", `members=${members.length},tls=${timelines.size},emb=${didCallSharedEmbedding ? 1 : 0},ms=${memElapsedMs}`);
     if (members.length === 0) throw new ChatEngineError("No valid group members found.");
 
     const nameToId = new Map<string, string>();

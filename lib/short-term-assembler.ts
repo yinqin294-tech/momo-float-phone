@@ -195,6 +195,8 @@ function* assembleNativeTimeline(
         /** 限定聊天账号；undefined 表示跨账号读取，null 表示只读主号。 */
         chatAccountId?: string | null;
         excludeChatSessionId?: string;
+        /** 排除指定群聊会话（群聊组装时避免每个成员把当前群聊自身重复扫一遍） */
+        excludeGroupSessionId?: string;
         excludeFacingMeetingId?: string;
         includeDeleted?: boolean;
         signal?: AbortSignal;
@@ -251,7 +253,7 @@ function* assembleNativeTimeline(
     );
     // Include direct chat session AND group sessions where this character participates
     const directSessions = sessions.filter(s => !s.isGroup && s.contactId === characterId && matchesChatAccount(s) && s.id !== options?.excludeChatSessionId);
-    const groupSessions = sessions.filter(s => s.isGroup && s.participantIds?.includes(characterId) && matchesChatAccount(s));
+    const groupSessions = sessions.filter(s => s.isGroup && s.participantIds?.includes(characterId) && matchesChatAccount(s) && s.id !== options?.excludeGroupSessionId);
 
     // Process group sessions (会话级一次归属与隐私判定，不逐条消息判断)
     for (const gs of groupSessions) {
@@ -260,7 +262,7 @@ function* assembleNativeTimeline(
         const sessionUserName = resolveChatAccountUserIdentity(gs.chatAccountId, undefined, "group_chat")?.name || gs.userNickname || userName;
         const messages = loadChatMessages(gs.id);
         for (const msg of messages) {
-            if (++processedMessages % 100 === 0) yield;
+            if (++processedMessages % 500 === 0) yield;
             if (msg.isRetracted) continue;
             if (isPromptHiddenChatMessage(msg)) continue;
             if (options?.afterTimestamp && msg.createdAt <= options.afterTimestamp) continue;
@@ -359,7 +361,7 @@ function* assembleNativeTimeline(
         const sessionUserName = resolveChatAccountUserIdentity(session.chatAccountId, characterId, "chat")?.name || session.userNickname || userName;
         const messages = loadChatMessages(session.id);
         for (const msg of messages) {
-            if (++processedMessages % 100 === 0) yield;
+            if (++processedMessages % 500 === 0) yield;
             if (msg.isRetracted) continue;
             if (isPromptHiddenChatMessage(msg)) continue;
             if (msg.mediaData?.personalNoteReactionId && isNativeMemorySourceDeleted(characterId, {
@@ -489,7 +491,7 @@ function* assembleNativeTimeline(
     // Each post + its comments become ONE timeline entry.
     const posts = loadMomentPosts();
     for (const post of posts) {
-        if (++processedMessages % 100 === 0) yield;
+        if (++processedMessages % 500 === 0) yield;
         if (!canCharacterSeeMomentPost(post, characterId)) continue;
         const isCharPost = post.authorId === characterId;
         const isUserPost = post.authorType === "user";
@@ -631,7 +633,7 @@ function* assembleNativeTimeline(
         charName,
     });
     for (const storyEntry of storyEntries) {
-        if (++processedMessages % 100 === 0) yield;
+        if (++processedMessages % 500 === 0) yield;
         entries.push({
             id: storyEntry.id,
             sourceApp: "story",
@@ -693,7 +695,7 @@ function* assembleNativeTimeline(
         afterTimestamp: options?.afterTimestamp,
     });
     for (const vnEntry of vnEntries) {
-        if (++processedMessages % 100 === 0) yield;
+        if (++processedMessages % 500 === 0) yield;
         entries.push({
             id: vnEntry.id,
             sourceApp: "vn",
@@ -749,7 +751,7 @@ function* assembleNativeTimeline(
         afterTimestamp: options?.afterTimestamp,
     });
     for (const gameEntry of gameEntries) {
-        if (++processedMessages % 100 === 0) yield;
+        if (++processedMessages % 500 === 0) yield;
         entries.push({
             id: gameEntry.id,
             sourceApp: "game",
@@ -768,7 +770,7 @@ function* assembleNativeTimeline(
         && (!options?.afterTimestamp || entry.createdAt > options.afterTimestamp)
     );
     for (const diaryEntry of diaryEntries) {
-        if (++processedMessages % 100 === 0) yield;
+        if (++processedMessages % 500 === 0) yield;
         entries.push({
             id: diaryEntry.id,
             sourceApp: "diary",
@@ -784,7 +786,7 @@ function* assembleNativeTimeline(
         afterTimestamp: options?.afterTimestamp,
     });
     for (const noteWallEntry of noteWallEntries) {
-        if (++processedMessages % 100 === 0) yield;
+        if (++processedMessages % 500 === 0) yield;
         entries.push({
             id: noteWallEntry.id,
             sourceApp: "diary",
@@ -805,7 +807,7 @@ function* assembleNativeTimeline(
         afterTimestamp: options?.afterTimestamp,
     });
     for (const xiaohongshuEntry of xiaohongshuEntries) {
-        if (++processedMessages % 100 === 0) yield;
+        if (++processedMessages % 500 === 0) yield;
         entries.push({
             id: xiaohongshuEntry.id,
             sourceApp: "xiaohongshu",
@@ -826,7 +828,7 @@ function* assembleNativeTimeline(
         afterTimestamp: options?.afterTimestamp,
     });
     for (const checkPhoneEntry of checkPhoneEntries) {
-        if (++processedMessages % 100 === 0) yield;
+        if (++processedMessages % 500 === 0) yield;
         const rendered = renderCharacterMacro(renderUserNameMacro(checkPhoneEntry.content, userName), charName);
         entries.push({
             id: checkPhoneEntry.id,
@@ -848,7 +850,7 @@ function* assembleNativeTimeline(
         afterTimestamp: options?.afterTimestamp,
     });
     for (const interviewEntry of interviewEntries) {
-        if (++processedMessages % 100 === 0) yield;
+        if (++processedMessages % 500 === 0) yield;
         entries.push({
             id: interviewEntry.id,
             sourceApp: "interview_magazine",
@@ -869,7 +871,7 @@ function* assembleNativeTimeline(
         afterTimestamp: options?.afterTimestamp,
     });
     for (const cocreateEntry of cocreateEntries) {
-        if (++processedMessages % 100 === 0) yield;
+        if (++processedMessages % 500 === 0) yield;
         entries.push({
             id: cocreateEntry.id,
             sourceApp: "cocreate",
@@ -891,7 +893,7 @@ function* assembleNativeTimeline(
         afterTimestamp: options?.afterTimestamp,
     });
     for (const customEntry of customAppEntries) {
-        if (++processedMessages % 100 === 0) yield;
+        if (++processedMessages % 500 === 0) yield;
         const label = customEntry.appLabel || customEntry.appName || "APP";
         entries.push({
             id: customEntry.id,
@@ -922,7 +924,7 @@ function* assembleNativeTimeline(
             if (facingEffectiveSettings(characterId, facingSettings, meeting).memory === false) continue;
             for (const turn of meeting.turns) {
                 if (turn.participantIds && !turn.participantIds.includes(characterId)) continue;
-                if (++processedMessages % 100 === 0) yield;
+                if (++processedMessages % 500 === 0) yield;
                 if (seen.has(turn.id) || (options?.afterTimestamp && turn.at <= options.afterTimestamp)) continue;
                 seen.add(turn.id);
                 const body = facingTurnText(turn);
@@ -1403,9 +1405,12 @@ export function prepareGroupShortTermContext(
     const allowed = memConfig.shortTermAllowedSources ?? {};
 
     for (const characterId of uniqueCharacterIds) {
-        let timeline = options?.timelines?.get(characterId) ?? loadNativeTimeline(characterId, {
+        const preloaded = options?.timelines?.get(characterId);
+        // preloaded 来自 assembleNativeTimeline（内部第 938 行已执行过 mergeShortMemoryEntries），不再二次全量拷贝合并
+        let timeline = preloaded ?? loadNativeTimeline(characterId, {
             userName: options?.userName,
             appId: "group_chat",
+            excludeGroupSessionId: options?.excludeGroupSessionId,
             excludeOfflineSessionId: options?.excludeOfflineSessionId,
             chatAccountId: undefined,
             timeAware,
@@ -1413,7 +1418,7 @@ export function prepareGroupShortTermContext(
             targetUserId: options?.targetUserId,
             allowedUserIds: options?.allowedUserIds,
         });
-        timeline = filterTimelineByAllowedSources(mergeShortMemoryEntries(characterId, timeline), allowed);
+        timeline = filterTimelineByAllowedSources(timeline, allowed);
         for (const entry of timeline) {
             if (entry.sourceDetail === "personal_note_reaction") continue;
             if (entry.sourceApp === "chat" && entry.sourceDetail === "group" && entry.groupSessionId === options?.excludeGroupSessionId
