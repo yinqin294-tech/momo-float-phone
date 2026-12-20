@@ -25,6 +25,7 @@ import {
     createResponseBatchId,
     createToolExecutionId,
     isSessionStreamingEnabled,
+    isLowMemoryProtectionEnabled,
     resolveMeetingInviteCardConfig,
 } from "./chat-storage";
 import { extractTextToolDirectiveText, stripTextToolDirectives } from "./text-tool-protocol";
@@ -574,8 +575,27 @@ export function publishDebugPromptSnapshot(params: {
     options?: DebugPromptRequestOptions;
     requestKind: "completion" | "native-tools" | "native-tools-stream";
     tools?: LlmToolDefinition[];
+    /** 仅主动预览弹窗（preview*PromptRequestSnapshot）传 true，低内存模式下也保留完整快照 */
+    forceFullSnapshot?: boolean;
 }): DebugPromptSnapshot {
-    const { request, config, preset, meta, options, requestKind, tools } = params;
+    const { request, config, preset, meta, options, requestKind, tools, forceFullSnapshot } = params;
+    // 低内存保护模式下，常规请求发包时不把完整超大 prompt 写入全局 debug-store，避免群聊等大请求体常驻内存
+    if (!forceFullSnapshot && typeof window !== "undefined" && isLowMemoryProtectionEnabled()) {
+        return {
+            id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+            timestamp: new Date().toISOString(),
+            requestKind,
+            provider: config.provider,
+            providerKind: request.providerKind,
+            model: config.defaultModel,
+            appId: options?.appId ?? "chat",
+            appTags: options?.appTags,
+            sessionId: options?.debugSessionId,
+            characterName: meta?.characterName,
+            presetName: preset?.name || "默认预设",
+            messages: [],
+        };
+    }
     const snapshot: DebugPromptSnapshot = {
         id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
         timestamp: new Date().toISOString(),
@@ -3341,6 +3361,7 @@ export async function previewPromptRequestSnapshot(
             },
             requestKind: "native-tools",
             tools: nativeBundle.definitions,
+            forceFullSnapshot: true,
         });
     }
 
@@ -3356,5 +3377,6 @@ export async function previewPromptRequestSnapshot(
             debugSessionId: session.id,
         },
         requestKind: "completion",
+        forceFullSnapshot: true,
     });
 }

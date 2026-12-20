@@ -24,6 +24,14 @@ export function useChatComposerViewport(ref: RefObject<HTMLElement | null>, enab
       if (headerHeight > 0) room.style.setProperty("--chat-composer-header-height", `${Math.round(headerHeight)}px`);
     };
     const schedule = () => { if (!frame) frame = window.requestAnimationFrame(measure); };
+    // 忽略聊天消息列表（.page-body）内部的滚动事件，避免流式自动滚底时高频触发全局测量与同步回流
+    const handleCaptureScroll = (event: Event) => {
+      const target = event.target;
+      if (target instanceof HTMLElement && (target.classList.contains("page-body") || target.closest(".page-body"))) {
+        return;
+      }
+      schedule();
+    };
     const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(schedule);
     for (let node: HTMLElement | null = room; node; node = node.parentElement) observer?.observe(node);
     const header = room.querySelector<HTMLElement>(":scope > .page-header");
@@ -31,11 +39,11 @@ export function useChatComposerViewport(ref: RefObject<HTMLElement | null>, enab
     const viewport = window.visualViewport;
     measure();
     window.addEventListener("resize", schedule); window.addEventListener("orientationchange", schedule);window.addEventListener("pageshow", schedule);
-    window.addEventListener("scroll", schedule, true);
+    window.addEventListener("scroll", handleCaptureScroll, true);
     viewport?.addEventListener("resize", schedule); viewport?.addEventListener("scroll", schedule);
     return () => {
       window.cancelAnimationFrame(frame); observer?.disconnect();
-      window.removeEventListener("resize", schedule);window.removeEventListener("orientationchange", schedule);window.removeEventListener("pageshow", schedule);window.removeEventListener("scroll", schedule, true);
+      window.removeEventListener("resize", schedule);window.removeEventListener("orientationchange", schedule);window.removeEventListener("pageshow", schedule);window.removeEventListener("scroll", handleCaptureScroll, true);
       viewport?.removeEventListener("resize", schedule);viewport?.removeEventListener("scroll", schedule);
       composer.style.removeProperty("--chat-composer-limit");composer.style.removeProperty("--chat-composer-bottom");room.style.removeProperty("--chat-composer-header-height");
     };

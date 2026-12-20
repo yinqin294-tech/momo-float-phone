@@ -1320,6 +1320,9 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
     const offlineStreamAccumRef = useRef("");
     // 群聊/单聊流式预览解析的 rAF 合并帧（限频：一帧最多解析一次全文）
     const streamParseFrameRef = useRef(0);
+    // 群聊流式解析的 100ms 节流定时器（将 parseGroupChatResponse + cleanStreamText + followStreamScroll 前置节流，避免每 16ms 帧空转）
+    const groupStreamThrottleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+    const lastGroupStreamParseAtRef = useRef(0);
     // 线下模式流式预览解析的 rAF 合并帧（独立于线上，避免互相干扰）
     const offlineStreamFrameRef = useRef(0);
     const [activeOfflineTarget, setActiveOfflineTarget] = useState<OfflineActionTarget | null>(null);
@@ -2683,6 +2686,10 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
             clearChatStreamPreview(session.id);
             clearDebugChatState();
             if (streamParseFrameRef.current) cancelAnimationFrame(streamParseFrameRef.current);
+            if (groupStreamThrottleTimerRef.current !== null) {
+                clearTimeout(groupStreamThrottleTimerRef.current);
+                groupStreamThrottleTimerRef.current = null;
+            }
             if (offlineStreamFrameRef.current) cancelAnimationFrame(offlineStreamFrameRef.current);
             if (streamFollowRef.current) cancelAnimationFrame(streamFollowRef.current);
             streamParseFrameRef.current = 0;
@@ -4608,11 +4615,10 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                         onStreamDelta: (delta) => {
                             if (!isCurrentGeneration()) return;
                             streamAccumRef.current += delta;
-                            // 群聊全文解析较重：合并到 rAF 下一帧执行，避免一帧多段增量重复解析
-                            if (streamParseFrameRef.current) return;
-                            streamParseFrameRef.current = window.requestAnimationFrame(() => {
-                                streamParseFrameRef.current = 0;
+                            // 群聊全文解析与滚底回流前置 100ms 节流，不再每 16ms 帧空转
+                            const runGroupStreamParse = () => {
                                 if (!isCurrentGeneration()) return;
+                                lastGroupStreamParseAtRef.current = Date.now();
                                 const nameToId = new Map(groupCharacters.map(item => [item.name, item.id]));
                                 const rawParts = parseGroupChatResponse(streamAccumRef.current, nameToId);
                                 const parts = rawParts
@@ -4624,12 +4630,29 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                                     }));
                                 updateChatStreamPreview(session.id, { parts }, lowMemoryProtection);
                                 followStreamScroll();
-                            });
+                            };
+                            const now = Date.now();
+                            const elapsed = now - lastGroupStreamParseAtRef.current;
+                            if (elapsed >= 100 && groupStreamThrottleTimerRef.current === null) {
+                                runGroupStreamParse();
+                                return;
+                            }
+                            if (groupStreamThrottleTimerRef.current === null) {
+                                const waitMs = Math.max(16, 100 - elapsed);
+                                groupStreamThrottleTimerRef.current = setTimeout(() => {
+                                    groupStreamThrottleTimerRef.current = null;
+                                    runGroupStreamParse();
+                                }, waitMs);
+                            }
                         },
                         onTextPart: () => {
                             if (streamParseFrameRef.current) {
                                 cancelAnimationFrame(streamParseFrameRef.current);
                                 streamParseFrameRef.current = 0;
+                            }
+                            if (groupStreamThrottleTimerRef.current !== null) {
+                                clearTimeout(groupStreamThrottleTimerRef.current);
+                                groupStreamThrottleTimerRef.current = null;
                             }
                             streamAccumRef.current = "";
                             clearChatStreamPreview(session.id);
@@ -4641,7 +4664,7 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                     },
                 );
                 if (!isCurrentGeneration()) return;
-                await processGroupParts(results, setMessages, generationGuard, roundReasoning, { instantReveal: isSessionStreamingEnabled(session, true) });
+                await processGroupParts(results, setMessages, generationGuard, roundReasoning, { instantReveal: isSessionStreamingEnabled(session, true) && !lowMemoryProtection });
             } else {
                 let capturedReasoning: string | undefined;
                 const cr = await generateChatCompletion(
@@ -4702,6 +4725,10 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
             if (streamParseFrameRef.current) {
                 cancelAnimationFrame(streamParseFrameRef.current);
                 streamParseFrameRef.current = 0;
+            }
+            if (groupStreamThrottleTimerRef.current !== null) {
+                clearTimeout(groupStreamThrottleTimerRef.current);
+                groupStreamThrottleTimerRef.current = null;
             }
             streamAccumRef.current = "";
             clearChatStreamPreview(session.id);
@@ -5151,11 +5178,10 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                     onStreamDelta: (delta) => {
                         if (!isCurrentGeneration()) return;
                         streamAccumRef.current += delta;
-                        // 群聊全文解析较重：合并到 rAF 下一帧执行，避免一帧多段增量重复解析
-                        if (streamParseFrameRef.current) return;
-                        streamParseFrameRef.current = window.requestAnimationFrame(() => {
-                            streamParseFrameRef.current = 0;
+                        // 群聊全文解析与滚底回流前置 100ms 节流，不再每 16ms 帧空转
+                        const runGroupStreamParse = () => {
                             if (!isCurrentGeneration()) return;
+                            lastGroupStreamParseAtRef.current = Date.now();
                             const nameToId = new Map(groupCharacters.map(item => [item.name, item.id]));
                             const rawParts = parseGroupChatResponse(streamAccumRef.current, nameToId);
                             const parts = rawParts
@@ -5167,7 +5193,20 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                                 }));
                             updateChatStreamPreview(session.id, { parts }, lowMemoryProtection);
                             followStreamScroll();
-                        });
+                        };
+                        const now = Date.now();
+                        const elapsed = now - lastGroupStreamParseAtRef.current;
+                        if (elapsed >= 100 && groupStreamThrottleTimerRef.current === null) {
+                            runGroupStreamParse();
+                            return;
+                        }
+                        if (groupStreamThrottleTimerRef.current === null) {
+                            const waitMs = Math.max(16, 100 - elapsed);
+                            groupStreamThrottleTimerRef.current = setTimeout(() => {
+                                groupStreamThrottleTimerRef.current = null;
+                                runGroupStreamParse();
+                            }, waitMs);
+                        }
                     },
                     onTextPart: async (text, senderInfo, options) => {
                         if (!isCurrentGeneration()) return;
@@ -5175,6 +5214,10 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                         if (streamParseFrameRef.current) {
                             cancelAnimationFrame(streamParseFrameRef.current);
                             streamParseFrameRef.current = 0;
+                        }
+                        if (groupStreamThrottleTimerRef.current !== null) {
+                            clearTimeout(groupStreamThrottleTimerRef.current);
+                            groupStreamThrottleTimerRef.current = null;
                         }
                         streamAccumRef.current = "";
                         clearChatStreamPreview(session.id);
@@ -5283,7 +5326,7 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                         const visibleResults = parseGroupChatResponse(content, nameToId)
                             .filter(item => item.responseText.trim());
                         if (visibleResults.length > 0) {
-                            await processGroupParts(visibleResults, setMessages, generationGuard, reasoning, { instantReveal: isSessionStreamingEnabled(session, true) });
+                            await processGroupParts(visibleResults, setMessages, generationGuard, reasoning, { instantReveal: isSessionStreamingEnabled(session, true) && !lowMemoryProtection });
                         }
 
                         throwIfGenerationStopped(generationGuard);
@@ -5325,7 +5368,7 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                     await Promise.allSettled(streamedImageReplacementTasks);
                     throwIfGenerationStopped(generationGuard);
                 }
-                await processGroupParts(results, setMessages, generationGuard, pendingGroupReasoning, { instantReveal: isSessionStreamingEnabled(session, true) });
+                await processGroupParts(results, setMessages, generationGuard, pendingGroupReasoning, { instantReveal: isSessionStreamingEnabled(session, true) && !lowMemoryProtection });
             } else {
                 let lastSendResult: Awaited<ReturnType<typeof splitAndSaveAIMessages>> | undefined;
                 // 每轮 LLM 调用的思维链，onReasoning 先于该轮 onTextPart 触发
@@ -5455,6 +5498,10 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
             if (streamParseFrameRef.current) {
                 cancelAnimationFrame(streamParseFrameRef.current);
                 streamParseFrameRef.current = 0;
+            }
+            if (groupStreamThrottleTimerRef.current !== null) {
+                clearTimeout(groupStreamThrottleTimerRef.current);
+                groupStreamThrottleTimerRef.current = null;
             }
             streamAccumRef.current = "";
             clearChatStreamPreview(session.id);

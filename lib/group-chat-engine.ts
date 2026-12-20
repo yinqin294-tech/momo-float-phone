@@ -3,7 +3,7 @@ import { MUSIC_LISTENING_INSTRUCTION } from "./music-listening";
 // lib/group-chat-engine.ts
 // Group chat engine: single API call for all characters.
 
-import { ChatSession, ChatMessage, loadChatAppSettings, createResponseBatchId, createResponseRoundId, createToolExecutionId, loadChatSessions, getLatestCharacterStateValues, isSessionStreamingEnabled, resolveVisionImagePromptLimit } from "./chat-storage";
+import { ChatSession, ChatMessage, loadChatAppSettings, createResponseBatchId, createResponseRoundId, createToolExecutionId, loadChatSessions, getLatestCharacterStateValues, isSessionStreamingEnabled, isLowMemoryProtectionEnabled, resolveVisionImagePromptLimit } from "./chat-storage";
 import { extractTextToolDirectiveText } from "./text-tool-protocol";
 import type { ApiConfig, PresetConfig, RegexConfig } from "./settings-types";
 import { loadCharacters } from "./character-storage";
@@ -694,7 +694,8 @@ async function runNativeGroupToolLoop(params: {
     for (let round = 0; round < MAX_TOOL_ROUNDS; round += 1) {
         let result: Awaited<ReturnType<typeof sendLLMToolRequest>>;
         try {
-            if (isSessionStreamingEnabled(session, true)) {
+            // 低内存保护模式下群聊强制走非流式，消除吐字期高频解析与同步回流
+            if (isSessionStreamingEnabled(session, true) && !isLowMemoryProtectionEnabled()) {
                 let streamReasoning = "";
                 result = await sendLLMToolStreamRequest(config, preset, requestMessages, nativeBundle.definitions, regexes, meta, {
                     appId: "group_chat",
@@ -946,7 +947,8 @@ export async function generateGroupChatCompletion(
     for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
         let filteredOutput: string;
         try {
-            if (isSessionStreamingEnabled(session, true)) {
+            // 低内存保护模式下群聊强制走非流式，消除吐字期高频解析与同步回流
+            if (isSessionStreamingEnabled(session, true) && !isLowMemoryProtectionEnabled()) {
                 let streamReasoning = "";
                 const streamResult = await sendLLMStreamRequest(config, preset, llmMessages, regexes, meta, {
                     appId: "group_chat",
@@ -1121,7 +1123,8 @@ export async function generateGroupChatCompletion(
 
             if (round === MAX_TOOL_ROUNDS - 1) {
                 try {
-                    if (isSessionStreamingEnabled(session, true)) {
+                    // 低内存保护模式下群聊强制走非流式，消除吐字期高频解析与同步回流
+                    if (isSessionStreamingEnabled(session, true) && !isLowMemoryProtectionEnabled()) {
                         let streamReasoning = "";
                         const streamFinal = await sendLLMStreamRequest(config, preset, llmMessages, regexes, meta, {
                             appId: "group_chat",
@@ -1263,7 +1266,8 @@ export async function generateGroupOfflineChatCompletion(
         onReasoning: (t: string) => { reasoning = t; },
     };
     let rawOutput: string;
-    if (isSessionStreamingEnabled(session, false) && options?.onStreamDelta) {
+    // 低内存保护模式下群聊线下强制走非流式，消除吐字期高频解析与内存峰值
+    if (isSessionStreamingEnabled(session, false) && options?.onStreamDelta && !isLowMemoryProtectionEnabled()) {
         const streamResult = await sendLLMStreamRequest(config, preset, llmMessages, regexes, meta, {
             appId: "group_chat",
             appTags: ["group_chat", "offline"],
@@ -1387,6 +1391,7 @@ export async function previewGroupPromptRequestSnapshot(
             },
             requestKind: "native-tools",
             tools: nativeBundle.definitions,
+            forceFullSnapshot: true,
         });
     }
 
@@ -1402,5 +1407,6 @@ export async function previewGroupPromptRequestSnapshot(
             debugSessionId: session.id,
         },
         requestKind: "completion",
+        forceFullSnapshot: true,
     });
 }
