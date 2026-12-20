@@ -669,6 +669,56 @@ function CharListView({
     setDropTargetWorldId(worldId && worldId !== currentWorldId ? worldId : null);
   }
 
+  /** 将角色归入目标城市并计算不与目标画布现有卡片重叠的落点 */
+  function moveCharToWorldWithPlacement(charId: string, worldId: string): boolean {
+    if (!worldId || worldId === currentWorldId) return false;
+    const targetGroup = worldGroups.find(g => g.id === worldId);
+    if (!targetGroup) return false;
+
+    const targetPan = loadWorldPan(worldId);
+    const safeZoom = targetPan.zoom > 0.05 ? targetPan.zoom : 1;
+    const baseX = (-targetPan.x + 28) / safeZoom;
+    const baseY = (-targetPan.y + 44) / safeZoom;
+
+    const occupied: Array<{ x: number; y: number }> = [];
+    const targetMemberSet = new Set(targetGroup.memberIds);
+    for (const c of characters) {
+      if (c.id !== charId && targetMemberSet.has(c.id) && c.canvasX !== undefined) {
+        occupied.push({ x: c.canvasX, y: c.canvasY ?? 0 });
+      }
+    }
+    for (const node of Object.values(targetGroup.userNodes ?? {})) {
+      occupied.push({ x: node.canvasX, y: node.canvasY });
+    }
+
+    let dropX = baseX + 100;
+    let dropY = baseY + 110;
+    const COLS = 2;
+    const COL_STEP = 152;
+    const ROW_STEP = 212;
+    const MIN_DIST = 96;
+    for (let slot = 0; slot < 80; slot += 1) {
+      const col = slot % COLS;
+      const row = Math.floor(slot / COLS);
+      const candX = baseX + col * COL_STEP + ((slot * 29) % 24);
+      const candY = baseY + row * ROW_STEP + ((slot * 37) % 24);
+      const collides = occupied.some(p => Math.hypot(p.x - candX, p.y - candY) < MIN_DIST);
+      if (!collides) {
+        dropX = candX;
+        dropY = candY;
+        break;
+      }
+    }
+
+    onUpdateChars(characters.map(c => c.id === charId
+      ? { ...c, canvasX: dropX, canvasY: dropY, canvasRot: (Math.random() * 14) - 7 }
+      : c
+    ));
+    moveCharacterToWorld(charId, worldId);
+    onNotice(`已归入「${getCharacterWorldDisplayName(targetGroup)}」`);
+    return true;
+  }
+
   /** 松手落在世界 tab 上：把角色归档进那份卷宗（清旧坐标，按目标画布视野自动放置） */
   function handleCharDropAt(charId: string, clientX: number, clientY: number): boolean {
     setDropTargetWorldId(null);
@@ -676,28 +726,8 @@ function CharListView({
       ? document.elementFromPoint(clientX, clientY)?.closest("[data-world-tab-id]")
       : null;
     const worldId = tabEl?.getAttribute("data-world-tab-id");
-    if (!worldId || worldId === currentWorldId) return false;
-    const targetGroup = worldGroups.find(g => g.id === worldId);
-    if (!targetGroup) return false;
-
-    // 目标世界画布的可视区左上附近自动放置（读它的 pan 记忆）
-    let targetPan = { x: 0, y: 0, zoom: 1 };
-    try {
-      const raw = kvGet(worldPanKey(worldId));
-      if (raw) {
-        const parsed = JSON.parse(raw);
-        targetPan = { x: parsed.x ?? 0, y: parsed.y ?? 0, zoom: parsed.zoom ?? 1 };
-      }
-    } catch { }
-    const dropX = (-targetPan.x + 130) / targetPan.zoom + Math.random() * 60;
-    const dropY = (-targetPan.y + 160) / targetPan.zoom + Math.random() * 60;
-    onUpdateChars(characters.map(c => c.id === charId
-      ? { ...c, canvasX: dropX, canvasY: dropY, canvasRot: (Math.random() * 16) - 8 }
-      : c
-    ));
-    moveCharacterToWorld(charId, worldId);
-    onNotice(`已归入「${getCharacterWorldDisplayName(targetGroup)}」`);
-    return true;
+    if (!worldId) return false;
+    return moveCharToWorldWithPlacement(charId, worldId);
   }
 
   /** 「生成配角」确认落库（支持一批）：落库逻辑与聊天名片建档共用 lib/npc-generator 的 materialize */
@@ -1259,7 +1289,7 @@ function CharListView({
   return (
     <>
       <PageShell
-        title={<strong style={{ fontWeight: 900, fontFamily: 'Impact, "Arial Black", sans-serif', fontSize: '1.15em', letterSpacing: '0.04em' }}>TARGET ARCHIVES</strong>}
+        title={<strong className="char-board-title">TARGET ARCHIVES</strong>}
         leftAction={
           <button
             className="flex items-center justify-center w-[34px] h-[34px] rounded-full bg-black/5 text-[#666] hover:bg-black/10 transition-colors"
@@ -1269,7 +1299,7 @@ function CharListView({
             <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"><polyline points="15 18 9 12 15 6"></polyline></svg>
           </button>
         }
-        className="[&_.page-body]:pb-0"
+        className="char-board-shell [&_.page-body]:pb-0"
         rightAction={
           <div className="flex items-center gap-1.5">
             <button
@@ -1279,8 +1309,7 @@ function CharListView({
               aria-label="一键补齐关联"
               title="一键补齐关联（根据人设、世界书与长期记忆推理）"
             >
-              <Sparkles size={14} strokeWidth={2.2} />
-              <span>补齐关联</span>
+              <Sparkles size={17} strokeWidth={2.1} />
             </button>
             {isEditing && (
               <button
@@ -2123,12 +2152,12 @@ function CharListView({
                   type="button"
                   style={{ width: '100%', padding: '12px 16px', textAlign: 'left', borderRadius: '8px', background: 'rgba(0,0,0,0.03)', marginBottom: '8px', border: '1px solid rgba(0,0,0,0.05)', fontWeight: '500', fontSize: '14px', color: '#333' }}
                   onClick={() => {
-                    moveCharacterToWorld(activeMoveChar.id, group.id);
+                    moveCharToWorldWithPlacement(activeMoveChar.id, group.id);
                     setActiveMoveChar(null);
                   }}
                   role="option"
                 >
-                  {group.name}
+                  {getCharacterWorldDisplayName(group)}
                 </button>
               ))}
               {worldGroups.filter(g => g.id !== currentWorldId).length === 0 && (

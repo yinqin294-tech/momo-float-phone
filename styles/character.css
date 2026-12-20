@@ -1629,31 +1629,56 @@
 /* 关系标签在编辑模式下可点（剪断关系） */
 .wt-line-label-editable { cursor: pointer; }
 
+/* ═══ 角色照片墙顶栏局部适配（防止右侧多图标按钮与标题撞车） ═══ */
+
+.char-app .char-board-shell > .page-header .page-header-content {
+  grid-template-columns: 40px minmax(0, 1fr) auto;
+  column-gap: 8px;
+}
+.char-app .char-board-shell > .page-header .page-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.char-app .char-board-shell > .page-header .page-header-right {
+  min-width: auto;
+  flex-shrink: 0;
+}
+.char-board-title {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 900;
+  font-family: Impact, "Arial Black", sans-serif;
+  font-size: 1.12em;
+  letter-spacing: 0.04em;
+}
+
 /* ═══ 一键补齐关联 ═══ */
 
 .wt-autofill-trigger-btn {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  height: 32px;
-  padding: 0 10px;
-  border: 1px solid rgba(17, 17, 17, 0.12);
-  border-radius: 100px;
-  background: rgba(17, 17, 17, 0.06);
-  color: #222222;
-  font-family: inherit;
-  font-size: calc(11.5px * var(--app-text-scale, 1));
-  font-weight: 600;
-  white-space: nowrap;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  border: none;
+  border-radius: 9999px;
+  background: rgba(0, 0, 0, 0.05);
+  color: #666666;
+  flex-shrink: 0;
   cursor: pointer;
   transition: background 0.16s ease, color 0.16s ease, transform 0.12s ease;
 }
 .wt-autofill-trigger-btn:hover {
-  background: #111111;
-  color: #ffffff;
+  background: rgba(0, 0, 0, 0.1);
+  color: #111111;
 }
 .wt-autofill-trigger-btn:active {
-  transform: scale(0.96);
+  transform: scale(0.94);
 }
 
 .wt-autofill-paper {

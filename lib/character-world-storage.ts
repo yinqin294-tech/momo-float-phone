@@ -8,6 +8,7 @@ import { extractRawUserId, makeCharEntityId, makeUserEntityId } from "./entity-i
 import { resolvePrivacyPolicy } from "./privacy-settings";
 
 const CHARACTER_WORLDS_KEY = "ai_phone_character_worlds_v1";
+const CHARACTER_WORLDS_LAST_GOOD_KEY = "ai_phone_character_worlds_last_good_v1";
 const CROSS_WORLD_RELATIONS_KEY = "ai_phone_cross_world_relations_v1";
 const CITY_DISTANCES_KEY = "ai_phone_city_distances_v1";
 const WORLD_GRAPH_SETTINGS_KEY = "ai_phone_world_graph_settings_v1";
@@ -48,6 +49,7 @@ export function getCharacterWorldUserIdentityId(nodeId: string): string | null {
 }
 
 registerKvMigration(CHARACTER_WORLDS_KEY);
+registerKvMigration(CHARACTER_WORLDS_LAST_GOOD_KEY);
 
 export type CharacterWorldRelation = {
     id: string;
@@ -260,6 +262,36 @@ function normalizeGroups(groups: CharacterWorldGroup[], characters: Character[])
     return { groups: normalized, changed };
 }
 
+function countTotalWorldMembers(groups: ReadonlyArray<CharacterWorldGroup>): number {
+    let total = 0;
+    for (const group of groups) {
+        if (Array.isArray(group?.memberIds)) total += group.memberIds.length;
+    }
+    return total;
+}
+
+function countNonDefaultWorldMembers(groups: ReadonlyArray<CharacterWorldGroup>): number {
+    let total = 0;
+    for (const group of groups) {
+        if (!group || group.id === DEFAULT_CHARACTER_WORLD_ID) continue;
+        if (Array.isArray(group.memberIds)) total += group.memberIds.length;
+    }
+    return total;
+}
+
+function loadLastGoodWorldsSnapshot(): CharacterWorldGroup[] {
+    if (!isBrowser()) return [];
+    return parseGroups(kvGet(CHARACTER_WORLDS_LAST_GOOD_KEY));
+}
+
+function writeLastGoodWorldsSnapshot(groups: CharacterWorldGroup[]): void {
+    if (!isBrowser() || !isKvHydrated()) return;
+    const serialized = JSON.stringify(groups);
+    if (kvGet(CHARACTER_WORLDS_LAST_GOOD_KEY) !== serialized) {
+        kvSet(CHARACTER_WORLDS_LAST_GOOD_KEY, serialized);
+    }
+}
+
 export function loadCharacterWorldGroups(): CharacterWorldGroup[] {
     const characters = loadCharacters();
     const raw = kvGet(CHARACTER_WORLDS_KEY);
@@ -284,9 +316,63 @@ export function loadCharacterWorldGroups(): CharacterWorldGroup[] {
             console.warn("[CharacterWorld] 存储数据解析失败，跳过自动回写以免覆盖原城市数据");
         }
     }
+
+    // 防线 1（空角色表禁写保护）：角色表为空但持久化城市中仍有成员时，绝不把非默认城市洗成 0 并落盘。
+    if (characters.length === 0 && countTotalWorldMembers(parsedRaw) > 0) {
+        console.warn("[CharacterWorld] 角色表为空但城市存储包含既有成员，跳过清洗回写以免丢失城市归属");
+        return parsedRaw
+            .filter(group => group && typeof group.id === "string" && typeof group.name === "string")
+            .map(group => ({
+                ...group,
+                description: typeof group.description === "string" ? group.description : "",
+                memberIds: Array.isArray(group.memberIds) ? group.memberIds : [],
+                relations: Array.isArray(group.relations) ? group.relations : [],
+                userIdentityIds: Array.isArray(group.userIdentityIds) ? group.userIdentityIds : [],
+                userNodes: group.userNodes && typeof group.userNodes === "object" ? group.userNodes : {},
+            }));
+    }
+
+    // 防线 3（last_good 异常恢复）：若主存储意外缺失/损坏或所有非默认城市被异常清空，
+    // 而 last_good 快照仍保留着匹配当前角色表的多城市归属，则自动按快照恢复。
+    if (
+        characters.length > 0
+        && (rawCorrupted || parsedRaw.length === 0 || countNonDefaultWorldMembers(parsedRaw) === 0)
+    ) {
+        const lastGood = loadLastGoodWorldsSnapshot();
+        if (lastGood.length > 1 && countNonDefaultWorldMembers(lastGood) > 0) {
+            const recovered = normalizeGroups(lastGood, characters).groups;
+            if (countNonDefaultWorldMembers(recovered) > 0) {
+                console.warn("[CharacterWorld] 检测到主存储城市归属异常清空，已从 last_good 快照恢复多城市划分");
+                if (isBrowser()) {
+                    kvSet(CHARACTER_WORLDS_KEY, JSON.stringify(recovered));
+                }
+                return recovered;
+            }
+        }
+    }
+
+    const beforeTotal = countTotalWorldMembers(parsedRaw);
+    const beforeNonDefault = countNonDefaultWorldMembers(parsedRaw);
     const { groups, changed } = normalizeGroups(parsedRaw, characters);
+    const afterTotal = countTotalWorldMembers(groups);
+    const afterNonDefault = countNonDefaultWorldMembers(groups);
+
+    // 防线 2（高危清洗熔断）：被动读取时若准备把多个既有成员/全部非默认城市一次性洗空，拒绝自动回写。
+    const suspiciousMassWashout = (
+        (beforeNonDefault >= 2 && afterNonDefault === 0)
+        || (beforeTotal >= 3 && afterTotal === 0)
+        || (beforeTotal >= 4 && beforeNonDefault > 0 && afterNonDefault === 0)
+    );
+    if (suspiciousMassWashout) {
+        console.warn("[CharacterWorld] 检测到异常批量清洗（非默认城市成员将被清空），熔断自动回写以保护原城市划分");
+        return groups;
+    }
+
     if (changed && !rawCorrupted && isBrowser()) {
         kvSet(CHARACTER_WORLDS_KEY, JSON.stringify(groups));
+    }
+    if (!rawCorrupted && characters.length > 0 && groups.length > 1 && afterNonDefault > 0) {
+        writeLastGoodWorldsSnapshot(groups);
     }
     return groups;
 }
@@ -297,8 +383,20 @@ export function saveCharacterWorldGroups(groups: CharacterWorldGroup[]): void {
         console.warn("[CharacterWorld] KV 未水合完成，跳过 saveCharacterWorldGroups 写入以避免覆盖持久化城市数据");
         return;
     }
-    const { groups: normalized } = normalizeGroups(groups, loadCharacters());
+    const characters = loadCharacters();
+    if (characters.length === 0) {
+        const storedGroups = parseGroups(kvGet(CHARACTER_WORLDS_KEY));
+        if (countTotalWorldMembers(groups) > 0 || countTotalWorldMembers(storedGroups) > 0) {
+            console.warn("[CharacterWorld] 角色表为空但分组仍包含成员，跳过 saveCharacterWorldGroups 以免清空城市归属");
+            return;
+        }
+    }
+    const { groups: normalized } = normalizeGroups(groups, characters);
     kvSet(CHARACTER_WORLDS_KEY, JSON.stringify(normalized));
+    // 显式用户操作落盘时同步刷新 last_good 快照，确保用户主动移城/清空非默认城市不会被旧快照回弹。
+    if (characters.length > 0) {
+        writeLastGoodWorldsSnapshot(normalized);
+    }
     dispatchUpdated();
 }
 

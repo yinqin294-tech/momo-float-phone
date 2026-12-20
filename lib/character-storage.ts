@@ -18,8 +18,14 @@ const UNSUPPORTED_CHARACTER_IMPORT_FIELDS = [
 registerKvMigration(STORAGE_KEY);
 registerKvMigration(BG_ITEMS_STORAGE_KEY);
 
-// ── Read Cache (invalidated on writes) ──────────
+// ── Read Cache (invalidated on writes or external KV updates) ──────────
 let _charsCache: Character[] | null = null;
+let _charsCacheRaw: string | null = null;
+
+export function invalidateCharactersCache(): void {
+  _charsCache = null;
+  _charsCacheRaw = null;
+}
 
 // ── localStorage CRUD ────────────────────────────────
 
@@ -31,11 +37,15 @@ export function generateWechatID(): string {
 }
 
 export function loadCharacters(): Character[] {
-  if (_charsCache) return _charsCache;
   if (typeof window === "undefined") return [];
   try {
     const raw = kvGet(STORAGE_KEY);
-    if (!raw) return [];
+    if (!raw) {
+      _charsCache = null;
+      _charsCacheRaw = null;
+      return [];
+    }
+    if (_charsCache && _charsCacheRaw === raw) return _charsCache;
     const parsed = JSON.parse(raw) as unknown;
     if (!Array.isArray(parsed)) return [];
 
@@ -77,6 +87,7 @@ export function loadCharacters(): Character[] {
       setTimeout(() => saveCharacters(chars), 0);
     }
     _charsCache = chars;
+    _charsCacheRaw = raw;
     return chars;
   } catch {
     return [];
@@ -86,7 +97,7 @@ export function loadCharacters(): Character[] {
 export function saveCharacters(chars: Character[]): void {
   if (typeof window === "undefined") return;
   kvSet(STORAGE_KEY, JSON.stringify(chars));
-  _charsCache = null;
+  invalidateCharactersCache();
   window.dispatchEvent(new CustomEvent(CHARACTERS_UPDATED_EVENT));
 }
 
