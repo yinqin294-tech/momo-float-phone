@@ -3,6 +3,11 @@
 import { useEffect, useState } from "react";
 import { BookOpen, CheckCheck, MapPin, Sparkles, X } from "lucide-react";
 import {
+  ACTIVE_USER_UPDATED_EVENT,
+  CHAT_SCOPE_UPDATED_EVENT,
+} from "@/lib/chat-scope-storage";
+import {
+  isEncounterCardVisibleToUser,
   loadWorldEncounterCards,
   markAllWorldEncounterCardsRead,
   markWorldEncounterCardRead,
@@ -40,7 +45,9 @@ export function WorldStoryToast() {
     const onEncounter = (e: Event) => {
       const card = (e as CustomEvent<WorldEncounterCard>).detail;
       if (!card?.id) return;
-      setCards(loadWorldEncounterCards());
+      const visibleList = loadWorldEncounterCards();
+      setCards(visibleList);
+      if (!isEncounterCardVisibleToUser(card)) return;
       setBannerCard(card);
       if (hideTimer) clearTimeout(hideTimer);
       hideTimer = setTimeout(() => {
@@ -52,12 +59,19 @@ export function WorldStoryToast() {
       setCards(loadWorldEncounterCards());
     };
 
+    const onActiveUserChanged = () => {
+      const latest = loadWorldEncounterCards();
+      setCards(latest);
+      setBannerCard(prev => (prev && isEncounterCardVisibleToUser(prev) ? prev : null));
+      setActiveCardId(prev => (prev && latest.some(c => c.id === prev) ? prev : (latest[0]?.id ?? null)));
+    };
+
     const onOpenDrawer = (e: Event) => {
       const detail = (e as CustomEvent<{ cardId?: string }>).detail;
       const latest = loadWorldEncounterCards();
       setCards(latest);
       setBannerCard(null);
-      const targetId = detail?.cardId ?? latest[0]?.id ?? null;
+      const targetId = (detail?.cardId && latest.some(c => c.id === detail.cardId) ? detail.cardId : latest[0]?.id) ?? null;
       setActiveCardId(targetId);
       if (targetId) markWorldEncounterCardRead(targetId);
       setDrawerOpen(true);
@@ -66,12 +80,16 @@ export function WorldStoryToast() {
     window.addEventListener(WORLD_STORY_ENCOUNTER_EVENT, onEncounter);
     window.addEventListener(WORLD_STORY_CARDS_UPDATED_EVENT, onCardsUpdated);
     window.addEventListener(WORLD_STORY_OPEN_DRAWER_EVENT, onOpenDrawer);
+    window.addEventListener(ACTIVE_USER_UPDATED_EVENT, onActiveUserChanged);
+    window.addEventListener(CHAT_SCOPE_UPDATED_EVENT, onActiveUserChanged);
 
     return () => {
       if (hideTimer) clearTimeout(hideTimer);
       window.removeEventListener(WORLD_STORY_ENCOUNTER_EVENT, onEncounter);
       window.removeEventListener(WORLD_STORY_CARDS_UPDATED_EVENT, onCardsUpdated);
       window.removeEventListener(WORLD_STORY_OPEN_DRAWER_EVENT, onOpenDrawer);
+      window.removeEventListener(ACTIVE_USER_UPDATED_EVENT, onActiveUserChanged);
+      window.removeEventListener(CHAT_SCOPE_UPDATED_EVENT, onActiveUserChanged);
     };
   }, []);
 

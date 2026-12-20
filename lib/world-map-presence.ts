@@ -282,6 +282,8 @@ export type DerivedMapPresenceResult = {
   allEntities: MapPresenceEntity[];
   /** 因「位置不可见/未共享」被隐藏的开启生活系统角色数 */
   hiddenByVisibilityCount: number;
+  /** 本地图当前活跃的 NPC 总数（便于地图顶栏开关展示数量） */
+  npcCount?: number;
   computedAt: string;
 };
 
@@ -324,6 +326,112 @@ function findHomePlaceForCharacter(atlas: FacingAtlas, page: FacingMapPage, char
 
 function findWorkPlaceFallback(page: FacingMapPage): MapPlace | undefined {
   return page.places.find(p => p.category === "work");
+}
+
+/** 固定 NPC 未手动绑定地图节点时，按身份/人设关键词智能匹配当前页的对应场所 */
+function findFallbackPlaceForFixedNpc(
+  npc: Character,
+  cfg: CharacterNpcConfig,
+  page: FacingMapPage,
+): MapPlace | undefined {
+  if (page.places.length === 0) return undefined;
+  const hintText = `${cfg.relationToChar || ""} ${cfg.defaultLocationName || ""} ${npc.name} ${npc.briefPersona || npc.personality || ""}`;
+
+  // 1. 优先按具体行业词匹配地点名
+  const keywordRules: Array<{ re: RegExp; placeRe: RegExp; categories: Array<MapPlace["category"]> }> = [
+    { re: /咖啡|奶茶|茶馆|甜品|烘焙|面包|调酒|酒吧|酒馆|餐|厨|拉面|饭店|食堂/, placeRe: /咖啡|奶茶|茶|甜品|烘焙|酒|餐|食|馆|厅|居酒/, categories: ["food"] },
+    { re: /花店|花艺|书店|商店|便利店|超市|买手|服装|理发|美发|美容|掌柜|摊主|店主|店长|老板娘|收银/, placeRe: /店|坊|铺|市|商场|百货|街|馆/, categories: ["shop", "food"] },
+    { re: /医生|护士|药师|诊所|医院|律师|前台|职员|秘书|助理|导师|老师|教授/, placeRe: /医院|诊所|公司|办公|大楼|事务所|学校|学院|中心/, categories: ["work", "culture"] },
+    { re: /酒店|民宿|前台|礼宾/, placeRe: /酒店|宾馆|民宿|公寓/, categories: ["hotel"] },
+    { re: /公园|园林|美术|画廊|图书|博物|剧院/, placeRe: /公园|画廊|图书|博物|剧|广场/, categories: ["culture", "park", "landmark"] },
+  ];
+
+  for (const rule of keywordRules) {
+    if (!rule.re.test(hintText)) continue;
+    const byName = page.places.find(p => rule.placeRe.test(`${p.name} ${p.description || ""}`));
+    if (byName) return byName;
+    const byCat = page.places.find(p => p.category && rule.categories.includes(p.category));
+    if (byCat) return byCat;
+  }
+
+  // 2. 兜底匹配非居家公共场所（按 NPC id 稳定分散，不全部堆在同一个点）
+  const publicPlaces = page.places.filter(p => p.category !== "home" && p.category !== "room");
+  if (publicPlaces.length > 0) {
+    let hash = 0;
+    for (let i = 0; i < npc.id.length; i += 1) hash = (hash * 31 + npc.id.charCodeAt(i)) >>> 0;
+    return publicPlaces[hash % publicPlaces.length];
+  }
+  return undefined;
+}
+
+export type CharacterAssociatedNpcSummary = {
+  npcId: string;
+  name: string;
+  npcKind: CharacterNpcKind;
+  relationToChar?: string;
+  followRule?: CharacterNpcFollowRule;
+  defaultLocationName?: string;
+  businessHours?: { start: string; end: string };
+  brief?: string;
+};
+
+/**
+ * 收集与指定角色同世界的关联主要 NPC 及营业/常驻固定 NPC 名单，
+ * 供日程引擎生成合理互动（写入 companions）并同步驱动跟随 NPC 的地图落位。
+ */
+export function listAssociatedNpcsForCharacter(
+  characterId: string,
+  allCharacters: Character[],
+): CharacterAssociatedNpcSummary[] {
+  const charById = new Map(allCharacters.map(c => [c.id, c]));
+  const worldGroup = getCharacterWorldGroup(characterId);
+  const worldMemberSet = worldGroup ? new Set(worldGroup.memberIds) : null;
+  const charResidenceWorld = mapCharacterResidence(characterId);
+  const results: CharacterAssociatedNpcSummary[] = [];
+
+  for (const cand of allCharacters) {
+    if (cand.id === characterId) continue;
+    const cfg = resolveEffectiveNpcConfig(cand, charById);
+    if (!cfg?.enabled) continue;
+
+    // 严格同世界隔离：若处于不同世界组则跳过
+    const candWorld = mapCharacterResidence(cand.id) ?? getCharacterWorldGroup(cand.id)?.id;
+    if (charResidenceWorld && candWorld && candWorld !== charResidenceWorld) continue;
+    if (worldMemberSet && !worldMemberSet.has(cand.id) && cfg.relatedCharacterId !== characterId) continue;
+
+    const isDirectMajor = cfg.npcKind === "major" && cfg.relatedCharacterId === characterId;
+    const hasRelationWithChar = Boolean(
+      worldGroup?.relations.some(
+        r => (r.fromCharacterId === cand.id && r.toCharacterId === characterId)
+          || (r.toCharacterId === cand.id && r.fromCharacterId === characterId),
+      ),
+    );
+
+    if (isDirectMajor || hasRelationWithChar || cfg.npcKind === "fixed") {
+      const directRel = worldGroup?.relations.find(
+        r => (r.fromCharacterId === cand.id && r.toCharacterId === characterId)
+          || (r.toCharacterId === cand.id && r.fromCharacterId === characterId),
+      );
+      results.push({
+        npcId: cand.id,
+        name: cand.name,
+        npcKind: cfg.npcKind,
+        relationToChar: cfg.relationToChar || directRel?.label,
+        followRule: cfg.followRule,
+        defaultLocationName: cfg.defaultLocationName,
+        businessHours: cfg.businessHours,
+        brief: (cand.briefPersona || cand.personality || "").trim().slice(0, 40) || undefined,
+      });
+    }
+  }
+
+  // 直接关联的主要 NPC 排在固定 NPC 之前
+  results.sort((a, b) => {
+    const scoreA = a.npcKind === "major" ? 2 : 1;
+    const scoreB = b.npcKind === "major" ? 2 : 1;
+    return scoreB - scoreA || a.name.localeCompare(b.name);
+  });
+  return results;
 }
 
 /** 复用「角色」APP 已有的配角/NPC 标签区分 */
@@ -674,10 +782,13 @@ export function deriveMapPresenceSnapshot(params: {
   focusCharacterIds?: string[];
   /** 是否将主要 NPC 的联动事件写入精简循环记忆（默认 true） */
   recordNpcMemory?: boolean;
+  /** 是否在结果 singles/clusters 中展示 NPC 标记（默认 true；allEntities 始终包含用于统计与偶遇检测） */
+  showNpcs?: boolean;
 }): DerivedMapPresenceResult {
   const now = params.now ?? new Date();
   const settings = loadWorldScheduleSettings();
   const focusSet = new Set(params.focusCharacterIds ?? []);
+  const showNpcs = params.showNpcs !== false;
   // 严格按当前地图居民与所属世界过滤，不同世界的角色绝不混入同一张地图
   const scopedCharacters = filterCharactersForAtlas(params.atlas, params.characters);
   const charactersById = new Map(scopedCharacters.map(c => [c.id, c]));
@@ -691,7 +802,8 @@ export function deriveMapPresenceSnapshot(params: {
     // A) 固定 NPC：地点固定 + 营业时间判定（本地规则，零调用）
     if (npcCfg?.enabled && npcCfg.npcKind === "fixed") {
       if (!isWithinBusinessHours(npcCfg.businessHours, now)) continue;
-      const place = findPlaceByNodeIdOrName(params.atlas, params.page, npcCfg.defaultLocationNodeId, npcCfg.defaultLocationName);
+      const place = findPlaceByNodeIdOrName(params.atlas, params.page, npcCfg.defaultLocationNodeId, npcCfg.defaultLocationName)
+        ?? findFallbackPlaceForFixedNpc(char, npcCfg, params.page);
       if (!place) continue;
       allEntities.push({
         id: char.id,
@@ -702,7 +814,7 @@ export function deriveMapPresenceSnapshot(params: {
         placeId: place.id,
         placeName: place.name,
         activity: npcCfg.businessHours
-          ? `营业中（${npcCfg.businessHours.start}-${npcCfg.businessHours.end}）`
+          ? `在${place.name}营业中（${npcCfg.businessHours.start}-${npcCfg.businessHours.end}）`
           : `驻守在${place.name}`,
         activityState: "working",
         isMoving: false,
@@ -795,11 +907,13 @@ export function deriveMapPresenceSnapshot(params: {
   // ── 同屏数量上限控制与同地点聚合 ──
   const maxVisible = Math.max(2, settings.mapMaxVisibleAvatars || 8);
   const sorted = [...allEntities].sort((a, b) => b.priorityScore - a.priorityScore || a.name.localeCompare(b.name));
+  const npcCount = sorted.filter(e => e.kind !== "character").length;
+  const displayPool = showNpcs ? sorted : sorted.filter(e => e.kind === "character");
 
   // 如果总数未超过上限且无同地点过度拥挤（单点 <= 3 人），全部独立展示
   const byPlace = new Map<string, MapPresenceEntity[]>();
   const movingOnes: MapPresenceEntity[] = [];
-  for (const entity of sorted) {
+  for (const entity of displayPool) {
     if (entity.isMoving || !entity.placeId) {
       movingOnes.push(entity);
     } else {
@@ -811,7 +925,7 @@ export function deriveMapPresenceSnapshot(params: {
 
   const singles: MapPresenceEntity[] = [];
   const clusters: MapPresenceCluster[] = [];
-  const needGlobalCompaction = sorted.length > maxVisible;
+  const needGlobalCompaction = displayPool.length > maxVisible;
 
   // 优先展示移动中头像（上限内）
   for (const m of movingOnes) {
@@ -851,6 +965,7 @@ export function deriveMapPresenceSnapshot(params: {
     clusters,
     allEntities: sorted,
     hiddenByVisibilityCount,
+    npcCount,
     computedAt: now.toISOString(),
   };
 }

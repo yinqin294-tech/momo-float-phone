@@ -3,10 +3,10 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { copyTextPreservingView } from "@/lib/clipboard-view";
 import { kvGet, kvSet, registerDynamicPrefix } from "@/lib/kv-db";
-import { ChevronLeft, History, Map as MapIcon, Plus, RefreshCw, Settings2, X } from "lucide-react";
+import { ChevronLeft, History, Layers, Map as MapIcon, MoreHorizontal, Pencil, Plus, RefreshCw, Settings2, SlidersHorizontal, Users, X } from "lucide-react";
 import type { Character } from "@/lib/character-types";
 import { getCharacterWorldGroup, loadCharacterWorldGroups } from "@/lib/character-world-storage";
-import { loadChatScope } from "@/lib/chat-scope-storage";
+import { ACTIVE_USER_UPDATED_EVENT, CHAT_SCOPE_UPDATED_EVENT, loadChatScope } from "@/lib/chat-scope-storage";
 import { facingId, type FacingMeeting } from "@/lib/facing-storage";
 import { deleteMapVisitAndMemories } from "@/lib/facing-memory-deletion";
 import { loadWorldBooks, resolveUserIdentity } from "@/lib/settings-storage";
@@ -128,6 +128,8 @@ export function FacingMapApp({ character, characters, currentMeeting, initialPar
   const [selectedEntity, setSelectedEntity] = useState<MapPresenceEntity | undefined>(undefined);
   const [selectedCluster, setSelectedCluster] = useState<MapPresenceCluster | undefined>(undefined);
   const [unreadEncounterCount, setUnreadEncounterCount] = useState<number>(() => getUnreadWorldEncounterCount());
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
+  const moreMenuRef = useRef<HTMLDivElement>(null);
   const userPlaceId = atlas?.userPlaces[identityKey];
   const isCurrentAtlasBound = Boolean(atlas && boundAtlasId === atlas.id);
   useEffect(()=>{onLocation?.(atlas&&(page?.parentPlaceId||userPlaceId)?{atlasId:atlas.id,placeId:page?.parentPlaceId||userPlaceId!}:undefined);},[atlas,page?.id,userPlaceId,onLocation]);
@@ -143,8 +145,31 @@ export function FacingMapApp({ character, characters, currentMeeting, initialPar
     const syncUnread = () => setUnreadEncounterCount(getUnreadWorldEncounterCount());
     syncUnread();
     window.addEventListener(WORLD_STORY_CARDS_UPDATED_EVENT, syncUnread);
-    return () => window.removeEventListener(WORLD_STORY_CARDS_UPDATED_EVENT, syncUnread);
+    window.addEventListener(ACTIVE_USER_UPDATED_EVENT, syncUnread);
+    window.addEventListener(CHAT_SCOPE_UPDATED_EVENT, syncUnread);
+    return () => {
+      window.removeEventListener(WORLD_STORY_CARDS_UPDATED_EVENT, syncUnread);
+      window.removeEventListener(ACTIVE_USER_UPDATED_EVENT, syncUnread);
+      window.removeEventListener(CHAT_SCOPE_UPDATED_EVENT, syncUnread);
+    };
   }, []);
+  useEffect(() => {
+    if (!moreMenuOpen) return;
+    const onPointerDown = (event: PointerEvent) => {
+      if (moreMenuRef.current && !moreMenuRef.current.contains(event.target as Node)) {
+        setMoreMenuOpen(false);
+      }
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setMoreMenuOpen(false);
+    };
+    document.addEventListener("pointerdown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [moreMenuOpen]);
   useEffect(() => {
     const onUpdated = (event: Event) => {
       const detail = (event as CustomEvent<{ worldId?: string; atlasId?: string; reason?: string; message?: string }>).detail;
@@ -186,6 +211,7 @@ export function FacingMapApp({ character, characters, currentMeeting, initialPar
   useEffect(() => () => { if (candidate) URL.revokeObjectURL(candidate.url); }, [candidate]);
 
   // 阶段 B：仅在地图页打开且页面可见时节流派生位置，离开页面或切后台立即停止计算（零后台轮询）
+  const showNpcsOnMap = settings.showNpcs !== false;
   useEffect(() => {
     if (!atlas || !page) {
       setLivePresence(undefined);
@@ -193,29 +219,41 @@ export function FacingMapApp({ character, characters, currentMeeting, initialPar
     }
     let disposed = false;
     let timer: ReturnType<typeof setInterval> | null = null;
-    // 只传入属于当前地图/世界的候选角色，严格隔离不同世界
-    const residentSet = new Set(mapResidentIds(atlas));
-    const worldMemberSet = world ? new Set(world.memberIds) : null;
-    const scopedForAtlas = characters.filter(c => {
-      const charWorld = mapCharacterResidence(c.id);
-      if (charWorld && charWorld !== atlas.worldId) return false;
-      if (residentSet.has(c.id)) return true;
-      return Boolean(worldMemberSet?.has(c.id));
-    });
+    const charById = new Map(characters.map(c => [c.id, c]));
+    const warmedIds = new Set<string>();
 
     const computeNow = () => {
       if (disposed) return;
       if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      // 传入全量 characters，由 deriveMapPresenceSnapshot 内部的 filterCharactersForAtlas
+      // 统一执行严格同世界隔离，并自动包含当前地图的固定 NPC 与跟随关联主角的主要 NPC
       const result = deriveMapPresenceSnapshot({
         atlas,
         page,
-        characters: scopedForAtlas,
+        characters,
         focusCharacterIds: [character.id],
+        showNpcs: showNpcsOnMap,
       });
       setLivePresence(result);
       // 若当前正打开活动卡，同步刷新其活动与移动进度
       setSelectedEntity(prev => (prev ? result.allEntities.find(e => e.id === prev.id) ?? prev : undefined));
       setSelectedCluster(prev => (prev ? result.clusters.find(c => c.id === prev.id) : undefined));
+
+      // 仅按需预热当前地图实际派生出的角色与 NPC 头像缩略图并复用缓存
+      const pendingThumbs: Promise<unknown>[] = [];
+      for (const ent of result.allEntities) {
+        if (warmedIds.has(ent.id)) continue;
+        warmedIds.add(ent.id);
+        const srcChar = charById.get(ent.id);
+        if (srcChar) {
+          pendingThumbs.push(ensureAvatarThumb(srcChar.id, resolveWorldAvatarSource(srcChar)));
+        }
+      }
+      if (pendingThumbs.length > 0) {
+        void Promise.allSettled(pendingThumbs).then(() => {
+          if (!disposed) computeNow();
+        });
+      }
     };
 
     const startTimer = () => {
@@ -227,12 +265,6 @@ export function FacingMapApp({ character, characters, currentMeeting, initialPar
       const intervalMs = Math.max(2000, (loadWorldScheduleSettings().mapRefreshIntervalSec || 5) * 1000);
       timer = setInterval(computeNow, intervalMs);
     };
-
-    // 仅预热属于当前地图/世界的角色与 NPC 头像缩略图并复用缓存
-    const thumbJobs = scopedForAtlas.map(c => ensureAvatarThumb(c.id, resolveWorldAvatarSource(c)));
-    void Promise.allSettled(thumbJobs).then(() => {
-      if (!disposed) computeNow();
-    });
 
     computeNow();
     startTimer();
@@ -265,7 +297,7 @@ export function FacingMapApp({ character, characters, currentMeeting, initialPar
       window.removeEventListener(WORLD_SCHEDULE_SETTINGS_UPDATED_EVENT, onExternalSync);
       window.removeEventListener("calendar-updated", onExternalSync);
     };
-  }, [atlas, page, characters, character.id]);
+  }, [atlas, page, characters, character.id, showNpcsOnMap]);
   useEffect(()=>{
     if(sheet!=="generate"||!atlas||!page||replacement)return;
     kvSet(`ai_phone_facing_map_draft_v1:${atlas.id}:${page.id}:${extension?.direction??"base"}`,JSON.stringify({plan,planId,planName,requirement,width:settings.width,height:settings.height,referenceCharacterIds,includeUser}));
@@ -671,58 +703,149 @@ export function FacingMapApp({ character, characters, currentMeeting, initialPar
       <button type="button" className="facing-icon" aria-label="地图设置" disabled={!!busy || !!animation} onClick={onSettings}><Settings2 size={20} /></button>
     </header>
     {atlas && page ? <>
-      <div className="fmap-toolbar">
-        <select aria-label="选择地图" value={atlas.id} disabled={!!busy || !!animation} onChange={event => {
-          const next = loadFacingAtlas(event.target.value);
-          if (next) { setAtlas(next); setPageId(next.pages[0]?.id); setSelectedId(undefined); setSnapshotId(undefined); }
-        }}>{atlases.map(item => <option key={item.id} value={item.id}>{item.isForeign ? "✈️ " : ""}{item.name}</option>)}</select>
-        {page.tiles.length > 0 && (
-          <button
-            type="button"
-            className="facing-small"
+      <div className="fmap-toolbar-shell" ref={moreMenuRef}>
+        <div className="fmap-toolbar">
+          <select
+            className="fmap-atlas-select"
+            aria-label="选择地图"
+            value={atlas.id}
             disabled={!!busy || !!animation}
-            aria-pressed={settings.renderMode === "vector"}
-            onClick={() => {
-              const nextMode = settings.renderMode === "vector" ? "auto" : "vector";
-              setSettings(cur => ({ ...cur, renderMode: nextMode }));
-              void saveMapPreferences({ renderMode: nextMode });
+            onChange={event => {
+              const next = loadFacingAtlas(event.target.value);
+              if (next) { setAtlas(next); setPageId(next.pages[0]?.id); setSelectedId(undefined); setSnapshotId(undefined); }
             }}
           >
-            {settings.renderMode === "vector" ? "切底图" : "纯文本"}
+            {atlases.map(item => <option key={item.id} value={item.id}>{item.isForeign ? "✈️ " : ""}{item.name}</option>)}
+          </select>
+          <button
+            type="button"
+            className="facing-small fmap-toolbar-btn"
+            disabled={!!busy || !!animation}
+            aria-pressed={isCurrentAtlasBound}
+            title={isCurrentAtlasBound ? "已绑定为我的聊天定位地图（点击可解除）" : "绑定为我的地图，便于在聊天中发送此地图上的任意位置坐标"}
+            onClick={() => void run(isCurrentAtlasBound ? "解除绑定" : "绑定为我的地图", async () => {
+              if (isCurrentAtlasBound) {
+                await unbindUserAtlas(identityId);
+                setBoundAtlasId(undefined);
+                setBgNotice(`已解除「${atlas.name}」的个人地图绑定`);
+              } else {
+                await bindUserToAtlas(atlas.id, identityId);
+                setBoundAtlasId(atlas.id);
+                setBgNotice(`已将「${atlas.name}」绑定为你的地图，聊天发送位置时可直接选取全部坐标`);
+              }
+            })}
+          >
+            {isCurrentAtlasBound ? "✓ 我的地图" : "绑定地图"}
           </button>
+          <button
+            type="button"
+            className="facing-small fmap-toolbar-btn"
+            disabled={!!busy || !!animation}
+            onClick={() => openWorldEncounterDrawer()}
+            title="查看世界偶遇事件卡"
+          >
+            ✨ 偶遇{unreadEncounterCount > 0 ? `(${unreadEncounterCount})` : ""}
+          </button>
+          {editing && (
+            <button
+              type="button"
+              className="facing-primary fmap-toolbar-btn fmap-edit-done-btn"
+              disabled={!!busy || !!animation}
+              onClick={() => { setEditing(false); setTileEditing(false); }}
+            >
+              完成编辑
+            </button>
+          )}
+          <button
+            type="button"
+            className="facing-small fmap-toolbar-btn fmap-more-trigger"
+            aria-label="更多地图操作"
+            aria-expanded={moreMenuOpen}
+            aria-haspopup="menu"
+            disabled={!!busy || !!animation}
+            onClick={() => setMoreMenuOpen(open => !open)}
+          >
+            <MoreHorizontal size={15} />
+            <span>更多</span>
+          </button>
+        </div>
+        {moreMenuOpen && (
+          <div className="fmap-more-menu" role="menu" aria-label="地图管理与显示菜单">
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                setMoreMenuOpen(false);
+                setEditing(cur => !cur);
+                setTileEditing(false);
+              }}
+            >
+              <Pencil size={14} />
+              <span>{editing ? "退出地点编辑" : "编辑地点"}</span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                setMoreMenuOpen(false);
+                setSheet("create");
+              }}
+            >
+              <Plus size={14} />
+              <span>新建地图</span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                setMoreMenuOpen(false);
+                setMapName(atlas.name);
+                setPageScaleInput(String(getPageScaleMetersPer1000(page)));
+                setDeleteConfirm(false);
+                setSheet("manage");
+              }}
+            >
+              <SlidersHorizontal size={14} />
+              <span>管理地图</span>
+            </button>
+            <div className="fmap-more-divider" role="separator" />
+            <button
+              type="button"
+              role="menuitemcheckbox"
+              aria-checked={showNpcsOnMap}
+              onClick={() => {
+                const nextShow = !showNpcsOnMap;
+                setSettings(cur => ({ ...cur, showNpcs: nextShow }));
+                void saveMapPreferences({ showNpcs: nextShow });
+                setMoreMenuOpen(false);
+              }}
+            >
+              <Users size={14} />
+              <span>
+                {showNpcsOnMap ? "隐藏地图 NPC" : "显示地图 NPC"}
+                {typeof livePresence?.npcCount === "number" ? `（${livePresence.npcCount}）` : ""}
+              </span>
+              <em className="fmap-more-state" data-on={showNpcsOnMap ? "true" : undefined}>
+                {showNpcsOnMap ? "开" : "关"}
+              </em>
+            </button>
+            {page.tiles.length > 0 && (
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  const nextMode = settings.renderMode === "vector" ? "auto" : "vector";
+                  setSettings(cur => ({ ...cur, renderMode: nextMode }));
+                  void saveMapPreferences({ renderMode: nextMode });
+                  setMoreMenuOpen(false);
+                }}
+              >
+                <Layers size={14} />
+                <span>{settings.renderMode === "vector" ? "切换图片底图" : "切换纯文本地图"}</span>
+              </button>
+            )}
+          </div>
         )}
-        <button
-          type="button"
-          className="facing-small"
-          disabled={!!busy || !!animation}
-          aria-pressed={isCurrentAtlasBound}
-          title={isCurrentAtlasBound ? "已绑定为我的聊天定位地图（点击可解除）" : "绑定为我的地图，便于在聊天中发送此地图上的任意位置坐标"}
-          onClick={() => void run(isCurrentAtlasBound ? "解除绑定" : "绑定为我的地图", async () => {
-            if (isCurrentAtlasBound) {
-              await unbindUserAtlas(identityId);
-              setBoundAtlasId(undefined);
-              setBgNotice(`已解除「${atlas.name}」的个人地图绑定`);
-            } else {
-              await bindUserToAtlas(atlas.id, identityId);
-              setBoundAtlasId(atlas.id);
-              setBgNotice(`已将「${atlas.name}」绑定为你的地图，聊天发送位置时可直接选取全部坐标`);
-            }
-          })}
-        >
-          {isCurrentAtlasBound ? "✓ 我的地图" : "绑定地图"}
-        </button>
-        <button
-          type="button"
-          className="facing-small"
-          disabled={!!busy || !!animation}
-          onClick={() => openWorldEncounterDrawer()}
-          title="查看世界偶遇事件卡"
-        >
-          ✨偶遇{unreadEncounterCount > 0 ? `(${unreadEncounterCount})` : ""}
-        </button>
-        <button type="button" className="facing-small" disabled={!!busy || !!animation} onClick={() => setSheet("create")}><Plus size={14} />新建</button>
-        <button type="button" className="facing-small" disabled={!!busy || !!animation} onClick={() => { setMapName(atlas.name); setPageScaleInput(String(getPageScaleMetersPer1000(page))); setDeleteConfirm(false); setSheet("manage"); }}>管理</button>
-        <button type="button" className="facing-small" disabled={!!busy || !!animation} onClick={() => { setEditing(!editing); setTileEditing(false); }} aria-pressed={editing}>{editing ? "完成" : "编辑"}</button>
       </div>
       {(bgJobs.length > 0 || bgNotice) && (
         <div className="fmap-bg-banner" role="status">

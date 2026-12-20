@@ -172,7 +172,7 @@ export type SuddenEventCharOverride = {
 /** 阶段 D：代码检测出的同地点/营业时段相遇候选 */
 export type WorldEncounterCandidate = {
   key: string;
-  kind: "user_char" | "user_fixed_npc" | "char_char" | "char_npc";
+  kind: "user_char" | "user_fixed_npc" | "user_major_npc" | "char_char" | "char_npc";
   worldId: string;
   atlasId: string;
   placeId: string;
@@ -183,6 +183,8 @@ export type WorldEncounterCandidate = {
   primaryCharacterId?: string;
   npcIds: string[];
   contextSummary: string;
+  /** 多用户隔离：该偶遇归属的操作用户 ID（null 表示未限定/公开） */
+  ownerUserId?: string | null;
 };
 
 /** 阶段 D：非打断式世界偶遇事件卡（持久化上限 30 条） */
@@ -200,6 +202,8 @@ export type WorldEncounterCard = {
   actorNames: string[];
   includesUser: boolean;
   primaryCharacterId?: string;
+  /** 多用户隔离：该偶遇卡归属的操作用户 ID */
+  ownerUserId?: string | null;
   /** 代码校验后实际落地的写回摘要（如日程更新/扣款/世界事件/心情变化） */
   appliedEffects: string[];
   read: boolean;

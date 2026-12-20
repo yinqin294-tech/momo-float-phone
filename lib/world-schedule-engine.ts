@@ -41,6 +41,8 @@ import { loadShopGeo } from "./shop-storage";
 import {
   estimateIntercityMinutesFromShopGeo,
   findRoadNameBetweenNodes,
+  isWithinBusinessHours,
+  listAssociatedNpcsForCharacter,
 } from "./world-map-presence";
 import {
   canEmitGlobalWorldEventNow,
@@ -1374,6 +1376,33 @@ type BatchRollCandidate = {
   suddenDirective?: SuddenEventRollDirective;
 };
 
+function formatAssociatedNpcsForSchedule(
+  characterId: string,
+  allCharacters: ReturnType<typeof loadCharacters>,
+  now: Date,
+): string {
+  const npcs = listAssociatedNpcsForCharacter(characterId, allCharacters);
+  if (npcs.length === 0) return "";
+  const ruleLabel = (rule?: string) => {
+    if (rule === "work") return "跟工作";
+    if (rule === "home") return "守住处";
+    if (rule === "on_call") return "随叫随到";
+    if (rule === "companion") return "同行现身";
+    return "常驻";
+  };
+  return npcs
+    .slice(0, 6)
+    .map(n => {
+      if (n.npcKind === "fixed") {
+        const open = isWithinBusinessHours(n.businessHours, now);
+        const locPart = n.defaultLocationName ? `@${n.defaultLocationName}` : "";
+        return `${n.name}(${n.relationToChar || "固定NPC"}${locPart}${open ? ",营业中" : ",已打烊"})`;
+      }
+      return `${n.name}(${n.relationToChar || "主要NPC"}/${ruleLabel(n.followRule)}${n.defaultLocationName ? `@${n.defaultLocationName}` : ""})`;
+    })
+    .join("、");
+}
+
 function buildCompactBatchRollPrompt(
   candidates: BatchRollCandidate[],
   now: Date,
@@ -1387,6 +1416,7 @@ function buildCompactBatchRollPrompt(
   const localCity = geo.cities.find(c => c.id === geo.localCityId)?.name || "本地";
   const weather = getLogisticsWeatherForCity(localCity, todayIso);
   const recentEvents = loadRecentWorldEvents(5);
+  const allCharacters = loadCharacters();
 
   const charSnapshots = candidates.map(c => {
     const mood = applyMoodDecay(c.lifeState.mood, now);
@@ -1395,6 +1425,7 @@ function buildCompactBatchRollPrompt(
     const financeHints = collectFinanceScheduleHintsForCharacter(c.characterId, now);
     const shoppingHints = collectShoppingScheduleHintsForCharacter(c.characterId, now);
     const intelHints = collectIntelScheduleHintsForCharacter(c.characterId, now);
+    const associatedNpcsLine = formatAssociatedNpcsForSchedule(c.characterId, allCharacters, now);
     const cohab = resolveCohabitingUserPresence(c.characterId, now);
     const cohabLine = cohab.cohabiting
       ? (cohab.isHomeWithCharacter
@@ -1409,6 +1440,7 @@ function buildCompactBatchRollPrompt(
       `  上一事件=${c.lastBlock ? `${c.lastBlock.startTime}-${c.lastBlock.endTime} ${c.lastBlock.title}@${c.previousNode.name}(${c.previousNode.id})` : "无"}｜新事件起始=${formatHHMM(new Date(c.startFromMs))}`,
       `  心情=愉悦${mood.pleasure}/活力${mood.energy}｜待办锚点=${anchors || "无"}${imprints ? `｜人生烙印=${imprints}` : ""}`,
       `  同居与在场状态=${cohabLine}`,
+      associatedNpcsLine ? `  身边关联NPC（按情境自然互动并将同行/在场者姓名填入 companions）：${associatedNpcsLine}` : "",
       c.suddenDirective ? `  突发事件裁定（必须严格服从代码裁定）：${c.suddenDirective.promptDirective}` : "",
       intelHints.length > 0 ? `  真实情报动态（须据实衔接，严禁凭空编造未核实的结论）：${intelHints.join("；")}` : "",
       financeHints.length > 0 ? `  近期财务与市场参考素材（仅供参考，按情境自然采纳）：${financeHints.join("；")}` : "",
@@ -1422,7 +1454,7 @@ function buildCompactBatchRollPrompt(
     : "无";
 
   const globalEventRule = options?.allowGlobalEvent
-    ? `7. 若认为此刻适合发生一条低频宏观/行业新闻或央行动向，可顺带在顶层输出可选字段 "globalEvent":{"type":"央行利率|行业新闻","summary":"不超过24字","industry?":"...","company?":"...","direction":"up|down|neutral","intensity":1|2|3}；无需触发时填 null。`
+    ? `8. 若认为此刻适合发生一条低频宏观/行业新闻或央行动向，可顺带在顶层输出可选字段 "globalEvent":{"type":"央行利率|行业新闻","summary":"不超过24字","industry?":"...","company?":"...","direction":"up|down|neutral","intensity":1|2|3}；无需触发时填 null。`
     : "";
 
   return [
@@ -1442,6 +1474,7 @@ function buildCompactBatchRollPrompt(
     `4. 必须填写 detail（1~2句具体生活经过与细节，严禁留空）和 moodNote（简短情绪）；activityState 仅限 home|out|moving|sleeping|working|other；availability 仅限 available|busy|unreachable。`,
     `5. 严格服从每个角色的「突发事件裁定」：未触发时不要自行编造戏剧冲突；中/大事件触发、延续或收尾时填写 ongoingEventUpdate；大事件收尾时顺带输出一句 <=20 字的 lifeImprint；若事件涉及花销可提议 moneyProposal，涉及通知短信可提议 phoneNotice（均由代码校验）。`,
     `6. 严格遵守每个角色的「同居与在场状态」：若同居且绑定用户在家未外出，角色居家时段应自然与该同居用户产生同处细节并将其姓名列入 companions；绝不串入任何其他用户。`,
+    `7. 若角色有「身边关联NPC」，请在工作（如助理/同事）、居家（如家人/管家）、外出/聚会（如好友/司机）或到访营业中店铺（如店长）等合情理的场景中，自然让对应 NPC 参与互动并将其姓名写入 companions（便于地图同步跟随位置），但不要每件事都强行塞人。`,
     globalEventRule,
     options?.retryHint ? `【上次校验未通过，请修正】${options.retryHint}` : "",
     `只输出严格 JSON，不要解释文字，格式如下：`,
@@ -1964,6 +1997,7 @@ async function executeMergedScheduleChange(
 
   lastChatChangeAiAtByChar.set(characterId, now.getTime());
   const nodeTable = nodes.slice(0, 14).map(n => `${n.id}=${n.name}(${n.category})`).join("; ");
+  const associatedNpcsLine = formatAssociatedNpcsForSchedule(characterId, loadCharacters(), now);
   const cohabLine = cohabPresence.cohabiting && cohabPresence.boundUserName
     ? `同居对象：${cohabPresence.boundUserName}（${cohabPresence.isHomeWithCharacter ? "目前大概率在家，居家/顺路可自然互动" : `当前已外出${cohabPresence.awayLocation ? `@${cohabPresence.awayLocation}` : ""}`}；仅允许提及该绑定用户，严禁混入其他用户）`
     : (cohabPresence.boundUserName ? `绑定用户：${cohabPresence.boundUserName}（严禁混入其他用户）` : "");
@@ -1971,6 +2005,7 @@ async function executeMergedScheduleChange(
     `角色「${characterName}」在${latest.source === "story" ? "剧情" : "聊天"}中改变了接下来的计划，请以「完整事件」为单位重排从此刻(${formatHHMM(now)})开始的下一件事件（按现实估算 ${settings.minEventMinutes}~${settings.windowMaxMinutes} 分钟，绝不修改过去）。`,
     `变更意向：${mergedNotes}；期望地点：${targetNode.name}(${targetNode.id})；当前所在：${previousNode.name}(${previousNode.id})。`,
     cohabLine,
+    associatedNpcsLine ? `身边关联NPC（合情理时可同行并写入 companions）：${associatedNpcsLine}` : "",
     `可选地点节点：[${nodeTable}]`,
     `只输出严格 JSON（务必填写 detail 叙述与 moodNote）：{"blocks":[{"durationMinutes":60,"locationNodeId":"...","activity":"...","detail":"1~2句自然生活经过","moodNote":"简短情绪","activityState":"out","availability":"available","companions":[],"emoji":"✨","subSteps":[],"eventTag":null}]}`,
   ].filter(Boolean).join("\n");

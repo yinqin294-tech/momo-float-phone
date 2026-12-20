@@ -110,6 +110,8 @@ export type MapPreferences = {
   realWorldGeography?: boolean;
   /** 是否开启日程与面对面地图双向联动（新地点自动入图、国外旅游后台自动生成整张国外地图） */
   syncFromCalendar?: boolean;
+  /** 是否在地图上显示固定 NPC 与主要 NPC 标记（默认开启） */
+  showNpcs?: boolean;
   descriptionPrompt: string; imagePrompt: string; width: number; height: number;
   animation: "route" | "car"; line: "solid" | "dashed"; duration: number;
 };
@@ -118,6 +120,7 @@ const DEFAULTS: MapPreferences = {
   renderMode: "auto",
   realWorldGeography: true,
   syncFromCalendar: true,
+  showNpcs: true,
   descriptionPrompt: "",
   imagePrompt: "",
   width: 1024,

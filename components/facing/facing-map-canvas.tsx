@@ -497,7 +497,9 @@ export function FacingMapCanvas({ atlas, page, characters, snapshot, selectedId,
                 }
               }
               return livePresence.singles.map(entity => {
-                const radius = bubbleSize * 0.65;
+                const isNpc = entity.kind === "fixed_npc" || entity.kind === "major_npc";
+                const baseRadius = bubbleSize * 0.65;
+                const radius = isNpc ? bubbleSize * 0.5 : baseRadius;
                 let offset = 0;
                 if (!entity.isMoving && entity.placeId) {
                   const idx = placeOffsets.get(entity.placeId) ?? 0;
@@ -505,13 +507,13 @@ export function FacingMapCanvas({ atlas, page, characters, snapshot, selectedId,
                   placeOffsets.set(entity.placeId, idx + 1);
                   offset = idx - (total - 1) / 2;
                 }
-                const tx = entity.point.x + offset * radius * 1.65;
-                const ty = entity.point.y - radius * 2;
+                const tx = entity.point.x + offset * baseRadius * 1.55;
+                const ty = entity.point.y - (isNpc ? radius * 2.15 : radius * 2);
                 const clipId = `${clipPrefix}-live-${entity.id.replace(/[^a-zA-Z0-9_-]/g, "_")}`;
                 const ringColor = entity.kind === "fixed_npc"
-                  ? "#d97757"
+                  ? "#c97a4b"
                   : entity.kind === "major_npc"
-                    ? "#7b63a8"
+                    ? "#7862a8"
                     : entity.isMoving
                       ? "#3d7850"
                       : "#d4ddd5";
@@ -522,10 +524,14 @@ export function FacingMapCanvas({ atlas, page, characters, snapshot, selectedId,
                     : entity.isMoving
                       ? "行"
                       : "";
+                const npcShortLabel = isNpc ? entity.name.slice(0, 4) : "";
+                const npcPillW = npcShortLabel ? Math.max(radius * 2.2, (npcShortLabel.length * 8.5 + 10) / view.scale) : 0;
+                const npcPillH = 14 / view.scale;
                 return (
                   <g
                     key={`live-${entity.id}`}
                     data-presence-id={entity.id}
+                    data-presence-kind={entity.kind}
                     data-map-avatar={entity.id}
                     role="button"
                     tabIndex={0}
@@ -535,6 +541,7 @@ export function FacingMapCanvas({ atlas, page, characters, snapshot, selectedId,
                       transition: "transform 1.15s linear",
                       cursor: "pointer",
                     }}
+                    opacity={isNpc ? 0.94 : 1}
                     onKeyDown={event => {
                       if (event.key === "Enter" || event.key === " ") {
                         event.preventDefault();
@@ -544,19 +551,27 @@ export function FacingMapCanvas({ atlas, page, characters, snapshot, selectedId,
                   >
                     <defs>
                       <clipPath id={clipId} clipPathUnits="userSpaceOnUse">
-                        <circle cx={0} cy={0} r={radius * 0.87} />
+                        <circle cx={0} cy={0} r={radius * 0.86} />
                       </clipPath>
                     </defs>
-                    <path d={`M ${-radius / 3} ${radius * 0.7} L 0 ${radius * 1.75} L ${radius / 3} ${radius * 0.7}`} fill="white" />
-                    <circle cx={0} cy={0} r={radius} fill="white" stroke={ringColor} strokeWidth={(entity.isMoving || entity.kind !== "character" ? 2.2 : 1.2) / view.scale} />
-                    <text x={0} y={radius * 0.32} fontSize={radius * 0.95} textAnchor="middle" fill="#455848">{entity.name.slice(0, 1)}</text>
+                    <path d={`M ${-radius / 3} ${radius * 0.7} L 0 ${radius * 1.72} L ${radius / 3} ${radius * 0.7}`} fill={isNpc ? "#fdfcfa" : "white"} />
+                    <circle
+                      cx={0}
+                      cy={0}
+                      r={radius}
+                      fill={isNpc ? "#fdfcfa" : "white"}
+                      stroke={ringColor}
+                      strokeWidth={(isNpc ? 1.8 : entity.isMoving ? 2.2 : 1.2) / view.scale}
+                      strokeDasharray={entity.kind === "fixed_npc" ? `${3.5 / view.scale} ${2 / view.scale}` : undefined}
+                    />
+                    <text x={0} y={radius * 0.32} fontSize={radius * 0.92} textAnchor="middle" fill={isNpc ? ringColor : "#455848"}>{entity.name.slice(0, 1)}</text>
                     {entity.avatar ? (
                       <image
                         href={entity.avatar}
-                        x={-radius * 0.87}
-                        y={-radius * 0.87}
-                        width={radius * 1.74}
-                        height={radius * 1.74}
+                        x={-radius * 0.86}
+                        y={-radius * 0.86}
+                        width={radius * 1.72}
+                        height={radius * 1.72}
                         preserveAspectRatio="xMidYMid slice"
                         clipPath={`url(#${clipId})`}
                         onError={event => { event.currentTarget.style.display = "none"; }}
@@ -564,10 +579,27 @@ export function FacingMapCanvas({ atlas, page, characters, snapshot, selectedId,
                     ) : null}
                     {badgeText ? (
                       <g transform={`translate(${radius * 0.72}, ${-radius * 0.72})`}>
-                        <circle cx={0} cy={0} r={radius * 0.44} fill={ringColor} stroke="#ffffff" strokeWidth={1 / view.scale} />
-                        <text x={0} y={radius * 0.16} fontSize={radius * 0.42} fontWeight={700} fill="#ffffff" textAnchor="middle">{badgeText}</text>
+                        <circle cx={0} cy={0} r={radius * (isNpc ? 0.46 : 0.44)} fill={ringColor} stroke="#ffffff" strokeWidth={1 / view.scale} />
+                        <text x={0} y={radius * 0.16} fontSize={radius * (badgeText.length > 1 ? 0.34 : 0.44)} fontWeight={700} fill="#ffffff" textAnchor="middle">{badgeText}</text>
                       </g>
                     ) : null}
+                    {isNpc && npcShortLabel && (
+                      <g transform={`translate(0, ${-radius - npcPillH * 0.65})`} pointerEvents="none">
+                        <rect
+                          x={-npcPillW / 2}
+                          y={-npcPillH / 2}
+                          width={npcPillW}
+                          height={npcPillH}
+                          rx={npcPillH / 2}
+                          fill="#ffffffeb"
+                          stroke={ringColor}
+                          strokeWidth={0.8 / view.scale}
+                        />
+                        <text x={0} y={3 / view.scale} fontSize={8.5 / view.scale} fontWeight={600} fill={ringColor} textAnchor="middle">
+                          {npcShortLabel}
+                        </text>
+                      </g>
+                    )}
                   </g>
                 );
               });

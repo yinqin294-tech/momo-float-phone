@@ -1,8 +1,24 @@
+import { jsonrepair } from "jsonrepair";
+import type { UserIdentity } from "@/components/settings/user-identity";
 import { getCharAccountId } from "./account-types";
 import { validateAndApplyAiProposal } from "./account-transactions";
 import { loadCharacters } from "./character-storage";
+import type { Character } from "./character-types";
+import {
+  formatCharacterRelationsForPrompt,
+  getCharacterWorldGroup,
+  getCharacterWorldUserNodeId,
+} from "./character-world-storage";
 import { sendLLMRequest } from "./chat-engine";
-import { resolveCohabitingUserPresence } from "./cohabitation-presence";
+import {
+  getActiveUserId,
+  getActiveUserIdentity,
+} from "./chat-scope-storage";
+import {
+  resolveCharacterBoundUserIdentity,
+  resolveCohabitingUserPresence,
+} from "./cohabitation-presence";
+import { matchesActiveTags } from "./content-tag-utils";
 import { resolveUserCurrentMapLocation } from "./facing-map-location";
 import {
   loadAllFacingAtlases,
@@ -15,17 +31,31 @@ import {
   loadCharacterLifeState,
   saveCharacterLifeState,
 } from "./life-engine-storage";
+import { applyOutputRegex } from "./llm-prompt-assembler";
+import { MacroEngine, postProcessTrim } from "./macro-engine";
 import {
   loadApiConfigs,
   loadBindingConfig,
+  loadPresets,
+  loadRegexes,
+  loadWorldBooks,
+  mergeGlobalWorldBookIds,
   resolveBinding,
   resolveUserIdentity,
 } from "./settings-storage";
+import type {
+  ApiConfig,
+  PresetConfig,
+  RegexConfig,
+  WorldBookConfig,
+} from "./settings-types";
+import { cleanStreamText } from "./stream-preview";
 import { publishWorldEvent } from "./world-event-bus";
 import { enqueueWorldLlmTask, WorldQuotaExceededError } from "./world-llm-queue";
 import {
   deriveMapPresenceSnapshot,
   recordNpcLinkageMemory,
+  resolveEffectiveNpcConfig,
   type MapPresenceEntity,
 } from "./world-map-presence";
 import { proposeScheduleChangeFromInteraction } from "./world-schedule-engine";
@@ -45,9 +75,11 @@ export const WORLD_STORY_ENCOUNTER_EVENT = "world-story-encounter-created";
 export const WORLD_STORY_CARDS_UPDATED_EVENT = "world-story-cards-updated";
 export const WORLD_STORY_OPEN_DRAWER_EVENT = "world-story-open-drawer";
 
-const MAX_STORED_CARDS = 30;
+const MAX_STORED_CARDS = 60;
+const MAX_VISIBLE_CARDS_PER_USER = 30;
 const BURST_WINDOW_MINUTES = 35;
 const BURST_MAX_COUNT = 3;
+const ENCOUNTER_APP_TAGS = ["facing", "story"];
 
 type StoryRhythmState = {
   lastGlobalTriggerAtMs: number;
@@ -133,9 +165,9 @@ function saveRhythmState(state: StoryRhythmState): void {
   );
 }
 
-// ── 1. 事件卡存储 CRUD（上限 30 条） ──────────────────────────────────────────
+// ── 1. 事件卡存储 CRUD（多用户隔离 + 单用户上限 30 条） ─────────────────────────
 
-export function loadWorldEncounterCards(): WorldEncounterCard[] {
+function loadAllStoredWorldEncounterCards(): WorldEncounterCard[] {
   if (typeof window === "undefined") return [];
   try {
     const raw = kvGet(WORLD_STORY_CARDS_KEY);
@@ -148,6 +180,37 @@ export function loadWorldEncounterCards(): WorldEncounterCard[] {
   }
 }
 
+/** 判定一张偶遇事件卡是否对指定操作用户可见（严守多用户隔离） */
+export function isEncounterCardVisibleToUser(
+  card: WorldEncounterCard,
+  activeUserId: string | null = getActiveUserId(),
+): boolean {
+  if (!activeUserId) return true;
+  if (card.ownerUserId) {
+    return card.ownerUserId === activeUserId;
+  }
+  // 兼容旧卡片（未写入 ownerUserId）：按主角绑定的用户归属推断，避免把其他用户的角色偶遇串进当前列表
+  if (card.primaryCharacterId) {
+    const bound = resolveCharacterBoundUserIdentity(card.primaryCharacterId);
+    if (bound?.id && bound.id !== activeUserId) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function loadWorldEncounterCards(options?: {
+  userId?: string | null;
+  includeAll?: boolean;
+}): WorldEncounterCard[] {
+  const all = loadAllStoredWorldEncounterCards();
+  if (options?.includeAll) return all;
+  const targetUserId = options?.userId !== undefined ? options.userId : getActiveUserId();
+  return all
+    .filter(card => isEncounterCardVisibleToUser(card, targetUserId))
+    .slice(0, MAX_VISIBLE_CARDS_PER_USER);
+}
+
 function persistWorldEncounterCards(cards: WorldEncounterCard[]): void {
   if (typeof window === "undefined") return;
   const trimmed = cards.slice(0, MAX_STORED_CARDS);
@@ -155,12 +218,12 @@ function persistWorldEncounterCards(cards: WorldEncounterCard[]): void {
   window.dispatchEvent(new CustomEvent(WORLD_STORY_CARDS_UPDATED_EVENT, { detail: { count: trimmed.length } }));
 }
 
-export function getUnreadWorldEncounterCount(): number {
-  return loadWorldEncounterCards().filter(c => !c.read).length;
+export function getUnreadWorldEncounterCount(userId?: string | null): number {
+  return loadWorldEncounterCards({ userId }).filter(c => !c.read).length;
 }
 
 export function markWorldEncounterCardRead(cardId: string): void {
-  const cards = loadWorldEncounterCards();
+  const cards = loadAllStoredWorldEncounterCards();
   let changed = false;
   const next = cards.map(c => {
     if (c.id === cardId && !c.read) {
@@ -172,15 +235,23 @@ export function markWorldEncounterCardRead(cardId: string): void {
   if (changed) persistWorldEncounterCards(next);
 }
 
-export function markAllWorldEncounterCardsRead(): void {
-  const cards = loadWorldEncounterCards();
-  if (!cards.some(c => !c.read)) return;
-  persistWorldEncounterCards(cards.map(c => ({ ...c, read: true })));
+export function markAllWorldEncounterCardsRead(userId?: string | null): void {
+  const targetUserId = userId !== undefined ? userId : getActiveUserId();
+  const cards = loadAllStoredWorldEncounterCards();
+  let changed = false;
+  const next = cards.map(c => {
+    if (!c.read && isEncounterCardVisibleToUser(c, targetUserId)) {
+      changed = true;
+      return { ...c, read: true };
+    }
+    return c;
+  });
+  if (changed) persistWorldEncounterCards(next);
 }
 
 /** 清理早于 cutoffMs 的世界偶遇卡片（cutoffMs = Infinity 表示清空）。 */
 export function pruneWorldEncounterCardsBefore(cutoffMs: number): { cleared: number; remaining: number } {
-  const cards = loadWorldEncounterCards();
+  const cards = loadAllStoredWorldEncounterCards();
   if (cards.length === 0) return { cleared: 0, remaining: 0 };
   if (!Number.isFinite(cutoffMs)) {
     persistWorldEncounterCards([]);
@@ -200,12 +271,33 @@ export function openWorldEncounterDrawer(cardId?: string): void {
   window.dispatchEvent(new CustomEvent(WORLD_STORY_OPEN_DRAWER_EVENT, { detail: { cardId } }));
 }
 
-// ── 2. 相遇候选检测（零 AI 调用，严格读日程派生位置 + 同世界隔离） ─────────────
+// ── 2. 相遇候选检测（零 AI 调用，严格读日程派生位置 + 同世界隔离 + 多用户隔离） ───
+
+const HOME_PLACE_NAME_RE = /家|公寓|卧室|客厅|宿舍|住处|出租屋|住宅|小区|别墅|书房|主卧|客房|宅/;
+
+function isCharacterHomeLocation(
+  place: { name?: string; category?: string; homeCharacterIds?: string[] } | undefined,
+  entity: MapPresenceEntity,
+): boolean {
+  if (place?.homeCharacterIds?.includes(entity.id)) return true;
+  if (place?.category === "home" || place?.category === "room") return true;
+  if (entity.activityState === "home") return true;
+  if (place?.name && HOME_PLACE_NAME_RE.test(place.name)) return true;
+  return false;
+}
+
+/** 判断角色是否对当前操作用户可见（严守多用户隔离，不跨户泄露其他用户的角色偶遇） */
+function isCharacterVisibleToActiveUser(characterId: string, activeUserId: string | null): boolean {
+  if (!activeUserId) return true;
+  const bound = resolveCharacterBoundUserIdentity(characterId);
+  return !bound?.id || bound.id === activeUserId;
+}
 
 export function detectWorldEncounterCandidates(options?: {
   now?: Date;
   targetWorldId?: string;
   focusUserPlace?: { atlasId: string; placeId: string; placeName?: string };
+  activeUserId?: string | null;
 }): WorldEncounterCandidate[] {
   if (typeof window === "undefined") return [];
   const now = options?.now ?? new Date();
@@ -217,9 +309,10 @@ export function detectWorldEncounterCandidates(options?: {
     : loadAllFacingAtlases();
   if (atlases.length === 0) return [];
 
-  const defaultUserIdentity = resolveUserIdentity();
-  const defaultUserName = defaultUserIdentity?.name?.trim() || "你";
-  const defaultUserLoc = options?.focusUserPlace ?? resolveUserCurrentMapLocation(defaultUserIdentity?.id ?? null);
+  const activeUser = getActiveUserIdentity();
+  const activeUserId = options?.activeUserId !== undefined ? options.activeUserId : (activeUser?.id ?? null);
+  const activeUserName = activeUser?.name?.trim() || "你";
+  const activeUserLoc = options?.focusUserPlace ?? resolveUserCurrentMapLocation(activeUserId);
 
   const candidates: WorldEncounterCandidate[] = [];
   const seenKeys = new Set<string>();
@@ -236,6 +329,7 @@ export function detectWorldEncounterCandidates(options?: {
       characters,
       now,
       recordNpcMemory: false,
+      showNpcs: true,
     });
 
     // 按当前停留地点聚合实体（移动中的不判定点相遇）
@@ -247,65 +341,63 @@ export function detectWorldEncounterCandidates(options?: {
       byPlace.set(entity.placeId, list);
     }
 
-    const defaultUserPlaceIdInAtlas =
-      defaultUserLoc && defaultUserLoc.atlasId === atlas.id && defaultUserLoc.placeId
-        ? defaultUserLoc.placeId
-        : (defaultUserIdentity?.id ? atlas.userPlaces[defaultUserIdentity.id] : atlas.userPlaces.default);
+    const activeUserPlaceIdInAtlas =
+      activeUserLoc && activeUserLoc.atlasId === atlas.id && activeUserLoc.placeId
+        ? activeUserLoc.placeId
+        : (activeUserId ? atlas.userPlaces[activeUserId] : atlas.userPlaces.default);
 
     for (const [placeId, members] of byPlace.entries()) {
       const place = rootPage.places.find(p => p.id === placeId);
       const placeName = place?.name || members[0]?.placeName || "某地";
-      const eligibleChars = members.filter(m => m.kind === "character");
+      const visibleChars = members.filter(
+        m => m.kind === "character" && isCharacterVisibleToActiveUser(m.id, activeUserId),
+      );
       const eligibleFixed = members.filter(m => m.kind === "fixed_npc" && m.canTriggerStory !== false);
-      const eligibleMajor = members.filter(m => m.kind === "major_npc" && m.canTriggerStory !== false);
+      const eligibleMajor = members.filter(
+        m => m.kind === "major_npc"
+          && m.canTriggerStory !== false
+          && (!m.relatedCharacterId || isCharacterVisibleToActiveUser(m.relatedCharacterId, activeUserId)),
+      );
 
-      // A1) 逐角色检查其对应「绑定/同居用户」是否在场（严守多用户隔离，不串其他用户）
-      const matchedCharsWithBoundUser: Array<{ entity: MapPresenceEntity; userId: string | null; userName: string }> = [];
-      for (const ch of eligibleChars) {
+      const userExplicitlyHere = Boolean(
+        (options?.focusUserPlace && options.focusUserPlace.atlasId === atlas.id && options.focusUserPlace.placeId === placeId)
+        || (activeUserPlaceIdInAtlas && activeUserPlaceIdInAtlas === placeId),
+      );
+
+      // A1) 当前操作用户与同地点角色的偶遇（排除同居住处无意义刷屏）
+      const matchedCharsForActiveUser: MapPresenceEntity[] = [];
+      for (const ch of visibleChars) {
         const cohab = resolveCohabitingUserPresence(ch.id, now);
         const boundId = cohab.boundUserId;
-        const boundName = cohab.boundUserName || defaultUserName;
-        let boundUserHere = false;
+        // 严守多用户隔离：只为当前操作用户检测 user_char 偶遇
+        if (activeUserId && boundId && boundId !== activeUserId) continue;
 
-        if (options?.focusUserPlace && options.focusUserPlace.atlasId === atlas.id && options.focusUserPlace.placeId === placeId) {
-          // 显式指定当前聚焦地点时，仅在绑定用户与默认用户一致时匹配
-          boundUserHere = !boundId || !defaultUserIdentity?.id || boundId === defaultUserIdentity.id;
-        } else if (boundId) {
+        const isCharHome = isCharacterHomeLocation(place, ch);
+        // 核心规则：同居双方都在共同住处时，不算随机“偶遇”，彻底杜绝走廊刷屏占冷却
+        if (cohab.cohabiting && isCharHome) {
+          continue;
+        }
+
+        let userHereForChar = userExplicitlyHere;
+        if (!userHereForChar && boundId && boundId === activeUserId) {
           const boundLoc = resolveUserCurrentMapLocation(boundId, ch.id);
           const boundPlaceId = boundLoc && boundLoc.atlasId === atlas.id && boundLoc.placeId
             ? boundLoc.placeId
             : atlas.userPlaces[boundId];
-          boundUserHere = Boolean(boundPlaceId && boundPlaceId === placeId);
-          // 同居且未外出时，若角色此刻位于家中地点，默认该绑定同居用户在场
-          if (!boundUserHere && cohab.cohabiting && cohab.isHomeWithCharacter) {
-            const isCharHome = Boolean(
-              place?.homeCharacterIds?.includes(ch.id)
-              || place?.category === "home"
-              || ch.activityState === "home",
-            );
-            if (isCharHome) boundUserHere = true;
-          }
-        } else {
-          boundUserHere = Boolean(defaultUserPlaceIdInAtlas && defaultUserPlaceIdInAtlas === placeId);
+          userHereForChar = Boolean(boundPlaceId && boundPlaceId === placeId);
         }
 
-        if (boundUserHere) {
-          matchedCharsWithBoundUser.push({ entity: ch, userId: boundId, userName: boundName });
+        if (userHereForChar) {
+          matchedCharsForActiveUser.push(ch);
         }
       }
 
-      if (matchedCharsWithBoundUser.length > 0) {
-        // 按绑定用户分组，防止同一地点把不同用户的角色混进同一个相遇事件
-        const firstUserId = matchedCharsWithBoundUser[0].userId;
-        const firstUserName = matchedCharsWithBoundUser[0].userName;
-        const picked = matchedCharsWithBoundUser
-          .filter(item => item.userId === firstUserId)
-          .slice(0, 2)
-          .map(item => item.entity);
+      if (matchedCharsForActiveUser.length > 0) {
+        const picked = matchedCharsForActiveUser.slice(0, 2);
         const npcCompanion = eligibleMajor[0] ?? eligibleFixed[0];
         const group = npcCompanion ? [...picked, npcCompanion] : picked;
         const actorIds = group.map(g => g.id).sort();
-        const key = `u:${atlas.id}:${placeId}:${firstUserId || "default"}:${actorIds.join(",")}`;
+        const key = `u:${atlas.id}:${placeId}:${activeUserId || "default"}:${actorIds.join(",")}`;
         if (!seenKeys.has(key)) {
           seenKeys.add(key);
           candidates.push({
@@ -316,40 +408,75 @@ export function detectWorldEncounterCandidates(options?: {
             placeId,
             placeName,
             actorIds,
-            actorNames: [firstUserName, ...group.map(g => g.name)],
+            actorNames: [activeUserName, ...group.map(g => g.name)],
             includesUser: true,
             primaryCharacterId: picked[0].id,
             npcIds: group.filter(g => g.kind !== "character").map(g => g.id),
             contextSummary: group.map(g => `${g.name}正在${g.activity}`).join("；"),
-          });
-        }
-      } else if (defaultUserPlaceIdInAtlas && defaultUserPlaceIdInAtlas === placeId && eligibleFixed.length > 0) {
-        const npc = eligibleFixed[0];
-        const key = `uf:${atlas.id}:${placeId}:${npc.id}`;
-        if (!seenKeys.has(key)) {
-          seenKeys.add(key);
-          candidates.push({
-            key,
-            kind: "user_fixed_npc",
-            worldId: atlas.worldId,
-            atlasId: atlas.id,
-            placeId,
-            placeName,
-            actorIds: [npc.id],
-            actorNames: [defaultUserName, npc.name],
-            includesUser: true,
-            npcIds: [npc.id],
-            contextSummary: `${defaultUserName}在营业时段到访${placeName}，遇见${npc.name}（${npc.activity}）`,
+            ownerUserId: activeUserId,
           });
         }
       }
 
-      // B) 同地点多个角色 / 角色与可触发剧情的 NPC 时间重叠相遇
-      const charsHere = members.filter(m => m.kind === "character");
-      const npcsHere = members.filter(m => m.kind !== "character" && m.canTriggerStory !== false);
+      // A2) 当前操作用户到访营业中固定 NPC（不再被 user_char 的 else-if 吞掉）
+      if (userExplicitlyHere && eligibleFixed.length > 0) {
+        for (const npc of eligibleFixed.slice(0, 2)) {
+          const key = `uf:${atlas.id}:${placeId}:${activeUserId || "default"}:${npc.id}`;
+          if (!seenKeys.has(key)) {
+            seenKeys.add(key);
+            candidates.push({
+              key,
+              kind: "user_fixed_npc",
+              worldId: atlas.worldId,
+              atlasId: atlas.id,
+              placeId,
+              placeName,
+              actorIds: [npc.id],
+              actorNames: [activeUserName, npc.name],
+              includesUser: true,
+              npcIds: [npc.id],
+              contextSummary: `${activeUserName}在营业时段到访${placeName}，遇见${npc.name}（${npc.relationToChar ? `${npc.relationToChar}，` : ""}${npc.activity}）`,
+              ownerUserId: activeUserId,
+            });
+          }
+        }
+      }
 
-      if (charsHere.length >= 2) {
-        const pair = charsHere.slice(0, 2);
+      // A3) 当前操作用户与同地点主要 NPC 偶遇（如遇到角色助理、家人、好友等；排除同居家中）
+      if (userExplicitlyHere && eligibleMajor.length > 0) {
+        for (const npc of eligibleMajor.slice(0, 2)) {
+          const isHomePlace = place?.category === "home" || place?.category === "room";
+          if (isHomePlace && npc.relatedCharacterId) {
+            const relCohab = resolveCohabitingUserPresence(npc.relatedCharacterId, now);
+            if (relCohab.cohabiting) continue;
+          }
+          const key = `um:${atlas.id}:${placeId}:${activeUserId || "default"}:${npc.id}`;
+          if (!seenKeys.has(key)) {
+            seenKeys.add(key);
+            candidates.push({
+              key,
+              kind: "user_major_npc",
+              worldId: atlas.worldId,
+              atlasId: atlas.id,
+              placeId,
+              placeName,
+              actorIds: [npc.id],
+              actorNames: [activeUserName, npc.name],
+              includesUser: true,
+              primaryCharacterId: npc.relatedCharacterId,
+              npcIds: [npc.id],
+              contextSummary: `${activeUserName}在${placeName}遇见${npc.name}（${npc.relatedCharacterName ? `${npc.relatedCharacterName}的${npc.relationToChar || "身边人"}，` : ""}${npc.activity}）`,
+              ownerUserId: activeUserId,
+            });
+          }
+        }
+      }
+
+      // B) 同地点多个当前用户可见角色 / 角色与可触发剧情的 NPC 时间重叠相遇
+      const npcsHere = [...eligibleMajor, ...eligibleFixed];
+
+      if (visibleChars.length >= 2) {
+        const pair = visibleChars.slice(0, 2);
         const actorIds = pair.map(p => p.id).sort();
         const key = `cc:${atlas.id}:${placeId}:${actorIds.join(",")}`;
         if (!seenKeys.has(key)) {
@@ -367,37 +494,59 @@ export function detectWorldEncounterCandidates(options?: {
             primaryCharacterId: pair[0].id,
             npcIds: [],
             contextSummary: pair.map(p => `${p.name}正在${p.activity}`).join("；"),
+            ownerUserId: activeUserId,
           });
         }
-      } else if (charsHere.length === 1 && npcsHere.length >= 1) {
-        const ch = charsHere[0];
+      }
+
+      if (visibleChars.length >= 1 && npcsHere.length >= 1) {
+        const ch = visibleChars[0];
         const npc = npcsHere[0];
-        const actorIds = [ch.id, npc.id].sort();
-        const key = `cn:${atlas.id}:${placeId}:${actorIds.join(",")}`;
-        if (!seenKeys.has(key)) {
-          seenKeys.add(key);
-          candidates.push({
-            key,
-            kind: "char_npc",
-            worldId: atlas.worldId,
-            atlasId: atlas.id,
-            placeId,
-            placeName,
-            actorIds,
-            actorNames: [ch.name, npc.name],
-            includesUser: false,
-            primaryCharacterId: ch.id,
-            npcIds: [npc.id],
-            contextSummary: `${ch.name}（${ch.activity}）与${npc.name}（${npc.relationToChar ? `${npc.relationToChar}，` : ""}${npc.activity}）在${placeName}同处一地`,
-          });
+        // 若是同居或居家日常守候（home 规则 NPC 守在主角家里），不把在家碰见自家管家/家人当频繁外部偶遇刷屏；外部场所和固定店长正常触发
+        const skipHomeRoutineNpc = npc.followRule === "home" && isCharacterHomeLocation(place, ch);
+        if (!skipHomeRoutineNpc) {
+          const actorIds = [ch.id, npc.id].sort();
+          const key = `cn:${atlas.id}:${placeId}:${actorIds.join(",")}`;
+          if (!seenKeys.has(key)) {
+            seenKeys.add(key);
+            candidates.push({
+              key,
+              kind: "char_npc",
+              worldId: atlas.worldId,
+              atlasId: atlas.id,
+              placeId,
+              placeName,
+              actorIds,
+              actorNames: [ch.name, npc.name],
+              includesUser: false,
+              primaryCharacterId: ch.id,
+              npcIds: [npc.id],
+              contextSummary: `${ch.name}（${ch.activity}）与${npc.name}（${npc.relationToChar ? `${npc.relationToChar}，` : ""}${npc.activity}）在${placeName}同处一地`,
+              ownerUserId: activeUserId,
+            });
+          }
         }
       }
     }
   }
 
-  // 有用户参与的相遇优先级略高于纯后台角色相遇
-  candidates.sort((a, b) => Number(b.includesUser) - Number(a.includesUser));
-  return candidates;
+  // 公平权重排序：用户直接参与略优先，同时让 NPC 偶遇与角色偶遇按久未触发优先 + 轻微随机轮换，避免固定某一组垄断冷却
+  const rhythm = loadRhythmState();
+  const kindWeight: Record<WorldEncounterCandidate["kind"], number> = {
+    user_char: 3.0,
+    user_fixed_npc: 2.9,
+    user_major_npc: 2.8,
+    char_npc: 2.0,
+    char_char: 1.9,
+  };
+  const scored = candidates.map(cand => {
+    const lastAt = rhythm.lastCandidateAtMs[cand.key] ?? 0;
+    const freshnessBonus = lastAt === 0 ? 1.2 : Math.min(1.0, (now.getTime() - lastAt) / (6 * 3_600_000));
+    const jitter = Math.random() * 0.65;
+    return { cand, score: (kindWeight[cand.kind] ?? 1.5) + freshnessBonus + jitter };
+  });
+  scored.sort((a, b) => b.score - a.score);
+  return scored.map(item => item.cand);
 }
 
 // ── 3. 代码节奏、冷却与概率判定（支持扎堆与沉寂） ─────────────────────────────
@@ -493,33 +642,290 @@ function advanceRhythmAfterTrigger(
   return next;
 }
 
-// ── 4. AI 生成剧情内容 + 严格「提议 → 代码校验」写回 ────────────────────────────
+// ── 4. 配置绑定解析 + 紧凑上下文裁剪 + AI 生成剧情与写回 ─────────────────────
 
-function resolveEncounterApiConfig(characterId?: string) {
+type EncounterBindingBundle = {
+  apiConfig: ApiConfig;
+  preset: PresetConfig | null;
+  worldBooks: WorldBookConfig[];
+  regexes: RegexConfig[];
+  userIdentity: UserIdentity | null;
+};
+
+/**
+ * 统一解析偶遇生成所需的配置绑定：
+ * 严格遵循「角色面对面/剧情覆盖 > 角色默认 > 全局APP绑定(面对面/剧情) > 全局默认」优先级，
+ * 同时按 mergeGlobalWorldBookIds 叠加全局世界书与角色/APP世界书。
+ */
+function resolveEncounterBindingBundle(characterId?: string): EncounterBindingBundle | null {
   const bindings = loadBindingConfig();
   const apiConfigs = loadApiConfigs();
-  const slot = resolveBinding(bindings, characterId, "story");
-  if (slot.apiConfigId) {
-    const found = apiConfigs.find(a => a.id === slot.apiConfigId);
-    if (found) return found;
+  const presets = loadPresets();
+  const allWorldBooks = loadWorldBooks();
+  const allRegexes = loadRegexes();
+
+  const merged: {
+    apiConfigId?: string;
+    presetId?: string;
+    worldBookIds?: string[];
+    regexIds?: string[];
+    userIdentityId?: string;
+  } = {
+    apiConfigId: bindings.globalDefaults.apiConfigId,
+    presetId: bindings.globalDefaults.presetId,
+    worldBookIds: bindings.globalDefaults.worldBookIds ? [...bindings.globalDefaults.worldBookIds] : undefined,
+    regexIds: bindings.globalDefaults.regexIds ? [...bindings.globalDefaults.regexIds] : undefined,
+    userIdentityId: bindings.globalDefaults.userIdentityId,
+  };
+
+  const applyLayer = (slot?: {
+    apiConfigId?: string;
+    presetId?: string;
+    worldBookIds?: string[];
+    regexIds?: string[];
+    userIdentityId?: string;
+  }) => {
+    if (!slot) return;
+    if (slot.apiConfigId) merged.apiConfigId = slot.apiConfigId;
+    if (slot.presetId) merged.presetId = slot.presetId;
+    if (slot.worldBookIds && slot.worldBookIds.length > 0) merged.worldBookIds = [...slot.worldBookIds];
+    if (slot.regexIds && slot.regexIds.length > 0) merged.regexIds = [...slot.regexIds];
+    if (slot.userIdentityId) merged.userIdentityId = slot.userIdentityId;
+  };
+
+  // APP 级默认：先剧情再面对面（同属偶遇/面对面场景，面对面优先，未配时命中剧情）
+  applyLayer(bindings.appDefaults?.story);
+  applyLayer(bindings.appDefaults?.facing);
+
+  // 角色级默认 + 角色级 APP 覆盖（优先级高于 APP 级与全局级）
+  const charBinding = characterId
+    ? bindings.characterBindings.find(b => b.characterId === characterId)
+    : undefined;
+  if (charBinding) {
+    applyLayer(charBinding.defaults);
+    applyLayer(charBinding.appOverrides?.story);
+    applyLayer(charBinding.appOverrides?.facing);
   }
-  const chatSlot = resolveBinding(bindings, characterId, "chat");
-  if (chatSlot.apiConfigId) {
-    const found = apiConfigs.find(a => a.id === chatSlot.apiConfigId);
-    if (found) return found;
+
+  let apiConfig = merged.apiConfigId
+    ? apiConfigs.find(a => a.id === merged.apiConfigId) ?? null
+    : null;
+  if (!apiConfig) {
+    const chatSlot = resolveBinding(bindings, characterId, "chat");
+    apiConfig = (chatSlot.apiConfigId ? apiConfigs.find(a => a.id === chatSlot.apiConfigId) : null)
+      ?? apiConfigs[0]
+      ?? null;
   }
-  return apiConfigs[0] ?? null;
+  if (!apiConfig) return null;
+
+  const preset = (merged.presetId ? presets.find(p => p.id === merged.presetId) : null)
+    ?? presets.find(p => p.builtIn)
+    ?? null;
+
+  const effectiveWbIds = mergeGlobalWorldBookIds(bindings, merged.worldBookIds);
+  const worldBooks = effectiveWbIds.length > 0
+    ? allWorldBooks.filter(wb => effectiveWbIds.includes(wb.id))
+    : [];
+
+  const regexIds = merged.regexIds ?? [];
+  const regexes = regexIds.length > 0
+    ? allRegexes.filter(r => regexIds.includes(r.id))
+    : [];
+
+  const userIdentity = getActiveUserIdentity() ?? resolveUserIdentity(characterId, "facing");
+
+  return { apiConfig, preset, worldBooks, regexes, userIdentity };
+}
+
+const SKIP_PRESET_FOR_JSON_RE = /(?:output_format|reply_format|chat_optional|account_proposal|status_region|tool|function_call|xml|json|segments|follow_up|bilingual|思维链|输出格式|状态栏|工具调用|消息气泡|分段标签|回复长度)/i;
+
+/** 从绑定预设中紧凑提取文风与防 OOC 规则（自动过滤聊天格式/工具协议类提示词，保护 JSON 输出并严控 token） */
+function extractCompactPresetGuidance(
+  preset: PresetConfig | null,
+  macroEngine: MacroEngine,
+  maxChars = 900,
+): string {
+  if (!preset || !Array.isArray(preset.prompts) || preset.prompts.length === 0) return "";
+  const promptById = new Map(preset.prompts.map(p => [p.identifier, p]));
+  const orderedIds = Array.isArray(preset.prompt_order) && preset.prompt_order.length > 0
+    ? preset.prompt_order.filter(e => e.enabled !== false).map(e => e.identifier)
+    : preset.prompts.filter(p => p.enabled !== false).map(p => p.identifier);
+
+  const chunks: string[] = [];
+  let totalLen = 0;
+
+  for (const id of orderedIds) {
+    const p = promptById.get(id);
+    if (!p || p.marker || p.enabled === false) continue;
+    if (p.tags && p.tags.length > 0 && !matchesActiveTags(p.tags, ENCOUNTER_APP_TAGS)) continue;
+    const metaText = `${p.identifier} ${p.name || ""}`;
+    if (SKIP_PRESET_FOR_JSON_RE.test(metaText)) continue;
+
+    let expanded = postProcessTrim(macroEngine.expand(p.content || "")).trim();
+    if (!expanded) continue;
+    // 跳过包含强硬聊天标签/JSON/工具输出协议的长片段，防止与偶遇 JSON 格式打架
+    if (/\[状态值[:：]|<thinking>|\[转账[:：]|\[工具|segments.*dialogue/i.test(expanded)) continue;
+    expanded = expanded.replace(/\n{3,}/g, "\n\n");
+
+    const remaining = maxChars - totalLen;
+    if (remaining <= 40) break;
+    const piece = expanded.length > remaining ? `${expanded.slice(0, remaining - 1)}…` : expanded;
+    chunks.push(piece);
+    totalLen += piece.length + 1;
+  }
+
+  return chunks.join("\n").trim();
+}
+
+/** 按在场人物、地点与情境关键词，从绑定世界书中紧凑激活相关设定（严控 token） */
+function extractCompactWorldBookContext(
+  worldBooks: WorldBookConfig[],
+  activationText: string,
+  macroEngine: MacroEngine,
+  maxChars = 800,
+): string {
+  if (!worldBooks.length) return "";
+  const lowerAct = activationText.toLowerCase();
+  const matchedEntries: Array<{ order: number; text: string }> = [];
+  const seen = new Set<string>();
+
+  for (const wb of worldBooks) {
+    for (const entry of wb.entries ?? []) {
+      if (entry.disable || !entry.content?.trim()) continue;
+      let hit = Boolean(entry.constant);
+      if (!hit && entry.key?.trim()) {
+        const keys = entry.key.split(/[,，]/).map(k => k.trim()).filter(Boolean);
+        for (const key of keys) {
+          if (entry.use_regex) {
+            try {
+              if (new RegExp(key, "i").test(activationText)) {
+                hit = true;
+                break;
+              }
+            } catch {
+              // ignore invalid regex
+            }
+          } else if (lowerAct.includes(key.toLowerCase())) {
+            hit = true;
+            break;
+          }
+        }
+      }
+      if (!hit) continue;
+      const expanded = postProcessTrim(macroEngine.expand(entry.content)).replace(/\s+/g, " ").trim();
+      if (!expanded || seen.has(expanded)) continue;
+      seen.add(expanded);
+      matchedEntries.push({
+        order: Number(entry.insertion_order) || 100,
+        text: expanded.slice(0, 220),
+      });
+    }
+  }
+
+  matchedEntries.sort((a, b) => a.order - b.order);
+  const lines: string[] = [];
+  let used = 0;
+  for (const item of matchedEntries) {
+    if (used + item.text.length > maxChars) {
+      const left = maxChars - used;
+      if (left > 50) lines.push(`- ${item.text.slice(0, left - 3)}…`);
+      break;
+    }
+    lines.push(`- ${item.text}`);
+    used += item.text.length + 3;
+  }
+  return lines.join("\n");
+}
+
+/** 构造在场人物之间的真实关系说明（读取关系网 + 同居状态，彻底消除“恋人写成客气邻居”的 OOC） */
+function buildEncounterRelationshipContext(
+  candidate: WorldEncounterCandidate,
+  charById: Map<string, Character>,
+  userIdentity: UserIdentity | null,
+  now: Date,
+): string {
+  const lines: string[] = [];
+  const userName = userIdentity?.name?.trim() || "你";
+  const userNodeId = userIdentity?.id ? getCharacterWorldUserNodeId(userIdentity.id) : "";
+  const seen = new Set<string>();
+
+  const pushUnique = (line: string) => {
+    const clean = line.trim();
+    if (clean && !seen.has(clean)) {
+      seen.add(clean);
+      lines.push(clean);
+    }
+  };
+
+  for (const actorId of candidate.actorIds) {
+    const actor = charById.get(actorId);
+    if (!actor) continue;
+    const npcCfg = resolveEffectiveNpcConfig(actor, charById);
+    if (npcCfg?.enabled) {
+      const relTarget = npcCfg.relatedCharacterId ? charById.get(npcCfg.relatedCharacterId) : undefined;
+      if (relTarget && npcCfg.relationToChar) {
+        pushUnique(`${actor.name}是${relTarget.name}的${npcCfg.relationToChar}（${npcCfg.npcKind === "fixed" ? "固定NPC" : "主要NPC"}）。`);
+      } else if (npcCfg.relationToChar) {
+        pushUnique(`${actor.name}的身份：${npcCfg.relationToChar}。`);
+      }
+    } else if (candidate.includesUser) {
+      const cohab = resolveCohabitingUserPresence(actor.id, now);
+      if (cohab.cohabiting && (!userIdentity?.id || cohab.boundUserId === userIdentity.id)) {
+        pushUnique(`${actor.name}与${userName}目前是同居关系（亲密熟稔，绝不是客气疏离的陌生人或普通邻居）。`);
+      }
+    }
+
+    // 读取世界关系图里与在场人物或当前用户直接相连的关系标签
+    const group = getCharacterWorldGroup(actor.id);
+    if (group) {
+      for (const rel of group.relations) {
+        const involvesActor = rel.fromCharacterId === actor.id || rel.toCharacterId === actor.id;
+        if (!involvesActor) continue;
+        const otherId = rel.fromCharacterId === actor.id ? rel.toCharacterId : rel.fromCharacterId;
+        const otherIsPresent = candidate.actorIds.includes(otherId) || (candidate.includesUser && userNodeId && otherId === userNodeId);
+        if (!otherIsPresent) continue;
+        const fromName = rel.fromCharacterId === userNodeId ? userName : (charById.get(rel.fromCharacterId)?.name || "");
+        const toName = rel.toCharacterId === userNodeId ? userName : (charById.get(rel.toCharacterId)?.name || "");
+        if (fromName && toName) {
+          pushUnique(`${fromName}是${toName}的「${rel.label}」。`);
+        }
+      }
+    }
+  }
+
+  // 若主角存在关系网简述且上方仍较单薄，补充精简摘录（限 260 字）
+  if (candidate.primaryCharacterId && lines.length < 3) {
+    const formatted = formatCharacterRelationsForPrompt(candidate.primaryCharacterId, userIdentity?.id ?? null);
+    if (formatted) {
+      const compact = formatted
+        .split("\n")
+        .filter(l => /是.+的/.test(l))
+        .slice(0, 4)
+        .join(" ");
+      if (compact) pushUnique(compact.slice(0, 260));
+    }
+  }
+
+  return lines.slice(0, 6).join("\n");
 }
 
 function extractJsonObject(raw: string): unknown {
-  const cleaned = raw.replace(/```(?:json)?\s*/gi, "").replace(/```/g, "").trim();
+  const withoutThink = cleanStreamText(raw, {
+    stripXmlTags: ["think", "thinking", "analysis", "reasoning"],
+  }).trim();
+  const cleaned = withoutThink.replace(/```(?:json)?\s*/gi, "").replace(/```/g, "").trim();
   const start = cleaned.indexOf("{");
   const end = cleaned.lastIndexOf("}");
   if (start < 0 || end <= start) return null;
+  const slice = cleaned.slice(start, end + 1);
   try {
-    return JSON.parse(cleaned.slice(start, end + 1));
+    return JSON.parse(slice);
   } catch {
-    return null;
+    try {
+      return JSON.parse(jsonrepair(slice));
+    } catch {
+      return null;
+    }
   }
 }
 
@@ -527,36 +933,75 @@ async function generateAndApplyEncounter(
   candidate: WorldEncounterCandidate,
   now: Date,
 ): Promise<WorldEncounterCard | null> {
-  const apiConfig = resolveEncounterApiConfig(candidate.primaryCharacterId);
-  if (!apiConfig) return null;
+  const bundle = resolveEncounterBindingBundle(candidate.primaryCharacterId);
+  if (!bundle) return null;
 
   const chars = loadCharacters();
   const charById = new Map(chars.map(c => [c.id, c]));
+  const primaryChar = candidate.primaryCharacterId ? charById.get(candidate.primaryCharacterId) : charById.get(candidate.actorIds[0]);
+  const userName = bundle.userIdentity?.name?.trim() || "你";
+  const macroEngine = new MacroEngine(primaryChar?.name || candidate.actorNames[0] || "角色", userName);
+
   const actorProfiles = candidate.actorIds
     .map(id => {
       const c = charById.get(id);
       if (!c) return "";
-      const brief = (c.briefPersona || c.personality || c.persona || "").slice(0, 70);
-      return `${c.name}(id=${c.id}): ${brief}`;
+      const isNpc = candidate.npcIds.includes(id);
+      const maxLen = isNpc ? 180 : 280;
+      const parts = [
+        c.personality?.trim() ? `性格/风格：${c.personality.trim().slice(0, 80)}` : "",
+        c.briefPersona?.trim()
+          ? `简述：${c.briefPersona.trim().slice(0, 160)}`
+          : (c.persona?.trim() ? `设定：${c.persona.trim().slice(0, maxLen)}` : ""),
+      ].filter(Boolean);
+      const detail = parts.join("；").slice(0, maxLen);
+      return `- ${c.name}(id=${c.id}${isNpc ? ", NPC" : ""})：${detail || "普通角色"}`;
     })
     .filter(Boolean)
     .join("\n");
 
-  const prompt = [
-    `你是世界事件微剧情编剧。以下人物此刻在「${candidate.placeName}」自然相遇，请写一段简短、克制、有生活气息的偶遇小插曲（80~160字）。`,
+  const userProfileLine = candidate.includesUser && bundle.userIdentity
+    ? [
+      bundle.userIdentity.name?.trim(),
+      bundle.userIdentity.gender,
+      bundle.userIdentity.occupation,
+      bundle.userIdentity.bio?.trim()?.slice(0, 80),
+    ].filter(Boolean).join(" / ").slice(0, 130)
+    : "";
+
+  const relationshipContext = buildEncounterRelationshipContext(candidate, charById, bundle.userIdentity, now);
+  const presetGuidance = extractCompactPresetGuidance(bundle.preset, macroEngine, 900);
+  const activationText = [
+    candidate.placeName,
+    candidate.actorNames.join(" "),
+    candidate.contextSummary,
+    relationshipContext,
+  ].filter(Boolean).join("\n");
+  const worldBookContext = extractCompactWorldBookContext(bundle.worldBooks, activationText, macroEngine, 800);
+
+  const systemSections = [
+    `你是世界事件微剧情编剧，正在为「${candidate.placeName}」的一次自然相遇撰写极短的偶遇事件卡（90~170字）。`,
+    `核心铁律：必须 100% 严格遵守在场人物的【真实关系】、【核心人设与说话风格】以及下方【文风与防OOC规则】——恋人/同居伴侣绝不可写成客气疏离的邻居，仇敌/上下级/挚友/店长等关系各自保持真实分寸与称呼。`,
+    presetGuidance ? `【绑定预设文风与防OOC规则（仅采纳文风与人设约束，输出格式仍严格服从下方 JSON 协议）】\n${presetGuidance}` : "",
+    worldBookContext ? `【相关世界书设定】\n${worldBookContext}` : "",
+  ].filter(Boolean).join("\n\n");
+
+  const userPrompt = [
     `【时间】${now.toLocaleString("zh-CN")}`,
     `【地点】${candidate.placeName}`,
     `【在场人物】${candidate.actorNames.join("、")}`,
     `【当前情境】${candidate.contextSummary}`,
-    actorProfiles ? `【人物简述】\n${actorProfiles}` : "",
+    relationshipContext ? `【人物真实关系（严禁 OOC）】\n${relationshipContext}` : "",
+    userProfileLine ? `【用户身份】${userProfileLine}` : "",
+    actorProfiles ? `【在场人物人设与说话风格】\n${actorProfiles}` : "",
     `【输出要求】`,
-    `1. 只写本场相遇经过，不替用户做重大人生决定，不虚构过长未来。`,
+    `1. 写一段自然、有生活质感且贴合人设的相遇小插曲（90~170字），包含贴合双方真实关系的互动细节或一两句自然对话；不替用户做重大人生决定，不虚构过长未来。`,
     `2. 以下可选提议字段若无真实发生一律填 null（均由代码严格校验，不合理会被丢弃）：`,
     `   - scheduleProposal: {characterId, activity, durationMinutes(10~30), availability("available"|"busy")}（仅当角色因相遇临时多待一会儿或改做某事时）`,
     `   - worldEvent: {type, summary(<=24字), industry?, company?, direction("up"|"down"|"neutral"), intensity(1|2|3)}（仅当发生值得记入世界动态的事时）`,
     `   - moneyProposal: {characterId, kind:"spend", amount(1~500正整数), title, category}（仅当角色偶遇请客/买了小物件时）`,
     `   - moodProposal: {characterId, pleasureDelta(-15~15), connectionDelta(-15~15)}`,
-    `只输出严格 JSON：{"title":"4~14字标题","storyText":"80~160字偶遇片段","scheduleProposal":null,"worldEvent":null,"moneyProposal":null,"moodProposal":null}`,
+    `3. 严禁输出任何 Markdown 代码块以外的解释或额外标签，只输出严格合法的单层 JSON：{"title":"4~14字标题","storyText":"90~170字偶遇片段","scheduleProposal":null,"worldEvent":null,"moneyProposal":null,"moodProposal":null}`,
   ].filter(Boolean).join("\n");
 
   let rawText = "";
@@ -566,12 +1011,15 @@ async function generateAndApplyEncounter(
       quotaKind: "other",
       label: `story_encounter:${candidate.placeName}`,
       run: () => sendLLMRequest(
-        apiConfig,
-        null,
-        [{ role: "user", content: prompt }],
+        bundle.apiConfig,
+        bundle.preset,
+        [
+          { role: "system", content: systemSections },
+          { role: "user", content: userPrompt },
+        ],
         [],
-        { characterName: "世界偶遇", userName: "系统" },
-        { appId: "story", appTags: ["story"], skipOutputRegex: true },
+        { characterName: primaryChar?.name || "世界偶遇", userName },
+        { appId: "facing", appTags: ENCOUNTER_APP_TAGS, skipOutputRegex: true },
       ),
     });
   } catch (err) {
@@ -583,7 +1031,19 @@ async function generateAndApplyEncounter(
 
   const parsed = extractJsonObject(rawText) as RawStoryEncounterAiOutput | null;
   const title = String(parsed?.title || "").trim().slice(0, 24);
-  const storyText = String(parsed?.storyText || "").trim().slice(0, 240);
+  let storyText = String(parsed?.storyText || "").trim();
+  if (storyText && bundle.regexes.length > 0) {
+    try {
+      const processed = applyOutputRegex(storyText, bundle.regexes, {
+        macroEngine,
+        activeTags: ENCOUNTER_APP_TAGS,
+      }).trim();
+      if (processed) storyText = processed;
+    } catch {
+      // 忽略异常正则，保留正文
+    }
+  }
+  storyText = storyText.slice(0, 280);
   if (!title || !storyText) return null;
 
   const appliedEffects: string[] = [];
@@ -696,7 +1156,7 @@ async function generateAndApplyEncounter(
     const counterpartId = candidate.primaryCharacterId || "user";
     const counterpartName = candidate.primaryCharacterId
       ? (charById.get(candidate.primaryCharacterId)?.name || "对方")
-      : (resolveUserIdentity()?.name?.trim() || "你");
+      : (getActiveUserIdentity()?.name?.trim() || "你");
     if (npc) {
       recordNpcLinkageMemory({
         npcId: npc.id,
@@ -724,12 +1184,13 @@ async function generateAndApplyEncounter(
     actorNames: candidate.actorNames,
     includesUser: candidate.includesUser,
     primaryCharacterId: candidate.primaryCharacterId,
+    ownerUserId: candidate.ownerUserId !== undefined ? candidate.ownerUserId : getActiveUserId(),
     appliedEffects,
     read: false,
   };
 
-  const existing = loadWorldEncounterCards();
-  persistWorldEncounterCards([card, ...existing]);
+  const existingAll = loadAllStoredWorldEncounterCards();
+  persistWorldEncounterCards([card, ...existingAll]);
   if (typeof window !== "undefined") {
     window.dispatchEvent(new CustomEvent(WORLD_STORY_ENCOUNTER_EVENT, { detail: card }));
   }
