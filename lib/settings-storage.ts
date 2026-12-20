@@ -1077,11 +1077,7 @@ export function ensureGlobalBindingDefaults(): void {
         global.presetId = (presets.find(p => p.builtIn) ?? presets[0]).id;
         changed = true;
     }
-    const identities = loadUserIdentities();
-    if (identities.length > 0 && !identities.some(i => i.id === global.userIdentityId)) {
-        global.userIdentityId = identities[0].id;
-        changed = true;
-    }
+    // 多用户隔离：不再自动回填全局默认用户身份，避免未绑定角色被静默串户到首位身份
 
     if (changed) saveBindingConfig(config);
 }
@@ -1169,13 +1165,13 @@ export function resolveBinding(
 ): BindingSlot {
     const global = config.globalDefaults;
 
-    // Start with global defaults
+    // Start with global defaults（多用户隔离：不再把 globalDefaults.userIdentityId 级联继承给具体角色，避免串户）
     const resolved: BindingSlot = {
         apiConfigId: global.apiConfigId,
         imageConfigId: global.imageConfigId,
         voiceConfigId: global.voiceConfigId,
         presetId: global.presetId,
-        userIdentityId: global.userIdentityId,
+        userIdentityId: characterId ? undefined : global.userIdentityId,
         worldBookIds: global.worldBookIds ? [...global.worldBookIds] : undefined,
         regexIds: global.regexIds ? [...global.regexIds] : undefined,
     };

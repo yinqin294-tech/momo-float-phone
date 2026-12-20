@@ -1669,6 +1669,7 @@ function buildNewSessionOwnershipFields(params: {
     const explicitOwnerEntity = params.explicitOwnerUserId
         ? makeUserEntityId(params.explicitOwnerUserId)
         : null;
+    // 铁律 A/B：有显式归属或小号归属优先采用，否则采用当前操作用户，仅在极端缺失时回退角色显式绑定用户
     const ownerUserEntity = altOwnerEntity
         || explicitOwnerEntity
         || actor.ownerUserEntityId
@@ -1830,8 +1831,8 @@ export function findOrCreateCharacterSessionForOwner(
     if (desiredOwner) {
         matched = mainPrivateSessions.find(s => resolveSessionOwnership(s).ownerUserIds.includes(desiredOwner));
     }
-    if (!matched && !explicitOwner && options?.preferExistingSession !== false && mainPrivateSessions.length > 0) {
-        // 若未找到按默认绑定匹配的会话但已有主号历史私聊（例如未配默认绑定），复用最近活跃的原会话，绝不新建串户会话
+    // 仅当既未显式传 ownerUserId 且该角色也未显式绑定用户、且仅存在唯一主号会话时，才复用原会话，避免多用户环境下错串到最近活跃的另一用户
+    if (!matched && !desiredOwner && options?.preferExistingSession !== false && mainPrivateSessions.length === 1) {
         matched = mainPrivateSessions[0];
     }
 

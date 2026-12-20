@@ -17,7 +17,8 @@ import {
   type MapPlace,
 } from "./facing-map-storage";
 import { loadCharacterLifeState } from "./life-engine-storage";
-import { loadBindingConfig, loadUserIdentities } from "./settings-storage";
+import { resolveStrictCharacterBoundUserIdentity } from "./chat-scope-storage";
+import { loadUserIdentities } from "./settings-storage";
 
 export type CohabitingUserPresence = {
   cohabiting: boolean;
@@ -74,33 +75,14 @@ function getCharacterAtlases(characterId: string): FacingAtlas[] {
 }
 
 /**
- * 严格按「该角色自身的绑定配置」解析其绑定用户身份：
- * 优先级：角色 chat 覆盖 → 角色默认绑定 → 角色 calendar 覆盖 → 全局 chat 默认 → 全局默认 → 首个用户身份。
- * 绝不读取全局「当前操作用户」(getActiveUserId)，确保多用户彻底隔离。
+ * 严格按「该角色自身的显式绑定配置」解析其绑定用户身份（铁律 B）：
+ * 仅检查角色 chat/calendar 覆盖与角色默认绑定，绝不回退全局默认用户、首个身份或当前操作用户；未绑定返回 null。
  */
 export function resolveCharacterBoundUserIdentity(characterId: string): UserIdentity | null {
-  const identities = loadUserIdentities();
-  if (identities.length === 0) return null;
-
-  const byId = new Map(identities.map(u => [u.id, u]));
-  const config = loadBindingConfig();
-  const charBinding = config.characterBindings.find(b => b.characterId === characterId);
-
-  const candidateIds = [
-    charBinding?.appOverrides?.chat?.userIdentityId,
-    charBinding?.defaults?.userIdentityId,
-    charBinding?.appOverrides?.calendar?.userIdentityId,
-    config.appDefaults?.chat?.userIdentityId,
-    config.appDefaults?.calendar?.userIdentityId,
-    config.globalDefaults?.userIdentityId,
-  ];
-
-  for (const id of candidateIds) {
-    if (id && byId.has(id)) {
-      return byId.get(id)!;
-    }
-  }
-  return identities[0] ?? null;
+  return (
+    resolveStrictCharacterBoundUserIdentity(characterId, "chat")
+    ?? resolveStrictCharacterBoundUserIdentity(characterId, "calendar")
+  );
 }
 
 /** 获取除该角色绑定用户外的其他用户姓名集合（用于在日程 companions 中拦截串户）。 */

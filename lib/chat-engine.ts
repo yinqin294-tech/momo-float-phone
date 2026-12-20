@@ -1976,27 +1976,25 @@ export async function buildChatPromptMessages(
 
     const activeActor = getActiveChatActor();
     const sessionOwnership = resolveSessionOwnership(session);
-    const defaultBoundUid = !session.isGroup
+    const strictBoundUid = !session.isGroup
         ? resolveDefaultUserIdForCharacter(character.id, resolvedAppId === "offline" ? "offline" : "chat")
         : null;
-    const defaultBoundUserEntityId = defaultBoundUid ? makeSessionUserEntityId(defaultBoundUid) : null;
+    const strictBoundUserEntityId = strictBoundUid ? makeSessionUserEntityId(strictBoundUid) : null;
     const sessionOwnerEntityId = sessionOwnership.ownerUserIds[0] || null;
-    // 单聊（含后台追问/重连/定时唤醒/经期关心）严格以会话归属用户为准，防止切换当前操作用户后串户；
-    // 群聊或尚无归属时再回退当前操作用户 / 默认绑定用户。
+    // 单聊（含后台追问/重连/定时唤醒/经期关心）严格以会话归属用户为准 → 其次角色显式绑定用户 → 再次当前操作用户；
+    // 绝不经全局默认用户静默串户。
     const targetUserEntityId = session.chatAccountId
         ? (sessionOwnerEntityId || activeActor.ownerUserEntityId)
         : (!session.isGroup
-            ? (sessionOwnerEntityId || defaultBoundUserEntityId || activeActor.ownerUserEntityId || getActiveUserEntityId())
+            ? (sessionOwnerEntityId || strictBoundUserEntityId || activeActor.ownerUserEntityId || getActiveUserEntityId())
             : (activeActor.ownerUserEntityId || sessionOwnerEntityId || getActiveUserEntityId()));
     const targetRawUserId = targetUserEntityId ? extractSessionRawUserId(targetUserEntityId) : null;
     const targetSessionIdentity = targetRawUserId
         ? (loadUserIdentities().find(item => item.id === targetRawUserId) ?? null)
         : null;
-    const userIdentity = resolvedAppId === "chat"
-        ? (session.chatAccountId
-            ? resolveChatAccountUserIdentity(session.chatAccountId, character.id, resolvedAppId)
-            : (targetSessionIdentity || activeActor.ownerIdentity || resolveChatAccountUserIdentity(session.chatAccountId, character.id, resolvedAppId)))
-        : (targetSessionIdentity || activeActor.ownerIdentity || resolveUserIdentity(character.id, resolvedAppId));
+    const userIdentity = session.chatAccountId
+        ? resolveChatAccountUserIdentity(session.chatAccountId, character.id, resolvedAppId)
+        : (targetSessionIdentity || activeActor.ownerIdentity || null);
     const attachedImages = config.enableImageRecognition === true ? options?.attachedImages : undefined;
     const historyForPrompt: ChatMessage[] = attachedImages?.length
         ? [

@@ -1675,7 +1675,7 @@ export function AccountSettingsAndProfileModal({
                   onChange={e => {
                     const checked = e.target.checked;
                     setUserSelfFree(checked);
-                    setUserSelfPasswordFree(checked);
+                    setUserSelfPasswordFree(checked, hot.id);
                     setFeedback(checked ? "已开启本人免密进入（反查手机仍需密码）" : "已关闭本人免密进入");
                     onChanged("免密设置已更新");
                   }}

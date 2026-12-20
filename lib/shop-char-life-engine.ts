@@ -817,8 +817,11 @@ export async function executeCharGiftToUserProposal(params: {
   giftNote?: string;
   targetUserAccountId?: string;
 }): Promise<{ ok: boolean; order?: ShopOrder; reason?: string }> {
+  if (!params.targetUserAccountId) {
+    return { ok: false, reason: "缺少明确的目标用户账户，已跳过送礼以防串户。" };
+  }
   const charAcctId = getCharAccountId(params.characterId);
-  const targetUserAcctId = resolveEffectiveUserAccountId(params.targetUserAccountId || undefined);
+  const targetUserAcctId = resolveEffectiveUserAccountId(params.targetUserAccountId);
   const hot = settleAccountLazily(charAcctId);
   const ch = loadCharacters().find(c => c.id === params.characterId);
   const charName = ch?.name || hot.ownerName || "对方";
@@ -915,7 +918,10 @@ export function createCharPayForMeRequest(params: {
 }): { ok: boolean; request?: ShopPayForMeRequest; error?: string } {
   const amt = toPositiveInt(params.amount);
   if (amt <= 0 || amt > 1_000_000) return { ok: false, error: "代付金额不合理。" };
-  const targetUserAcctId = resolveEffectiveUserAccountId(params.targetUserAccountId || undefined);
+  if (!params.targetUserAccountId) {
+    return { ok: false, error: "缺少明确的目标用户账户，已跳过代付请求以防串户。" };
+  }
+  const targetUserAcctId = resolveEffectiveUserAccountId(params.targetUserAccountId);
   const ch = loadCharacters().find(c => c.id === params.characterId);
   const charName = ch?.name || "对方";
   const req: ShopPayForMeRequest = {

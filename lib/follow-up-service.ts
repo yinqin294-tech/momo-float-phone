@@ -517,18 +517,15 @@ function pollMenstrualPeriodCare(now: number) {
     const sessions = loadChatSessions()
         .filter(session => !session.isGroup && !session.chatAccountId && selectedIds.has(session.contactId))
         .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
-    const activeUserEntityId = getActiveUserEntityId();
     const latestSessionByCharacter = new Map<string, (typeof sessions)[number]>();
     for (const characterId of selectedIds) {
         const candidates = sessions.filter(s => s.contactId === characterId);
         if (candidates.length === 0) continue;
-        const defaultUid = resolveDefaultUserIdForCharacter(characterId, "chat");
-        const expectedOwner = defaultUid ? makeUserEntityId(defaultUid) : activeUserEntityId;
-        // 严格锁定归属用户（仅允许匹配归属用户或无归属历史会话，绝不兜底落入其他用户的会话）
-        const ownerMatched = expectedOwner
-            ? (candidates.find(s => resolveSessionOwnership(s).ownerUserIds.includes(expectedOwner))
-                ?? candidates.find(s => resolveSessionOwnership(s).ownerUserIds.length === 0))
-            : candidates[0];
+        // 铁律 B：后台经期关心严格锁定角色显式绑定用户，未绑定则跳过，绝不兜底当前操作用户或任意会话
+        const boundUid = resolveDefaultUserIdForCharacter(characterId, "chat");
+        if (!boundUid) continue;
+        const expectedOwner = makeUserEntityId(boundUid);
+        const ownerMatched = candidates.find(s => resolveSessionOwnership(s).ownerUserIds.includes(expectedOwner));
         if (ownerMatched) {
             latestSessionByCharacter.set(characterId, ownerMatched);
         }
@@ -1005,12 +1002,12 @@ export function handleFollowUpMediaAction(
         rawResponseText = `[${charName}退回了${userName}的转账]`;
     }
 
-    // 同步结算真实账户在途交易（支持 accountTxId + 按会话归属用户账户兜底匹配，防止后台领取串扣默认用户）
+    // 同步结算真实账户在途交易（严格按 accountTxId 或会话显式归属用户账户核销，禁止跨户捞默认 USER_ACCOUNT_ID）
     const charAccountId = sess && !sess.isGroup && sess.contactId ? getCharAccountId(sess.contactId) : null;
     const sessionOwnerEntity = sess ? resolveSessionOwnership(sess).ownerUserIds[0] : undefined;
     const fallbackUserAccountId = sessionOwnerEntity
         ? resolveEffectiveUserAccountId(sessionOwnerEntity)
-        : USER_ACCOUNT_ID;
+        : null;
     const accountTxId = targetMsg.mediaData?.accountTxId || targetMsg.mediaData?.walletTransactionId;
     const txType: "red_packet" | "transfer" = targetMediaType === "red_packet" ? "red_packet" : "transfer";
     const amt = Math.round(Number(targetMsg.mediaData?.amount ?? 0));
@@ -1020,7 +1017,7 @@ export function handleFollowUpMediaAction(
             updateMessageMediaStatus(targetMsg.id, "expired");
             return;
         }
-        if (!settled.ok) {
+        if (!settled.ok && fallbackUserAccountId) {
             settled = resolvePendingTxByFallback({
                 fromAccountId: fallbackUserAccountId,
                 toAccountId: charAccountId,
@@ -1043,18 +1040,9 @@ export function handleFollowUpMediaAction(
         }
     } else if (charAccountId && (actionType === "decline_red_packet" || actionType === "decline_transfer")) {
         let declined = accountTxId ? declineUnifiedTx(accountTxId, charAccountId) : { ok: false };
-        if (!declined.ok) {
+        if (!declined.ok && fallbackUserAccountId) {
             declined = resolvePendingTxByFallback({
                 fromAccountId: fallbackUserAccountId,
-                toAccountId: charAccountId,
-                type: txType,
-                amount: amt,
-                accept: false,
-            });
-        }
-        if (!declined.ok && fallbackUserAccountId !== USER_ACCOUNT_ID) {
-            resolvePendingTxByFallback({
-                fromAccountId: USER_ACCOUNT_ID,
                 toAccountId: charAccountId,
                 type: txType,
                 amount: amt,
@@ -1170,6 +1158,8 @@ export async function parseAndSaveResponse(
 
     if (sess && !sess.isGroup && sess.contactId && accountProposals && accountProposals.length > 0) {
         const charAcctId = getCharAccountId(sess.contactId);
+        const sessOwnerEntity = resolveSessionOwnership(sess).ownerUserIds[0];
+        const targetUserAcctId = sessOwnerEntity ? resolveEffectiveUserAccountId(sessOwnerEntity) : undefined;
         for (const prop of accountProposals) {
             if (prop.kind === "spend") {
                 validateAndApplyAiProposal({
@@ -1179,18 +1169,20 @@ export async function parseAndSaveResponse(
                     title: prop.title,
                     category: prop.category,
                 });
-            } else if (prop.kind === "propose_subcard") {
+            } else if (prop.kind === "propose_subcard" && targetUserAcctId) {
                 validateAndApplyAiProposal({
                     kind: "propose_subcard_to_user",
                     charAccountId: charAcctId,
+                    targetUserAccountId: targetUserAcctId,
                     monthlyLimit: prop.monthlyLimit,
                     singleLimit: prop.singleLimit,
                     note: prop.note,
                 });
-            } else if (prop.kind === "request_payment") {
+            } else if (prop.kind === "request_payment" && targetUserAcctId) {
                 validateAndApplyAiProposal({
                     kind: "request_user_payment",
                     charAccountId: charAcctId,
+                    targetUserAccountId: targetUserAcctId,
                     amount: prop.amount,
                     requestKind: prop.requestKind,
                     title: prop.title,
@@ -1235,19 +1227,21 @@ export async function parseAndSaveResponse(
                     productName: prop.productName,
                     amount: prop.amount,
                 });
-            } else if (prop.kind === "shop_gift") {
+            } else if (prop.kind === "shop_gift" && targetUserAcctId) {
                 void executeCharGiftToUserProposal({
                     characterId: sess.contactId,
                     productName: prop.productName,
                     amount: prop.amount,
                     giftNote: prop.giftNote,
+                    targetUserAccountId: targetUserAcctId,
                 });
-            } else if (prop.kind === "shop_pay_for_me") {
+            } else if (prop.kind === "shop_pay_for_me" && targetUserAcctId) {
                 createCharPayForMeRequest({
                     characterId: sess.contactId,
                     productName: prop.productName,
                     amount: prop.amount,
                     note: prop.note,
+                    targetUserAccountId: targetUserAcctId,
                 });
             } else if (prop.kind === "shop_cancel") {
                 executeCharCancelOrderProposal({
@@ -1354,13 +1348,16 @@ export async function parseAndSaveResponse(
             continue;
         }
         if (sess && !sess.isGroup && sess.contactId && p.mediaType === "gift") {
-            // 兼容聊天原有送礼物卡片：同步校验角色余额/额度并在商城生成可追踪的保密礼物订单
+            // 兼容聊天原有送礼物卡片：同步校验角色余额/额度并在商城生成可追踪的保密礼物订单（严格传会话归属用户）
             const giftTitle = (p.mediaData?.giftName || p.mediaData?.label || "心意礼物").trim();
-            if (giftTitle) {
+            const giftOwnerEntity = resolveSessionOwnership(sess).ownerUserIds[0];
+            const giftTargetUserAcctId = giftOwnerEntity ? resolveEffectiveUserAccountId(giftOwnerEntity) : undefined;
+            if (giftTitle && giftTargetUserAcctId) {
                 void executeCharGiftToUserProposal({
                     characterId: sess.contactId,
                     productName: giftTitle,
                     giftNote: p.mediaData?.label,
+                    targetUserAccountId: giftTargetUserAcctId,
                 });
             }
             filteredParts.push(p);

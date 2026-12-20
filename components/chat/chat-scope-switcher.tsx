@@ -62,7 +62,11 @@ export function ChatScopeSwitcher({ onScopeChange }: { onScopeChange?: (scope: C
     };
 
     const reset = () => {
-        const next = clearChatScope();
+        // 重置只清除世界观与小号筛选，保留当前操作用户，避免重置后隐式回退到默认/首位身份
+        const preservedUserId = activeActor.ownerUserId;
+        const next = preservedUserId
+            ? saveChatScope({ userIdentityId: preservedUserId, worldId: null, chatAccountId: null })
+            : clearChatScope();
         setScope(next);
         setExpanded(null);
         onScopeChange?.(next);
@@ -75,7 +79,7 @@ export function ChatScopeSwitcher({ onScopeChange }: { onScopeChange?: (scope: C
     const isFiltered = Boolean(scope.chatAccountId || scope.userIdentityId || scope.worldId);
     void actorTick;
     const activeActor = getActiveChatActor(scope);
-    const activeOwnerName = activeActor.ownerIdentity?.name?.trim() || "默认用户";
+    const activeOwnerName = activeActor.ownerIdentity?.name?.trim() || "当前用户";
     const activeBadgeText = activeActor.chatAccountId
         ? `${activeActor.identity?.name?.trim() || "小号"}·${activeOwnerName}`
         : activeOwnerName;
@@ -136,10 +140,10 @@ export function ChatScopeSwitcher({ onScopeChange }: { onScopeChange?: (scope: C
                                         <>
                                             <ScopeOption
                                                 label="主号聊天"
-                                                description="使用原有身份绑定、通讯录和聊天记录"
+                                                description="切回当前操作用户的主号聊天空间"
                                                 selected={!scope.chatAccountId}
                                                 onClick={() => {
-                                                    update({ chatAccountId: null, userIdentityId: null, worldId: null });
+                                                    update({ chatAccountId: null, userIdentityId: activeActor.ownerUserId, worldId: null });
                                                     setExpanded(null);
                                                 }}
                                             />
@@ -168,7 +172,7 @@ export function ChatScopeSwitcher({ onScopeChange }: { onScopeChange?: (scope: C
                                                     <button type="button" onClick={() => {
                                                         if (!window.confirm(`删除“${account.nickname}”？历史聊天和记忆将保留。`)) return;
                                                         deleteChatAltAccount(account.id);
-                                                        if (scope.chatAccountId === account.id) update({ chatAccountId: null, userIdentityId: null, worldId: null });
+                                                        if (scope.chatAccountId === account.id) update({ chatAccountId: null, userIdentityId: account.userIdentityId || activeActor.ownerUserId, worldId: null });
                                                     }}>删除</button>
                                                 </div>
                                                 </div>
@@ -227,10 +231,8 @@ export function ChatScopeSwitcher({ onScopeChange }: { onScopeChange?: (scope: C
 
                             <ScopeMenuRow
                                 icon={<UserRound size={18} />}
-                                label={scope.chatAccountId ? "绑定身份（固定）" : "选择身份"}
-                                value={scope.userIdentityId
-                                    ? identities.find(item => item.id === scope.userIdentityId)?.name || "已选择身份"
-                                    : "全部身份"}
+                                label={scope.chatAccountId ? "当前操作用户（小号所属）" : "切换当前操作用户"}
+                                value={activeOwnerName}
                                 expanded={expanded === "identity"}
                                 onClick={() => {
                                     if (scope.chatAccountId) return;
@@ -239,22 +241,13 @@ export function ChatScopeSwitcher({ onScopeChange }: { onScopeChange?: (scope: C
                             />
                             {expanded === "identity" && (
                                 <div className="border-t border-[var(--c-border)] bg-[var(--c-page-body-bg)] px-2 py-1">
-                                <ScopeOption
-                                    label="全部身份"
-                                    description="显示所有身份绑定的内容"
-                                    selected={!scope.userIdentityId}
-                                    onClick={() => {
-                                        update({ userIdentityId: null });
-                                        setExpanded(null);
-                                    }}
-                                />
                                 {identities.map(identity => (
                                     <ScopeOption
                                         key={identity.id}
                                         label={identity.name || "未命名身份"}
                                         description={identity.occupation || identity.bio || "用户身份"}
                                         image={identity.avatarUrl}
-                                        selected={scope.userIdentityId === identity.id}
+                                        selected={activeActor.ownerUserId === identity.id}
                                         onClick={() => {
                                             const next = setActiveUserIdentity(identity.id, { chatAccountId: null });
                                             setScope(next);

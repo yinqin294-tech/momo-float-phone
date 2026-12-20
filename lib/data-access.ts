@@ -11,10 +11,11 @@
 import type { ChatMessage, ChatSession } from "./chat-storage";
 import type { MemoryEntry, MemoryProvenance } from "./memory-types";
 import type { WorldEvent } from "./world-schedule-types";
+import { getDefaultBoundUserIdForAccountAlias } from "./account-storage";
 import {
     getActiveChatActor,
     getChatScopeRevision,
-    resolveDefaultUserIdForCharacter,
+    resolveStrictCharacterBoundUserId,
 } from "./chat-scope-storage";
 import { findChatAltAccount } from "./chat-alt-account-storage";
 import {
@@ -147,8 +148,9 @@ function strictestPrivacyLevel(a: PrivacyVisibilityLevel, b: PrivacyVisibilityLe
 }
 
 /**
- * 阶段 A/B 兜底：缺少参与方字段的旧记录，按关联角色查找其默认绑定用户。
- * 若找不到关联角色，则退回全局默认绑定用户，保证旧数据不消失、不串户。
+ * 旧存档只读兼容层：缺少参与方字段的历史记录，优先按关联角色的显式绑定用户归属；
+ * 角色未显式绑定时，锁定回退到升级时固化的旧存档归属用户（LEGACY_USER_ACCOUNT_OWNER_KEY），
+ * 不再动态跟随全局默认用户，保证旧数据不消失且不随运行时配置飘移。
  */
 export function resolveFallbackOwnerUserEntityId(
     fallbackCharacterIds?: ReadonlyArray<string | null | undefined>,
@@ -158,11 +160,11 @@ export function resolveFallbackOwnerUserEntityId(
         .map(id => extractRawCharId(id))
         .filter((id): id is string => Boolean(id));
     for (const charId of cleanChars) {
-        const boundId = resolveDefaultUserIdForCharacter(charId, appId);
+        const boundId = resolveStrictCharacterBoundUserId(charId, appId);
         if (boundId) return makeUserEntityId(boundId);
     }
-    const globalBound = resolveDefaultUserIdForCharacter(undefined, appId);
-    return globalBound ? makeUserEntityId(globalBound) : null;
+    const lockedLegacyOwner = getDefaultBoundUserIdForAccountAlias();
+    return lockedLegacyOwner ? makeUserEntityId(lockedLegacyOwner) : null;
 }
 
 export function resolveRecordParticipants(record: ScopedRecordLike): ResolvedParticipants {

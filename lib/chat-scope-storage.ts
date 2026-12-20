@@ -150,11 +150,7 @@ export function getActiveUserIdentity(scope = loadChatScope()): UserIdentity | n
         const selected = identities.find(identity => identity.id === scope.userIdentityId);
         if (selected) return selected;
     }
-    const globalDefaultId = loadBindingConfig().globalDefaults.userIdentityId;
-    if (globalDefaultId) {
-        const found = identities.find(identity => identity.id === globalDefaultId);
-        if (found) return found;
-    }
+    // 铁律 A：当前操作用户不再读取全局默认用户兜底，未显式切换时稳定落位首位身份
     return identities[0];
 }
 
@@ -224,12 +220,12 @@ export function getActiveChatActor(scope = loadChatScope()): ActiveChatActor {
 }
 
 /**
- * 降级后的级联绑定入口：
- * 仅用于「新建会话时默认的“我”」以及「阶段 A/B 缺少参与方字段的旧数据默认归属」，
- * 不再作为全 App 当前操作用户的决定源。
+ * 角色绑定用户解析入口（铁律 B）：
+ * - 传入 characterId 时，严格只返回该角色显式绑定的用户 ID（未绑定返回 null，绝不兜底全局默认用户或首位身份）；
+ * - 未传 characterId 时返回 null。
  */
 export function resolveDefaultUserIdForCharacter(characterId?: string, appId = "chat"): string | null {
-    return resolveBoundUserIdentityId(characterId, appId);
+    return resolveStrictCharacterBoundUserId(characterId, appId);
 }
 
 export function resolveChatScopeUserIdentity(characterId?: string, appId = "chat"): UserIdentity | null {
@@ -282,12 +278,15 @@ export function resolveStrictCharacterBoundUserIdentity(characterId?: string, ap
 }
 
 export function resolveBoundUserIdentityId(characterId?: string, appId = "chat"): string | null {
+    if (characterId) {
+        return resolveStrictCharacterBoundUserId(characterId, appId);
+    }
     const identities = loadUserIdentities();
     if (identities.length === 0) return null;
-    const resolved = resolveBinding(loadBindingConfig(), characterId, appId);
+    const resolved = resolveBinding(loadBindingConfig(), undefined, appId);
     return resolved.userIdentityId && identities.some(identity => identity.id === resolved.userIdentityId)
         ? resolved.userIdentityId
-        : identities[0].id;
+        : null;
 }
 
 export function characterMatchesChatScope(characterId: string, scope = loadChatScope()): boolean {

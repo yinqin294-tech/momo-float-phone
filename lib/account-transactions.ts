@@ -1780,8 +1780,10 @@ export function createUserPaymentRequest(params: {
 export function respondToPaymentRequest(
   requestId: string,
   accept: boolean,
+  targetUserAccountId?: string,
 ): { ok: boolean; error?: string; userCashAfter?: number } {
-  const userHot = settleAccountLazily(USER_ACCOUNT_ID);
+  const effectiveUserAcctId = resolveEffectiveUserAccountId(targetUserAccountId || getActiveUserEntityId());
+  const userHot = settleAccountLazily(effectiveUserAcctId);
   const req = userHot.paymentRequests.find(r => r.id === requestId);
   if (!req) return { ok: false, error: "未找到该待确认请求。" };
   if (req.status !== "pending") return { ok: false, error: "该请求已处理。" };
@@ -1826,7 +1828,7 @@ export function respondToPaymentRequest(
   );
 
   // collect 类型（char 向 user 收钱）守恒入 char 账户；pay_for_me 为替对方买单（对外商户支出）
-  if (req.kind === "collect" && req.requesterAccountId !== USER_ACCOUNT_ID) {
+  if (req.kind === "collect" && resolveStorageAccountId(req.requesterAccountId) !== resolveStorageAccountId(userHot.id)) {
     const reqHot = settleAccountLazily(req.requesterAccountId);
     const inEntry: AccountLedgerEntry = {
       id: generateAccountRecordId("pr"),
@@ -2126,7 +2128,7 @@ export function validateAndApplyAiProposal(proposal: AiMoneyProposal): AiProposa
       const lim = checkCharAiProposalLimits(charHot, pending.principal, todayIso);
       if (!lim.ok) return { applied: false, treatedAsStoryOnly: true, reason: lim.reason };
     }
-    if (proposal.accept && pending.lenderAccountId === USER_ACCOUNT_ID) {
+    if (proposal.accept && parseAccountId(pending.lenderAccountId).kind === "user") {
       return { applied: false, treatedAsStoryOnly: true, reason: "用户出借须由用户本人点击确认" };
     }
     const res = confirmIouProposal({
@@ -2323,8 +2325,9 @@ export function getAccountAccessStatus(
 ): AccountAccessStatus {
   const hot = ensureAccountInitialized(accountId);
   const cold = loadAccountProfileCold(accountId);
+  const isUserAccount = parseAccountId(accountId).kind === "user";
   const hasPwd = Boolean(cold?.password && cold.password.trim());
-  const userSelfFree = accountId === USER_ACCOUNT_ID && Boolean(cold?.userSelfPasswordFree);
+  const userSelfFree = isUserAccount && Boolean(cold?.userSelfPasswordFree);
 
   if (!hasPwd) {
     return {
@@ -2344,7 +2347,7 @@ export function getAccountAccessStatus(
   const lockRemainingSec = isLocked ? Math.ceil((lockUntilMs - nowMs) / 1000) : 0;
 
   // 若是用户自己的钱包、非角色反查手机模式，且开启了“免密码进入”，则用户自己进入直接免密放行
-  if (accountId === USER_ACCOUNT_ID && !options?.isReverseInspection && userSelfFree && !isLocked) {
+  if (isUserAccount && !options?.isReverseInspection && userSelfFree && !isLocked) {
     return {
       requiresPassword: true,
       isLocked: false,
@@ -2374,9 +2377,10 @@ export function getAccountAccessStatus(
   };
 }
 
-export function setUserSelfPasswordFree(enabled: boolean): { ok: boolean } {
-  ensureAccountInitialized(USER_ACCOUNT_ID);
-  const cold = loadAccountProfileCold(USER_ACCOUNT_ID);
+export function setUserSelfPasswordFree(enabled: boolean, targetUserAccountId?: string): { ok: boolean } {
+  const effectiveAcctId = resolveEffectiveUserAccountId(targetUserAccountId || getActiveUserEntityId());
+  ensureAccountInitialized(effectiveAcctId);
+  const cold = loadAccountProfileCold(effectiveAcctId);
   if (!cold) return { ok: false };
   saveAccountProfileCold({
     ...cold,

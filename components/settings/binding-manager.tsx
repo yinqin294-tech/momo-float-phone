@@ -218,12 +218,11 @@ export function BindingManager() {
             let dirty = false;
             const [gd, gChanged] = cleanSlot(prev.globalDefaults);
             if (gChanged) dirty = true;
-            // 全局基础项「所见即所得」：缺省/悬空清理后落位为实际兜底值。
+            // 全局基础项「所见即所得」：缺省/悬空清理后落位为实际兜底值（多用户模式下不再自动落位全局默认用户）。
             if (apiConfigs.length > 0 && !gd.apiConfigId) { gd.apiConfigId = apiConfigs[0].id; dirty = true; }
             const activeImageBindingId = imageSettings ? getActiveImageGenerationBindingId(imageSettings) : undefined;
             if (activeImageBindingId && !gd.imageConfigId) { gd.imageConfigId = activeImageBindingId; dirty = true; }
             if (presets.length > 0 && !gd.presetId) { gd.presetId = (presets.find(p => p.builtIn) ?? presets[0]).id; dirty = true; }
-            if (identities.length > 0 && !gd.userIdentityId) { gd.userIdentityId = identities[0].id; dirty = true; }
             const newAppDefaults: Record<string, BindingSlot> = {};
             for (const [appId, slot] of Object.entries(prev.appDefaults ?? {})) {
                 if (!slot) continue;
@@ -627,7 +626,7 @@ export function BindingManager() {
         slot: BindingSlot,
         emptyText: string,
         onOpenField: (field: BindingField) => void,
-        options?: { includeRegex?: boolean; includeVoice?: boolean },
+        options?: { includeRegex?: boolean; includeVoice?: boolean; includeUserIdentity?: boolean },
     ) => {
         const primaryFields: BindingField[] = options?.includeVoice === false
             ? ["apiConfigId", "imageConfigId"]
@@ -675,23 +674,23 @@ export function BindingManager() {
                 <div className="binding-global-compact-row" data-count={compactFields.length}>
                     {compactFields.map(field => renderBindingCard(field, "small"))}
                 </div>
-                {renderBindingCard("userIdentityId", "wide")}
+                {options?.includeUserIdentity !== false && renderBindingCard("userIdentityId", "wide")}
             </div>
         );
     };
 
     const renderGlobalSlotCards = () => (
-        renderBindingSlotCards(config.globalDefaults, "未设置", setActiveGlobalSheetField)
+        // 多用户隔离：全局层不再配置「默认用户身份」，用户身份在各角色绑定页显式指定
+        renderBindingSlotCards(config.globalDefaults, "未设置", setActiveGlobalSheetField, { includeUserIdentity: false })
     );
 
     const renderCharacterSlotCards = () => (
         renderBindingSlotCards(currentSlot, inheritLabel, setActiveSlotSheetField)
     );
 
-    // 全局层不允许"未设置"的四项（文本/生图/预设/身份）：留空只会触发静默兜底，
-    // 直接把兜底值落进存储并去掉未设置选项，所见即所得
+    // 全局层不允许"未设置"的三项（文本/生图/预设）：所见即所得；用户身份已移出全局兜底
     const isRequiredGlobalField = (field: BindingField): boolean =>
-        field === "apiConfigId" || field === "imageConfigId" || field === "presetId" || field === "userIdentityId";
+        field === "apiConfigId" || field === "imageConfigId" || field === "presetId";
 
     const renderGlobalPickerSheet = () => {
         if (!activeGlobalSheetField) return null;

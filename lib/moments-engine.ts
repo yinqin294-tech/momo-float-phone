@@ -45,6 +45,7 @@ import type { RegexConfig } from "./settings-types";
 import { prepareShortTermContext } from "./short-term-assembler";
 import { parseActionTags, dispatchActions } from "./action-parser";
 import { buildCalendarScheduleMarker } from "./calendar-storage";
+import { resolveStrictCharacterBoundUserIdentity } from "./chat-scope-storage";
 import { makeUserEntityId } from "./entity-id";
 import { getProactiveScheduleBlock } from "./life-engine-storage";
 import { getWeekStartIso } from "./calendar-utils";
@@ -219,8 +220,8 @@ async function resolveAssemblerInput(
         .map(id => allRegexes.find(r => r.id === id))
         .filter(Boolean) as typeof allRegexes;
 
-    // 6. Resolve user identity via character default binding (do not let active chat actor hijack background moments)
-    const userIdentity = resolveUserIdentity(characterId, "chat");
+    // 6. 铁律 B：后台朋友圈仅认角色显式绑定用户，未绑定则返回 null，绝不兜底全局默认用户或当前操作用户
+    const userIdentity = resolveStrictCharacterBoundUserIdentity(characterId, "moments");
     const targetUserId = userIdentity?.id ? makeUserEntityId(userIdentity.id) : null;
 
     // 7. Load long-term memories (NPC doesn't share the character's memory)

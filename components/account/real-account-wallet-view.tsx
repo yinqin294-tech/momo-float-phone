@@ -862,7 +862,7 @@ export function RealAccountWalletView({
                     <button
                       type="button"
                       onClick={() => {
-                        const res = respondToPaymentRequest(req.id, true);
+                        const res = respondToPaymentRequest(req.id, true, hot.id);
                         refreshState();
                         flashToast(res.ok ? `已确认支付 ${formatCnyInt(req.amount)}` : res.error || "支付失败");
                       }}
@@ -874,7 +874,7 @@ export function RealAccountWalletView({
                     <button
                       type="button"
                       onClick={() => {
-                        respondToPaymentRequest(req.id, false);
+                        respondToPaymentRequest(req.id, false, hot.id);
                         refreshState();
                         flashToast("已拒绝付款请求");
                       }}
