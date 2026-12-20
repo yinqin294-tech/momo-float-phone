@@ -49,14 +49,11 @@ import { FinanceApp } from "@/components/finance/finance-app";
 import { AppMarketApp } from "@/components/app-market/app-market-app";
 import { CustomAppRunner } from "@/components/app-market/custom-app-runner";
 import { CustomAppForegroundBoundary } from "@/components/app-market/custom-app-failure";
-import { hydrateKvDb, kvGet, kvSet, kvRemove, kvKeysWithPrefix } from "@/lib/kv-db";
+import { hydrateKvDb, kvGet, kvSet, kvRemove, kvKeysWithPrefix, kvEntries } from "@/lib/kv-db";
 import { deleteDatabase } from "@/lib/data-management/idb";
-import { hydrateStoryStorage } from "@/lib/story-storage";
 import { hydrateMomentsStorage } from "@/lib/moments-storage";
-import { hydrateVnStorage } from "@/lib/vn-storage";
 import { hydrateSettingsDb } from "@/lib/settings-db";
-import { hydrateDwellingStorage } from "@/lib/dwelling-storage";
-import { hydrateCheckPhoneStorage } from "@/lib/checkphone-storage";
+import { initCrashBlackbox, recordBlackbox } from "@/lib/crash-blackbox";
 import {
   DOCK_DEFAULT,
   ICONS,
@@ -1782,18 +1779,22 @@ export function DesktopShell({ initialThemeProfile, initialThemeAssets }: Deskto
     let cleanupWeixinCloudRealtimeSync: (() => void) | null = null;
 
     void (async () => {
+      initCrashBlackbox();
+      recordBlackbox("boot:hydrate_start");
       try {
+        // 仅水合桌面与聊天强依赖的核心库；Story / VN / Dwelling / CheckPhone 改为进入对应 APP 时按需水合，显著降低启动常驻内存底噪
         await Promise.all([
           hydrateKvDb(),
           hydrateChatStorage(),
           hydrateSettingsDb(),
-          hydrateStoryStorage(),
           hydrateMomentsStorage(),
-          hydrateVnStorage(),
-          hydrateDwellingStorage(),
-          hydrateCheckPhoneStorage(),
         ]);
+        recordBlackbox(
+          "boot:hydrate_done",
+          `kvKeys=${kvEntries().length},sessions=${loadChatSessions().length}`,
+        );
       } catch (err) {
+        recordBlackbox("boot:hydrate_err", err instanceof Error ? err.message : String(err));
         console.warn("[Desktop] storage hydration error:", err);
       }
 
@@ -1869,7 +1870,9 @@ export function DesktopShell({ initialThemeProfile, initialThemeAssets }: Deskto
 
   // Update mascot context when activeApp changes
   useEffect(() => {
-    if (!activeApp) {
+    if (activeApp) {
+      recordBlackbox("nav:open_app", `app=${String(activeApp)}`);
+    } else {
       setMascotContext({ page: "desktop", mode: "idle", label: "桌面", fields: {} });
     }
     // Specific pages update their own precise context via notifyMascotPageContext

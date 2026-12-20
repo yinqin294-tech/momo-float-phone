@@ -101,6 +101,7 @@ import { buildCharacterTimeContext } from "./character-time";
 import { getPromptTimestampOptionsForTimeContext } from "./prompt-time";
 import { kvGet, kvSet, registerKvMigration } from "./kv-db";
 import { pushApiLog } from "./api-log-store";
+import { recordBlackbox } from "./crash-blackbox";
 export { getApiLogs, clearApiLogs, type DebugInfo } from "./api-log-store";
 import { stripStateAndInnerForPrompt } from "./prompt-sanitizer";
 import { getInternalCapability, getInternalCapabilitySubToolDefinitions } from "./internal-capability-storage";
@@ -2024,6 +2025,7 @@ export async function buildChatPromptMessages(
     const toolsEnabled = enabledTools.length > 0
         && (options?.forceEnableTools === true || presetIncludesToolsMacro(preset, resolvedAppId, effectiveAppTags));
     const usesNativeActions = Boolean(toolsEnabled && nativeToolProtocolForConfig(config));
+    recordBlackbox("chat:gen_start", `char=${character.name.slice(0, 12)},hist=${history.length},app=${resolvedAppId}`);
     const timeline = await loadNativeTimelineAsync(character.id, {
         appId: resolvedAppId as import("./settings-types").ContentAppId,
         userName: userIdentity?.name,
@@ -2064,6 +2066,10 @@ export async function buildChatPromptMessages(
 
     const longTermMemories = memResults ? formatLongTermMemories(memResults) : "";
     const coreMemories = coreResults ? formatCoreMemories(coreResults) : "";
+    recordBlackbox(
+        "chat:mem_done",
+        `tl=${timeline.length},hist=${promptHistory.length},lt=${memResults?.length ?? 0},core=${coreResults?.length ?? 0}`,
+    );
     const calendarLinked = isCalendarLinkedToApps();
     const cohabitingPresence = calendarLinked ? resolveCohabitingUserPresence(character.id, now) : undefined;
     const scheduleSummary = calendarLinked
@@ -2910,6 +2916,7 @@ async function generateChatCompletionCore(
             bailoutRef,
             coverRequest,
         });
+        recordBlackbox("chat:reply_done", `char=${character.name.slice(0, 12)},parts=${nativeResult.parts.length},native=1`);
         schedulePostReplyMemorySummarization(session.id, character.id, character.name, targetUserEntityId);
         return nativeResult;
     }
@@ -3209,6 +3216,7 @@ async function generateChatCompletionCore(
         }
     }
 
+    recordBlackbox("chat:reply_done", `char=${character.name.slice(0, 12)},parts=${parts.length},native=0`);
     // Memory: 通过回复后错峰队列延迟执行，避免与回复渲染同帧并发引发 iOS 内存峰值
     // 入队瞬间锁定 sessionId / characterId / targetUserEntityId，防止延迟窗口内切会话或切用户串户
     schedulePostReplyMemorySummarization(session.id, character.id, character.name, targetUserEntityId);

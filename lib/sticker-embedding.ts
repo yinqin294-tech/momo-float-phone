@@ -137,6 +137,10 @@ export function getStickerEmbeddingApiStatus(): {
   };
 }
 
+export function isStickerEmbeddingsHydrated(): boolean {
+  return _hydrated;
+}
+
 export async function hydrateStickerEmbeddings(): Promise<void> {
   if (_hydrated || typeof window === "undefined") return;
   if (_hydratePromise) return _hydratePromise;

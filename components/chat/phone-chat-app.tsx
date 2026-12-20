@@ -17,6 +17,7 @@ import { SessionCustomCSS } from "@/components/ui/session-custom-css";
 import { CHAT_APPEARANCE_OPEN, loadChatNightMode, saveChatNightMode } from "@/lib/chat-appearance";
 import "@/styles/chat-night.css";
 import { kvGet } from "@/lib/kv-db";
+import { recordBlackbox } from "@/lib/crash-blackbox";
 import { formatXiaohongshuShareForPrompt, type ChatSharePayload } from "@/lib/chat-share";
 import { CHAT_OPEN_SESSION_EVENT, CHAT_OPEN_ADD_CONTACT_EVENT } from "@/lib/chat-notification-events";
 import { CHAT_SESSIONS_MERGED_EVENT, type ChatSessionsMergedDetail } from "@/lib/chat-session-merge";
@@ -270,13 +271,14 @@ export const PhoneChatApp = memo(function PhoneChatApp({ onClose, initialSession
         : {}, sceneVisible && !activeMascot, 0);
 
     // Notify parent of session changes and cache visited sessions
-    // 低内存保护模式下对常驻挂载的聊天室做 LRU 上限（最多 2 个），避免切过多个会话后多份聊天室 DOM/图片常驻内存
+    // 低内存保护模式下将常驻聊天室上限压至 1（切走即卸载非生成中的聊天室，立即释放 DOM 与解码位图显存）
     useEffect(() => {
         onSessionChange?.(activeSession);
+        const lowMemory = isLowMemoryProtectionEnabled();
         if (activeSession) {
             setActiveMascot(false);
             setVisitedSessions(prev => {
-                const maxCachedRooms = isLowMemoryProtectionEnabled() ? 2 : 6;
+                const maxCachedRooms = lowMemory ? 1 : 6;
                 const next = new Map(prev);
                 // 刷新 LRU 顺序：把当前会话移到末尾
                 next.delete(activeSession.id);
@@ -286,7 +288,23 @@ export const PhoneChatApp = memo(function PhoneChatApp({ onClose, initialSession
                     if (!oldestId || oldestId === activeSession.id) break;
                     next.delete(oldestId);
                 }
+                recordBlackbox(
+                    "chat:enter_room",
+                    `sid=${activeSession.id.slice(-8)},group=${activeSession.isGroup ? 1 : 0},rooms=${next.size},lm=${lowMemory ? 1 : 0}`,
+                );
                 return next;
+            });
+        } else if (lowMemory) {
+            // 返回列表页时卸载未在生成中的聊天室，释放显存与 React Fiber 树
+            setVisitedSessions(prev => {
+                if (prev.size === 0) return prev;
+                const next = new Map<string, ChatSession>();
+                for (const [id, sess] of prev.entries()) {
+                    if (kvGet(`chat-generating:${id}`)) {
+                        next.set(id, sess);
+                    }
+                }
+                return next.size === prev.size ? prev : next;
             });
         }
     }, [activeSession]); // eslint-disable-line react-hooks/exhaustive-deps

@@ -19,6 +19,7 @@ import {
 } from "./chat-storage";
 import type { ChatMessage, StateValue } from "./chat-storage";
 import { generateChatCompletion, flattenCompletionResult } from "./chat-engine";
+import { recordBlackbox } from "./crash-blackbox";
 import { applyListeningRoomReply } from "./listen-together";
 import { armFollowUpBailout, armIdleReconnectBailout, cancelBailoutKey, cancelBailoutPrefix, cancelFollowUpBailout, startBailoutHeartbeat } from "./push-bailout-client";
 import { isWithinPushQuietHours } from "./push-client";
@@ -564,6 +565,7 @@ async function fireFollowUp(sched: { sessionId: string; count: number; delaySec?
 
     firingSet.add(sched.sessionId);
     clearFollowUpSchedule(sched.sessionId); // clear before firing
+    recordBlackbox("bg:followup", `sid=${sched.sessionId.slice(-8)},n=${sched.count + 1}`);
     let backgroundController: AbortController | null = null;
 
     try {
@@ -725,6 +727,7 @@ function pollIdleReconnect(now: number) {
 
 async function fireIdleReconnect(rule: IdleReconnectRule, lastUserAt: number) {
     idleReconnectFiringSet.add(rule.id);
+    recordBlackbox("bg:idle_reconnect", `sid=${rule.sessionId.slice(-8)},char=${rule.characterId.slice(-8)}`);
     let backgroundController: AbortController | null = null;
     const suppressAfterCancel = () => {
         const intervalMs = Math.max(1, rule.intervalMinutes) * 60_000;

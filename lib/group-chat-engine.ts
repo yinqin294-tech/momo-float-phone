@@ -5,6 +5,7 @@ import { MUSIC_LISTENING_INSTRUCTION } from "./music-listening";
 
 import { ChatSession, ChatMessage, loadChatAppSettings, createResponseBatchId, createResponseRoundId, createToolExecutionId, loadChatSessions, getLatestCharacterStateValuesBatch, isLowMemoryProtectionEnabled, resolveVisionImagePromptLimit } from "./chat-storage";
 import { enqueuePostReplyTask } from "./post-reply-queue";
+import { recordBlackbox } from "./crash-blackbox";
 import { extractTextToolDirectiveText } from "./text-tool-protocol";
 import type { ApiConfig, PresetConfig, RegexConfig } from "./settings-types";
 import { loadCharacters } from "./character-storage";
@@ -482,6 +483,7 @@ async function buildGroupChatPromptMessages(
         };
     };
 
+    recordBlackbox("group:gen_start", `members=${validParticipantIds.length},hist=${history.length},lm=${lowMemoryMode ? 1 : 0}`);
     // 受控小并发（最多 2 个成员并行）拉取，平抑多人同时扫全站时间线与 IDB 造成的瞬时内存峰值
     const MEMBER_LOAD_CONCURRENCY = 2;
     const memberResults: Array<GroupMemberData | null> = new Array(validParticipantIds.length).fill(null);
@@ -493,6 +495,7 @@ async function buildGroupChatPromptMessages(
         }
     }
     const members = memberResults.filter(Boolean) as GroupMemberData[];
+    recordBlackbox("group:mem_done", `members=${members.length},tls=${timelines.size}`);
     if (members.length === 0) throw new ChatEngineError("No valid group members found.");
 
     const nameToId = new Map<string, string>();
@@ -1191,6 +1194,7 @@ export async function generateGroupChatCompletion(
         }
     }
 
+    recordBlackbox("group:reply_done", `members=${members.length},replies=${finalResults.length}`);
     if (!options?.skipMemorySummarization) {
         scheduleGroupMemorySummarization(session.id, participantIds, chars, history, finalResults.length, targetUserEntityId);
     }

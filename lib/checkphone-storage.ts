@@ -39,6 +39,11 @@ const db = new CheckPhoneDatabase();
 const manifestCache = new Map<string, CheckPhoneManifest>();
 const snapshotCache = new Map<string, CheckPhoneSnapshot>();
 let hydrated = false;
+let hydratePromise: Promise<void> | null = null;
+
+export function isCheckPhoneStorageHydrated(): boolean {
+  return hydrated;
+}
 
 function projectionStorageKey(characterId: string): string {
   return `${CHECKPHONE_EVENT_PREFIX}${characterId}`;
@@ -134,21 +139,31 @@ function recordCheckPhoneSnapshotEvent(snapshot: CheckPhoneSnapshot): void {
 
 export async function hydrateCheckPhoneStorage(): Promise<void> {
   if (hydrated || typeof window === "undefined") return;
-  hydrated = true;
-  try {
-    const [rows, snapshots] = await Promise.all([
-      db.manifests.toArray(),
-      db.snapshots.toArray(),
-    ]);
-    for (const row of rows) {
-      manifestCache.set(row.characterId, row);
+  if (hydratePromise) return hydratePromise;
+  hydratePromise = (async () => {
+    try {
+      const [rows, snapshots] = await Promise.all([
+        db.manifests.toArray(),
+        db.snapshots.toArray(),
+      ]);
+      for (const row of rows) {
+        if (!manifestCache.has(row.characterId)) {
+          manifestCache.set(row.characterId, row);
+        }
+      }
+      for (const row of snapshots) {
+        if (!snapshotCache.has(row.id)) {
+          snapshotCache.set(row.id, row);
+        }
+      }
+      hydrated = true;
+    } catch (error) {
+      console.warn("[CheckPhoneStorage] hydrate error:", error);
+    } finally {
+      hydratePromise = null;
     }
-    for (const row of snapshots) {
-      snapshotCache.set(row.id, row);
-    }
-  } catch (error) {
-    console.warn("[CheckPhoneStorage] hydrate error:", error);
-  }
+  })();
+  return hydratePromise;
 }
 
 export function readPhoneManifestCache(characterId: string): CheckPhoneManifest | null {

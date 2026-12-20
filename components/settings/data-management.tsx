@@ -2,9 +2,13 @@
 
 import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import {
+  Activity,
   AlertTriangle,
   Archive,
   Brain,
+  ChevronDown,
+  ChevronUp,
+  Copy,
   Database,
   Download,
   Globe,
@@ -75,6 +79,12 @@ import {
 } from "@/lib/storage-optimizer";
 import { isAndroidBrowser, isIOSBrowser } from "@/lib/download-utils";
 import { isLowMemoryProtectionEnabled, loadChatAppSettings, saveChatAppSettings } from "@/lib/chat-storage";
+import {
+  clearCrashBlackbox,
+  formatCrashBlackboxReport,
+  readCrashBlackboxSnapshot,
+  type CrashBlackboxSnapshot,
+} from "@/lib/crash-blackbox";
 import type { BackupManifest, DataModuleId, DataSnapshot, ImportResult, ModuleStats } from "@/lib/data-management/types";
 
 type PendingImport = {
@@ -314,6 +324,45 @@ export function DataManagement({ onNotice }: DataManagementProps) {
     const current = loadChatAppSettings();
     saveChatAppSettings({ ...current, lowMemoryProtectionEnabled: enabled });
     onNotice?.(enabled ? "已开启聊天低内存保护模式（防 iOS 闪退）" : "已关闭聊天低内存保护模式");
+  };
+  const [blackbox, setBlackbox] = useState<CrashBlackboxSnapshot | null>(null);
+  const [blackboxOpen, setBlackboxOpen] = useState(false);
+  useEffect(() => {
+    const snap = readCrashBlackboxSnapshot();
+    setBlackbox(snap);
+    if (snap.abnormalPrevExit) setBlackboxOpen(true);
+  }, []);
+  const handleRefreshBlackbox = () => {
+    setBlackbox(readCrashBlackboxSnapshot());
+  };
+  const handleCopyBlackbox = async () => {
+    const report = formatCrashBlackboxReport(readCrashBlackboxSnapshot());
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(report);
+        onNotice?.("已复制崩溃黑匣子报告");
+        return;
+      }
+    } catch {
+      // iOS WebView/Safari 剪贴板权限受限时走 textarea 兜底
+    }
+    try {
+      const textarea = document.createElement("textarea");
+      textarea.value = report;
+      textarea.style.position = "fixed";
+      textarea.style.opacity = "0";
+      document.body.appendChild(textarea);
+      textarea.select();
+      document.execCommand("copy");
+      document.body.removeChild(textarea);
+      onNotice?.("已复制崩溃黑匣子报告");
+    } catch {
+      onNotice?.("复制失败，请手动截屏记录");
+    }
+  };
+  const handleClearBlackbox = () => {
+    setBlackbox(clearCrashBlackbox());
+    onNotice?.("已清空崩溃黑匣子记录");
   };
   const [selectedExportModules, setSelectedExportModules] = useState<DataModuleId[]>(ALL_MODULE_IDS);
   const [imageSelection, setImageSelection] = useState<ImageBackupSelection>(DEFAULT_IMAGE_SELECTION);
@@ -809,7 +858,7 @@ export function DataManagement({ onNotice }: DataManagementProps) {
               <span className="menu-label">聊天低内存保护模式（防 iOS 闪退）</span>
               <span className="menu-desc">
                 {lowMemoryProtection
-                  ? "已开启：聊天列表 DOM 封顶 80 条（回底自动保留最新 60 条，不删数据库消息）、流式回复 100ms 节流隔离渲染、生成期间临时关闭毛玻璃、回复后重任务错峰执行。"
+                  ? "已开启：聊天室保活上限 1 个（切走即卸载释放显存）、DOM 封顶 80 条、API 日志收紧至 1MB / 30 条、流式回复 100ms 节流、生成期临时关毛玻璃、回复后重任务错峰执行。"
                   : "已关闭：聊天室将不限制 DOM 上限且保持全特效渲染。"}
                 {!lowMemoryProtection && chatModuleBytes >= 20 * 1024 * 1024
                   ? ` 当前聊天数据已达 ${formatBytes(chatModuleBytes)}，强烈建议开启以防止 iOS 闪退。`
@@ -824,6 +873,105 @@ export function DataManagement({ onNotice }: DataManagementProps) {
               />
             </div>
           </div>
+
+          <div
+            className="menu-item"
+            role="button"
+            tabIndex={0}
+            onClick={() => {
+              if (!blackboxOpen) handleRefreshBlackbox();
+              setBlackboxOpen((prev) => !prev);
+            }}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" || e.key === " ") {
+                e.preventDefault();
+                if (!blackboxOpen) handleRefreshBlackbox();
+                setBlackboxOpen((prev) => !prev);
+              }
+            }}
+          >
+            <DataSettingsIcon
+              icon={Activity}
+              color={blackbox?.abnormalPrevExit ? "#E5484D" : BINDING_ACCENTS.memory}
+            />
+            <div className="menu-label-group">
+              <span className="menu-label">
+                全局崩溃黑匣子（最近 15 条轨迹）
+                {blackbox?.abnormalPrevExit ? " · 检测到异常退出" : ""}
+              </span>
+              <span className="menu-desc">
+                {blackbox?.abnormalPrevExit
+                  ? `上次疑似异常强杀（最后一步：${blackbox.prevCrashLastStep || "未知"}），展开可查看并一键复制死前轨迹。`
+                  : `同步记录关键重型操作轨迹（独立 localStorage，< 3KB），当前会话已记 ${blackbox?.entries.length ?? 0} 条。`}
+              </span>
+            </div>
+            <div className="menu-right">
+              {blackboxOpen ? <ChevronUp size={18} /> : <ChevronDown size={18} />}
+            </div>
+          </div>
+
+          {blackboxOpen && blackbox && (
+            <div className="data-cloud-form" style={{ gap: 10 }}>
+              {blackbox.abnormalPrevExit && blackbox.prevCrashEntries.length > 0 && (
+                <div className="data-cloud-result is-err" style={{ textAlign: "left" }}>
+                  <div style={{ fontWeight: 600, marginBottom: 6 }}>
+                    ⚠️ 上次异常退出前最后 {blackbox.prevCrashEntries.length} 条轨迹
+                    {blackbox.prevCrashAt ? `（${new Date(blackbox.prevCrashAt).toLocaleString()}）` : ""}
+                  </div>
+                  <div style={{ fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace", fontSize: 11, lineHeight: 1.5, wordBreak: "break-all" }}>
+                    {blackbox.prevCrashEntries.map((entry, idx) => (
+                      <div key={`prev-${idx}-${entry.t}`}>
+                        {String(idx + 1).padStart(2, "0")}. [{new Date(entry.t).toTimeString().slice(0, 8)}] <strong>{entry.step}</strong>
+                        {entry.meta ? ` · ${entry.meta}` : ""}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              <div className="data-cloud-status" style={{ textAlign: "left" }}>
+                <div style={{ fontWeight: 600, marginBottom: 4 }}>
+                  当前会话最近 {blackbox.entries.length} 条轨迹（{blackbox.sessionId}）
+                </div>
+                <div style={{ fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace", fontSize: 11, lineHeight: 1.5, wordBreak: "break-all" }}>
+                  {blackbox.entries.length === 0 ? (
+                    <span>暂无记录</span>
+                  ) : (
+                    blackbox.entries.map((entry, idx) => (
+                      <div key={`cur-${idx}-${entry.t}`}>
+                        {String(idx + 1).padStart(2, "0")}. [{new Date(entry.t).toTimeString().slice(0, 8)}] <strong>{entry.step}</strong>
+                        {entry.meta ? ` · ${entry.meta}` : ""}
+                      </div>
+                    ))
+                  )}
+                </div>
+              </div>
+
+              <div className="data-inline-actions" style={{ justifyContent: "flex-end", flexWrap: "wrap", gap: 8 }}>
+                <button
+                  type="button"
+                  className="ui-btn ui-btn-primary py-1 px-3 ts-12"
+                  onClick={() => void handleCopyBlackbox()}
+                >
+                  <Copy size={13} /> 一键复制报告
+                </button>
+                <button
+                  type="button"
+                  className="ui-btn ui-btn-outline py-1 px-3 ts-12"
+                  onClick={handleRefreshBlackbox}
+                >
+                  <RotateCcw size={13} /> 刷新
+                </button>
+                <button
+                  type="button"
+                  className="ui-btn ui-btn-outline py-1 px-3 ts-12"
+                  onClick={handleClearBlackbox}
+                >
+                  <Trash2 size={13} /> 清空
+                </button>
+              </div>
+            </div>
+          )}
         </div>
       </div>
 

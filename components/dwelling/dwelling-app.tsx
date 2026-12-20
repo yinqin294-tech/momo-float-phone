@@ -7,6 +7,7 @@ import type { Character } from "@/lib/character-types";
 import { loadCharacters } from "@/lib/character-storage";
 import type { DwellingLayout, DwellingRoom, DwellingFurniture, DwellingFurnitureItem } from "@/lib/dwelling-storage";
 import {
+    hydrateDwellingStorage,
     loadDwellingLayout,
     saveDwellingLayout,
     clearDwellingData,
@@ -139,7 +140,9 @@ export function DwellingApp({ onClose, visible, onIdle }: DwellingAppProps) {
         setCharacters(chars);
         if (chars.length === 1) setActiveCharId(chars[0].id);
         // Pre-load all characters' cached layouts + item HTML so ✓ shows immediately
+        // 延迟水合：首次打开栖所 APP 时按需水合 IndexedDB，确保 _itemHtmlCache 就绪后再读
         (async () => {
+            await hydrateDwellingStorage();
             for (const c of chars) {
                 const cs = getCharState(c.id);
                 if (cs.loaded) continue;

@@ -29,7 +29,7 @@ import type { LLMMessage } from "@/lib/llm-prompt-assembler";
 import { getWeekStartIso } from "@/lib/calendar-utils";
 import { getStorySessionOwnerKey, hydrateStoryStorage, loadStoryGlobalSettings, loadStoryGroups, loadStorySessions, loadStoryMessages, nextStoryRound } from "@/lib/story-storage";
 import { previewStoryPromptPayload } from "@/lib/story-engine";
-import { loadVnSessions, loadVnMessages } from "@/lib/vn-storage";
+import { hydrateVnStorage, loadVnSessions, loadVnMessages } from "@/lib/vn-storage";
 import { previewVnPromptPayload } from "@/lib/vn-engine";
 import { loadChatOfflineTurns } from "@/lib/chat-offline-storage";
 import { buildOfflinePromptHistory } from "@/lib/offline-prompt-builder";
@@ -490,6 +490,7 @@ export function DebugPromptPanel({ combined = false }: { combined?: boolean } = 
         setError(null);
         setLoading(true);
         try {
+            await hydrateVnStorage();
             const session = loadVnSessions().find(s => s.characterId === vnCharacterId);
             const history = session ? loadVnMessages(session.id) : [];
             const result = await previewVnPromptPayload(vnCharacterId, history);

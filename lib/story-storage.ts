@@ -590,8 +590,13 @@ const STORY_GROUPS_KEY = "ai_phone_story_groups_v1";
 registerKvMigration(STORY_GROUPS_KEY);
 
 let _hydrated = false;
+let _hydratePromise: Promise<void> | null = null;
 let _sessionsCache: StorySession[] = [];
 let _messagesCache: StoryMessage[] = [];
+
+export function isStoryStorageHydrated(): boolean {
+  return _hydrated;
+}
 /** Restore only media fields, keeping in-flight text edits intact. */
 export function refreshStoryImageRecord(row: StoryMessage) {
   _messagesCache = _messagesCache.map(message => message.id === row.id ? { ...message, imageRef:row.imageRef, illustration:row.illustration,
@@ -681,7 +686,9 @@ function normalizeStorySessions(sessions: StorySession[]): { items: StorySession
   return { items: normalized, changed };
 }
 
-function persistStorySessionsSnapshot(sessions: StorySession[]): void {
+function persistStorySessionsSnapshot(sessions: StorySession[], force = false): void {
+  // 未水合前禁止整表 clear + bulkPut，避免把磁盘里已有剧情会话覆盖为空
+  if (!_hydrated && !force) return;
   storyDb.transaction("rw", storyDb.sessions, async () => {
     await storyDb.sessions.clear();
     await storyDb.sessions.bulkPut(sessions);
@@ -823,23 +830,29 @@ async function migrateLegacyStorySchemeData(): Promise<void> {
 
 export async function hydrateStoryStorage(): Promise<void> {
   if (_hydrated || typeof window === "undefined") return;
-  // 剧情多人组与“上次停留分页”保存在 KV；先水合，避免首屏把已有组误判为空。
-  try { await hydrateKvDb(); } catch { /* KV 失败不阻塞 IndexedDB 剧情消息 */ }
-  const [sessions, messages] = await Promise.all([
-    storyDb.sessions.toArray().catch(() => []),
-    storyDb.messages.toArray().catch(() => []),
-  ]);
-  _messagesCache = messages;
-  const normalized = normalizeStorySessions(sessions);
-  _sessionsCache = normalized.items;
-  if (normalized.changed) persistStorySessionsSnapshot(normalized.items);
-  // 迁移失败不应阻塞剧情数据水合（旧结构数据下次启动会再尝试迁移）
-  try {
-    await migrateLegacyStorySchemeData();
-  } catch (error) {
-    console.warn("[StoryStorage] scheme migration failed:", error);
-  }
-  _hydrated = true;
+  if (_hydratePromise) return _hydratePromise;
+  _hydratePromise = (async () => {
+    // 剧情多人组与“上次停留分页”保存在 KV；先水合，避免首屏把已有组误判为空。
+    try { await hydrateKvDb(); } catch { /* KV 失败不阻塞 IndexedDB 剧情消息 */ }
+    const [sessions, messages] = await Promise.all([
+      storyDb.sessions.toArray().catch(() => []),
+      storyDb.messages.toArray().catch(() => []),
+    ]);
+    _messagesCache = messages;
+    const normalized = normalizeStorySessions(sessions);
+    _sessionsCache = normalized.items;
+    if (normalized.changed) persistStorySessionsSnapshot(normalized.items, true);
+    // 迁移失败不应阻塞剧情数据水合（旧结构数据下次启动会再尝试迁移）
+    try {
+      await migrateLegacyStorySchemeData();
+    } catch (error) {
+      console.warn("[StoryStorage] scheme migration failed:", error);
+    }
+    _hydrated = true;
+  })().finally(() => {
+    _hydratePromise = null;
+  });
+  return _hydratePromise;
 }
 
 export function loadStorySessions(): StorySession[] {

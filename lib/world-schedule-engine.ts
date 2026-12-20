@@ -1,4 +1,5 @@
 import { loadCharacters } from "./character-storage";
+import { recordBlackbox } from "./crash-blackbox";
 import { getRealCalendarDayContext } from "./calendar-china";
 import {
   isCharacterLifeAutoSyncEnabled,
@@ -2141,6 +2142,7 @@ export async function handleWorldForegroundResume(now = new Date()): Promise<{
     : 0;
   saveWorldLastActiveAt(now.toISOString());
 
+  recordBlackbox("bg:world_resume", `offMin=${Math.round(offlineMinutes)},enabled=${settings.enabled ? 1 : 0}`);
   let didOfflineBackfill = false;
   if (settings.enabled && offlineMinutes >= settings.offlineThresholdMinutes) {
     const eligibleIds = listEligibleWorldScheduleCharacterIds();

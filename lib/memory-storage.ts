@@ -75,6 +75,20 @@ export async function saveMemoryEntry(entry: MemoryEntry): Promise<void> {
     }
 }
 
+async function finalizeMemoryEntries(characterId: string, entries: MemoryEntry[]): Promise<MemoryEntry[]> {
+    entries.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+    const removed = deletedSourceMemoryIds(characterId, entries);
+    const discarded = entries.filter(entry => removed.has(entry.id));
+    if (discarded.length) {
+        // The KV deletion ledger takes effect immediately, even if physical cleanup must retry.
+        try {
+            await rememberDeletedDerivedMemories(characterId, discarded.map(entry => entry.id));
+            await deleteMemoryEntries(discarded.map(entry => entry.id));
+        } catch (error) { console.warn("[Memory] Deferred deleted-source cleanup:", error); }
+    }
+    return entries.filter(entry => !removed.has(entry.id));
+}
+
 export async function loadMemoryEntries(characterId: string): Promise<MemoryEntry[]> {
     const db = await openDb();
     if (!db) return [];
@@ -90,17 +104,7 @@ export async function loadMemoryEntries(characterId: string): Promise<MemoryEntr
             const allEntries: MemoryEntry[] = await runRequest(tx.objectStore(STORE_NAME).getAll());
             entries = allEntries.filter(entry => entry.characterId === characterId);
         }
-        entries.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
-        const removed = deletedSourceMemoryIds(characterId, entries);
-        const discarded = entries.filter(entry => removed.has(entry.id));
-        if (discarded.length) {
-            // The KV deletion ledger takes effect immediately, even if physical cleanup must retry.
-            try {
-                await rememberDeletedDerivedMemories(characterId, discarded.map(entry => entry.id));
-                await deleteMemoryEntries(discarded.map(entry => entry.id));
-            } catch (error) { console.warn("[Memory] Deferred deleted-source cleanup:", error); }
-        }
-        return entries.filter(entry => !removed.has(entry.id));
+        return await finalizeMemoryEntries(characterId, entries);
     } finally {
         db.close();
     }
@@ -110,8 +114,34 @@ export async function loadMemoryEntriesByType(
     characterId: string,
     type: MemoryEntry["type"],
 ): Promise<MemoryEntry[]> {
-    const entries = await loadMemoryEntries(characterId);
-    return entries.filter(entry => entry.type === type);
+    const db = await openDb();
+    if (!db) return [];
+    try {
+        let entries: MemoryEntry[];
+        try {
+            const tx = db.transaction(STORE_NAME, "readonly");
+            const store = tx.objectStore(STORE_NAME);
+            if (store.indexNames.contains("by_character_type")) {
+                // 直接命中复合索引 [characterId, type]：读取 core 记忆时不再把大量带 1536 维 embedding 的 long_term 记录反序列化进内存
+                const idx = store.index("by_character_type");
+                entries = await runRequest(idx.getAll([characterId, type]));
+            } else if (store.indexNames.contains("by_character")) {
+                const idx = store.index("by_character");
+                const byChar: MemoryEntry[] = await runRequest(idx.getAll(characterId));
+                entries = byChar.filter(entry => entry.type === type);
+            } else {
+                const allEntries: MemoryEntry[] = await runRequest(store.getAll());
+                entries = allEntries.filter(entry => entry.characterId === characterId && entry.type === type);
+            }
+        } catch {
+            const tx = db.transaction(STORE_NAME, "readonly");
+            const allEntries: MemoryEntry[] = await runRequest(tx.objectStore(STORE_NAME).getAll());
+            entries = allEntries.filter(entry => entry.characterId === characterId && entry.type === type);
+        }
+        return await finalizeMemoryEntries(characterId, entries);
+    } finally {
+        db.close();
+    }
 }
 
 export async function deleteMemoryEntry(id: string): Promise<void> {

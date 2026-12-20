@@ -56,8 +56,52 @@ export function subscribeDebugChatState(fn: () => void): () => void {
     return () => { _listeners.delete(fn); };
 }
 
+// 剥离视觉多模态消息中体积庞大的 Base64 image_url，防止全局调试快照长期持有数 MB 图片字符串阻止 GC。
+function sanitizeDebugContent(content: string | LLMContentPart[]): string | LLMContentPart[] {
+    if (!Array.isArray(content)) return content;
+    let changed = false;
+    const next = content.map((part) => {
+        if (part.type === "image_url" && typeof part.image_url?.url === "string") {
+            const url = part.image_url.url;
+            if (url.startsWith("data:") || url.length > 512) {
+                changed = true;
+                const kb = Math.max(1, Math.round(url.length / 1024));
+                return {
+                    ...part,
+                    image_url: {
+                        ...part.image_url,
+                        url: `[base64 image omitted: ~${kb}KB]`,
+                    },
+                };
+            }
+        }
+        return part;
+    });
+    return changed ? next : content;
+}
+
+function sanitizeDebugPromptSnapshot(snapshot: DebugPromptSnapshot): DebugPromptSnapshot {
+    if (!Array.isArray(snapshot.messages) || snapshot.messages.length === 0) return snapshot;
+    let changed = false;
+    const nextMessages = snapshot.messages.map((message) => {
+        const sanitized = sanitizeDebugContent(message.content);
+        if (sanitized !== message.content) {
+            changed = true;
+            return { ...message, content: sanitized };
+        }
+        return message;
+    });
+    return changed ? { ...snapshot, messages: nextMessages } : snapshot;
+}
+
 export function setDebugPromptSnapshot(snapshot: DebugPromptSnapshot): void {
-    _promptSnapshot = snapshot;
+    _promptSnapshot = sanitizeDebugPromptSnapshot(snapshot);
+    _promptListeners.forEach(fn => fn());
+}
+
+export function clearDebugPromptSnapshot(): void {
+    if (_promptSnapshot === null) return;
+    _promptSnapshot = null;
     _promptListeners.forEach(fn => fn());
 }
 

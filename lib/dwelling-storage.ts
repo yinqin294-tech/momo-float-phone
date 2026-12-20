@@ -86,23 +86,42 @@ export function refreshDwellingImageRecord(row: DwellingLayoutRow) {
 }
 const _itemHtmlCache: Map<string, string> = new Map(); // key: `${charId}_${roomId}_${itemId}`
 
-// ── Hydrate on app start ──────────────────────
+// ── Lazy hydration (on demand when Dwelling app opens) ──
 
 let _hydrated = false;
+let _hydratePromise: Promise<void> | null = null;
+
+export function isDwellingStorageHydrated(): boolean {
+    return _hydrated;
+}
 
 export async function hydrateDwellingStorage(): Promise<void> {
     if (_hydrated || typeof window === "undefined") return;
-    _hydrated = true;
-    try {
-        const [allLayouts, allHtml] = await Promise.all([
-            db.layouts.toArray(),
-            db.itemHtml.toArray(),
-        ]);
-        for (const row of allLayouts) _layoutCache.set(row.characterId, { layout: row.data, updatedAt: row.updatedAt });
-        for (const row of allHtml) _itemHtmlCache.set(row.id, row.html);
-    } catch (e) {
-        console.warn("[DwellingStorage] hydrate error:", e);
-    }
+    if (_hydratePromise) return _hydratePromise;
+    _hydratePromise = (async () => {
+        try {
+            const [allLayouts, allHtml] = await Promise.all([
+                db.layouts.toArray(),
+                db.itemHtml.toArray(),
+            ]);
+            for (const row of allLayouts) {
+                if (!_layoutCache.has(row.characterId)) {
+                    _layoutCache.set(row.characterId, { layout: row.data, updatedAt: row.updatedAt });
+                }
+            }
+            for (const row of allHtml) {
+                if (!_itemHtmlCache.has(row.id)) {
+                    _itemHtmlCache.set(row.id, row.html);
+                }
+            }
+            _hydrated = true;
+        } catch (e) {
+            console.warn("[DwellingStorage] hydrate error:", e);
+        } finally {
+            _hydratePromise = null;
+        }
+    })();
+    return _hydratePromise;
 }
 
 // ── Sync cache read (for prompt injection) ────

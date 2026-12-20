@@ -4,6 +4,7 @@
 // 通用 LLM 调用）共用这份日志，统一在「底层调用大模型日志」面板查看。
 
 import { kvGet, kvSet, kvRemove, registerKvMigration } from "./kv-db";
+import { recordBlackbox } from "./crash-blackbox";
 
 export type DebugInfo = {
     id: string;
@@ -25,15 +26,14 @@ export type DebugInfo = {
 // NPC 生成、剧情、地图等）共享一个环，用户想看自己刚才那次聊天时很容易已被后台调用
 // 挤掉，因此扩容；配合单条截断与体积预算控制总占用。
 const MAX_API_LOGS = 150;
-const MAX_API_LOGS_LOW_MEMORY = 60;
+const MAX_API_LOGS_LOW_MEMORY = 30;
 // 工坊环容量：只有答疑引擎写入，量小，维持原值。
 const MAX_QA_API_LOGS = 50;
 // 单环序列化字符预算：超预算时从最旧开始丢弃，控制 IndexedDB 常驻体积与序列化开销。
-// 原为 2MB：特调对局一次调用带整段历史，单条日志逼近 100K，二十来轮就把预算塞满，
-// 把普通聊天、记忆总结这些小记录全挤出去，来源过滤里只剩一个角色。提到 8MB 能装
-// 八十来条这样的大记录；低内存保护模式下收紧到 3MB / 60 条，防止 iOS 堆内存尖峰。
+// 普通模式 8MB / 150 条；低内存保护模式进一步收紧到 1MB / 30 条，
+// 显著压缩 _logsMemoryCache + kv-db._cache 双份常驻与 gzip 落盘峰值，防 iOS 闪退。
 const MAX_API_LOGS_SERIALIZED_CHARS = 8 * 1024 * 1024;
-const MAX_API_LOGS_SERIALIZED_CHARS_LOW_MEMORY = 3 * 1024 * 1024;
+const MAX_API_LOGS_SERIALIZED_CHARS_LOW_MEMORY = 1024 * 1024;
 const MAX_QA_LOGS_SERIALIZED_CHARS = 1024 * 1024;
 // 单条文本截断上限：记忆总结类调用的完整 prompt 动辄几十 KB，写日志前先截断，
 // 控制每次 push 的 parse/stringify 写放大与常驻体积。
@@ -82,8 +82,14 @@ function _loadLogs(key: string): DebugInfo[] {
             return _logsMemoryCache.get(key)!;
         }
         const parsed: unknown = JSON.parse(raw);
-        const list = Array.isArray(parsed) ? parsed as DebugInfo[] : [];
-        _logsMemoryCache.set(key, list);
+        let list = Array.isArray(parsed) ? parsed as DebugInfo[] : [];
+        // 低内存模式下首次读入存量超标日志时立即按新上限裁剪并择机回写，迅速释放双份内存占用
+        if (key === API_LOGS_KEY && isLowMemoryModeForLogs() && (list.length > MAX_API_LOGS_LOW_MEMORY || raw.length > MAX_API_LOGS_SERIALIZED_CHARS_LOW_MEMORY)) {
+            list = trimLogsForStorage(list, MAX_API_LOGS_LOW_MEMORY, MAX_API_LOGS_SERIALIZED_CHARS_LOW_MEMORY);
+            _scheduleSaveLogs(key, list);
+        } else {
+            _logsMemoryCache.set(key, list);
+        }
         return list;
     } catch {
         _logsMemoryCache.set(key, []);
@@ -111,7 +117,14 @@ function _flushLogsNow(key: string): void {
     const logs = _logsMemoryCache.get(key);
     if (!logs) return;
     try {
-        kvSet(key, JSON.stringify(logs));
+        const serialized = JSON.stringify(logs);
+        if (logs.length > 0) {
+            recordBlackbox(
+                "log:flush",
+                `k=${key === QA_LOGS_KEY ? "qa" : "api"},n=${logs.length},kb=${Math.round(serialized.length / 1024)}`,
+            );
+        }
+        kvSet(key, serialized);
     } catch { /* 日志失败不影响主流程 */ }
 }
 

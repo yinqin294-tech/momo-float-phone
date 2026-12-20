@@ -6,6 +6,7 @@ import { cleanStreamText } from "./stream-preview";
 import { throwIfAborted } from "./abort-utils";
 import { assertReverseScope } from "./reverse-phone-storage";
 import { loadMemoryEntriesByType } from "./memory-storage";
+import { recordBlackbox } from "./crash-blackbox";
 import type { LLMMessage } from "./llm-prompt-assembler";
 import { REVERSE_APPS } from "./reverse-phone-types";
 import type { BrowserEntry, ChatDecision, ReverseResult, ReverseScope, ReverseSession } from "./reverse-phone-types";
@@ -49,6 +50,7 @@ async function requestReverse(character: Character, scope: ReverseScope, instruc
   let buffer = "";
   const pageText = JSON.stringify({ 人设: character.persona?.slice(0, 10000), 性格: character.personality?.slice(0, 2000),
       核心记忆: core.map(item => item.content).join("\n").slice(0, 4000), 世界书: books.flatMap(book => book.entries.filter(entry => !entry.disable).map(entry => entry.content)).join("\n").slice(0, 10000), 当前内容: data });
+  recordBlackbox("bg:reverse_phone", `char=${character.name.slice(0, 12)},kb=${Math.round(pageText.length / 1024)},img=${context.screenshot ? 1 : 0}`);
   const userContent: LLMMessage["content"] = context.screenshot && config.enableImageRecognition
     ? [{ type: "text", text: pageText }, { type: "image_url", image_url: { url: context.screenshot, detail: "auto" } }]
     : pageText;

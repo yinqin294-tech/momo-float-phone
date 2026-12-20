@@ -18,6 +18,7 @@ import {
 } from "./memory-storage";
 import { resolveAuxiliaryApiConfig } from "./settings-storage";
 import { loadNativeTimeline, formatTimelineForSummarization, filterTimelineByAllowedSources } from "./short-term-assembler";
+import { recordBlackbox } from "./crash-blackbox";
 import { generateEmbedding, resolveEmbeddingModel } from "./memory-embedding";
 import { simpleLLMCall } from "./api-helpers";
 import { maybeRunCoreMemoryPipeline } from "./core-memory-builder";
@@ -107,6 +108,8 @@ export async function runSummarizationPipeline(
         if (!options?.force) resetEventCounter(characterId);
         return { success: false, error: allEntries.length === 0 ? "没有可总结的事件" : "事件不足 4 条" };
     }
+
+    recordBlackbox("mem:sum_start", `char=${characterName.slice(0, 16)},entries=${allEntries.length}`);
 
     const formatted = formatTimelineForSummarization(allEntries);
     if (!formatted) return { success: false, error: "格式化事件数据失败" };
@@ -235,6 +238,7 @@ export async function runSummarizationPipeline(
     incrementCoreMemoryCounter(characterId);
     await maybeRunCoreMemoryPipeline(characterId, characterName);
 
+    recordBlackbox("mem:sum_done", `char=${characterName.slice(0, 16)},entries=${allEntries.length},chars=${summary.length}`);
     console.log(`[MemorySummarizer] Summarized ${allEntries.length} entries → 1 long-term memory`);
     return { success: true };
 }

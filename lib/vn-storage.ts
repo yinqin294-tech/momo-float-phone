@@ -25,8 +25,13 @@ class VnDatabase extends Dexie {
 const vnDb = new VnDatabase();
 
 let _hydrated = false;
+let _hydratePromise: Promise<void> | null = null;
 let _sessionsCache: VnSession[] = [];
 let _messagesCache: VnMessage[] = [];
+
+export function isVnStorageHydrated(): boolean {
+  return _hydrated;
+}
 
 function generateId(prefix: string): string {
   return `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
@@ -87,7 +92,9 @@ function normalizeVnSessions(sessions: VnSession[]): { items: VnSession[]; chang
   return { items: normalized, changed };
 }
 
-function persistVnSessionsSnapshot(sessions: VnSession[]): void {
+function persistVnSessionsSnapshot(sessions: VnSession[], force = false): void {
+  // 未水合前禁止整表 clear + bulkPut，避免把磁盘里已有漫卷会话覆盖为空
+  if (!_hydrated && !force) return;
   vnDb.transaction("rw", vnDb.sessions, async () => {
     await vnDb.sessions.clear();
     await vnDb.sessions.bulkPut(sessions);
@@ -96,15 +103,22 @@ function persistVnSessionsSnapshot(sessions: VnSession[]): void {
 
 export async function hydrateVnStorage(): Promise<void> {
   if (_hydrated || typeof window === "undefined") return;
-  const [sessions, messages] = await Promise.all([
-    vnDb.sessions.toArray().catch(() => []),
-    vnDb.messages.toArray().catch(() => []),
-  ]);
-  _messagesCache = messages;
-  const normalized = normalizeVnSessions(sessions);
-  _sessionsCache = normalized.items;
-  if (normalized.changed) persistVnSessionsSnapshot(normalized.items);
-  _hydrated = true;
+  if (_hydratePromise) return _hydratePromise;
+  _hydratePromise = (async () => {
+    const [sessions, messages] = await Promise.all([
+      vnDb.sessions.toArray().catch(() => []),
+      vnDb.messages.toArray().catch(() => []),
+      hydrateConfig(),
+    ]);
+    _messagesCache = messages;
+    const normalized = normalizeVnSessions(sessions);
+    _sessionsCache = normalized.items;
+    if (normalized.changed) persistVnSessionsSnapshot(normalized.items, true);
+    _hydrated = true;
+  })().finally(() => {
+    _hydratePromise = null;
+  });
+  return _hydratePromise;
 }
 
 export function loadVnSessions(): VnSession[] {
@@ -430,8 +444,7 @@ async function hydrateConfig(): Promise<void> {
   _configHydrated = true;
 }
 
-// Call during app init (alongside hydrateVnStorage)
-hydrateVnStorage().then(() => hydrateConfig());
+// 延迟按需水合：不再在模块导入期自动全量 toArray()，改由打开漫卷 APP 或首次异步读取时调用 hydrateVnStorage()（内部已一并水合 config）
 
 export function loadVnConfig(key: string): string {
   return _configCache[key] || "";
