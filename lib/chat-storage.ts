@@ -2160,19 +2160,24 @@ export function createToolExecutionId(): string {
     return `toolrun_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
 }
 
-export function pushChatMessage(msg: Omit<ChatMessage, "id" | "createdAt" | "status"> & {
+export type PushChatMessageInput = Omit<ChatMessage, "id" | "createdAt" | "status"> & {
     status?: ChatMessageStatus;
     createdAt?: string;
-}): ChatMessage {
+};
+
+function prepareChatMessageForPersist(
+    msg: PushChatMessageInput,
+    ownerSession: ChatSession | undefined,
+    ownerSessionOwnership: ReturnType<typeof resolveSessionOwnership> | null,
+    defaultCreatedAt?: string,
+): ChatMessage {
     let newMsg: ChatMessage = {
         ...msg,
         id: createMessageId(),
-        createdAt: msg.createdAt || new Date().toISOString(),
+        createdAt: msg.createdAt || defaultCreatedAt || new Date().toISOString(),
         order: getNextMessageOrder(msg.sessionId),
         status: msg.status || "sent"
     };
-    const ownerSession = _sessionsCache.find(item => item.id === msg.sessionId);
-    const ownerSessionOwnership = ownerSession ? resolveSessionOwnership(ownerSession) : null;
     if (newMsg.role === "user" && !newMsg.senderName) {
         let resolvedSenderName: string | undefined;
         if (ownerSession && !ownerSession.isGroup && !ownerSession.chatAccountId && ownerSessionOwnership?.ownerUserIds[0]) {
@@ -2242,11 +2247,18 @@ export function pushChatMessage(msg: Omit<ChatMessage, "id" | "createdAt" | "sta
     // 用户自己发的消息正常送达，不带任何标记。统一在这里处理，
     // 聊天页生成、后台兜底回复、follow-up 等所有落库路径全覆盖。
     if (newMsg.role === "assistant") {
-        const sessionForBlock = _sessionsCache.find(s => s.id === newMsg.sessionId);
-        if (sessionForBlock && !sessionForBlock.isGroup && sessionForBlock.isBlacklisted) {
+        if (ownerSession && !ownerSession.isGroup && ownerSession.isBlacklisted) {
             newMsg.status = "rejected";
         }
     }
+
+    return newMsg;
+}
+
+export function pushChatMessage(msg: PushChatMessageInput): ChatMessage {
+    const ownerSession = _sessionsCache.find(item => item.id === msg.sessionId);
+    const ownerSessionOwnership = ownerSession ? resolveSessionOwnership(ownerSession) : null;
+    const newMsg = prepareChatMessageForPersist(msg, ownerSession, ownerSessionOwnership);
 
     _messagesCache.push(newMsg);
     rememberMessageOrder(newMsg);
@@ -2296,6 +2308,87 @@ export function pushChatMessage(msg: Omit<ChatMessage, "id" | "createdAt" | "sta
     emitChatPluginEvent("message.persisted", { message: newMsg });
 
     return newMsg;
+}
+
+/**
+ * 批量落盘一组消息（群聊单轮多条气泡专用）：
+ * 1 次 bulkPut 写 IndexedDB、1 次更新会话预览与未读计数、1 次事件广播，
+ * 彻底消除逐条显现导致的写盘风暴与后台列表 N 次重绘。
+ */
+export function pushChatMessagesBatch(msgs: PushChatMessageInput[]): ChatMessage[] {
+    if (msgs.length === 0) return [];
+    if (msgs.length === 1) return [pushChatMessage(msgs[0])];
+
+    const sessionById = new Map<string, ChatSession>();
+    const ownershipBySessionId = new Map<string, ReturnType<typeof resolveSessionOwnership> | null>();
+    const baseTime = Date.now();
+    const inserted: ChatMessage[] = [];
+
+    for (let i = 0; i < msgs.length; i += 1) {
+        const input = msgs[i];
+        let ownerSession = sessionById.get(input.sessionId);
+        if (ownerSession === undefined && !ownershipBySessionId.has(input.sessionId)) {
+            ownerSession = _sessionsCache.find(item => item.id === input.sessionId);
+            if (ownerSession) sessionById.set(input.sessionId, ownerSession);
+            ownershipBySessionId.set(input.sessionId, ownerSession ? resolveSessionOwnership(ownerSession) : null);
+        }
+        const ownership = ownershipBySessionId.get(input.sessionId) ?? null;
+        const newMsg = prepareChatMessageForPersist(
+            input,
+            ownerSession,
+            ownership,
+            new Date(baseTime + i).toISOString(),
+        );
+        _messagesCache.push(newMsg);
+        rememberMessageOrder(newMsg);
+        inserted.push(newMsg);
+    }
+
+    dbPutMessages(inserted);
+    for (const msg of inserted) {
+        resolvePendingAvatarRecommendation(msg);
+    }
+
+    const lastPreviewBySession = new Map<string, ChatMessage>();
+    const unreadDeltaBySession = new Map<string, number>();
+    const isHiddenPage = typeof document !== "undefined" && document.visibilityState !== "visible";
+    for (const msg of inserted) {
+        if (!isSessionPreviewCandidate(msg)) continue;
+        lastPreviewBySession.set(msg.sessionId, msg);
+        if (msg.role === "assistant" && (_activeChatSessionId !== msg.sessionId || isHiddenPage)) {
+            unreadDeltaBySession.set(msg.sessionId, (unreadDeltaBySession.get(msg.sessionId) || 0) + 1);
+        }
+    }
+
+    const dirtySessions: ChatSession[] = [];
+    for (const [sessionId, lastMsg] of lastPreviewBySession) {
+        const preview = getChatMessagePreview(lastMsg);
+        const target = _sessionsCache.find(s => s.id === sessionId);
+        if (!target) continue;
+        target.lastMessageId = lastMsg.id;
+        if (preview) target.lastMessagePreview = preview;
+        target.updatedAt = lastMsg.createdAt;
+        const unreadDelta = unreadDeltaBySession.get(sessionId) || 0;
+        if (unreadDelta > 0) {
+            target.unreadCount = Math.max(0, target.unreadCount || 0) + unreadDelta;
+        }
+        dirtySessions.push(target);
+    }
+    if (dirtySessions.length > 0) {
+        dbPutSessions(dirtySessions);
+    }
+
+    if (typeof window !== "undefined") {
+        const lastInserted = inserted[inserted.length - 1];
+        window.dispatchEvent(new CustomEvent(CHAT_MESSAGE_PUSHED_EVENT, {
+            detail: { message: lastInserted, messages: inserted, sessionId: lastInserted.sessionId },
+        }));
+    }
+    for (const msg of inserted) {
+        emitChatPluginEvent("message.persisted", { message: msg });
+    }
+
+    return inserted;
 }
 
 export function upsertImportedChatMessage(msg: ChatMessage): { message: ChatMessage; inserted: boolean } {
@@ -3496,23 +3589,50 @@ function isBeforeStateCutoff(
     return msg.id < before.id;
 }
 
+/**
+ * 单次线性扫描获取多个角色的最新 stateValues（群聊专用），
+ * 避免 N 个角色循环调用 getLatestCharacterStateValues 对全库消息做 N 次 filter + sort。
+ */
+export function getLatestCharacterStateValuesBatch(
+    characterIds: string[],
+    options?: { before?: Pick<ChatMessage, "createdAt" | "id"> },
+): Map<string, StateValue[]> {
+    const result = new Map<string, StateValue[]>();
+    const targetIds = new Set(characterIds.filter(Boolean));
+    if (targetIds.size === 0) return result;
+    for (const id of targetIds) result.set(id, []);
+
+    const sessionsById = new Map(loadChatSessions().map(session => [session.id, session]));
+    const bestByChar = new Map<string, { time: number; id: string; values: StateValue[] }>();
+    const allMessages = _loadAllMessages();
+    for (let i = 0; i < allMessages.length; i += 1) {
+        const msg = allMessages[i];
+        if (!msg.stateValues || msg.stateValues.length === 0) continue;
+        if (!isBeforeStateCutoff(msg, options?.before)) continue;
+        const ownerId = getStateOwnerCharacterId(msg, sessionsById);
+        if (!ownerId || !targetIds.has(ownerId)) continue;
+        const msgTime = getMessageTimeValue(msg);
+        const current = bestByChar.get(ownerId);
+        if (
+            !current
+            || msgTime > current.time
+            || (msgTime === current.time && msg.id.localeCompare(current.id) > 0)
+        ) {
+            bestByChar.set(ownerId, { time: msgTime, id: msg.id, values: msg.stateValues });
+        }
+    }
+
+    for (const [charId, best] of bestByChar) {
+        result.set(charId, best.values);
+    }
+    return result;
+}
+
 /** Scan all direct and group chat messages for a character's latest stateValues. */
 export function getLatestCharacterStateValues(
     characterId: string,
     options?: { before?: Pick<ChatMessage, "createdAt" | "id"> },
 ): StateValue[] {
     if (!characterId) return [];
-    const sessionsById = new Map(loadChatSessions().map(session => [session.id, session]));
-    const candidates = _loadAllMessages()
-        .filter(msg => {
-            if (!isBeforeStateCutoff(msg, options?.before)) return false;
-            return getStateOwnerCharacterId(msg, sessionsById) === characterId;
-        })
-        .sort((a, b) => {
-            const timeDiff = getMessageTimeValue(b) - getMessageTimeValue(a);
-            if (timeDiff !== 0) return timeDiff;
-            return b.id.localeCompare(a.id);
-        });
-
-    return candidates[0]?.stateValues || [];
+    return getLatestCharacterStateValuesBatch([characterId], options).get(characterId) || [];
 }

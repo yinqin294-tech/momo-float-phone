@@ -1,7 +1,8 @@
 "use client";
 
 import { forwardRef, Fragment, memo, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { ChatSession, ChatMessage, CHAT_APP_SETTINGS_UPDATED_EVENT, CHAT_INITIAL_VISIBLE_MESSAGE_COUNT, CHAT_LOAD_MORE_MESSAGE_COUNT, CHAT_REQUEST_REPLY_EVENT, loadChatAppSettings, loadChatMessages, loadChatContacts, loadChatSessions, saveChatSessions, pushChatMessage, updateChatMessage, deleteChatMessage, deleteChatMessagesFrom, deleteChatMessagesByIds, retractChatMessage, editChatMessage, updateMessageMediaData, replaceResponseBatchWithParts, replaceGroupResponseRound, resolveBatchRawResponseText, resolveRoundEditableResponseText, isReadingDiscussMessage, isSystemInstructionMessage, getSystemInstructionDisplayContent, createResponseBatchId, createResponseRoundId, getLatestStateValues, getLatestCharacterStateValues, compareChatMessages, isSessionStreamingEnabled, resolveChatBackgroundImage, resolveChatCharacterAvatar, resolveChatUserAvatar } from "@/lib/chat-storage";
+import { ChatSession, ChatMessage, CHAT_APP_SETTINGS_UPDATED_EVENT, CHAT_INITIAL_VISIBLE_MESSAGE_COUNT, CHAT_LOAD_MORE_MESSAGE_COUNT, CHAT_REQUEST_REPLY_EVENT, loadChatAppSettings, loadChatMessages, loadChatContacts, loadChatSessions, saveChatSessions, pushChatMessage, pushChatMessagesBatch, updateChatMessage, deleteChatMessage, deleteChatMessagesFrom, deleteChatMessagesByIds, retractChatMessage, editChatMessage, updateMessageMediaData, replaceResponseBatchWithParts, replaceGroupResponseRound, resolveBatchRawResponseText, resolveRoundEditableResponseText, isReadingDiscussMessage, isSystemInstructionMessage, getSystemInstructionDisplayContent, createResponseBatchId, createResponseRoundId, getLatestStateValues, getLatestCharacterStateValues, getLatestCharacterStateValuesBatch, compareChatMessages, isSessionStreamingEnabled, resolveChatBackgroundImage, resolveChatCharacterAvatar, resolveChatUserAvatar } from "@/lib/chat-storage";
+import { ensureAvatarThumb, getCachedAvatarThumb } from "@/lib/avatar-thumb-cache";
 import { cleanStreamText, splitStreamPreviewSegments, stripLiteralTexts, stripXmlTagBlocks } from "@/lib/stream-preview";
 import type { StateValue } from "@/lib/chat-storage";
 import { parseStateValues, mergeStateValues } from "@/lib/state-value-parser";
@@ -1540,6 +1541,14 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
         () => resolveChatCharacterAvatar(character),
         [character?.avatar, character?.chatAvatar, character?.chatAvatarEnabled],
     );
+    // 气泡头像 64×64 缩略图缓存版本号：未生成前平滑回退原头像，生成完毕后触发一次轻量切换，避免大图重复解码占爆内存
+    const [avatarThumbRev, setAvatarThumbRev] = useState(0);
+    const resolveBubbleAvatarUrl = useCallback((cacheId: string, rawUrl?: string | null): string => {
+        void avatarThumbRev;
+        const trimmed = rawUrl?.trim();
+        if (!trimmed) return "";
+        return getCachedAvatarThumb(cacheId, trimmed) || trimmed;
+    }, [avatarThumbRev]);
     const globalChatCSS = useMemo(
         () => loadChatAppSettings().globalChatCustomCSS || "",
         [chatAppSettingsRevision],
@@ -2041,6 +2050,45 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
         }
         return list;
     }, [currentUserId, groupUserMap, session.isGroup]);
+
+    // 预热当前会话全部气泡头像（角色、群成员、自己、群内其他用户）的 64×64 缩略图缓存；
+    // 缩略图尚未就绪时 getCachedAvatarThumb 自动回退原头像（无裂图/空白），生成完毕后平滑切换。
+    useEffect(() => {
+        let cancelled = false;
+        const targets: Array<[string, string]> = [];
+        const seenKeys = new Set<string>();
+        const addTarget = (id: string, raw?: string | null) => {
+            const url = raw?.trim();
+            if (!id || !url) return;
+            const dedupeKey = `${id}:${url.length}:${url.slice(0, 24)}`;
+            if (seenKeys.has(dedupeKey)) return;
+            seenKeys.add(dedupeKey);
+            targets.push([id, url]);
+        };
+        if (effectiveUserAvatar) addTarget(`chat-user:${currentUserId || "self"}`, effectiveUserAvatar);
+        if (character && effectiveCharacterAvatar) addTarget(`chat-char:${character.id}`, effectiveCharacterAvatar);
+        if (session.isGroup) {
+            for (const c of groupCharacters) {
+                const raw = resolveChatCharacterAvatar(c);
+                if (raw) addTarget(`chat-char:${c.id}`, raw);
+            }
+            for (const entry of groupUserMap.values()) {
+                if (entry.avatarUrl) addTarget(`chat-user:${entry.ownerUserId}`, entry.avatarUrl);
+            }
+        }
+        if (targets.length === 0) return;
+
+        void Promise.all(targets.map(async ([id, raw]) => {
+            const before = getCachedAvatarThumb(id, raw);
+            const after = await ensureAvatarThumb(id, raw);
+            return Boolean(after && after !== before);
+        })).then((changedList) => {
+            if (!cancelled && changedList.some(Boolean)) {
+                setAvatarThumbRev(v => v + 1);
+            }
+        });
+        return () => { cancelled = true; };
+    }, [character, currentUserId, effectiveCharacterAvatar, effectiveUserAvatar, groupCharacters, groupUserMap, session.isGroup]);
 
     const groupMemberCount = useMemo(() => {
         if (!session.isGroup) return 0;
@@ -3125,15 +3173,51 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
             return roundReasoning;
         };
         const imageReplacementTasks: Promise<unknown>[] = [];
-        const currentStateByCharacter = new Map<string, StateValue[]>();
+        // 单次线性扫描预取本轮全部发言角色的最新状态值，避免循环 N 次全表过滤排序
+        const currentStateByCharacter = getLatestCharacterStateValuesBatch(results.map(r => r.characterId));
         const getCurrentStateForCharacter = (characterId: string): StateValue[] => {
-            const cached = currentStateByCharacter.get(characterId);
-            if (cached) return cached;
-            const latest = getLatestCharacterStateValues(characterId);
-            currentStateByCharacter.set(characterId, latest);
-            return latest;
+            return currentStateByCharacter.get(characterId) || [];
         };
-        let isFirst = true;
+
+        type PendingGroupPersistItem = {
+            draft: AssistantMessageDraft;
+            characterId: string;
+            noticeSender?: string;
+            noticeBody?: string;
+        };
+        const pendingPersistItems: PendingGroupPersistItem[] = [];
+        const queuedForReveal: Array<{ msg: ChatMessage; noticeBody?: string }> = [];
+
+        const appendUniqueToState = (items: ChatMessage[]) => {
+            if (items.length === 0) return;
+            msgsSetter(prev => {
+                const existingIds = new Set(prev.map(m => m.id));
+                const nextAdditions = items.filter(m => !existingIds.has(m.id));
+                return nextAdditions.length > 0 ? [...prev, ...nextAdditions] : prev;
+            });
+        };
+
+        // 一次性批量落盘当前攒好的草稿：1 次 bulkPut、1 次 session 更新、1 次事件广播；
+        // flushToUiImmediately 仅在紧跟同轮红包/转账/代付状态变更前启用，确保账本动作与 UI 严格保序。
+        const flushPendingPersistItems = (flushToUiImmediately = false) => {
+            if (pendingPersistItems.length === 0) return;
+            const batchSnapshot = pendingPersistItems.splice(0, pendingPersistItems.length);
+            const savedList = pushChatMessagesBatch(batchSnapshot.map(item => item.draft));
+            for (let i = 0; i < savedList.length; i += 1) {
+                const saved = savedList[i];
+                const meta = batchSnapshot[i];
+                imageReplacementTasks.push(scheduleGeneratedImageReplacement(saved, meta.characterId, guard));
+                const noticeText = meta.noticeBody
+                    ? `${meta.noticeSender || saved.senderName || "群成员"}: ${meta.noticeBody}`.slice(0, 80)
+                    : undefined;
+                queuedForReveal.push({ msg: saved, noticeBody: noticeText });
+            }
+            if (flushToUiImmediately && queuedForReveal.length > 0) {
+                const toShow = queuedForReveal.splice(0, queuedForReveal.length);
+                appendUniqueToState(toShow.map(item => item.msg));
+            }
+        };
+
         for (const r of results) {
             throwIfGenerationStopped(guard);
             // 被踢出或禁言中的角色本轮不再发声
@@ -3253,7 +3337,6 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
             }
             const parts = [...stripInvalidStickerParts(rawParts, r.characterId), ...groupShopShareParts];
             let attachedState = false;
-            let savedAnyPart = false;
             for (const part of parts) {
                 throwIfGenerationStopped(guard);
                 // Filter action types
@@ -3275,6 +3358,8 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                 }
                 if (part.mediaType === "accept_red_packet") {
                     throwIfGenerationStopped(guard);
+                    // 先把同轮前置草稿（如刚发出的群红包）落盘，保证紧随其后的领取动作能精准找到并守恒入账
+                    flushPendingPersistItems(true);
                     const claimer = part.mediaData?.claimer || r.characterName;
                     const owner = part.mediaData?.owner;
                     handleGroupRedPacketAction("accept", claimer, owner, claimer === r.characterName ? r.characterId : undefined);
@@ -3282,6 +3367,7 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                 }
                 if (part.mediaType === "decline_red_packet") {
                     throwIfGenerationStopped(guard);
+                    flushPendingPersistItems(true);
                     const claimer = part.mediaData?.claimer || r.characterName;
                     const owner = part.mediaData?.owner;
                     handleGroupRedPacketAction("decline", claimer, owner, claimer === r.characterName ? r.characterId : undefined);
@@ -3289,6 +3375,7 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                 }
                 if (part.mediaType === "accept_transfer") {
                     throwIfGenerationStopped(guard);
+                    flushPendingPersistItems(true);
                     const claimer = part.mediaData?.claimer || r.characterName;
                     const owner = part.mediaData?.owner;
                     handleGroupTransferAction("accept", claimer, owner);
@@ -3296,6 +3383,7 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                 }
                 if (part.mediaType === "decline_transfer") {
                     throwIfGenerationStopped(guard);
+                    flushPendingPersistItems(true);
                     const claimer = part.mediaData?.claimer || r.characterName;
                     const owner = part.mediaData?.owner;
                     handleGroupTransferAction("decline", claimer, owner);
@@ -3303,6 +3391,7 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                 }
                 if (part.mediaType === "accept_payment_request") {
                     throwIfGenerationStopped(guard);
+                    flushPendingPersistItems(true);
                     const claimer = part.mediaData?.claimer || r.characterName;
                     const owner = part.mediaData?.owner;
                     handleGroupPaymentRequestAction("accept", claimer, owner);
@@ -3310,69 +3399,61 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                 }
                 if (part.mediaType === "decline_payment_request") {
                     throwIfGenerationStopped(guard);
+                    flushPendingPersistItems(true);
                     const claimer = part.mediaData?.claimer || r.characterName;
                     const owner = part.mediaData?.owner;
                     handleGroupPaymentRequestAction("decline", claimer, owner);
                     continue;
                 }
                 if (part.mediaType === "group_admin_notice") {
-                    if (!isFirst && !revealOptions?.instantReveal) await abortableDelay(800, guard?.signal);
                     throwIfGenerationStopped(guard);
                     const applied = applyAIGroupAdminAction(r.characterId, part.mediaData);
                     if (!applied) continue; // 无权限/名字不合法：整个标签静默丢弃
-                    isFirst = false;
-                    // 带上段落自己的 batch 元数据（与拍一拍同款）：
-                    // 投影层按 batch 连续排布，缺了会被后续气泡挤到整段末尾
-                    const msg = pushChatMessage({
-                        sessionId: session.id, role: "assistant",
-                        content: applied.content,
-                        mediaType: "group_admin_notice",
-                        mediaData: applied.mediaData,
-                        responseBatchId,
-                        rawResponseText: takeBatchRawText(),
-                        responseRoundId,
-                        editableResponseText: takeRoundEditableText(),
-                        // 系统小字样式不显示面板，不在这里挂载（见 canCarryFoldedPanel）
-                        senderCharacterId: r.characterId,
-                        senderName: applied.senderName,
+                    pendingPersistItems.push({
+                        characterId: r.characterId,
+                        draft: {
+                            sessionId: session.id, role: "assistant",
+                            content: applied.content,
+                            mediaType: "group_admin_notice",
+                            mediaData: applied.mediaData,
+                            responseBatchId,
+                            rawResponseText: takeBatchRawText(),
+                            responseRoundId,
+                            editableResponseText: takeRoundEditableText(),
+                            // 系统小字样式不显示面板，不在这里挂载（见 canCarryFoldedPanel）
+                            senderCharacterId: r.characterId,
+                            senderName: applied.senderName,
+                        },
                     });
-                    savedAnyPart = true;
-                    msgsSetter(prev => [...prev, msg]);
                     continue;
                 }
                 // Poke: keep it as a poke media message so UI renders it as a system notice.
                 if (part.mediaType === "poke") {
                     const pokeSender = (part.mediaData?.pokeSender === "我" ? r.characterName : part.mediaData?.pokeSender) || r.characterName;
                     const pokeTarget = part.mediaData?.pokeTarget || "某人";
-                    if (!isFirst && !revealOptions?.instantReveal) await abortableDelay(800, guard?.signal);
                     throwIfGenerationStopped(guard);
-                    isFirst = false;
-                    const msg = pushChatMessage({
-                        sessionId: session.id, role: "assistant",
-                        content: `${pokeSender} 拍了拍 ${pokeTarget}`,
-                        mediaType: "poke",
-                        mediaData: { pokeSender, pokeTarget },
-                        responseBatchId,
-                        rawResponseText: takeBatchRawText(),
-                        responseRoundId,
-                        editableResponseText: takeRoundEditableText(),
-                        // 系统小字样式不显示面板，不在这里挂载（见 canCarryFoldedPanel）
-                        senderCharacterId: r.characterId,
-                        senderName: pokeSender,
-                    });
-                    savedAnyPart = true;
-                    msgsSetter(prev => [...prev, msg]);
-                    dispatchChatMessageNotice({
-                        sessionId: session.id,
-                        senderName: session.groupName || "群聊",
-                        body: `${pokeSender}: ${msg.content}`.slice(0, 80),
-                        isGroup: true,
+                    const pokeContent = `${pokeSender} 拍了拍 ${pokeTarget}`;
+                    pendingPersistItems.push({
+                        characterId: r.characterId,
+                        noticeSender: pokeSender,
+                        noticeBody: pokeContent,
+                        draft: {
+                            sessionId: session.id, role: "assistant",
+                            content: pokeContent,
+                            mediaType: "poke",
+                            mediaData: { pokeSender, pokeTarget },
+                            responseBatchId,
+                            rawResponseText: takeBatchRawText(),
+                            responseRoundId,
+                            editableResponseText: takeRoundEditableText(),
+                            // 系统小字样式不显示面板，不在这里挂载（见 canCarryFoldedPanel）
+                            senderCharacterId: r.characterId,
+                            senderName: pokeSender,
+                        },
                     });
                     continue;
                 }
-                if (!isFirst && !revealOptions?.instantReveal) await abortableDelay(800, guard?.signal);
                 throwIfGenerationStopped(guard);
-                isFirst = false;
                 let effectivePartMediaData = part.mediaData;
                 // 群聊 AI 发拼手气红包：改走统一在途账本（正整数总和守恒、24h 超时自动退回发送角色），校验未通过则纯剧情不动钱
                 if (part.mediaType === "red_packet") {
@@ -3419,48 +3500,86 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                     senderName: r.characterName,
                 }, guard);
                 throwIfGenerationStopped(guard);
-                const msg = pushChatMessage(draft);
-                imageReplacementTasks.push(scheduleGeneratedImageReplacement(msg, r.characterId, guard));
                 if (attachHere) attachedState = true;
-                savedAnyPart = true;
-                msgsSetter(prev => [...prev, msg]);
-                const body = msg.content.trim()
-                    || (msg.mediaType === "media_file" && msg.mediaData?.fileType === "image" && msg.mediaData?.label
-                        ? `发了一张照片: ${msg.mediaData.label}`
-                        : (msg.mediaType ? "发来一条消息" : ""));
-                dispatchChatMessageNotice({
-                    sessionId: session.id,
-                    senderName: session.groupName || "群聊",
-                    body: `${r.characterName}: ${body}`.slice(0, 80),
-                    isGroup: true,
+                const body = draft.content.trim()
+                    || (draft.mediaType === "media_file" && draft.mediaData?.fileType === "image" && draft.mediaData?.label
+                        ? `发了一张照片: ${draft.mediaData.label}`
+                        : (draft.mediaType ? "发来一条消息" : ""));
+                pendingPersistItems.push({
+                    characterId: r.characterId,
+                    noticeSender: r.characterName,
+                    noticeBody: body || undefined,
+                    draft,
                 });
             }
             // 面板没落到任何正常气泡上（纯静默，或整段只有拍一拍/群管理通知）→ 补空消息驮面板
             if (!attachedState && (statusPanel || innerMonologue || stateValues.length > 0)) {
                 throwIfGenerationStopped(guard);
-                const msg = pushChatMessage({
-                    sessionId: session.id,
-                    role: "assistant",
-                    content: "",
-                    responseBatchId,
-                    rawResponseText: takeBatchRawText(),
-                    responseRoundId,
-                    editableResponseText: takeRoundEditableText(),
-                    statusPanel,
-                    statusRegionMode: customStatusActive && statusPanel ? "custom" as const : undefined,
-                    innerMonologue,
-                    reasoningText: takeRoundReasoning(),
-                    stateValues: stateValues.length > 0 ? stateValues : undefined,
-                    freshStateValues,
-                    senderCharacterId: r.characterId,
-                    senderName: r.characterName,
+                pendingPersistItems.push({
+                    characterId: r.characterId,
+                    draft: {
+                        sessionId: session.id,
+                        role: "assistant",
+                        content: "",
+                        responseBatchId,
+                        rawResponseText: takeBatchRawText(),
+                        responseRoundId,
+                        editableResponseText: takeRoundEditableText(),
+                        statusPanel,
+                        statusRegionMode: customStatusActive && statusPanel ? "custom" as const : undefined,
+                        innerMonologue,
+                        reasoningText: takeRoundReasoning(),
+                        stateValues: stateValues.length > 0 ? stateValues : undefined,
+                        freshStateValues,
+                        senderCharacterId: r.characterId,
+                        senderName: r.characterName,
+                    },
                 });
-                msgsSetter(prev => [...prev, msg]);
             }
             if (stateValues.length > 0) {
                 currentStateByCharacter.set(r.characterId, stateValues);
             }
         }
+
+        // 本轮全部消息一次性批量落盘（0 逐条写盘风暴）
+        flushPendingPersistItems(false);
+
+        // 前端轻量显现：所有消息已安全落盘，仅用轻量定时器按步展示；
+        // 绝不再写盘、不再广播事件、不再触发后台列表重绘；即使中途停止也会把已落盘消息补全上屏不丢消息。
+        if (queuedForReveal.length > 0) {
+            const lastNoticeBody = [...queuedForReveal].reverse().find(item => item.noticeBody)?.noticeBody;
+            if (queuedForReveal.length <= 1 || revealOptions?.instantReveal) {
+                appendUniqueToState(queuedForReveal.map(item => item.msg));
+            } else {
+                const stepSize = queuedForReveal.length > 4 ? 2 : 1;
+                let revealedCount = 0;
+                try {
+                    while (revealedCount < queuedForReveal.length) {
+                        if (revealedCount > 0) {
+                            await abortableDelay(300, guard?.signal);
+                        }
+                        throwIfGenerationStopped(guard);
+                        const slice = queuedForReveal.slice(revealedCount, revealedCount + stepSize);
+                        revealedCount += slice.length;
+                        appendUniqueToState(slice.map(item => item.msg));
+                    }
+                } finally {
+                    // 若中途被取消但组件仍挂载，把已经安全落盘的剩余消息补齐到 UI，绝不丢气泡
+                    if (revealedCount < queuedForReveal.length && mountedRef.current) {
+                        appendUniqueToState(queuedForReveal.slice(revealedCount).map(item => item.msg));
+                    }
+                }
+            }
+            if (lastNoticeBody) {
+                dispatchChatMessageNotice({
+                    sessionId: session.id,
+                    senderName: session.groupName || "群聊",
+                    body: lastNoticeBody,
+                    isGroup: true,
+                });
+            }
+        }
+
         if (imageReplacementTasks.length > 0) {
             await Promise.allSettled(imageReplacementTasks);
             throwIfGenerationStopped(guard);
@@ -4664,7 +4783,8 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                     },
                 );
                 if (!isCurrentGeneration()) return;
-                await processGroupParts(results, setMessages, generationGuard, roundReasoning, { instantReveal: isSessionStreamingEnabled(session, true) && !lowMemoryProtection });
+                // 群聊统一稳态非流式生成 + 一次性批量落盘 + 前端轻量显现
+                await processGroupParts(results, setMessages, generationGuard, roundReasoning, { instantReveal: false });
             } else {
                 let capturedReasoning: string | undefined;
                 const cr = await generateChatCompletion(
@@ -5245,7 +5365,7 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                         const { parts: rawParts, stateValues, freshStateValues, statusPanel, innerMonologue } = parseAIResponse(text, previousState);
                         const parts = stripInvalidStickerParts(rawParts, senderInfo.characterId);
                         let attachedState = false;
-                        let savedAnyPart = false;
+                        const partDrafts: AssistantMessageDraft[] = [];
                         for (const part of parts) {
                             throwIfGenerationStopped(generationGuard);
                             if (!part.content.trim() && !part.mediaType) continue;
@@ -5269,15 +5389,12 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                                 senderName: senderInfo.characterName,
                             }, generationGuard);
                             throwIfGenerationStopped(generationGuard);
-                            const msg = pushChatMessage(draft);
-                            streamedImageReplacementTasks.push(scheduleGeneratedImageReplacement(msg, senderInfo.characterId, generationGuard));
+                            partDrafts.push(draft);
                             attachedState = true;
-                            savedAnyPart = true;
-                            setMessages(prev => [...prev, msg]);
                         }
-                        if (!savedAnyPart && (statusPanel || innerMonologue || roundReasoning)) {
+                        if (partDrafts.length === 0 && (statusPanel || innerMonologue || roundReasoning)) {
                             throwIfGenerationStopped(generationGuard);
-                            const msg = pushChatMessage({
+                            partDrafts.push({
                                 sessionId: session.id,
                                 role: "assistant",
                                 content: "",
@@ -5295,7 +5412,13 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                                 senderCharacterId: senderInfo.characterId,
                                 senderName: senderInfo.characterName,
                             });
-                            setMessages(prev => [...prev, msg]);
+                        }
+                        if (partDrafts.length > 0) {
+                            const savedMsgs = pushChatMessagesBatch(partDrafts);
+                            for (const saved of savedMsgs) {
+                                streamedImageReplacementTasks.push(scheduleGeneratedImageReplacement(saved, senderInfo.characterId, generationGuard));
+                            }
+                            setMessages(prev => [...prev, ...savedMsgs]);
                         }
                     },
                     onToolNotice: (notice) => {
@@ -5326,7 +5449,7 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                         const visibleResults = parseGroupChatResponse(content, nameToId)
                             .filter(item => item.responseText.trim());
                         if (visibleResults.length > 0) {
-                            await processGroupParts(visibleResults, setMessages, generationGuard, reasoning, { instantReveal: isSessionStreamingEnabled(session, true) && !lowMemoryProtection });
+                            await processGroupParts(visibleResults, setMessages, generationGuard, reasoning, { instantReveal: false });
                         }
 
                         throwIfGenerationStopped(generationGuard);
@@ -5368,7 +5491,7 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                     await Promise.allSettled(streamedImageReplacementTasks);
                     throwIfGenerationStopped(generationGuard);
                 }
-                await processGroupParts(results, setMessages, generationGuard, pendingGroupReasoning, { instantReveal: isSessionStreamingEnabled(session, true) && !lowMemoryProtection });
+                await processGroupParts(results, setMessages, generationGuard, pendingGroupReasoning, { instantReveal: false });
             } else {
                 let lastSendResult: Awaited<ReturnType<typeof splitAndSaveAIMessages>> | undefined;
                 // 每轮 LLM 调用的思维链，onReasoning 先于该轮 onTextPart 触发
@@ -7114,6 +7237,43 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
         return id;
     }, []);
 
+    // 单次正反线性扫描预计算每条消息的展示文案、隐藏标记及相邻可见消息，
+    // 消除渲染循环内每条消息向前/向后嵌套扫描并重复执行显示正则的 O(N²) CPU 尖峰。
+    const projectedMessageRenderMeta = useMemo(() => {
+        const count = projectedMessages.length;
+        const displayContents = new Array<string>(count);
+        const hiddenFlags = new Array<boolean>(count);
+        const prevVisible = new Array<RenderChatMessage | null>(count).fill(null);
+        const nextVisible = new Array<RenderChatMessage | null>(count).fill(null);
+
+        let lastVisible: RenderChatMessage | null = null;
+        for (let i = 0; i < count; i += 1) {
+            const m = projectedMessages[i];
+            if (voiceCallGroups.memberSet.has(i)) {
+                displayContents[i] = "";
+                hiddenFlags[i] = true;
+                prevVisible[i] = lastVisible;
+                continue;
+            }
+            const dc = getMessageDisplayContent(m);
+            const hidden = isHiddenChatFlowMessage(m, dc);
+            displayContents[i] = dc;
+            hiddenFlags[i] = hidden;
+            prevVisible[i] = lastVisible;
+            if (!hidden) lastVisible = m;
+        }
+
+        let upcomingVisible: RenderChatMessage | null = null;
+        for (let i = count - 1; i >= 0; i -= 1) {
+            nextVisible[i] = upcomingVisible;
+            if (!voiceCallGroups.memberSet.has(i) && !hiddenFlags[i]) {
+                upcomingVisible = projectedMessages[i];
+            }
+        }
+
+        return { displayContents, hiddenFlags, prevVisible, nextVisible };
+    }, [getMessageDisplayContent, projectedMessages, voiceCallGroups.memberSet]);
+
     const visibleSelectableMessageIds = useMemo(() => {
         const ids: string[] = [];
         const seen = new Set<string>();
@@ -7121,13 +7281,12 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
             if (voiceCallGroups.memberSet.has(idx)) return;
             const storedId = getSelectableStoredMessageId(msg);
             if (!storedId || seen.has(storedId)) return;
-            const displayContent = getMessageDisplayContent(msg);
-            if (isHiddenChatFlowMessage(msg, displayContent)) return;
+            if (projectedMessageRenderMeta.hiddenFlags[idx]) return;
             seen.add(storedId);
             ids.push(storedId);
         });
         return ids;
-    }, [getMessageDisplayContent, getSelectableStoredMessageId, projectedMessages, voiceCallGroups.memberSet]);
+    }, [getSelectableStoredMessageId, projectedMessageRenderMeta.hiddenFlags, projectedMessages, voiceCallGroups.memberSet]);
 
     const multiDeleteTargetIds = useMemo(() => {
         if (selectedMessageIds.size === 0) return [];
@@ -7409,7 +7568,7 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                 if (character && !offlineMode && !isMultiSelectMode) sendRichMessage("poke", { pokeTarget: character.name });
             }}
         >
-            {effectiveCharacterAvatar ? <img src={effectiveCharacterAvatar} className="w-full h-full object-cover" alt="" /> : <ChatFallbackAvatar />}
+            {effectiveCharacterAvatar ? <img src={resolveBubbleAvatarUrl(`chat-char:${character?.id || session.contactId}`, effectiveCharacterAvatar)} className="w-full h-full object-cover" alt="" decoding="async" /> : <ChatFallbackAvatar />}
         </button>
     );
 
@@ -7941,16 +8100,8 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                     const renderMsg = msg;
                     const isSystemInstruction = isSystemInstructionMessage(renderMsg);
                     const isCompactSystemInstruction = isSystemInstruction && renderMsg.mediaData?.compactSystemInstruction === true;
-                    const bubbleDisplayContent = getMessageDisplayContent(renderMsg);
-                    let prevVisibleMsg: RenderChatMessage | null = null;
-                    for (let prevIdx = idx - 1; prevIdx >= 0; prevIdx -= 1) {
-                        if (voiceCallGroups.memberSet.has(prevIdx)) continue;
-                        const candidate = projectedMessages[prevIdx];
-                        const candidateDisplayContent = getMessageDisplayContent(candidate);
-                        if (isHiddenChatFlowMessage(candidate, candidateDisplayContent)) continue;
-                        prevVisibleMsg = candidate;
-                        break;
-                    }
+                    const bubbleDisplayContent = projectedMessageRenderMeta.displayContents[idx] ?? getMessageDisplayContent(renderMsg);
+                    const prevVisibleMsg = projectedMessageRenderMeta.prevVisible[idx] ?? null;
                     const msgUiRole = getEffectiveUiRole(msg);
                     const isSelfMsg = isSelfAuthoredMessage(msg);
                     const otherUserSender = resolveOtherUserSender(msg);
@@ -7960,7 +8111,7 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                     // Hide bubbles with no visible content (empty text, stripped music tags, etc.)
                     const visibleContent = getChatFlowVisibleContent(renderMsg, bubbleDisplayContent);
                     const isVisualMedia = isChatVisualMedia(renderMsg);
-                    const hiddenEmpty = isHiddenChatFlowMessage(renderMsg, bubbleDisplayContent);
+                    const hiddenEmpty = projectedMessageRenderMeta.hiddenFlags[idx] ?? isHiddenChatFlowMessage(renderMsg, bubbleDisplayContent);
                     const hasFoldedPanel = !!(renderMsg.statusPanel || renderMsg.innerMonologue);
                     // 内心卡片只展示本轮实际输出的状态值；旧数据没有 freshStateValues 时回退到合并快照
                     const cardStateValues = msg.freshStateValues ?? msg.stateValues;
@@ -7974,15 +8125,7 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                     const isMultiSelected = !!selectableStoredId && selectedMessageIds.has(selectableStoredId);
                     const blacklistEvent = msg.mediaData?.blacklistEvent;
                     const isBlacklistEventExpanded = Boolean(blacklistEvent && expandedBlacklistEventIds.has(msg.id));
-                    let nextVisibleMsg: RenderChatMessage | null = null;
-                    for (let nextIdx = idx + 1; nextIdx < projectedMessages.length; nextIdx += 1) {
-                        if (voiceCallGroups.memberSet.has(nextIdx)) continue;
-                        const candidate = projectedMessages[nextIdx];
-                        const candidateDisplayContent = getMessageDisplayContent(candidate);
-                        if (isHiddenChatFlowMessage(candidate, candidateDisplayContent)) continue;
-                        nextVisibleMsg = candidate;
-                        break;
-                    }
+                    const nextVisibleMsg = projectedMessageRenderMeta.nextVisible[idx] ?? null;
                     const nextIsSameSpeaker = nextVisibleMsg && getEffectiveUiRole(nextVisibleMsg) === msgUiRole && msgUiRole !== "system"
                         && (!session.isGroup || (nextVisibleMsg.senderCharacterId === msg.senderCharacterId && nextVisibleMsg.senderEntityId === msg.senderEntityId));
                     const isTail = !nextVisibleMsg || !nextIsSameSpeaker || shouldShowTimestamp(nextVisibleMsg.createdAt, msg.createdAt);
@@ -8178,7 +8321,7 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                                                             className="w-[40px] h-[40px] rounded-[20px] bg-[var(--c-input)] overflow-hidden cursor-pointer flex items-center justify-center"
                                                         >
                                                             {otherUserSender.avatarUrl ? (
-                                                                <img src={otherUserSender.avatarUrl} className="w-full h-full object-cover" alt={otherUserSender.name} />
+                                                                <img src={resolveBubbleAvatarUrl(`chat-user:${otherUserSender.id}`, otherUserSender.avatarUrl)} className="w-full h-full object-cover" alt={otherUserSender.name} decoding="async" />
                                                             ) : (
                                                                 <User size={20} color="var(--c-text)" />
                                                             )}
@@ -8187,11 +8330,12 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                                                         ? renderCharacterAvatar("chat-avatar-moments-btn w-[40px] h-[40px] rounded-[20px] bg-[var(--c-input)] overflow-hidden")
                                                         : (() => {
                                                             const sender = (msg.senderCharacterId && groupCharMap.get(msg.senderCharacterId)) || character;
-                                                            const avatar = resolveChatCharacterAvatar(sender);
+                                                            const rawAvatar = resolveChatCharacterAvatar(sender);
+                                                            const avatar = rawAvatar ? resolveBubbleAvatarUrl(`chat-char:${sender?.id || msg.senderCharacterId || session.contactId}`, rawAvatar) : "";
                                                             return <div onDoubleClick={() => {
                                                                 if (sender) sendRichMessage("poke", { pokeTarget: sender.name });
                                                             }} className="w-[40px] h-[40px] rounded-[20px] bg-[var(--c-input)] overflow-hidden cursor-pointer">
-                                                                {avatar ? <img src={avatar} className="w-full h-full object-cover" alt="" /> : <ChatFallbackAvatar />}
+                                                                {avatar ? <img src={avatar} className="w-full h-full object-cover" alt="" decoding="async" /> : <ChatFallbackAvatar />}
                                                             </div>;
                                                         })()}
                                                 </div>
@@ -8303,7 +8447,7 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                                         {isSelfMsg && !isEmptyBubble && (
                                             <div className="chat-msg-avatar w-[40px] h-[40px] rounded-[20px] bg-[var(--c-page-body-bg)] shrink-0 flex items-center justify-center overflow-hidden">
                                                 {effectiveUserAvatar ? (
-                                                    <img src={effectiveUserAvatar} alt="Me" className="w-full h-full object-cover rounded-[20px]" />
+                                                    <img src={resolveBubbleAvatarUrl(`chat-user:${currentUserId || "self"}`, effectiveUserAvatar)} alt="Me" className="w-full h-full object-cover rounded-[20px]" decoding="async" />
                                                 ) : (
                                                     <User size={20} color="var(--c-text)" />
                                                 )}
@@ -8380,13 +8524,17 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                     <ChatStreamPreview
                         sessionId={session.id}
                         isGroup={session.isGroup}
-                        resolveGroupAvatar={(charId) => resolveChatCharacterAvatar(groupCharMap.get(charId) || character)}
+                        resolveGroupAvatar={(charId) => {
+                            const sender = groupCharMap.get(charId) || character;
+                            const raw = resolveChatCharacterAvatar(sender);
+                            return raw ? resolveBubbleAvatarUrl(`chat-char:${sender?.id || charId}`, raw) : "";
+                        }}
                         renderSingleAvatar={() =>
                             character && !session.isGroup
                                 ? renderCharacterAvatar("chat-avatar-moments-btn w-[40px] h-[40px] rounded-[20px] bg-[var(--c-input)] overflow-hidden")
                                 : (
                                     <div className="w-[40px] h-[40px] rounded-[20px] bg-[var(--c-input)] overflow-hidden">
-                                        {effectiveCharacterAvatar ? <img src={effectiveCharacterAvatar} className="w-full h-full object-cover" alt="" /> : <ChatFallbackAvatar />}
+                                        {effectiveCharacterAvatar ? <img src={resolveBubbleAvatarUrl(`chat-char:${character?.id || session.contactId}`, effectiveCharacterAvatar)} className="w-full h-full object-cover" alt="" decoding="async" /> : <ChatFallbackAvatar />}
                                     </div>
                                 )
                         }

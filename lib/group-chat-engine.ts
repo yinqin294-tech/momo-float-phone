@@ -3,7 +3,8 @@ import { MUSIC_LISTENING_INSTRUCTION } from "./music-listening";
 // lib/group-chat-engine.ts
 // Group chat engine: single API call for all characters.
 
-import { ChatSession, ChatMessage, loadChatAppSettings, createResponseBatchId, createResponseRoundId, createToolExecutionId, loadChatSessions, getLatestCharacterStateValues, isSessionStreamingEnabled, isLowMemoryProtectionEnabled, resolveVisionImagePromptLimit } from "./chat-storage";
+import { ChatSession, ChatMessage, loadChatAppSettings, createResponseBatchId, createResponseRoundId, createToolExecutionId, loadChatSessions, getLatestCharacterStateValuesBatch, isLowMemoryProtectionEnabled, resolveVisionImagePromptLimit } from "./chat-storage";
+import { enqueuePostReplyTask } from "./post-reply-queue";
 import { extractTextToolDirectiveText } from "./text-tool-protocol";
 import type { ApiConfig, PresetConfig, RegexConfig } from "./settings-types";
 import { loadCharacters } from "./character-storage";
@@ -16,9 +17,7 @@ import { runChatPluginTransform } from "./chat-plugin-hooks";
 import { buildChatPluginPromptFragments } from "./chat-plugin-storage";
 import {
     sendLLMRequest,
-    sendLLMStreamRequest,
     sendLLMToolRequest,
-    sendLLMToolStreamRequest,
     ChatEngineError,
     buildMusicLocalMacro,
     buildMusicCloudMacro,
@@ -75,10 +74,10 @@ import {
     resolveStatusRegionFullExample,
 } from "./chat-status-region";
 import { loadMemoryConfig, incrementEventCounter } from "./memory-storage";
-import { retrieveCoreMemoriesForPrompt, retrieveMemoriesForPrompt } from "./memory-service";
+import { retrieveCharacterMemoriesBundle } from "./memory-service";
 import { formatCoreMemories, formatLongTermMemories } from "./memory-injector";
 import { maybeRunSummarization } from "./memory-summarizer";
-import { loadNativeTimelineAsync, prepareShortTermContext, prepareGroupShortTermContext, type NativeTimelineEntry } from "./short-term-assembler";
+import { loadNativeTimelineAsync, prepareGroupShortTermContext, type NativeTimelineEntry } from "./short-term-assembler";
 import { parseActionTags, dispatchActions } from "./action-parser";
 import { getCustomStickerExample, loadCustomStickers } from "./custom-sticker-storage";
 import { formatCustomAppChatDirectivesForPrompt } from "./custom-app-chat-directives";
@@ -278,6 +277,7 @@ export function buildEditableGroupRoundText(
 }
 
 function scheduleGroupMemorySummarization(
+    sessionId: string,
     participantIds: string[],
     chars: ReturnType<typeof loadCharacters>,
     history: ChatMessage[],
@@ -290,19 +290,34 @@ function scheduleGroupMemorySummarization(
     if (totalNewEvents <= 0) return;
 
     const uniqueParticipantIds = [...new Set(participantIds)];
+    const lockedTargetUserId = targetUserId || "";
     for (const characterId of uniqueParticipantIds) {
         const character = chars.find(c => c.id === characterId);
         if (!character) continue;
 
-        for (let i = 0; i < totalNewEvents; i++) {
-            incrementEventCounter(characterId);
-        }
+        // 合并为单次计数落盘，避免 N 成员 × M 条消息产生数十次同步 kvSet 写盘
+        incrementEventCounter(characterId, totalNewEvents);
 
-        maybeRunSummarization(
-            characterId,
-            character.name,
-            targetUserId ? { targetUserId } : undefined,
-        ).catch(err => console.warn("[GroupChat] Memory counter/summarization failed:", err));
+        // 全员长期记忆总结迁入回复后错峰队列（串行执行 + 延迟 2.5s），
+        // 避免在群聊气泡显现瞬间并发全库扫时间线并发起多路总结请求触发内存峰值
+        const characterName = character.name;
+        enqueuePostReplyTask({
+            id: `group-memory-summary:${sessionId}:${characterId}`,
+            dedupeKey: `group-memory-summary:${characterId}`,
+            delayMs: 2500,
+            scope: {
+                sessionId,
+                characterId,
+                targetUserId: lockedTargetUserId,
+            },
+            run: async (scope) => {
+                await maybeRunSummarization(
+                    scope.characterId,
+                    characterName,
+                    scope.targetUserId ? { targetUserId: scope.targetUserId } : undefined,
+                );
+            },
+        });
     }
 }
 
@@ -393,13 +408,39 @@ async function buildGroupChatPromptMessages(
     const now = new Date();
     const memberTimeContexts: Record<string, ReturnType<typeof buildCharacterTimeContext>> = {};
     const timelines = new Map<string, NativeTimelineEntry[]>();
-    const memberDataPromises = participantIds.map(async (charId): Promise<GroupMemberData | null> => {
+    const validParticipantIds = participantIds.filter(charId => charMap.has(charId));
+    const latestStateByChar = getLatestCharacterStateValuesBatch(validParticipantIds);
+    const calendarLinked = isCalendarLinkedToApps();
+    const weekStartIso = calendarLinked ? getWeekStartIso(now) : "";
+    const lowMemoryMode = isLowMemoryProtectionEnabled();
+    const memberCount = Math.max(1, validParticipantIds.length);
+    // 群聊记忆分摊护栏：避免默认 100k 预算在多人成员块下按人头乘 N 导致提示词与堆内存暴涨；
+    // 若用户手动调得更低则尊重用户的更低值。
+    const effectiveMemberMemConfig = lowMemoryMode
+        ? {
+            ...memConfig,
+            coreMemoryTokenBudget: Math.min(
+                memConfig.coreMemoryTokenBudget,
+                Math.max(1500, Math.floor(12_000 / memberCount)),
+            ),
+            longTermTokenBudget: Math.min(
+                memConfig.longTermTokenBudget,
+                Math.max(2000, Math.floor(16_000 / memberCount)),
+            ),
+        }
+        : memConfig;
+    const recentHistoryActivation = history
+        .slice(-10)
+        .map(m => m.content)
+        .filter(Boolean)
+        .join("\n");
+
+    const buildMemberData = async (charId: string): Promise<GroupMemberData | null> => {
         const character = charMap.get(charId);
         if (!character) return null;
         const memberTimeContext = buildCharacterTimeContext(character.timeZone, now);
         memberTimeContexts[charId] = memberTimeContext;
-        const calendarLinked = isCalendarLinkedToApps();
-        const scheduleSummary = calendarLinked ? buildCalendarScheduleMarker("character", charId, getWeekStartIso(now)) : "";
+        const scheduleSummary = calendarLinked ? buildCalendarScheduleMarker("character", charId, weekStartIso) : "";
         const currentSchedule = calendarLinked ? getCurrentCalendarScheduleForPrompt("character", charId, now) : "";
         const charSlot = resolveBinding(bindings, charId, "group_chat");
         const worldBooks = promptProfile?.enableWorldBooks === false
@@ -413,22 +454,20 @@ async function buildGroupChatPromptMessages(
             allowedUserIds,
         });
         timelines.set(charId, timeline);
-        const { wbActivationContext } = prepareShortTermContext(charId, "group_chat", {
-            timeline,
-            userName,
-            excludeGroupSessionId: isOfflineMode ? undefined : session.id,
-            excludeOfflineSessionId: options?.excludeOfflineSessionId,
-            chatAccountId: session.chatAccountId || null,
-            promptTimestampOptions: getPromptTimestampOptionsForTimeContext(memberTimeContext),
-            targetUserId: targetUserEntityId,
-            allowedUserIds,
-        });
+        // 直接从时间线末尾提取检索上下文，消除此前每人重复跑完整 prepareShortTermContext 的冗余分配
+        const memberActivationContext = [
+            timeline.slice(-10).map(e => e.content).join("\n"),
+            recentHistoryActivation,
+        ].filter(Boolean).join("\n");
         let coreMemories = "", longTermMemories = "";
         try {
-            const [coreResults, results] = await Promise.all([
-                retrieveCoreMemoriesForPrompt(charId, memConfig, { targetUserId: targetUserEntityId }),
-                retrieveMemoriesForPrompt(charId, wbActivationContext, memConfig, { targetUserId: targetUserEntityId }),
-            ]);
+            // 单次打开 IndexedDB 同时读取 core + long_term，避免每人并发反序列化两遍全量向量
+            const { coreMemories: coreResults, longTermMemories: results } = await retrieveCharacterMemoriesBundle(
+                charId,
+                memberActivationContext,
+                effectiveMemberMemConfig,
+                { targetUserId: targetUserEntityId },
+            );
             coreMemories = formatCoreMemories(coreResults);
             longTermMemories = formatLongTermMemories(results);
         } catch { /* ignore */ }
@@ -439,11 +478,20 @@ async function buildGroupChatPromptMessages(
             currentSchedule,
             coreMemories,
             longTermMemories,
-            currentStateValues: getLatestCharacterStateValues(charId),
+            currentStateValues: latestStateByChar.get(charId) || [],
         };
-    });
+    };
 
-    const memberResults = await Promise.all(memberDataPromises);
+    // 受控小并发（最多 2 个成员并行）拉取，平抑多人同时扫全站时间线与 IDB 造成的瞬时内存峰值
+    const MEMBER_LOAD_CONCURRENCY = 2;
+    const memberResults: Array<GroupMemberData | null> = new Array(validParticipantIds.length).fill(null);
+    for (let start = 0; start < validParticipantIds.length; start += MEMBER_LOAD_CONCURRENCY) {
+        const chunk = validParticipantIds.slice(start, start + MEMBER_LOAD_CONCURRENCY);
+        const chunkResults = await Promise.all(chunk.map(buildMemberData));
+        for (let offset = 0; offset < chunkResults.length; offset += 1) {
+            memberResults[start + offset] = chunkResults[offset];
+        }
+    }
     const members = memberResults.filter(Boolean) as GroupMemberData[];
     if (members.length === 0) throw new ChatEngineError("No valid group members found.");
 
@@ -479,6 +527,8 @@ async function buildGroupChatPromptMessages(
         targetUserId: targetUserEntityId,
         allowedUserIds,
     });
+    // 尽早释放多人原始全量时间线 Map 引用，降低发包前堆常驻体积
+    timelines.clear();
     const promptHistory = applyVisionImagePromptLimit(
         truncatedAnnotatedHistory.map(msg => ({ ...msg })),
         resolveVisionImagePromptLimit(session),
@@ -694,28 +744,13 @@ async function runNativeGroupToolLoop(params: {
     for (let round = 0; round < MAX_TOOL_ROUNDS; round += 1) {
         let result: Awaited<ReturnType<typeof sendLLMToolRequest>>;
         try {
-            // 低内存保护模式下群聊强制走非流式，消除吐字期高频解析与同步回流
-            if (isSessionStreamingEnabled(session, true) && !isLowMemoryProtectionEnabled()) {
-                let streamReasoning = "";
-                result = await sendLLMToolStreamRequest(config, preset, requestMessages, nativeBundle.definitions, regexes, meta, {
-                    appId: "group_chat",
-                    appTags,
-                    debugSessionId: session.id,
-                    signal,
-                }, {
-                    onDelta: (text) => callbacks?.onStreamDelta?.(text),
-                    // 流式下 onReasoningDelta 是单段增量：累积后再喂 onReasoning（保持整段请求语义）
-                    // 预设开启「线上标签解析」时不透传原生思维链（改由下方标签提取）
-                    onReasoningDelta: onlineThinkingEnabled ? undefined : (text) => { streamReasoning += text; callbacks?.onReasoning?.(streamReasoning); },
-                });
-            } else {
-                result = await sendLLMToolRequest(config, preset, requestMessages, nativeBundle.definitions, regexes, meta, {
-                    appId: "group_chat",
-                    appTags,
-                    debugSessionId: session.id,
-                    signal,
-                });
-            }
+            // 群聊统一采用稳态非流式请求，无论是否开启低内存保护都不走高频吐字解析与回流
+            result = await sendLLMToolRequest(config, preset, requestMessages, nativeBundle.definitions, regexes, meta, {
+                appId: "group_chat",
+                appTags,
+                debugSessionId: session.id,
+                signal,
+            });
         } catch (err) {
             if (finalRawOutput) {
                 throwIfAborted(signal);
@@ -947,31 +982,15 @@ export async function generateGroupChatCompletion(
     for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
         let filteredOutput: string;
         try {
-            // 低内存保护模式下群聊强制走非流式，消除吐字期高频解析与同步回流
-            if (isSessionStreamingEnabled(session, true) && !isLowMemoryProtectionEnabled()) {
-                let streamReasoning = "";
-                const streamResult = await sendLLMStreamRequest(config, preset, llmMessages, regexes, meta, {
-                    appId: "group_chat",
-                    appTags,
-                    debugSessionId: session.id,
-                    signal: options?.signal,
-                }, {
-                    onDelta: (text) => callbacks?.onStreamDelta?.(text),
-                    // 流式下 onReasoningDelta 是单段增量：累积后再喂 onReasoning（保持整段请求语义）
-                    // 预设开启「线上标签解析」时不透传原生思维链（改由下方标签提取）
-                    onReasoningDelta: onlineThinkingEnabled ? undefined : (text) => { streamReasoning += text; callbacks?.onReasoning?.(streamReasoning); },
-                });
-                filteredOutput = streamResult.content;
-            } else {
-                filteredOutput = await sendLLMRequest(config, preset, llmMessages, regexes, meta, {
-                    appId: "group_chat",
-                    appTags,
-                    debugSessionId: session.id,
-                    signal: options?.signal,
-                    // 预设开启「线上标签解析」时不透传原生思维链（改由下方标签提取）
-                    onReasoning: onlineThinkingEnabled ? undefined : callbacks?.onReasoning,
-                });
-            }
+            // 群聊统一采用稳态非流式请求，无论是否开启低内存保护都不走高频吐字解析与回流
+            filteredOutput = await sendLLMRequest(config, preset, llmMessages, regexes, meta, {
+                appId: "group_chat",
+                appTags,
+                debugSessionId: session.id,
+                signal: options?.signal,
+                // 预设开启「线上标签解析」时不透传原生思维链（改由下方标签提取）
+                onReasoning: onlineThinkingEnabled ? undefined : callbacks?.onReasoning,
+            });
         } catch (err) {
             if (finalRawOutput) {
                 throwIfAborted(options?.signal);
@@ -1123,31 +1142,15 @@ export async function generateGroupChatCompletion(
 
             if (round === MAX_TOOL_ROUNDS - 1) {
                 try {
-                    // 低内存保护模式下群聊强制走非流式，消除吐字期高频解析与同步回流
-                    if (isSessionStreamingEnabled(session, true) && !isLowMemoryProtectionEnabled()) {
-                        let streamReasoning = "";
-                        const streamFinal = await sendLLMStreamRequest(config, preset, llmMessages, regexes, meta, {
-                            appId: "group_chat",
-                            appTags,
-                            debugSessionId: session.id,
-                            signal: options?.signal,
-                        }, {
-                            onDelta: (text) => callbacks?.onStreamDelta?.(text),
-                            // 流式下 onReasoningDelta 是单段增量：累积后再喂 onReasoning（保持整段请求语义）
-                            // 预设开启「线上标签解析」时不透传原生思维链（改由下方标签提取）
-                            onReasoningDelta: onlineThinkingEnabled ? undefined : (text) => { streamReasoning += text; callbacks?.onReasoning?.(streamReasoning); },
-                        });
-                        finalRawOutput = streamFinal.content;
-                    } else {
-                        finalRawOutput = await sendLLMRequest(config, preset, llmMessages, regexes, meta, {
-                            appId: "group_chat",
-                            appTags,
-                            debugSessionId: session.id,
-                            signal: options?.signal,
-                            // 预设开启「线上标签解析」时不透传原生思维链（改由下方标签提取）
-                            onReasoning: onlineThinkingEnabled ? undefined : callbacks?.onReasoning,
-                        });
-                    }
+                    // 群聊统一采用稳态非流式请求，无论是否开启低内存保护都不走高频吐字解析与回流
+                    finalRawOutput = await sendLLMRequest(config, preset, llmMessages, regexes, meta, {
+                        appId: "group_chat",
+                        appTags,
+                        debugSessionId: session.id,
+                        signal: options?.signal,
+                        // 预设开启「线上标签解析」时不透传原生思维链（改由下方标签提取）
+                        onReasoning: onlineThinkingEnabled ? undefined : callbacks?.onReasoning,
+                    });
                     throwIfAborted(options?.signal);
                     // 线上思维链标签解析：开启时从正文提取 <tag> 思维链并剥离标签
                     if (onlineThinkingEnabled) {
@@ -1189,7 +1192,7 @@ export async function generateGroupChatCompletion(
     }
 
     if (!options?.skipMemorySummarization) {
-        scheduleGroupMemorySummarization(participantIds, chars, history, finalResults.length, targetUserEntityId);
+        scheduleGroupMemorySummarization(session.id, participantIds, chars, history, finalResults.length, targetUserEntityId);
     }
 
     return finalResults;
@@ -1265,22 +1268,8 @@ export async function generateGroupOfflineChatCompletion(
         signal: options?.signal,
         onReasoning: (t: string) => { reasoning = t; },
     };
-    let rawOutput: string;
-    // 低内存保护模式下群聊线下强制走非流式，消除吐字期高频解析与内存峰值
-    if (isSessionStreamingEnabled(session, false) && options?.onStreamDelta && !isLowMemoryProtectionEnabled()) {
-        const streamResult = await sendLLMStreamRequest(config, preset, llmMessages, regexes, meta, {
-            appId: "group_chat",
-            appTags: ["group_chat", "offline"],
-            debugSessionId: session.id,
-            signal: options?.signal,
-        }, {
-            onDelta: (text) => options.onStreamDelta?.(text),
-            onReasoningDelta: (t) => { reasoning += t; },
-        });
-        rawOutput = streamResult.content;
-    } else {
-        rawOutput = await sendLLMRequest(config, preset, llmMessages, regexes, meta, requestOptions);
-    }
+    // 群聊线下统一走稳态非流式请求，避免多人大提示词叠加吐字期高频解析与内存峰值
+    let rawOutput: string = await sendLLMRequest(config, preset, llmMessages, regexes, meta, requestOptions);
     // 剔除预设配置的文本片段（<思考结束> 等残留标签），不进入记录/提示词
     rawOutput = stripPresetTexts(rawOutput, preset);
     let parsed = parseOfflineResponse(rawOutput, summaryTag);

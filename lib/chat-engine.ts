@@ -886,7 +886,7 @@ export async function sendLLMStreamRequest(
     const llmAbort = new AbortController();
     const llmTimeout = setTimeout(() => llmAbort.abort(), 500_000);
     const detachExternalAbort = attachExternalAbort(llmAbort, options?.signal);
-    const releaseChatPriority = pluginPurpose === "chat" || pluginPurpose === "story"
+    const releaseChatPriority = pluginPurpose === "chat" || pluginPurpose === "group_chat" || pluginPurpose === "story"
         ? enterChatLlmPriorityWindow()
         : null;
 
@@ -1029,14 +1029,16 @@ export async function sendLLMRequest(
     const requestMessages = toLlmRequestMessages(afterPlugins.messages);
     const request = buildProviderRequest(config, effectivePreset, requestMessages);
     publishDebugPromptSnapshot({ request, config, preset: effectivePreset, meta, options, requestKind: "completion" });
+    // 单次序列化请求体并复用给 fetchLlmPayload，消除发包瞬间双倍超大 JSON 字符串驻留内存；
+    // 多模态消息估算长度不再整包 JSON.stringify(message.content) 拷贝 base64。
     const requestBodyJson = JSON.stringify(request.body);
     const requestBodySize = requestBodyJson.length;
     const requestTokenEstimate = Math.ceil(requestBodySize / 3);
-    const messageSizes = request.messagesForLog.map((message) => (
-        typeof message.content === "string" ? message.content.length : JSON.stringify(message.content).length
-    ));
-    const largestMessage = messageSizes.reduce(
-        (largest, size, index) => (size > largest.size ? { index, size, role: request.messagesForLog[index]?.role ?? "" } : largest),
+    const largestMessage = request.messagesForLog.reduce(
+        (largest, message, index) => {
+            const size = typeof message.content === "string" ? message.content.length : 0;
+            return size > largest.size ? { index, size, role: message.role ?? "" } : largest;
+        },
         { index: -1, size: 0, role: "" },
     );
     const requestDebugInfo = {
@@ -1057,12 +1059,12 @@ export async function sendLLMRequest(
     const llmAbort = new AbortController();
     const llmTimeout = setTimeout(() => llmAbort.abort(), 500_000);
     const detachExternalAbort = attachExternalAbort(llmAbort, options?.signal);
-    const releaseChatPriority = pluginPurpose === "chat" || pluginPurpose === "story"
+    const releaseChatPriority = pluginPurpose === "chat" || pluginPurpose === "group_chat" || pluginPurpose === "story"
         ? enterChatLlmPriorityWindow()
         : null;
 
     try {
-        const response = await fetchLlmPayload(request, { signal: llmAbort.signal });
+        const response = await fetchLlmPayload(request, { signal: llmAbort.signal, serializedBody: requestBodyJson });
 
         if (!response.ok) {
             const errorText = await response.text();
@@ -1234,7 +1236,7 @@ export async function sendLLMToolStreamRequest(
     const llmAbort = new AbortController();
     const llmTimeout = setTimeout(() => llmAbort.abort(), 500_000);
     const detachExternalAbort = attachExternalAbort(llmAbort, options?.signal);
-    const releaseChatPriority = pluginPurpose === "chat" || pluginPurpose === "story"
+    const releaseChatPriority = pluginPurpose === "chat" || pluginPurpose === "group_chat" || pluginPurpose === "story"
         ? enterChatLlmPriorityWindow()
         : null;
     let rawResponse = "";
@@ -1392,7 +1394,7 @@ export async function sendLLMToolRequest(
     const llmAbort = new AbortController();
     const llmTimeout = setTimeout(() => llmAbort.abort(), 500_000);
     const detachExternalAbort = attachExternalAbort(llmAbort, options?.signal);
-    const releaseChatPriority = pluginPurpose === "chat" || pluginPurpose === "story"
+    const releaseChatPriority = pluginPurpose === "chat" || pluginPurpose === "group_chat" || pluginPurpose === "story"
         ? enterChatLlmPriorityWindow()
         : null;
 
@@ -1429,12 +1431,11 @@ export async function sendLLMToolRequest(
             ...m,
             content: typeof m.content === "string" ? m.content : "[vision: 含图片的多模态消息]",
         }));
+        // 日志截断上限为 8KB，不再把体积庞大的 parsed.raw / openRouterReasoningDetails 整包 stringify
         const rawResponse = JSON.stringify({
             content: parsed.content,
             reasoning: parsed.reasoning,
-            openRouterReasoningDetails: parsed.openRouterReasoningDetails,
             toolCalls: parsed.toolCalls,
-            raw: parsed.raw,
         });
         pushApiLog({
             characterName: meta?.characterName,
@@ -1442,6 +1443,7 @@ export async function sendLLMToolRequest(
             model: config.defaultModel,
             messages: sanitizedMessages,
             rawResponse,
+            reasoning: parsed.reasoning || undefined,
             usage: parsed.usage,
         });
 

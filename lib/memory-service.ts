@@ -2,7 +2,7 @@
 // High-level memory orchestration: retrieve long-term memories for prompt injection.
 
 import type { MemoryConfig, MemoryEntry } from "./memory-types";
-import { loadMemoryEntriesByType } from "./memory-storage";
+import { loadMemoryEntries, loadMemoryEntriesByType } from "./memory-storage";
 import { resolveAuxiliaryApiConfig } from "./settings-storage";
 import { generateEmbedding, resolveEmbeddingModel, cosineSimilarity } from "./memory-embedding";
 import { estimateTokens } from "./token-counter";
@@ -105,6 +105,90 @@ export async function retrieveCoreMemoriesForPrompt(
     });
 
     return fillByBudget(sorted, config.coreMemoryTokenBudget);
+}
+
+/**
+ * 单次读取 IndexedDB 同时检索角色的 core 与 long_term 记忆（群聊专用），
+ * 避免同一角色并发打开两次 IDB 连接并重复反序列化全部 embedding 向量。
+ */
+export async function retrieveCharacterMemoriesBundle(
+    characterId: string,
+    currentContext: string,
+    config: MemoryConfig,
+    options?: RetrieveMemoriesOptions,
+): Promise<{ coreMemories: MemoryEntry[]; longTermMemories: MemoryEntry[] }> {
+    const allEntries = await loadMemoryEntries(characterId);
+    if (allEntries.length === 0) {
+        return { coreMemories: [], longTermMemories: [] };
+    }
+
+    const effectiveTargetUserId = options?.bypassUserIsolation
+        ? null
+        : (options?.targetUserId !== undefined ? options.targetUserId : getActiveUserEntityId());
+    const allowedEntries = effectiveTargetUserId
+        ? filterMemoryEntriesForDialogue(allEntries, characterId, effectiveTargetUserId)
+        : allEntries;
+    if (allowedEntries.length === 0) {
+        return { coreMemories: [], longTermMemories: [] };
+    }
+
+    const rawCoreEntries: MemoryEntry[] = [];
+    const rawLongTermEntries: MemoryEntry[] = [];
+    for (const entry of allowedEntries) {
+        if (entry.type === "core") rawCoreEntries.push(entry);
+        else if (entry.type === "long_term") rawLongTermEntries.push(entry);
+    }
+
+    // Core memories
+    let coreMemories: MemoryEntry[] = [];
+    if (rawCoreEntries.length > 0 && config.coreMemoryTokenBudget > 0) {
+        const sortedCore = [...rawCoreEntries].sort((a, b) => {
+            const aActive = a.metadata?.active ? 1 : 0;
+            const bActive = b.metadata?.active ? 1 : 0;
+            if (aActive !== bActive) return bActive - aActive;
+            const aDate = String(a.metadata?.eventDate ?? a.updatedAt ?? a.createdAt);
+            const bDate = String(b.metadata?.eventDate ?? b.updatedAt ?? b.createdAt);
+            return bDate.localeCompare(aDate);
+        });
+        coreMemories = fillByBudget(sortedCore, config.coreMemoryTokenBudget);
+    }
+
+    // Long-term memories
+    let longTermMemories: MemoryEntry[] = [];
+    if (rawLongTermEntries.length > 0 && currentContext.trim() && config.longTermTokenBudget > 0) {
+        const budget = config.longTermTokenBudget;
+        let totalTokens = 0;
+        for (const entry of rawLongTermEntries) {
+            totalTokens += estimateTokens(entry.content) + 4;
+        }
+        if (totalTokens <= budget) {
+            longTermMemories = rawLongTermEntries;
+        } else {
+            const embeddingApiConfig = config.vectorRecallEnabled ? resolveAuxiliaryApiConfig("embeddingApiConfigId") : null;
+            if (embeddingApiConfig && resolveEmbeddingModel(embeddingApiConfig)) {
+                const queryEmbedding = await generateEmbedding(currentContext, embeddingApiConfig);
+                if (queryEmbedding) {
+                    const withEmbeddings = rawLongTermEntries.filter(m => m.embedding && m.embedding.length > 0);
+                    if (withEmbeddings.length > 0) {
+                        const scored = withEmbeddings.map(entry => ({
+                            entry,
+                            score: cosineSimilarity(queryEmbedding, entry.embedding!),
+                        }));
+                        scored.sort((a, b) => b.score - a.score);
+                        longTermMemories = fillByBudget(scored.map(s => s.entry), budget);
+                    }
+                }
+            }
+            if (longTermMemories.length === 0) {
+                const sortedLt = [...rawLongTermEntries].sort(
+                    (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+                );
+                longTermMemories = fillByBudget(sortedLt, budget);
+            }
+        }
+    }
+
+    return { coreMemories, longTermMemories };
 }
 
 /** Pick entries in order until token budget is exhausted. */

@@ -184,14 +184,22 @@ export function ChatMessageList({ defaultAppearance = false, inspection, onClose
         return () => { cancelled = true; };
     }, [mascotSettings.avatarImage]);
 
+    // 聊天室覆盖在列表上方时（activeSession !== null），列表处于不可见底层，
+    // 收到消息推送事件不再同步 setSessions 触发全量过滤排序重绘；仅记脏标记，回到列表时一次刷新。
+    const activeSessionIdRef = React.useRef<string | null>(activeSession?.id ?? null);
+    activeSessionIdRef.current = activeSession?.id ?? null;
+
     useEffect(() => {
         if (!activeSession) {
-            setSessions(loadChatSessions());
+            setSessions([...loadChatSessions()]);
         }
     }, [activeSession]);
 
     useEffect(() => {
-        const refreshSessions = () => setSessions([...loadChatSessions()]);
+        const refreshSessions = () => {
+            if (activeSessionIdRef.current) return;
+            setSessions([...loadChatSessions()]);
+        };
         window.addEventListener("weixin-messages-updated", refreshSessions);
         window.addEventListener("chat-messages-updated", refreshSessions);
         window.addEventListener(CHAT_MESSAGE_PUSHED_EVENT, refreshSessions);

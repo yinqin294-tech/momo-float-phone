@@ -224,8 +224,10 @@ export function getEventCounter(characterId: string): number {
     return val ? parseInt(val, 10) || 0 : 0;
 }
 
-export function incrementEventCounter(characterId: string): number {
-    const next = getEventCounter(characterId) + 1;
+export function incrementEventCounter(characterId: string, delta = 1): number {
+    const safeDelta = Number.isFinite(delta) ? Math.max(0, Math.floor(delta)) : 1;
+    if (safeDelta === 0) return getEventCounter(characterId);
+    const next = getEventCounter(characterId) + safeDelta;
     if (typeof window !== "undefined") {
         kvSet(EVENT_COUNTER_PREFIX + characterId, String(next));
     }

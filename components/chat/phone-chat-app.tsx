@@ -8,7 +8,7 @@ import { ChatRoom } from "./chat-room";
 import { MascotChatRoom } from "./mascot-chat-room";
 import { UserProfilePanel } from "./user-profile-panel";
 import { MessageCircle, Users, Aperture, UserRound } from "lucide-react";
-import { ChatSession, type ChatMessage, loadChatSessions, pushChatMessage, hydrateChatStorage, markChatSessionRead, setActiveChatSessionId, loadChatAppSettings, CHAT_APP_SETTINGS_UPDATED_EVENT } from "@/lib/chat-storage";
+import { ChatSession, type ChatMessage, loadChatSessions, pushChatMessage, hydrateChatStorage, markChatSessionRead, setActiveChatSessionId, loadChatAppSettings, isLowMemoryProtectionEnabled, CHAT_APP_SETTINGS_UPDATED_EVENT } from "@/lib/chat-storage";
 import type { MomentPost } from "@/lib/moments-types";
 import { useMascotScene } from "@/components/mascot/use-mascot-scene";
 import { notifyMascotPageContext } from "@/lib/mascot-events";
@@ -266,14 +266,22 @@ export const PhoneChatApp = memo(function PhoneChatApp({ onClose, initialSession
         : {}, sceneVisible && !activeMascot, 0);
 
     // Notify parent of session changes and cache visited sessions
+    // 低内存保护模式下对常驻挂载的聊天室做 LRU 上限（最多 2 个），避免切过多个会话后多份聊天室 DOM/图片常驻内存
     useEffect(() => {
         onSessionChange?.(activeSession);
         if (activeSession) {
             setActiveMascot(false);
             setVisitedSessions(prev => {
-                if (prev.has(activeSession.id)) return prev;
+                const maxCachedRooms = isLowMemoryProtectionEnabled() ? 2 : 6;
                 const next = new Map(prev);
+                // 刷新 LRU 顺序：把当前会话移到末尾
+                next.delete(activeSession.id);
                 next.set(activeSession.id, activeSession);
+                while (next.size > maxCachedRooms) {
+                    const oldestId = next.keys().next().value;
+                    if (!oldestId || oldestId === activeSession.id) break;
+                    next.delete(oldestId);
+                }
                 return next;
             });
         }

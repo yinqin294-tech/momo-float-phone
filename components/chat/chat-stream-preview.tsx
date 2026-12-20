@@ -177,7 +177,7 @@ export const ChatStreamPreview: React.FC<ChatStreamPreviewProps> = React.memo(
                     <div className="chat-msg-avatar flex flex-col items-center gap-1 shrink-0">
                       <div className="w-[40px] h-[40px] rounded-[20px] bg-[var(--c-input)] overflow-hidden">
                         {avatarUrl ? (
-                          <img src={avatarUrl} className="w-full h-full object-cover" alt="" />
+                          <img src={avatarUrl} className="w-full h-full object-cover" alt="" decoding="async" />
                         ) : (
                           fallbackAvatar
                         )}

@@ -25,13 +25,15 @@ export type DebugInfo = {
 // NPC 生成、剧情、地图等）共享一个环，用户想看自己刚才那次聊天时很容易已被后台调用
 // 挤掉，因此扩容；配合单条截断与体积预算控制总占用。
 const MAX_API_LOGS = 150;
+const MAX_API_LOGS_LOW_MEMORY = 60;
 // 工坊环容量：只有答疑引擎写入，量小，维持原值。
 const MAX_QA_API_LOGS = 50;
 // 单环序列化字符预算：超预算时从最旧开始丢弃，控制 IndexedDB 常驻体积与序列化开销。
 // 原为 2MB：特调对局一次调用带整段历史，单条日志逼近 100K，二十来轮就把预算塞满，
 // 把普通聊天、记忆总结这些小记录全挤出去，来源过滤里只剩一个角色。提到 8MB 能装
-// 八十来条这样的大记录；存在 IndexedDB 里，这个量级没有压力。
+// 八十来条这样的大记录；低内存保护模式下收紧到 3MB / 60 条，防止 iOS 堆内存尖峰。
 const MAX_API_LOGS_SERIALIZED_CHARS = 8 * 1024 * 1024;
+const MAX_API_LOGS_SERIALIZED_CHARS_LOW_MEMORY = 3 * 1024 * 1024;
 const MAX_QA_LOGS_SERIALIZED_CHARS = 1024 * 1024;
 // 单条文本截断上限：记忆总结类调用的完整 prompt 动辄几十 KB，写日志前先截断，
 // 控制每次 push 的 parse/stringify 写放大与常驻体积。
@@ -44,14 +46,31 @@ const API_LOGS_KEY = "ai_phone_api_logs_v1";
 // 工坊（QA 助手）专用调用记录：与聊天/记忆等底层调用日志彻底隔离，
 // 只在工坊界面右上角「调用记录」里查看，绝不混进聊天页的「底层调用大模型日志」。
 const QA_LOGS_KEY = "ai_phone_qa_api_logs_v1";
+const CHAT_SETTINGS_KEY = "ai_phone_chat_settings_v1";
 registerKvMigration(API_LOGS_KEY);
 registerKvMigration(QA_LOGS_KEY);
 
-// 内存缓存 + 延迟异步落盘：避免每次 AI 回复完成瞬间对 8MB 日志做同步 JSON.parse + JSON.stringify + gzip，
+/** 读取低内存保护开关（直接查 KV，避免与 chat-storage 形成循环依赖；默认开启） */
+function isLowMemoryModeForLogs(): boolean {
+    if (typeof window === "undefined") return true;
+    try {
+        const raw = kvGet(CHAT_SETTINGS_KEY);
+        if (!raw) return true;
+        const parsed = JSON.parse(raw) as { lowMemoryProtectionEnabled?: unknown };
+        return parsed?.lowMemoryProtectionEnabled !== false;
+    } catch {
+        return true;
+    }
+}
+
+// 内存缓存 + 延迟异步空闲落盘：避免每次 AI 回复完成瞬间对数 MB 日志做同步 JSON.parse + JSON.stringify + gzip，
 // 消除 iOS WebKit 40-60MB 堆内存尖峰。
 const _logsMemoryCache = new Map<string, DebugInfo[]>();
+const _entrySizeCache = new WeakMap<DebugInfo, number>();
 const _flushTimers = new Map<string, ReturnType<typeof setTimeout>>();
-const LOG_FLUSH_DELAY_MS = 1800;
+const _idleFlushHandles = new Map<string, number>();
+// 推迟至 4s + requestIdleCallback，彻底错开群聊消息批量落盘与气泡显现窗口
+const LOG_FLUSH_DELAY_MS = 4000;
 
 function _loadLogs(key: string): DebugInfo[] {
     const cached = _logsMemoryCache.get(key);
@@ -72,12 +91,23 @@ function _loadLogs(key: string): DebugInfo[] {
     }
 }
 
+function _cancelIdleFlush(key: string): void {
+    const idleId = _idleFlushHandles.get(key);
+    if (idleId !== undefined) {
+        _idleFlushHandles.delete(key);
+        if (typeof window !== "undefined" && typeof window.cancelIdleCallback === "function") {
+            window.cancelIdleCallback(idleId);
+        }
+    }
+}
+
 function _flushLogsNow(key: string): void {
     const timer = _flushTimers.get(key);
     if (timer !== undefined) {
         clearTimeout(timer);
         _flushTimers.delete(key);
     }
+    _cancelIdleFlush(key);
     const logs = _logsMemoryCache.get(key);
     if (!logs) return;
     try {
@@ -91,16 +121,29 @@ function _scheduleSaveLogs(key: string, logs: DebugInfo[]): void {
     if (existing !== undefined) {
         clearTimeout(existing);
     }
+    _cancelIdleFlush(key);
     const timer = setTimeout(() => {
         _flushTimers.delete(key);
-        _flushLogsNow(key);
+        if (typeof window !== "undefined" && typeof window.requestIdleCallback === "function") {
+            const idleId = window.requestIdleCallback(() => {
+                _idleFlushHandles.delete(key);
+                _flushLogsNow(key);
+            }, { timeout: 2500 });
+            _idleFlushHandles.set(key, idleId);
+        } else {
+            _flushLogsNow(key);
+        }
     }, LOG_FLUSH_DELAY_MS);
     _flushTimers.set(key, timer);
 }
 
 if (typeof window !== "undefined") {
     const flushAllPendingLogs = () => {
-        for (const key of Array.from(_flushTimers.keys())) {
+        const keys = new Set<string>([
+            ...Array.from(_flushTimers.keys()),
+            ...Array.from(_idleFlushHandles.keys()),
+        ]);
+        for (const key of keys) {
             _flushLogsNow(key);
         }
     };
@@ -163,14 +206,35 @@ function truncateEntryForLog(entry: Omit<DebugInfo, "id" | "timestamp">): Omit<D
     };
 }
 
+/**
+ * 估算单条日志的序列化字符数并用 WeakMap 缓存（纯算术 O(messages) 零 JSON.stringify 分配），
+ * 消除每次 pushApiLog 同步 stringify 150 条历史日志导致的内存尖峰与主线程阻塞。
+ */
+function estimateLogEntrySerializedChars(entry: DebugInfo): number {
+    const cached = _entrySizeCache.get(entry);
+    if (cached !== undefined) return cached;
+    let chars = 120; // id / timestamp / model / source / channel / usage 及 JSON 骨架开销
+    if (entry.characterName) chars += entry.characterName.length;
+    if (entry.model) chars += entry.model.length;
+    if (entry.rawResponse) chars += Math.ceil(entry.rawResponse.length * 1.08);
+    if (entry.reasoning) chars += Math.ceil(entry.reasoning.length * 1.08);
+    if (Array.isArray(entry.messages)) {
+        for (let i = 0; i < entry.messages.length; i += 1) {
+            const m = entry.messages[i];
+            chars += 40 + (m.role?.length || 0) + (m.marker?.length || 0) + Math.ceil((m.content?.length || 0) * 1.08);
+        }
+    }
+    _entrySizeCache.set(entry, chars);
+    return chars;
+}
+
 function trimLogsForStorage(logs: DebugInfo[], maxCount: number, maxSerializedChars: number): DebugInfo[] {
     const candidates = logs.slice(-maxCount);
     const newestFirst: DebugInfo[] = [];
     let serializedChars = 2; // []
 
-    // 每条只序列化一次，避免超预算时反复 stringify 整个日志环造成主线程卡顿。
     for (let index = candidates.length - 1; index >= 0; index -= 1) {
-        const entryChars = JSON.stringify(candidates[index]).length;
+        const entryChars = estimateLogEntrySerializedChars(candidates[index]);
         const separatorChars = newestFirst.length > 0 ? 1 : 0;
         if (serializedChars + separatorChars + entryChars > maxSerializedChars) break;
         newestFirst.push(candidates[index]);
@@ -187,6 +251,7 @@ export function clearApiLogs(): void {
         clearTimeout(timer);
         _flushTimers.delete(API_LOGS_KEY);
     }
+    _cancelIdleFlush(API_LOGS_KEY);
     _logsMemoryCache.set(API_LOGS_KEY, []);
     try { kvRemove(API_LOGS_KEY); } catch { }
 }
@@ -199,6 +264,7 @@ export function clearQaApiLogs(): void {
         clearTimeout(timer);
         _flushTimers.delete(QA_LOGS_KEY);
     }
+    _cancelIdleFlush(QA_LOGS_KEY);
     _logsMemoryCache.set(QA_LOGS_KEY, []);
     try { kvRemove(QA_LOGS_KEY); } catch { }
 }
@@ -208,16 +274,21 @@ export function pushApiLog(entry: Omit<DebugInfo, "id" | "timestamp">): void {
     // 工坊（QA 助手）的调用单独归档，不进聊天页的底层调用日志。
     // 分流只认显式 channel 字段：角色名恰好叫「工坊」的聊天不会被误扔进工坊记录。
     const isQa = entry.channel === "qa";
+    const lowMemory = !isQa && isLowMemoryModeForLogs();
     const key = isQa ? QA_LOGS_KEY : API_LOGS_KEY;
-    const maxCount = isQa ? MAX_QA_API_LOGS : MAX_API_LOGS;
-    const maxSerializedChars = isQa ? MAX_QA_LOGS_SERIALIZED_CHARS : MAX_API_LOGS_SERIALIZED_CHARS;
+    const maxCount = isQa ? MAX_QA_API_LOGS : (lowMemory ? MAX_API_LOGS_LOW_MEMORY : MAX_API_LOGS);
+    const maxSerializedChars = isQa
+        ? MAX_QA_LOGS_SERIALIZED_CHARS
+        : (lowMemory ? MAX_API_LOGS_SERIALIZED_CHARS_LOW_MEMORY : MAX_API_LOGS_SERIALIZED_CHARS);
     try {
         const logs = _loadLogs(key);
-        logs.push({
+        const newEntry: DebugInfo = {
             ...truncateEntryForLog(entry),
             id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
             timestamp: new Date().toISOString(),
-        });
+        };
+        estimateLogEntrySerializedChars(newEntry);
+        logs.push(newEntry);
         const trimmed = trimLogsForStorage(logs, maxCount, maxSerializedChars);
         _scheduleSaveLogs(key, trimmed);
     } catch { /* 日志写入失败不影响主流程 */ }

@@ -8,13 +8,15 @@ import type { LlmRequestPayload } from "./llm-provider-adapter";
 
 export type FetchLlmPayloadOptions = {
     signal?: AbortSignal;
+    /** 调用方若已预先序列化 payload.body，传入可直接复用，避免大请求体双倍 JSON.stringify 峰值 */
+    serializedBody?: string;
 };
 
 export function fetchLlmPayload(
     payload: LlmRequestPayload,
     options: FetchLlmPayloadOptions = {},
 ): Promise<Response> {
-    const bodyText = JSON.stringify(payload.body);
+    const bodyText = options.serializedBody ?? JSON.stringify(payload.body);
     if (payload.serverProxy) {
         return fetch("/api/llm-proxy", {
             method: "POST",
