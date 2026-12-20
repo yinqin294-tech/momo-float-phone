@@ -1194,7 +1194,7 @@ export async function generateGroupChatCompletion(
         }
     }
 
-    recordBlackbox("group:reply_done", `members=${members.length},replies=${finalResults.length}`);
+    recordBlackbox("group:reply_done", `members=${memberNames.length},replies=${finalResults.length}`);
     if (!options?.skipMemorySummarization) {
         scheduleGroupMemorySummarization(session.id, participantIds, chars, history, finalResults.length, targetUserEntityId);
     }
