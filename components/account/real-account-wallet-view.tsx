@@ -44,6 +44,7 @@ import {
   payOverdueBill,
   settleAccountLazily,
 } from "@/lib/account-settlement";
+import { settleAllExpiredPendingMoney } from "@/lib/money-expiry-settlement";
 import {
   acceptUnifiedTx,
   declineUnifiedTx,
@@ -135,6 +136,7 @@ export function RealAccountWalletView({
   }, []);
 
   const refreshState = useCallback(() => {
+    settleAllExpiredPendingMoney();
     settleFinanceLazily(accountId);
     setHot(settleAccountLazily(accountId));
     setAccess(getAccountAccessStatus(accountId, Date.now(), { isReverseInspection }));

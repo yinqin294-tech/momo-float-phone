@@ -33,7 +33,7 @@ function Avatar({ src, name }: { src?: string | null; name: string }) {
 }
 
 /** The controlled phone reuses the real chat/shopping/wallet/finance renderers; other apps expose only permitted modules. */
-function InspectionPage({ screen, scope, characterId, onBack, onScreen, onToast }: { screen: ReverseScreen; scope: ReverseScope; characterId: string; onBack: () => void; onScreen: (value: ReverseScreen) => void; onToast?: (msg: string) => void }) {
+function InspectionPage({ screen, scope, characterId, onBack, onScreen, onToast, background = false }: { screen: ReverseScreen; scope: ReverseScope; characterId: string; onBack: () => void; onScreen: (value: ReverseScreen) => void; onToast?: (msg: string) => void; background?: boolean }) {
   const p = resolveReversePermissions(characterId, scope);
   if (screen.app === "desktop") return null;
   if (screen.locked || p.modes[screen.app] === "locked") return <section className="rp-panel rp-locked"><LockKeyhole size={46} /><h2>该APP已被用户隐私锁定</h2><p>{REVERSE_APPS[screen.app]}的内容不可查看。</p></section>;
@@ -130,7 +130,7 @@ function InspectionPage({ screen, scope, characterId, onBack, onScreen, onToast 
       </div>
     );
   }
-  if (screen.app === "favorites") return <ReverseFavoritesPage scope={scope} characterId={characterId} screen={screen} onScreen={onScreen} onBack={onBack} />;
+  if (screen.app === "favorites") return <ReverseFavoritesPage scope={scope} characterId={characterId} screen={screen} onScreen={onScreen} onBack={onBack} background={background} />;
   const section = screen.section ?? (screen.app === "browser" ? "history" : "shelf");
   const entries = screen.app === "browser" ? loadUserBrowser(scope).filter(item => p.browser[item.kind]) : [];
   const books = screen.app === "reading" ? loadBooks() : [];
@@ -182,7 +182,7 @@ export function ReversePhoneApp({ initialCharacterId, resumeSessionId, autoConti
     return ()=>{cancel();capture.abort();};
   },[run.screen,run.speech,run.loading,run.running,run.session?.id,panel,replayId]);
   const replayRecord = useMemo(() => replayId ? loadReverseSession(replayId) : null, [replayId]);
-  if(replayRecord?.scope.key===scope.key)return <ReversePhoneReplay record={replayRecord} onClose={()=>setReplayId(undefined)}/>;
+  if(replayRecord && (replayRecord.scope.key===scope.key || replayRecord.id===initialReplayId))return <ReversePhoneReplay record={replayRecord} onClose={()=>setReplayId(undefined)}/>;
   async function close() { await run.stop(); onClose(); }
   async function openPanel(value: "settings" | "history") { if (run.running) await run.stop(); setPanel(value); }
   const back = () => run.setScreen({ app: "desktop" });
@@ -223,7 +223,7 @@ export function ReversePhoneApp({ initialCharacterId, resumeSessionId, autoConti
                     })}
                   </div>
                   {!run.running && <p className="rp-desktop-tip">应用权限在右上角设置中配置</p>}
-                </div> : <InspectionPage scope={inspectedScope} characterId={run.session?.characterId ?? run.characterId} screen={run.screen} onScreen={run.setScreen} onBack={back} onToast={run.setToast} />}
+                </div> : <InspectionPage scope={inspectedScope} characterId={run.session?.characterId ?? run.characterId} screen={run.screen} onScreen={run.setScreen} onBack={back} onToast={run.setToast} background={background} />}
               </div>
               {run.running && <div className="rp-control-shield" onPointerDown={event => { event.preventDefault(); run.setToast("手机正在被他控制～"); }} />}
               {run.running && settings.showTouch && run.touch.visible && <span aria-hidden className={`rp-touch ${run.touch.pressed ? "is-pressed" : ""}`} style={{ transform: `translate(${run.touch.x - 14}px, ${run.touch.y - 14}px)` }} />}

@@ -11,12 +11,12 @@ function Image({ mediaRef, name }: { mediaRef: string; name: string }) {
   useEffect(()=>{let active=true;void favoriteImageDataUrl(mediaRef).then(url=>{if(active)setImage({ref:mediaRef,url});}).catch(()=>{if(active)setImage({ref:mediaRef});});return()=>{active=false;};},[mediaRef]);
   return image?.ref===mediaRef&&image.url ? <span data-rp-image-state="ready"><img src={image.url} alt={name} role={name==="收藏原图"?"button":undefined} tabIndex={name==="收藏原图"?0:undefined} onKeyDown={event=>{if(name==="收藏原图"&&(event.key==="Enter"||event.key===" ")){event.preventDefault();setFull(true);}}} onClick={event=>{if(name==="收藏原图"){event.stopPropagation();setFull(true);}}}/>{full&&<span className="rp-favorite-full" role="dialog" aria-label="收藏原图" onClick={event=>{event.stopPropagation();setFull(false);}}><button type="button">关闭原图</button><img src={image.url} alt="收藏原图放大"/></span>}</span> : <span data-rp-image-state={image?.ref===mediaRef?"missing":"loading"}>图片暂未载入</span>;
 }
-export function ReverseFavoritesPage({ scope, characterId, screen, onScreen, onBack }: {
-  scope:ReverseScope;characterId:string;screen:ReverseScreen;onScreen:(value:ReverseScreen)=>void;onBack:()=>void;
+export function ReverseFavoritesPage({ scope, characterId, screen, onScreen, onBack, background = false }: {
+  scope:ReverseScope;characterId:string;screen:ReverseScreen;onScreen:(value:ReverseScreen)=>void;onBack:()=>void;background?:boolean;
 }) {
   const [items,setItems]=useState<FavoriteItem[]>([]),[loaded,setLoaded]=useState(false),[filter,setFilter]=useState("");
   const [showFilter,setShowFilter]=useState(false),[page,setPage]=useState(0),[expanded,setExpanded]=useState(false),[entryIndex,setEntryIndex]=useState(0);
-  useEffect(()=>{let active=true;const load=()=>void reverseAllowedFavorites(characterId,scope).then(value=>{if(active){setItems(value);setLoaded(true);}});load();window.addEventListener(FAVORITES_UPDATED_EVENT,load);window.addEventListener("reverse-phone-settings-updated",load);return()=>{active=false;window.removeEventListener(FAVORITES_UPDATED_EVENT,load);window.removeEventListener("reverse-phone-settings-updated",load);};},[scope.key,characterId]);
+  useEffect(()=>{let active=true;const load=()=>void reverseAllowedFavorites(characterId,scope,{background}).then(value=>{if(active){setItems(value);setLoaded(true);}}).catch(()=>{if(active)setLoaded(true);});load();window.addEventListener(FAVORITES_UPDATED_EVENT,load);window.addEventListener("reverse-phone-settings-updated",load);return()=>{active=false;window.removeEventListener(FAVORITES_UPDATED_EVENT,load);window.removeEventListener("reverse-phone-settings-updated",load);};},[scope.key,characterId,background]);
   useEffect(()=>{setExpanded(false);const item=items.find(item=>item.id===screen.itemId);setEntryIndex(screen.section==="images"?Math.max(0,item?.entries.findIndex(entry=>entry.mediaType==="image")??0):0);},[screen.itemId]);
   const tab=screen.section??"all";
   const selected=items.find(item=>item.id===screen.itemId);

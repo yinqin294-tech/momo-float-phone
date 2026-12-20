@@ -1,18 +1,29 @@
 import { loadChatAppSettings, loadChatMessages, type ChatSession } from "./chat-storage";
 import { resolveSessionOwnership } from "./data-access";
-import { makeUserEntityId } from "./entity-id";
+import { extractRawUserId, makeUserEntityId } from "./entity-id";
 import { kvUpdatePersisted } from "./kv-db";
 import { resolveReverseAutomation } from "./reverse-phone-automation";
-import { assertReverseScope, createReverseSession, readReverseJson, reverseScope, saveReverseSession, REVERSE_PREFIX } from "./reverse-phone-storage";
+import { assertReverseScope, buildReverseScopeForUser, createReverseSession, readReverseJson, reverseScope, saveReverseSession, REVERSE_PREFIX } from "./reverse-phone-storage";
 import type { ReverseScope } from "./reverse-phone-types";
 
 export function sessionMatchesReverseScope(session: ChatSession, scope: ReverseScope = reverseScope()): boolean {
   if ((session.chatAccountId ?? null) !== scope.chatAccountId) return false;
   if (session.chatAccountId) return true;
   const owners = resolveSessionOwnership(session).ownerUserIds;
-  if (owners.length === 0) return true;
+  if (owners.length === 0) return false;
   if (!scope.identityId) return false;
   return owners.includes(makeUserEntityId(scope.identityId));
+}
+
+function resolveScopeForChatSession(session: ChatSession): ReverseScope | null {
+  const owners = resolveSessionOwnership(session).ownerUserIds;
+  const rawUid = extractRawUserId(owners[0]);
+  if (rawUid) {
+    const built = buildReverseScopeForUser(rawUid, session.chatAccountId ?? null);
+    if (built) return built;
+  }
+  const current = reverseScope();
+  return sessionMatchesReverseScope(session, current) ? current : null;
 }
 
 export type StoryAutomation = { proactive: boolean; arrival: boolean; intensity: "low" | "medium" | "high" };
@@ -85,8 +96,11 @@ export async function rearmStoryAfterDeparture(sessionId:string) {
   if(last&&/(?:我(?:已经)?(?:回家了|离开了|到家了|走了)|你(?:已经)?(?:回家了|离开了|走了)|下次再见|今天先到这里)/.test(last.content))await kvUpdatePersisted(episodeKey(sessionId),raw=>{const old=readReverseJson<Episode>(raw,{});return old.lastDeparture===last.id?raw!:JSON.stringify({...old,active:false,lastDeparture:last.id});});
 }
 export async function createDialogueReverse(session:ChatSession,source:string,kind:"invitation"|"proactive") {
-  const scope=reverseScope(),options=resolveReverseAutomation(session.contactId,scope);
-  if(!options[kind]||session.isGroup)return null;
+  if(session.isGroup)return null;
+  const scope=resolveScopeForChatSession(session);
+  if(!scope)return null;
+  const options=resolveReverseAutomation(session.contactId,scope);
+  if(!options[kind])return null;
   const user=[...loadChatMessages(session.id)].reverse().find(m=>m.role==="user");
   if(kind==="invitation"&&(!user||!explicitPhoneInvitation(user.content)))return null;
   if(!sessionMatchesReverseScope(session,scope))return null;

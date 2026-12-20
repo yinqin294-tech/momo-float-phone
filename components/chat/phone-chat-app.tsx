@@ -131,7 +131,10 @@ export const PhoneChatApp = memo(function PhoneChatApp({ onClose, initialSession
     }, []);
     useEffect(() => {
         if (!inspectionControl || !dbReady) return;
-        const target = inspectionControl.sessionId && inspectionList?.sessionIds.includes(inspectionControl.sessionId) ? resolveSessionInCurrentScope(inspectionControl.sessionId) : null;
+        // 反查手机（含后台静默偷查）严格从已授权白名单 inspectionList 中直接取目标会话，不依赖全局当前操作用户的 chatScope
+        const target = inspectionControl.sessionId && inspectionList?.sessionIds.includes(inspectionControl.sessionId)
+            ? (loadChatSessions().find(item => item.id === inspectionControl.sessionId) ?? null)
+            : null;
         setActiveTab(inspectionControl.page === "messages" ? "messages" : "me");
         setActiveSession(target);
     }, [inspectionControl?.page, inspectionControl?.sessionId, inspectionSessionKey, dbReady]);
@@ -201,8 +204,9 @@ export const PhoneChatApp = memo(function PhoneChatApp({ onClose, initialSession
         return () => window.removeEventListener(CHAT_OPEN_SESSION_EVENT, handler);
     }, [Boolean(inspectionControl)]);
 
-    // 切换主号/小号后，旧账号的聊天室不能继续留在前台或挂载缓存中。
+    // 切换主号/小号后，旧账号的聊天室不能继续留在前台或挂载缓存中（后台反查渲染不受全局切号干扰）。
     useEffect(() => {
+        if (inspectionControl) return;
         const handler = (event: Event) => {
             const scope = (event as CustomEvent<ChatScopeState>).detail || loadChatScope();
             setContactCall(null);

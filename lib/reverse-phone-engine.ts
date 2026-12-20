@@ -26,7 +26,7 @@ export function parseReverseChat(raw: string, complete = true): ChatDecision | n
   return { action: header.action as ChatDecision["action"], reaction: text(header.reaction).slice(0, 2000), remark: text(header.remark).slice(0, 80),
     reply: newline < 0 ? "" : clean.slice(newline + 1).replace(/^正文[：:]?\s*/, "").replace(/\n?```$/, "").slice(0, 6000), farewell: text(header.farewell) };
 }
-export type ReverseEntryContext = { origin?: ReverseSession["origin"]; userIntervened?: boolean; screenshot?: string };
+export type ReverseEntryContext = { origin?: ReverseSession["origin"]; userIntervened?: boolean; screenshot?: string; background?: boolean };
 export function reverseEntryInstruction(scope: ReverseScope, context: ReverseEntryContext = {}, inviting = false): string {
   if (inviting) return `${scope.userName}刚邀请你查看小手机，你正在决定是否接受，尚未开始查看。`;
   const entry = context.origin === "stealth"
@@ -37,14 +37,15 @@ export function reverseEntryInstruction(scope: ReverseScope, context: ReverseEnt
   return entry + (context.userIntervened ? "用户现在明确介入并说不要看这部分，你已经停止；此时可以直接回应用户的阻止。" : "没有提供用户现场发言时，不虚构用户刚说了话或正在作出反应。");
 }
 async function requestReverse(character: Character, scope: ReverseScope, instructions: string, data: unknown, signal: AbortSignal, onText?: (text: string) => void, context: ReverseEntryContext = {}, inviting = false) {
-  assertReverseScope(scope); throwIfAborted(signal);
+  const scopeCheckOpts = { background: Boolean(context.background || context.origin === "stealth"), characterId: character.id };
+  assertReverseScope(scope, scopeCheckOpts); throwIfAborted(signal);
   const binding = resolveBinding(loadBindingConfig(), character.id, "checkphone");
   const config = loadApiConfigs().find(item => item.id === binding.apiConfigId);
   if (!config) throw new Error("请先为角色或查手机绑定文字API。");
   const preset = loadPresets().find(item => item.id === binding.presetId) ?? null;
   const core = await loadMemoryEntriesByType(character.id, "core").catch(() => []);
   const books = loadWorldBooks().filter(book => binding.worldBookIds?.includes(book.id));
-  throwIfAborted(signal); assertReverseScope(scope);
+  throwIfAborted(signal); assertReverseScope(scope, scopeCheckOpts);
   let buffer = "";
   const pageText = JSON.stringify({ 人设: character.persona?.slice(0, 10000), 性格: character.personality?.slice(0, 2000),
       核心记忆: core.map(item => item.content).join("\n").slice(0, 4000), 世界书: books.flatMap(book => book.entries.filter(entry => !entry.disable).map(entry => entry.content)).join("\n").slice(0, 10000), 当前内容: data });
@@ -57,7 +58,7 @@ async function requestReverse(character: Character, scope: ReverseScope, instruc
   ], [], { characterName: character.name, userName: scope.userName }, { signal, appId: "checkphone", appTags: ["reverse_phone"], skipOutputRegex: true }, {
     onDelta: delta => { buffer += delta; onText?.(cleanStreamText(buffer, { stripXmlTags: ["think", "thinking", "analysis", "reasoning"] })); },
   });
-  throwIfAborted(signal); assertReverseScope(scope);
+  throwIfAborted(signal); assertReverseScope(scope, scopeCheckOpts);
   return cleanStreamText(result.content, { stripXmlTags: ["think", "thinking", "analysis", "reasoning"] });
 }
 export async function requestReverseSection(character: Character, scope: ReverseScope, kind: string, data: unknown, signal: AbortSignal, context: ReverseEntryContext = {}): Promise<ReverseResult> {

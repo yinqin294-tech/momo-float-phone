@@ -224,7 +224,7 @@ export type ChatMessage = {
         locationDistanceText?: string;   // 与对方当前位置的格式化距离文案
         locationDistanceTargetName?: string; // 测距对象名称（对方角色名或用户名）
         locationDistanceDetail?: string; // 测距说明（如「同地图直线距离」「跨国」）
-        status?: "pending" | "opened" | "received" | "declined" | "paid" | "canceled" | "accepted" | "forgiven" | "settled";  // 红包/转账/代付/借条状态
+        status?: "pending" | "opened" | "received" | "declined" | "expired" | "paid" | "canceled" | "accepted" | "forgiven" | "settled";  // 红包/转账/代付/借条状态
         iouProposalId?: string;   // 借条提议 ID
         iouContractId?: string;   // 借条生效后的合约 ID
         iouDirection?: "borrow" | "lend"; // 发送方的借贷方向：borrow=向对方借，lend=借给对方
@@ -3102,7 +3102,7 @@ export function clearFollowUpSchedule(sessionId: string): void {
 }
 
 /** Update the mediaData.status of a message (for red packet / transfer interactions). */
-export function updateMessageMediaStatus(messageId: string, newStatus: "pending" | "opened" | "received" | "declined") {
+export function updateMessageMediaStatus(messageId: string, newStatus: "pending" | "opened" | "received" | "declined" | "expired") {
     const idx = _messagesCache.findIndex(m => m.id === messageId);
     if (idx !== -1) {
         _messagesCache[idx] = { ..._messagesCache[idx], mediaData: { ..._messagesCache[idx].mediaData, status: newStatus } };

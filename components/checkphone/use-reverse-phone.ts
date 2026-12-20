@@ -10,7 +10,7 @@ import { abortableDelay, isAbortError, throwIfAborted } from "@/lib/abort-utils"
 import { loadCharacters } from "@/lib/character-storage";
 import type { Character } from "@/lib/character-types";
 import { hydrateChatStorage, loadChatMessages, loadChatSessions, pushChatMessage, updateMessageMediaData, getChatMessagePreview } from "@/lib/chat-storage";
-import { CHAT_SCOPE_UPDATED_EVENT } from "@/lib/chat-scope-storage";
+import { CHAT_SCOPE_UPDATED_EVENT, resolveStrictCharacterBoundUserId } from "@/lib/chat-scope-storage";
 import { chatDb } from "@/lib/chat-db";
 import { hydrateReadingStorage, loadBooks } from "@/lib/reading-storage";
 import { formatCnyInt } from "@/lib/account-storage";
@@ -33,12 +33,35 @@ export function useReversePhone(scope: ReverseScope, host: RefObject<HTMLDivElem
   const controller = useRef<AbortController | null>(null), currentTask = useRef<ReverseTask | null>(null), busy = useRef(false);
   const interruption = useRef(0), preparing = useRef(false);
   const lifetime = useRef(true), farewell = useRef("");
+  const isBackground = Boolean(options.background);
   useEffect(() => {
     lifetime.current = true;
-    const changed = () => { controller.current?.abort(); setRunning(false); setError("用户身份或聊天账号已切换，请重新进入我的手机。"); };
+    const changed = () => {
+      // 后台自主偷查已锁定角色绑定用户，不受前台全局切号干扰
+      if (isBackground) return;
+      controller.current?.abort();
+      setRunning(false);
+      setError("用户身份或聊天账号已切换，请重新进入我的手机。");
+    };
+    const checkBindingChange = () => {
+      if (!isBackground) return;
+      const cid = latest.current?.characterId ?? characterId;
+      if (!cid || !scope.identityId) return;
+      if (resolveStrictCharacterBoundUserId(cid, "checkphone") !== scope.identityId) {
+        controller.current?.abort();
+      }
+    };
     window.addEventListener(CHAT_SCOPE_UPDATED_EVENT, changed);
-    return () => { lifetime.current = false; controller.current?.abort(); window.removeEventListener(CHAT_SCOPE_UPDATED_EVENT, changed); };
-  }, []);
+    window.addEventListener("settings-bindings-updated", checkBindingChange);
+    window.addEventListener("user-identities-updated", checkBindingChange);
+    return () => {
+      lifetime.current = false;
+      controller.current?.abort();
+      window.removeEventListener(CHAT_SCOPE_UPDATED_EVENT, changed);
+      window.removeEventListener("settings-bindings-updated", checkBindingChange);
+      window.removeEventListener("user-identities-updated", checkBindingChange);
+    };
+  }, [isBackground, characterId, scope.identityId]);
   useEffect(() => {
     const check = () => { const record=latest.current;if(record?.origin==="stealth"&&!reverseAuthorizationActive(resolveReverseAutomation(record.characterId,scope),Date.now()))controller.current?.abort(); };
     window.addEventListener(REVERSE_SETTINGS_EVENT,check);const cancel=bgSetInterval(check,15000);
@@ -104,7 +127,7 @@ export function useReversePhone(scope: ReverseScope, host: RefObject<HTMLDivElem
   async function section(character: Character, task: ReverseTask, kind: string, data: unknown, signal: AbortSignal, screenshot?: string) {
     if (task.result) return task.result as ReverseResult;
     setLoading("Ta正在查看…"); setSpeech(""); setTouch(value => ({ ...value, visible: false }));
-    const result = await requestReverseSection(character, scope, kind, data, signal, { origin: latest.current?.origin, screenshot });
+    const result = await requestReverseSection(character, scope, kind, data, signal, { origin: latest.current?.origin, screenshot, background: isBackground });
     await taskState(task.id, "pending", result);
     if (result.farewell) farewell.current = result.farewell;
     return result;
@@ -138,7 +161,7 @@ export function useReversePhone(scope: ReverseScope, host: RefObject<HTMLDivElem
     const root=await favoritePage(signal);
     for(let attempt=0;attempt<80&&root.querySelector('[data-rp-image-state="loading"]');attempt++)await delay(100,signal);
     const verify=async()=>{
-      const allowed=await reverseAllowedFavorites(actor().id,scope);
+      const allowed=await reverseAllowedFavorites(actor().id,scope,{background:isBackground});
       const ids=[...root.querySelectorAll<HTMLElement>('[data-rp-favorite], [data-rp-favorite-detail]')].map(node=>node.dataset.rpFavorite??node.dataset.rpFavoriteDetail);
       if(ids.some(id=>!allowed.some(item=>item.id===id)))throw new Error("收藏或授权范围已变更，请刷新当前页面后重试。");
     };
@@ -152,7 +175,7 @@ export function useReversePhone(scope: ReverseScope, host: RefObject<HTMLDivElem
         catch(cause){throwIfAborted(signal);imageStatus="当前页面截图失败，图片未识别";setToast(imageStatus);}
       } else { imageStatus="当前绑定API未开启识图，图片未识别";setToast(imageStatus); }
     }
-    throwIfAborted(signal); assertReverseScope(scope);
+    throwIfAborted(signal); assertReverseScope(scope, { background: isBackground, characterId: actor().id });
     if(permissions().modes.favorites!=="open")throw new Error("收藏查看权限已关闭。");
     await verify();
     return {root,screenshot,text:reverseFavoriteVisibleText(root),imageStatus};
@@ -164,8 +187,8 @@ export function useReversePhone(scope: ReverseScope, host: RefObject<HTMLDivElem
     await tap(target,signal);throwIfAborted(signal);node.click();await settle(signal);return true;
   }
   async function playTask(task: ReverseTask, signal: AbortSignal) {
-    assertReverseScope(scope); throwIfAborted(signal);
     const character = actor(), p = permissions();
+    assertReverseScope(scope, { background: isBackground, characterId: character.id }); throwIfAborted(signal);
     if(latest.current?.origin==="stealth"&&!reverseAuthorizationActive(resolveReverseAutomation(character.id,scope),Date.now()))throw new Error("自主查岗授权已关闭或到期。");
     currentTask.current = task;
     if (task.kind !== "desktop" && task.app && p.modes[task.app] === "hidden") { await taskState(task.id, "skipped"); return; }
@@ -187,7 +210,7 @@ export function useReversePhone(scope: ReverseScope, host: RefObject<HTMLDivElem
     } else if (task.app === "favorites") {
       setScreen({app:"favorites"});await settle(signal);
       if(task.kind === "favorite") {
-        const permitted=(await reverseAllowedFavorites(character.id,scope)).find(item=>item.id===task.targetId);
+        const permitted=(await reverseAllowedFavorites(character.id,scope,{background:isBackground})).find(item=>item.id===task.targetId);
         if(!permitted){await taskState(task.id,"skipped");return;}
         await favoritePage(signal);
         if(task.favoriteNavigation)await clickFavorite(task.favoriteNavigation,signal);
@@ -201,7 +224,7 @@ export function useReversePhone(scope: ReverseScope, host: RefObject<HTMLDivElem
         if(step&&await clickFavorite(step.target,signal)) {
           snapshot=await favoriteSnapshot(signal);
           await event("view",`我${step.target.endsWith("expand")?"展开了当前条目":"翻到下一条"}，实际可见内容：${snapshot.text}。${snapshot.imageStatus}。`,`${task.id}:expanded`);
-          const response=result.expanded??await requestReverseSection(character,scope,"favorite_detail",{当前可见文字:snapshot.text,图片读取:snapshot.imageStatus,操作上限:"已达到，仅回应，不再操作"},signal,{origin:latest.current?.origin,screenshot:snapshot.screenshot});
+          const response=result.expanded??await requestReverseSection(character,scope,"favorite_detail",{当前可见文字:snapshot.text,图片读取:snapshot.imageStatus,操作上限:"已达到，仅回应，不再操作"},signal,{origin:latest.current?.origin,screenshot:snapshot.screenshot,background:isBackground});
           snapshot.screenshot=undefined;
           await taskState(task.id,"pending",{...result,expanded:response});await showSpeech(response.reaction,signal,`${task.id}:expanded:speech`);
         }
@@ -210,7 +233,7 @@ export function useReversePhone(scope: ReverseScope, host: RefObject<HTMLDivElem
         await tap("app:favorites",signal);
         let snapshot=await favoriteSnapshot(signal);
         const currentIds=async()=>{
-          const allowed=await reverseAllowedFavorites(character.id,scope);
+          const allowed=await reverseAllowedFavorites(character.id,scope,{background:isBackground});
           const clip=snapshot.root.querySelector('[data-rp-favorites-scroll]')!.getBoundingClientRect();
           return [...snapshot.root.querySelectorAll<HTMLElement>('[data-rp-favorite]')].filter(node=>{const rect=node.getBoundingClientRect();return rect.width>0&&rect.top>=clip.top&&rect.bottom<=clip.bottom;}).map(node=>node.dataset.rpFavorite!).filter(id=>allowed.some(item=>item.id===id));
         };
@@ -224,7 +247,7 @@ export function useReversePhone(scope: ReverseScope, host: RefObject<HTMLDivElem
         if(navigation&&await clickFavorite(navigation,signal)) {
           snapshot=await favoriteSnapshot(signal);visible=await currentIds();
           await event("view",`我${navigation.endsWith("next-page")?"翻了一页":"切换了收藏分类"}，实际看到当前一屏：${snapshot.text}。尚未打开详情。`,`${task.id}:navigation`);
-          chosen=result.navigation??await requestReverseSection(character,scope,"favorites",{当前可见文字:snapshot.text,可打开收藏ID:visible,图片读取:snapshot.imageStatus,翻页筛选上限:0},signal,{origin:latest.current?.origin,screenshot:snapshot.screenshot});
+          chosen=result.navigation??await requestReverseSection(character,scope,"favorites",{当前可见文字:snapshot.text,可打开收藏ID:visible,图片读取:snapshot.imageStatus,翻页筛选上限:0},signal,{origin:latest.current?.origin,screenshot:snapshot.screenshot,background:isBackground});
           snapshot.screenshot=undefined;await taskState(task.id,"pending",{...result,navigation:chosen});await showSpeech(chosen.reaction,signal,`${task.id}:navigation:speech`);
         }
         const ids=[...new Set(chosen.sessions??[])].filter(id=>visible.includes(id)).slice(0,3);
@@ -246,7 +269,7 @@ export function useReversePhone(scope: ReverseScope, host: RefObject<HTMLDivElem
       if (!decision) {
         decision = await requestReverseChat(character, scope, { 联系人: peer.name, 备注: target.alias || peer.name, 是否自己的会话: peer.id === character.id,
           权限: { 允许回复: p.chat.reply, 允许修改备注: p.chat.remark }, 最近20条: messages.map(message => ({ role: message.role, text: getChatMessagePreview(message).slice(0, 2000) })) }, signal,
-        preview => { if (p.chat.reply && ["reply", "both"].includes(preview.action)) { setLoading(""); setScreen({ app: "chat", chat: { page: "messages", sessionId: target.id, draft: preview.reply, typing: true } }); } }, { origin: latest.current?.origin });
+        preview => { if (p.chat.reply && ["reply", "both"].includes(preview.action)) { setLoading(""); setScreen({ app: "chat", chat: { page: "messages", sessionId: target.id, draft: preview.reply, typing: true } }); } }, { origin: latest.current?.origin, background: isBackground });
         await taskState(task.id, "pending", decision);
       }
       const reply = ["reply", "both"].includes(decision.action), remark = ["remark", "both"].includes(decision.action);
@@ -264,7 +287,7 @@ export function useReversePhone(scope: ReverseScope, host: RefObject<HTMLDivElem
             setLoading("");setScreen({app:"chat",chat:{page:"messages",sessionId:target.id,draft:text,typing:true}});
             await delay(600,signal);await tap("send",signal);
             setScreen({app:"chat",chat:{page:"messages",sessionId:target.id,draft:text,sending:true}});
-            message=await sendReverseMessage(character,scope,target.id,text,operation);
+            message=await sendReverseMessage(character,scope,target.id,text,operation,isBackground);
           }
           await event("action",`我替${scope.userName}给${peer.name}发送了：“${message.content}”`,index===0?`${task.id}:reply`:`${task.id}:reply:${index}`);
           throwIfAborted(signal);setScreen({app:"chat",chat:{page:"messages",sessionId:target.id,draft:""}});await delay(450,signal);
@@ -272,7 +295,7 @@ export function useReversePhone(scope: ReverseScope, host: RefObject<HTMLDivElem
       }
       if (remark) {
         setLoading(`他正在修改你对${peer.name}的备注…`); await delay(900, signal);
-        const alias = await renameReverseContact(character.id, scope, target.id, decision.remark, `${latest.current!.id}:${task.id}:remark`);
+        const alias = await renameReverseContact(character.id, scope, target.id, decision.remark, `${latest.current!.id}:${task.id}:remark`, isBackground);
         await event("action", `我把${scope.userName}给${peer.name}的备注改成了“${alias}”。`, `${task.id}:remark`);
         setLoading(""); setToast(`备注已修改为：${alias}`); await delay(800, signal); setToast("");
       }
@@ -308,6 +331,7 @@ export function useReversePhone(scope: ReverseScope, host: RefObject<HTMLDivElem
           operationId: `${latest.current!.id}:${task.id}:topup`,
           source: "chat_assets",
           enforcePermission: true,
+          background: isBackground,
         });
         if (tr.ok) {
           await event("action", tr.summaryText, `${latest.current!.id}:${task.id}:topup`);
@@ -375,6 +399,7 @@ export function useReversePhone(scope: ReverseScope, host: RefObject<HTMLDivElem
             operationId: `${latest.current!.id}:${task.id}:transfer`,
             source: app,
             enforcePermission: true,
+            background: isBackground,
           });
           if (tr.ok) {
             await event("action", tr.summaryText, `${latest.current!.id}:${task.id}:transfer`);
@@ -434,7 +459,7 @@ export function useReversePhone(scope: ReverseScope, host: RefObject<HTMLDivElem
         const ids = result.payCartIds;
         if (!p.shopping.cart) throw new Error("购物车权限已关闭。");
         setScreen({ app, section: "cart" }); await settle(signal); await tap("buy", signal);
-        const summary = await payReverseCart(character, inspectedScope, ids, `${latest.current!.id}:${task.id}:purchase`);
+        const summary = await payReverseCart(character, inspectedScope, ids, `${latest.current!.id}:${task.id}:purchase`, isBackground);
         await event("action", `我用自己的资产替${inspectedScope.userName}购买了${summary}。`, `${latest.current!.id}:${task.id}:purchase`);
         throwIfAborted(signal); await showSpeech(result.reaction, signal, `${task.id}:speech`);
       }
@@ -481,10 +506,10 @@ export function useReversePhone(scope: ReverseScope, host: RefObject<HTMLDivElem
       leased=await acquireReverseLease(scope,latest.current!.id,leaseToken);
       if(!leased)throw new Error("手机正在由另一场查岗使用，请稍后继续。");
       cancelHeartbeat=bgSetInterval(()=>{void acquireReverseLease(scope,latest.current!.id,leaseToken).then(ok=>{if(!ok)control.abort();}).catch(()=>control.abort());},30000);
-      assertReverseScope(scope); await hydrateChatStorage();
+      assertReverseScope(scope, { background: isBackground, characterId: latest.current!.characterId }); await hydrateChatStorage();
       if (!options.invitationOnly) {
         await hydrateReadingStorage();
-        for (const receipt of await recoverReversePayments(scope, latest.current!.id)) await event("action", receipt.text, receipt.id);
+        for (const receipt of await recoverReversePayments(scope, latest.current!.id, { background: isBackground, characterId: latest.current!.characterId })) await event("action", receipt.text, receipt.id);
       }
       throwIfAborted(control.signal);
       await persist({ ...latest.current!, status: "running", error: undefined });
@@ -531,7 +556,7 @@ export function useReversePhone(scope: ReverseScope, host: RefObject<HTMLDivElem
     // Wait for the aborted request's finally block before starting its replacement.
     while (busy.current) await delay(20);
     if (!lifetime.current || version !== interruption.current || latest.current.status === "stopped") return;
-    for (const receipt of await recoverReversePayments(scope, latest.current.id)) await event("action", receipt.text, receipt.id);
+    for (const receipt of await recoverReversePayments(scope, latest.current.id, { background: isBackground, characterId: latest.current.characterId })) await event("action", receipt.text, receipt.id);
     if (latest.current.inviteSessionId && latest.current.accepted !== true) { await stop(); return; }
     await taskState(task.id, "skipped");
     if ((task.kind === "app" && task.app === "chat") || (task.app === "favorites" && block)) await persist({ ...latest.current!, tasks: latest.current!.tasks.map(item => item.app === task.app && item.state === "pending" ? { ...item, state: "skipped" } : item) });

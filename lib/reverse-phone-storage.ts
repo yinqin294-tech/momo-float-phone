@@ -1,4 +1,6 @@
-import { loadChatScope, resolveChatScopeUserIdentity } from "./chat-scope-storage";
+import { loadChatScope, resolveChatScopeUserIdentity, resolveStrictCharacterBoundUserId } from "./chat-scope-storage";
+import { findChatAltAccount } from "./chat-alt-account-storage";
+import { loadUserIdentities } from "./settings-storage";
 import { kvGet, kvRemove, kvSet, kvKeysWithPrefix, kvUpdatePersisted, kvUpdatePersistedEntries, registerDynamicPrefix } from "./kv-db";
 import { importShortMemories, persistShortMemoryChanges } from "./short-term-memory-records";
 import { REVERSE_APPS, type BrowserEntry, type ReverseEvent, type ReverseOverride, type ReversePermissions, type ReverseScope, type ReverseSession, type ReverseSettings } from "./reverse-phone-types";
@@ -9,12 +11,55 @@ function announceRecords() { if (typeof window !== "undefined") window.dispatchE
 registerDynamicPrefix(REVERSE_PREFIX);
 export const reverseId = () => globalThis.crypto?.randomUUID?.() ?? `${Date.now()}_${Math.random().toString(36).slice(2)}`;
 export function readReverseJson<T>(raw: string | null, fallback: T): T { try { return raw ? JSON.parse(raw) : fallback; } catch { return fallback; } }
+export function buildReverseScopeForUser(identityId: string, chatAccountId: string | null = null): ReverseScope | null {
+  const cleanId = identityId?.trim();
+  if (!cleanId) return null;
+  const identities = loadUserIdentities();
+  const user = identities.find(item => item.id === cleanId);
+  if (!user) return null;
+  if (chatAccountId) {
+    const alt = findChatAltAccount(chatAccountId);
+    if (!alt || alt.deletedAt || alt.userIdentityId !== user.id) return null;
+    return {
+      userIdentityId: user.id,
+      worldId: null,
+      chatAccountId: alt.id,
+      identityId: user.id,
+      userName: alt.nickname || user.name || "用户",
+      userAvatar: alt.avatarUrl || user.avatarUrl,
+      key: JSON.stringify([alt.id, user.id]),
+    };
+  }
+  return {
+    userIdentityId: user.id,
+    worldId: null,
+    chatAccountId: null,
+    identityId: user.id,
+    userName: user.name || "用户",
+    userAvatar: user.avatarUrl,
+    key: JSON.stringify([null, user.id]),
+  };
+}
 export function reverseScope(): ReverseScope {
   const scope = loadChatScope(), user = resolveChatScopeUserIdentity();
   return { ...scope, identityId: user?.id ?? null, userName: user?.name || "用户", userAvatar: user?.avatarUrl,
     key: JSON.stringify([scope.chatAccountId, user?.id ?? null]) };
 }
-export function assertReverseScope(scope: ReverseScope) { if (reverseScope().key !== scope.key) throw new Error("当前用户或聊天账号已切换，已停止本次查岗。"); }
+export function assertReverseScope(scope: ReverseScope, options?: { background?: boolean; characterId?: string }) {
+  if (options?.background) {
+    if (!scope.identityId) throw new Error("未绑定目标用户身份，已停止本次后台查岗。");
+    const exists = loadUserIdentities().some(item => item.id === scope.identityId);
+    if (!exists) throw new Error("目标用户身份已不存在，已停止本次后台查岗。");
+    if (options.characterId) {
+      const boundId = resolveStrictCharacterBoundUserId(options.characterId, "checkphone");
+      if (boundId !== scope.identityId) {
+        throw new Error("角色绑定用户已变更，已停止本次后台查岗。");
+      }
+    }
+    return;
+  }
+  if (reverseScope().key !== scope.key) throw new Error("当前用户或聊天账号已切换，已停止本次查岗。");
+}
 export function defaultReversePermissions(): ReversePermissions {
   return {
     modes: { chat: "open", shopping: "open", wallet: "open", finance: "open", browser: "open", reading: "open", favorites: "open" },
@@ -188,20 +233,19 @@ export function pendingStealthNotices(records: ReverseSession[], characterId: st
     && readReverseJson<ReverseReceipt>(kvGet(receiptKey(record)), {}).notified !== reverseRecordRevision(record));
 }
 export async function markReverseRecordViewed(record: ReverseSession) {
-  assertReverseScope(record.scope);
+  if (!record?.id || !record?.scope?.key) return;
   const revision = reverseRecordRevision(record);
   await kvUpdatePersisted(receiptKey(record), raw => {
-    assertReverseScope(record.scope);
     return JSON.stringify({ ...readReverseJson<ReverseReceipt>(raw, {}), viewed: revision, notified: revision });
   });
   announceRecords();
 }
 export async function acknowledgeReverseNotices(records: ReverseSession[]) {
-  const updates = Object.fromEntries(records.map(record => [receiptKey(record), (raw: string | null) => {
-    assertReverseScope(record.scope);
+  const valid = records.filter(record => Boolean(record?.id && record?.scope?.key));
+  const updates = Object.fromEntries(valid.map(record => [receiptKey(record), (raw: string | null) => {
     return JSON.stringify({ ...readReverseJson<ReverseReceipt>(raw, {}), notified: reverseRecordRevision(record) });
   }]));
-  if (records.length) { await kvUpdatePersistedEntries(updates); announceRecords(); }
+  if (valid.length) { await kvUpdatePersistedEntries(updates); announceRecords(); }
 }
 export async function appendReverseReplay(id: string, frame: NonNullable<ReverseSession["replay"]>[number]) {
   let record: ReverseSession | null = null, legacy: ReplayFrames = [];

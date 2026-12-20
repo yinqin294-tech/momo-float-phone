@@ -32,7 +32,7 @@ export function reverseAuthorizationActive(options: ReverseAutomation, now: numb
 }
 /** One persisted transaction reserves a random slot, consumes its quota and creates the actual record. */
 export async function claimStealthReverse(character: { id: string; name: string }, scope: ReverseScope, now = Date.now()): Promise<ReverseSession | null> {
-  assertReverseScope(scope);
+  assertReverseScope(scope, { background: true, characterId: character.id });
   const options = resolveReverseAutomation(character.id, scope), signature = JSON.stringify([options.timing, options.intervalHours, options.minGapHours, options.weeklyLimit, options.startsAt, options.endsAt]);
   if (!reverseAuthorizationActive(options, now)) return null;
   const key = planKey(scope, character.id);

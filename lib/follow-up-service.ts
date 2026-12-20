@@ -1015,7 +1015,11 @@ export function handleFollowUpMediaAction(
     const txType: "red_packet" | "transfer" = targetMediaType === "red_packet" ? "red_packet" : "transfer";
     const amt = Math.round(Number(targetMsg.mediaData?.amount ?? 0));
     if (charAccountId && (actionType === "accept_red_packet" || actionType === "accept_transfer")) {
-        let settled = accountTxId ? acceptUnifiedTx(accountTxId, charAccountId) : { ok: false };
+        let settled: { ok: boolean; expired?: boolean } = accountTxId ? acceptUnifiedTx(accountTxId, charAccountId) : { ok: false };
+        if (!settled.ok && settled.expired) {
+            updateMessageMediaStatus(targetMsg.id, "expired");
+            return;
+        }
         if (!settled.ok) {
             settled = resolvePendingTxByFallback({
                 fromAccountId: fallbackUserAccountId,
@@ -1024,15 +1028,10 @@ export function handleFollowUpMediaAction(
                 amount: amt,
                 accept: true,
             });
-        }
-        if (!settled.ok && fallbackUserAccountId !== USER_ACCOUNT_ID) {
-            settled = resolvePendingTxByFallback({
-                fromAccountId: USER_ACCOUNT_ID,
-                toAccountId: charAccountId,
-                type: txType,
-                amount: amt,
-                accept: true,
-            });
+            if (!settled.ok && settled.expired) {
+                updateMessageMediaStatus(targetMsg.id, "expired");
+                return;
+            }
         }
         if (!settled.ok && !accountTxId && amt > 0) {
             earnRealAccount(charAccountId, {
@@ -1369,11 +1368,14 @@ export async function parseAndSaveResponse(
         }
         if (sess && !sess.isGroup && sess.contactId && (p.mediaType === "red_packet" || p.mediaType === "transfer" || p.mediaType === "payment_request" || p.mediaType === "iou")) {
             const charAcctId = getCharAccountId(sess.contactId);
+            const sessOwnerEntity = resolveSessionOwnership(sess).ownerUserIds[0];
+            const targetUserAcctId = sessOwnerEntity ? resolveEffectiveUserAccountId(sessOwnerEntity) : undefined;
             const rawAmount = Math.round(Number(p.mediaData?.amount ?? 0));
             if (p.mediaType === "red_packet") {
                 const checked = validateAndApplyAiProposal({
                     kind: "red_packet_to_user",
                     charAccountId: charAcctId,
+                    targetUserAccountId: targetUserAcctId,
                     amount: rawAmount,
                     note: p.mediaData?.label,
                 });
@@ -1392,6 +1394,7 @@ export async function parseAndSaveResponse(
                 const checked = validateAndApplyAiProposal({
                     kind: "transfer_to_user",
                     charAccountId: charAcctId,
+                    targetUserAccountId: targetUserAcctId,
                     amount: rawAmount,
                     note: p.mediaData?.label,
                 });
@@ -1410,6 +1413,7 @@ export async function parseAndSaveResponse(
                 validateAndApplyAiProposal({
                     kind: "request_user_payment",
                     charAccountId: charAcctId,
+                    targetUserAccountId: targetUserAcctId,
                     amount: rawAmount,
                     requestKind: "pay_for_me",
                     title: p.mediaData?.paymentRequestItemsText?.slice(0, 24) || "代付请求",
@@ -1420,6 +1424,7 @@ export async function parseAndSaveResponse(
                     productName: p.mediaData?.paymentRequestItemsText?.slice(0, 24) || "代付商品",
                     amount: rawAmount,
                     note: p.mediaData?.label,
+                    targetUserAccountId: targetUserAcctId,
                 });
                 filteredParts.push(p);
                 continue;
@@ -1429,6 +1434,7 @@ export async function parseAndSaveResponse(
                 const checked = validateAndApplyAiProposal({
                     kind: "propose_iou",
                     charAccountId: charAcctId,
+                    targetUserAccountId: targetUserAcctId,
                     direction: isCharLending ? "char_lends" : "char_borrows",
                     amount: rawAmount,
                     annualRate: p.mediaData?.iouAnnualRate ?? 0,

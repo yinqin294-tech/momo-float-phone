@@ -251,6 +251,36 @@ export function sessionMatchesChatScope(session: { chatAccountId?: string }, sco
     return (session.chatAccountId || null) === scope.chatAccountId;
 }
 
+/**
+ * 严格解析角色显式绑定的用户身份裸 ID（铁律 B：角色后台/自主行为专用）：
+ * 仅检查该角色自身的配置（角色 APP 覆盖 → 角色 chat 覆盖 → 角色默认绑定），
+ * 绝不回退 APP 默认、全局默认用户、首个身份或当前全局操作用户；未显式绑定则返回 null。
+ */
+export function resolveStrictCharacterBoundUserId(characterId?: string, appId = "chat"): string | null {
+    if (!characterId) return null;
+    const identities = loadUserIdentities();
+    if (identities.length === 0) return null;
+    const validIds = new Set(identities.map(identity => identity.id));
+    const charBinding = loadBindingConfig().characterBindings.find(b => b.characterId === characterId);
+    if (!charBinding) return null;
+    const candidates = [
+        appId ? charBinding.appOverrides?.[appId]?.userIdentityId : undefined,
+        appId !== "chat" ? charBinding.appOverrides?.chat?.userIdentityId : undefined,
+        charBinding.defaults?.userIdentityId,
+    ];
+    for (const candidate of candidates) {
+        if (candidate && validIds.has(candidate)) return candidate;
+    }
+    return null;
+}
+
+/** 严格解析角色显式绑定的完整用户身份资料（未显式绑定则返回 null，绝不串户）。 */
+export function resolveStrictCharacterBoundUserIdentity(characterId?: string, appId = "chat"): UserIdentity | null {
+    const boundId = resolveStrictCharacterBoundUserId(characterId, appId);
+    if (!boundId) return null;
+    return loadUserIdentities().find(identity => identity.id === boundId) ?? null;
+}
+
 export function resolveBoundUserIdentityId(characterId?: string, appId = "chat"): string | null {
     const identities = loadUserIdentities();
     if (identities.length === 0) return null;

@@ -266,15 +266,19 @@ function trimHotStateToBudget(state: AccountHotState): AccountHotState {
   const nowMs = Date.now();
   const sevenDaysMs = 7 * 86_400_000;
   const keepRecentResolved = <T extends { status: string; resolvedAt?: string; createdAt: string }>(list: T[], limit: number): T[] => {
+    // 严格保护全部 status==="pending" 的在途交易不被裁掉，避免超 12 笔待领时丢失 24h 退回凭据
     const active = list.filter(item => item.status === "pending");
-    const resolved = list
-      .filter(item => item.status !== "pending")
-      .filter(item => {
-        const ts = Date.parse(item.resolvedAt || item.createdAt || "");
-        return !Number.isFinite(ts) || nowMs - ts <= sevenDaysMs;
-      })
-      .slice(0, Math.max(0, limit - active.length));
-    return [...active, ...resolved].slice(0, limit);
+    const resolvedCap = Math.max(0, limit - active.length);
+    const resolved = resolvedCap > 0
+      ? list
+          .filter(item => item.status !== "pending")
+          .filter(item => {
+            const ts = Date.parse(item.resolvedAt || item.createdAt || "");
+            return !Number.isFinite(ts) || nowMs - ts <= sevenDaysMs;
+          })
+          .slice(0, resolvedCap)
+      : [];
+    return [...active, ...resolved];
   };
 
   // 保护金融引用项不被实体资产 8 项上限挤掉（实体最多 8 项，引用项单独保留最多 8 项）

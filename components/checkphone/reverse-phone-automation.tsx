@@ -5,10 +5,12 @@ import { hydrateChatStorage, loadChatSessions, loadChatMessages, pushChatMessage
 import { chatDb } from "@/lib/chat-db";
 import { hydrateSettingsDb } from "@/lib/settings-db";
 import { loadCharacters } from "@/lib/character-storage";
-import { CHAT_SCOPE_UPDATED_EVENT } from "@/lib/chat-scope-storage";
+import { resolveStrictCharacterBoundUserId } from "@/lib/chat-scope-storage";
+import { resolveSessionOwnership } from "@/lib/data-access";
+import { makeUserEntityId } from "@/lib/entity-id";
 import { bgSetInterval } from "@/lib/bg-timer";
 import { claimStealthReverse, resolveReverseAutomation, reversePhoneBusy, REVERSE_SETTINGS_EVENT } from "@/lib/reverse-phone-automation";
-import { loadReverseSession, reverseScope, saveReverseSession } from "@/lib/reverse-phone-storage";
+import { buildReverseScopeForUser, loadReverseSession, saveReverseSession } from "@/lib/reverse-phone-storage";
 import type { ReverseSession } from "@/lib/reverse-phone-types";
 import { ReversePhoneApp } from "./reverse-phone-app";
 
@@ -20,13 +22,18 @@ export function ReversePhoneAutomation() {
       if(disposed||!ready||checking||busy.current)return;
       checking=true;
       try {
-        const scope=reverseScope();if(reversePhoneBusy(scope))return;
-        const sessions=loadChatSessions().filter(s=>!s.isGroup&&!s.isBlacklisted&&(s.chatAccountId??null)===scope.chatAccountId);
+        const mainPrivateSessions=loadChatSessions().filter(s=>!s.isGroup&&!s.isBlacklisted&&!s.chatAccountId);
         for(const character of loadCharacters()) {
           if(disposed||!alive.current||busy.current)return;
-          const session=sessions.find(s=>s.contactId===character.id);
-          if(!session||!resolveReverseAutomation(character.id,scope).stealth)continue;
-          const claimed=await claimStealthReverse(character,scope);
+          // 铁律 B：角色后台自主偷查手机严格锁定该角色显式绑定的用户，未绑定直接跳过，绝不读当前全局操作用户
+          const boundUserId=resolveStrictCharacterBoundUserId(character.id,"checkphone");
+          if(!boundUserId)continue;
+          const boundScope=buildReverseScopeForUser(boundUserId,null);
+          if(!boundScope||reversePhoneBusy(boundScope))continue;
+          const boundOwnerEntity=makeUserEntityId(boundUserId);
+          const session=mainPrivateSessions.find(s=>s.contactId===character.id&&resolveSessionOwnership(s).ownerUserIds.includes(boundOwnerEntity));
+          if(!session||!resolveReverseAutomation(character.id,boundScope).stealth)continue;
+          const claimed=await claimStealthReverse(character,boundScope);
           if(!claimed)continue;
           const next={...claimed,inviteSessionId:session.id};await saveReverseSession(next);
           if(disposed||!alive.current)return;
@@ -37,10 +44,9 @@ export function ReversePhoneAutomation() {
     };
     void Promise.all([hydrateKvDb(),hydrateSettingsDb(),hydrateChatStorage()]).then(()=>{ready=true;if(!disposed&&alive.current)void check();});
     const poll=()=>void check(),visible=()=>{if(document.visibilityState==="visible")poll();};
-    const reset=()=>{setRecord(null);busy.current=false;poll();};
     const cancel=bgSetInterval(poll,60000);
-    window.addEventListener(REVERSE_SETTINGS_EVENT,poll);window.addEventListener("pageshow",poll);window.addEventListener(CHAT_SCOPE_UPDATED_EVENT,reset);document.addEventListener("visibilitychange",visible);
-    return()=>{disposed=true;alive.current=false;cancel();window.removeEventListener(REVERSE_SETTINGS_EVENT,poll);window.removeEventListener("pageshow",poll);window.removeEventListener(CHAT_SCOPE_UPDATED_EVENT,reset);document.removeEventListener("visibilitychange",visible);};
+    window.addEventListener(REVERSE_SETTINGS_EVENT,poll);window.addEventListener("settings-bindings-updated",poll);window.addEventListener("pageshow",poll);document.addEventListener("visibilitychange",visible);
+    return()=>{disposed=true;alive.current=false;cancel();window.removeEventListener(REVERSE_SETTINGS_EVENT,poll);window.removeEventListener("settings-bindings-updated",poll);window.removeEventListener("pageshow",poll);document.removeEventListener("visibilitychange",visible);};
   },[]);
   async function finished(value:ReverseSession) {
     try {

@@ -115,6 +115,7 @@ import {
     resolveRealShopProductForCharacterShare,
 } from "@/lib/shop-chat-share";
 import { earn as earnRealAccount } from "@/lib/account-settlement";
+import { settleAllExpiredPendingMoney } from "@/lib/money-expiry-settlement";
 import {
     acceptUnifiedTx,
     claimGroupRedPacket as claimRealGroupRedPacket,
@@ -2366,6 +2367,15 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
         setEditingOfflineContent("");
         setOfflineTurns(loadChatOfflineTurns(session.id));
 
+        // 进入聊天室时惰性结算超 24h 未领红包/转账并同步当前会话消息卡片状态
+        if (!inspection) {
+            try {
+                settleAllExpiredPendingMoney({ sessionId: session.id });
+            } catch (err) {
+                console.warn("[ChatRoom] settleAllExpiredPendingMoney failed:", err);
+            }
+        }
+
         // Prewarm sticker cache for all relevant characters, then load messages
         const allMsgs = loadChatMessages(session.id);
         const inspectionMessages = inspection ? allMsgs.filter(message => ["user", "assistant"].includes(message.role) && !message.isRetracted && !["tool_call", "tool_result", "memory_write_request"].includes(message.mediaType ?? "")).slice(-20) : allMsgs;
@@ -2847,7 +2857,13 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
         let nextBaseMediaData = targetMsg.mediaData;
         const senderUserAccountId = resolveRoomEffectiveUserAccountId(targetMsg.senderEntityId || currentUserId);
         if (charAccountId && (actionType === "accept_red_packet" || actionType === "accept_transfer")) {
-            let settled = accountTxId ? acceptUnifiedTx(accountTxId, charAccountId) : { ok: false };
+            let settled: { ok: boolean; expired?: boolean } = accountTxId ? acceptUnifiedTx(accountTxId, charAccountId) : { ok: false };
+            if (!settled.ok && settled.expired) {
+                const expiredData = { ...targetMsg.mediaData, status: "expired" as const };
+                updateMessageMediaData(targetMsg.id, expiredData);
+                setMessages(prev => prev.map(m => m.id === targetMsg.id ? { ...m, mediaData: expiredData } : m));
+                return;
+            }
             if (!settled.ok) {
                 settled = resolvePendingTxByFallback({
                     fromAccountId: senderUserAccountId,
@@ -2856,6 +2872,12 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                     amount: rawAmt,
                     accept: true,
                 });
+                if (!settled.ok && settled.expired) {
+                    const expiredData = { ...targetMsg.mediaData, status: "expired" as const };
+                    updateMessageMediaData(targetMsg.id, expiredData);
+                    setMessages(prev => prev.map(m => m.id === targetMsg.id ? { ...m, mediaData: expiredData } : m));
+                    return;
+                }
             }
             if (!settled.ok && !accountTxId && rawAmt > 0) {
                 // 兼容历史旧消息（账本里没有在途记录时补记角色入账）
@@ -2973,7 +2995,7 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                 });
                 if (!claimRes.ok) {
                     if (claimRes.expired) {
-                        const expiredData = { ...targetMsg.mediaData, status: "declined" as const };
+                        const expiredData = { ...targetMsg.mediaData, status: "expired" as const };
                         updateMessageMediaData(targetMsg.id, expiredData);
                         setMessages(prev => prev.map(m => m.id === targetMsg.id ? { ...m, mediaData: expiredData } : m));
                     } else if (claimRes.exhausted) {
@@ -3023,8 +3045,8 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
         }
     };
 
-    // 转账：按 ownerName 匹配发送人，且验证 claimerName === recipientName
-    const handleGroupTransferAction = (action: "accept" | "decline", claimerName: string, ownerName?: string) => {
+    // 转账：按 ownerName 匹配发送人，且验证 claimerName === recipientName，并同步核销统一账本防重退/漏入账
+    const handleGroupTransferAction = (action: "accept" | "decline", claimerName: string, ownerName?: string, claimerCharacterId?: string) => {
         const freshMessages = loadChatMessages(session.id);
         const targetMsg = [...freshMessages].reverse().find(m => {
             if (m.mediaType !== "transfer" || m.mediaData?.status !== "pending") return false;
@@ -3038,14 +3060,40 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
         if (recipient && recipient !== claimerName) return; // 非收款人，操作无效
         const owner = ownerName || targetMsg.mediaData?.senderName || getMsgSender(targetMsg);
         const ownerDisplay = owner === (userIdentity?.name) ? "你" : owner;
-        const newStatus = action === "accept" ? "received" as const : "declined" as const;
-        const refundData = action === "decline" && targetMsg.role === "user"
-            ? refundOutgoingMoneyMessage(targetMsg, "转账退回")
-            : targetMsg.mediaData;
-        const updatedData = { ...refundData, status: newStatus };
+        const isAccept = action === "accept";
+        const accountTxId = targetMsg.mediaData?.accountTxId;
+        const resolvedCharId = claimerCharacterId
+            || (targetMsg.mediaData?.recipientId && !targetMsg.mediaData.recipientId.startsWith("user:") ? targetMsg.mediaData.recipientId : undefined)
+            || groupCharacters.find(c => c.name === claimerName)?.id;
+        const receiverAccountId = resolvedCharId ? getCharAccountId(resolvedCharId) : null;
+
+        let nextBaseMediaData = targetMsg.mediaData;
+        if (accountTxId && receiverAccountId) {
+            if (isAccept) {
+                const res = acceptUnifiedTx(accountTxId, receiverAccountId);
+                if (!res.ok) {
+                    if (res.expired) {
+                        const expiredData = { ...targetMsg.mediaData, status: "expired" as const };
+                        updateMessageMediaData(targetMsg.id, expiredData);
+                        setMessages(prev => prev.map(m => m.id === targetMsg.id ? { ...m, mediaData: expiredData } : m));
+                    }
+                    return;
+                }
+            } else {
+                const res = declineUnifiedTx(accountTxId, receiverAccountId);
+                if (res.ok) {
+                    nextBaseMediaData = { ...targetMsg.mediaData, walletRefundTransactionId: `acct_refund_${accountTxId}` };
+                }
+            }
+        } else if (!isAccept && targetMsg.role === "user" && !accountTxId) {
+            // 仅兼容历史无 accountTxId 的旧式群转账退款（有 accountTxId 的已由 declineUnifiedTx 原路退回，严禁双倍退款）
+            nextBaseMediaData = refundOutgoingMoneyMessage(targetMsg, "转账退回");
+        }
+
+        const newStatus = isAccept ? "received" as const : "declined" as const;
+        const updatedData = { ...nextBaseMediaData, status: newStatus };
         updateMessageMediaData(targetMsg.id, updatedData);
         setMessages(prev => prev.map(m => m.id === targetMsg.id ? { ...m, mediaData: updatedData } : m));
-        const isAccept = action === "accept";
         const sysText = isAccept
             ? `${claimerName}领取了${ownerDisplay}的转账`
             : `${claimerName}退回了${ownerDisplay}的转账`;
@@ -3378,7 +3426,7 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                     flushPendingPersistItems(true);
                     const claimer = part.mediaData?.claimer || r.characterName;
                     const owner = part.mediaData?.owner;
-                    handleGroupTransferAction("accept", claimer, owner);
+                    handleGroupTransferAction("accept", claimer, owner, claimer === r.characterName ? r.characterId : undefined);
                     continue;
                 }
                 if (part.mediaType === "decline_transfer") {
@@ -3386,7 +3434,7 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                     flushPendingPersistItems(true);
                     const claimer = part.mediaData?.claimer || r.characterName;
                     const owner = part.mediaData?.owner;
-                    handleGroupTransferAction("decline", claimer, owner);
+                    handleGroupTransferAction("decline", claimer, owner, claimer === r.characterName ? r.characterId : undefined);
                     continue;
                 }
                 if (part.mediaType === "accept_payment_request") {
@@ -3476,6 +3524,39 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                         senderName: part.mediaData?.senderName || r.characterName,
                         ...(poolRes.ok && poolRes.tx
                             ? { accountTxId: poolRes.tx.id, walletTransactionId: poolRes.tx.id }
+                            : { walletTransactionId: "story_only" }),
+                    };
+                }
+                // 群聊 AI 发定向转账：走统一在途账本（24h 未收自动退回发送角色，校验未通过标为 story_only 防止凭空生钱）
+                if (part.mediaType === "transfer") {
+                    const rawAmount = Math.round(Number(part.mediaData?.amount ?? 0));
+                    const recipientName = part.mediaData?.recipientName?.trim();
+                    const matchedChar = recipientName ? groupCharacters.find(c => c.name === recipientName) : undefined;
+                    const matchedUser = !matchedChar && recipientName
+                        ? Array.from(groupUserMap.values()).find(u => u.name === recipientName)
+                        : (!matchedChar && (!recipientName || recipientName === userIdentity?.name || recipientName === "你")
+                            ? { ownerUserId: currentUserId || "", name: userIdentity?.name || "你" }
+                            : undefined);
+                    const toAccountId = matchedChar
+                        ? getCharAccountId(matchedChar.id)
+                        : (matchedUser?.ownerUserId ? resolveRoomEffectiveUserAccountId(matchedUser.ownerUserId) : null);
+                    const trRes = rawAmount > 0 && toAccountId
+                        ? sendRealTransfer({
+                            fromAccountId: getCharAccountId(r.characterId),
+                            toAccountId,
+                            amount: rawAmount,
+                            note: part.mediaData?.label,
+                            requireAcceptance: true,
+                        })
+                        : { ok: false };
+                    effectivePartMediaData = {
+                        ...part.mediaData,
+                        ...(rawAmount > 0 ? { amount: rawAmount } : {}),
+                        senderName: part.mediaData?.senderName || r.characterName,
+                        ...(matchedChar ? { recipientId: matchedChar.id, recipientName: matchedChar.name } : {}),
+                        ...(matchedUser?.ownerUserId ? { recipientId: makeRoomUserEntityId(matchedUser.ownerUserId), recipientName: matchedUser.name } : {}),
+                        ...(trRes.ok && trRes.tx
+                            ? { accountTxId: trRes.tx.id, walletTransactionId: trRes.tx.id }
                             : { walletTransactionId: "story_only" }),
                     };
                 }
@@ -3929,6 +4010,7 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                     const res = validateAndApplyAiProposal({
                         kind: "propose_subcard_to_user",
                         charAccountId: charAcctId,
+                        targetUserAccountId: targetUserAcctId,
                         monthlyLimit: prop.monthlyLimit,
                         singleLimit: prop.singleLimit,
                         note: prop.note,
@@ -3940,6 +4022,7 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                     const res = validateAndApplyAiProposal({
                         kind: "request_user_payment",
                         charAccountId: charAcctId,
+                        targetUserAccountId: targetUserAcctId,
                         amount: prop.amount,
                         requestKind: prop.requestKind,
                         title: prop.title,
@@ -4240,11 +4323,14 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
             // 真实账户系统：AI 发出的红包/转账/代付请求/借条须经代码严格校验，不合理则纯剧情不动钱
             if (!session.isGroup && session.contactId && (p.mediaType === "red_packet" || p.mediaType === "transfer" || p.mediaType === "payment_request" || p.mediaType === "iou")) {
                 const charAcctId = getCharAccountId(session.contactId);
+                const sessOwnerEntityId = resolveSessionTargetOwnerEntityId(session);
+                const targetUserAcctId = sessOwnerEntityId ? resolveEffectiveUserAccountId(sessOwnerEntityId) : activeUserAccountId;
                 const rawAmount = Math.round(Number(p.mediaData?.amount ?? 0));
                 if (p.mediaType === "red_packet") {
                     const checked = validateAndApplyAiProposal({
                         kind: "red_packet_to_user",
                         charAccountId: charAcctId,
+                        targetUserAccountId: targetUserAcctId,
                         amount: rawAmount,
                         note: p.mediaData?.label,
                     });
@@ -4263,6 +4349,7 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                     const checked = validateAndApplyAiProposal({
                         kind: "transfer_to_user",
                         charAccountId: charAcctId,
+                        targetUserAccountId: targetUserAcctId,
                         amount: rawAmount,
                         note: p.mediaData?.label,
                     });
@@ -4281,6 +4368,7 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                     validateAndApplyAiProposal({
                         kind: "request_user_payment",
                         charAccountId: charAcctId,
+                        targetUserAccountId: targetUserAcctId,
                         amount: rawAmount,
                         requestKind: "pay_for_me",
                         title: p.mediaData?.paymentRequestItemsText?.slice(0, 24) || "代付请求",
@@ -4294,6 +4382,7 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                     const checked = validateAndApplyAiProposal({
                         kind: "propose_iou",
                         charAccountId: charAcctId,
+                        targetUserAccountId: targetUserAcctId,
                         direction: isCharLending ? "char_lends" : "char_borrows",
                         amount: rawAmount,
                         annualRate: p.mediaData?.iouAnnualRate ?? 0,
@@ -5066,6 +5155,11 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
             const res = acceptUnifiedTx(data.accountTxId, activeUserAccountId);
             if (!res.ok) {
                 showChatToast(res.error || "该笔款项已处理或已超时退回");
+                if (res.expired) {
+                    const expiredData = { ...data, status: "expired" as const };
+                    updateMessageMediaData(msg.id, expiredData);
+                    return { ...msg, mediaData: expiredData };
+                }
                 return msg;
             }
             const updatedData = {

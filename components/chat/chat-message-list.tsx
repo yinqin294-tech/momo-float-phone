@@ -372,9 +372,10 @@ export function ChatMessageList({ defaultAppearance = false, inspection, onClose
                                 && (!keyword || (mascotSettings.nickname || "AI助手").toLowerCase().includes(keyword));
                             const regularItems = [...sessions]
                             .filter(s => {
-                                if (!sessionMatchesChatScope(s, chatScope)) return false;
-                                // Render the same allow-list the inspection engine reads, before applying ordinary list filters.
+                                // Render the same allow-list the inspection engine reads, before applying ordinary list filters
+                                // (and independent of the foreground active user's chatScope for background stealth inspection).
                                 if (inspectionSessionIds) return !s.isGroup && inspectionSessionIds.has(s.id);
+                                if (!sessionMatchesChatScope(s, chatScope)) return false;
                                 const isUserPeer = s.peerKind === "user" || s.contactId.startsWith("user:");
                                 if (!(s.isGroup || isUserPeer || contactIds.has(s.contactId))) return false;
                                 // 阶段 B2 多用户隔离：当前操作用户只看到自己是参与方的单聊和群聊（旧会话按默认绑定用户兜底）

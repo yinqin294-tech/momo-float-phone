@@ -5,8 +5,8 @@ import { loadMediaBlob } from "./media-cache-storage";
 import { assertReverseScope, resolveReversePermissions } from "./reverse-phone-storage";
 import type { ReverseScope } from "./reverse-phone-types";
 
-export async function reverseAllowedFavorites(characterId: string, scope: ReverseScope): Promise<FavoriteItem[]> {
-  assertReverseScope(scope);
+export async function reverseAllowedFavorites(characterId: string, scope: ReverseScope, options?: { background?: boolean }): Promise<FavoriteItem[]> {
+  assertReverseScope(scope, { background: options?.background, characterId });
   const p = resolveReversePermissions(characterId, scope);
   if (p.modes.favorites !== "open") return [];
   const targets = new Set(p.chat.targets ?? getCharacterWorldGroup(characterId)?.memberIds ?? [characterId]);

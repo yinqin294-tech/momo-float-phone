@@ -97,10 +97,26 @@ function buildTxOwnershipFields(fromAccountId: string, toAccountId: string): {
 export type SendTransactionResult = {
   ok: boolean;
   error?: string;
+  expired?: boolean;
   tx?: UnifiedTransaction;
   senderCashAfter?: number;
   receiverCashAfter?: number;
 };
+
+/** 判断在途红包/转账是否已超 24 小时（兼容历史无 expiresAt 的待领转账）。 */
+export function isPendingTxExpired(
+  tx: Pick<UnifiedTransaction, "type" | "status" | "expiresAt" | "createdAt">,
+  nowMs: number = Date.now(),
+): boolean {
+  if (tx.status !== "pending") return false;
+  if (tx.type !== "red_packet" && tx.type !== "transfer") return false;
+  if (tx.expiresAt) {
+    const expMs = Date.parse(tx.expiresAt);
+    if (Number.isFinite(expMs)) return expMs <= nowMs;
+  }
+  const createdMs = Date.parse(tx.createdAt);
+  return Number.isFinite(createdMs) && createdMs + RED_PACKET_EXPIRE_MS <= nowMs;
+}
 
 /**
  * 发起转账：
@@ -174,7 +190,8 @@ export function sendTransfer(params: {
   const needsAccept = isUserToUser
     ? true
     : (params.requireAcceptance ?? (fromParsed.kind !== "user" && toParsed.kind === "user"));
-  const expiresAt = isUserToUser ? new Date(nowMs + RED_PACKET_EXPIRE_MS).toISOString() : undefined;
+  // 所有待领取转账（单聊/群聊、用户↔角色、用户↔用户）统一 24 小时有效期，超时自动退回发起方
+  const expiresAt = needsAccept ? new Date(nowMs + RED_PACKET_EXPIRE_MS).toISOString() : undefined;
   const txOwnership = buildTxOwnershipFields(fromHot.id, toHot.id);
   const settlementChannel: "wallet" | "bank_card" = fundingSource === "bank_card" ? "bank_card" : "wallet";
 
@@ -416,7 +433,7 @@ export function sendRedPacket(params: {
     { immediate: true },
   );
 
-  if (toHot.id === USER_ACCOUNT_ID) {
+  if (parseAccountId(toHot.id).kind === "user") {
     emitAccountNotice({
       accountId: toHot.id,
       title: "收到一个红包",
@@ -906,11 +923,16 @@ export function acceptUnifiedTx(txId: string, receiverAccountId: string): SendTr
   if (tx.toAccountId !== receiverAccountId) return { ok: false, error: "你不是该笔交易的收款方。" };
   if (tx.status !== "pending") return { ok: false, error: "该交易已处理或已过期。" };
 
-  const nowIso = new Date().toISOString();
-  if ((tx.type === "red_packet" || tx.type === "transfer") && tx.expiresAt && tx.expiresAt <= nowIso) {
-    // 触发发起方惰性退回，防止过期红包/用户间在途转账被领取
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  if (isPendingTxExpired(tx, nowMs)) {
+    // 触发发起方惰性退回，防止过期红包/待领转账被领取
     settleAccountLazily(tx.fromAccountId);
-    return { ok: false, error: tx.type === "red_packet" ? "该红包已超过 24 小时并自动退回。" : "该笔转账已超过 24 小时并自动退回。" };
+    return {
+      ok: false,
+      expired: true,
+      error: tx.type === "red_packet" ? "该红包已超过 24 小时并自动退回。" : "该笔转账已超过 24 小时并自动退回。",
+    };
   }
 
   const senderHot = settleAccountLazily(tx.fromAccountId);
@@ -1094,6 +1116,30 @@ export function resolvePendingTxByFallback(params: {
 export function findUnifiedTxByMessageId(accountId: string, messageId: string): UnifiedTransaction | undefined {
   const hot = loadAccountHot(accountId);
   return hot?.pendingTxs.find(tx => tx.messageId === messageId);
+}
+
+/** 查询单笔在途交易的最新状态（单聊红包/转账与群聊转账通用；若已超 24h 会惰性触发发起方退回）。 */
+export function getUnifiedTxById(txId: string, preferredAccountId?: string): UnifiedTransaction | undefined {
+  if (!txId) return undefined;
+  let found: UnifiedTransaction | undefined;
+  if (preferredAccountId) {
+    found = loadAccountHot(preferredAccountId)?.pendingTxs.find(item => item.id === txId);
+  }
+  if (!found) {
+    for (const acctId of listAllAccountIds()) {
+      const hit = loadAccountHot(acctId)?.pendingTxs.find(item => item.id === txId);
+      if (hit) {
+        found = hit;
+        break;
+      }
+    }
+  }
+  if (!found) return undefined;
+  if (isPendingTxExpired(found, Date.now())) {
+    const settled = settleAccountLazily(found.fromAccountId);
+    return settled.pendingTxs.find(item => item.id === txId) ?? { ...found, status: "expired_refund" };
+  }
+  return found;
 }
 
 // ── 副卡管理与 payByCard ─────────────────────────────
@@ -1817,6 +1863,7 @@ export type AiMoneyProposal =
   | {
       kind: "transfer_to_user";
       charAccountId: string;
+      targetUserAccountId?: string;
       amount: number;
       note?: string;
       messageId?: string;
@@ -1824,6 +1871,7 @@ export type AiMoneyProposal =
   | {
       kind: "red_packet_to_user";
       charAccountId: string;
+      targetUserAccountId?: string;
       amount: number;
       note?: string;
       messageId?: string;
@@ -1831,6 +1879,7 @@ export type AiMoneyProposal =
   | {
       kind: "gift_to_user";
       charAccountId: string;
+      targetUserAccountId?: string;
       amount: number;
       giftName: string;
       note?: string;
@@ -1839,6 +1888,7 @@ export type AiMoneyProposal =
   | {
       kind: "propose_subcard_to_user";
       charAccountId: string;
+      targetUserAccountId?: string;
       monthlyLimit: number;
       singleLimit: number;
       note?: string;
@@ -1846,6 +1896,7 @@ export type AiMoneyProposal =
   | {
       kind: "request_user_payment";
       charAccountId: string;
+      targetUserAccountId?: string;
       amount: number;
       requestKind: UserPaymentRequest["kind"];
       title: string;
@@ -1864,6 +1915,7 @@ export type AiMoneyProposal =
   | {
       kind: "propose_iou";
       charAccountId: string;
+      targetUserAccountId?: string;
       /** "char_lends" = 角色借钱给用户；"char_borrows" = 角色向用户借钱 */
       direction: "char_lends" | "char_borrows";
       amount: number;
@@ -1969,6 +2021,7 @@ export function validateAndApplyAiProposal(proposal: AiMoneyProposal): AiProposa
       kind: proposal.requestKind,
       title: proposal.title,
       note: proposal.note,
+      targetUserAccountId: proposal.targetUserAccountId,
     });
     return created.ok
       ? { applied: true, treatedAsStoryOnly: false, request: created.request }
@@ -1983,7 +2036,7 @@ export function validateAndApplyAiProposal(proposal: AiMoneyProposal): AiProposa
     if (monthlyLimit <= 0 || monthlyLimit > ceiling) {
       return { applied: false, treatedAsStoryOnly: true, reason: "副卡提议额度超出角色财务量级" };
     }
-    const targetUserEntity = getActiveUserEntityId();
+    const targetUserEntity = proposal.targetUserAccountId || getActiveUserEntityId();
     const targetUserAcctId = resolveEffectiveUserAccountId(targetUserEntity);
     const userHot = ensureAccountInitialized(targetUserAcctId);
     const res = proposeSubCard({
@@ -2027,7 +2080,7 @@ export function validateAndApplyAiProposal(proposal: AiMoneyProposal): AiProposa
   if (proposal.kind === "propose_iou") {
     const iouAmt = toPositiveInt(proposal.amount);
     if (iouAmt <= 0) return { applied: false, treatedAsStoryOnly: true, reason: "借条金额不合法" };
-    const targetUserAcctId = resolveEffectiveUserAccountId(getActiveUserEntityId());
+    const targetUserAcctId = resolveEffectiveUserAccountId(proposal.targetUserAccountId || getActiveUserEntityId());
     if (proposal.direction === "char_lends") {
       const lim = checkCharAiProposalLimits(charHot, iouAmt, todayIso);
       if (!lim.ok) return { applied: false, treatedAsStoryOnly: true, reason: lim.reason };
@@ -2140,7 +2193,8 @@ export function validateAndApplyAiProposal(proposal: AiMoneyProposal): AiProposa
 
   // ── 常规现金花销与转账红包礼物提议（支持多用户隔离 + 大额转账自动路由日常/普通活期卡） ──
   const amount = toPositiveInt(proposal.amount);
-  const targetUserAcctId = resolveEffectiveUserAccountId(getActiveUserEntityId()) || USER_ACCOUNT_ID;
+  const explicitTarget = "targetUserAccountId" in proposal ? proposal.targetUserAccountId : undefined;
+  const targetUserAcctId = resolveEffectiveUserAccountId(explicitTarget || getActiveUserEntityId()) || USER_ACCOUNT_ID;
 
   if (proposal.kind === "transfer_to_user") {
     const largeThreshold = loadFinanceGlobalSettings().largeTransferThreshold || 5000;

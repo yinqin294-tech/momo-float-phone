@@ -15,6 +15,7 @@ import { sendTransfer } from "./account-transactions";
 import { getCharAccountId, USER_ACCOUNT_ID } from "./account-types";
 import { settleFinanceLazily } from "./finance-bank-engine";
 import { getBankCardDisplayName, isPrivateStashCard, loadFinanceGlobalSettings } from "./finance-storage";
+import { resolveSessionOwnership } from "./data-access";
 import { dedupeEntityIds, makeCharEntityId, makeUserEntityId } from "./entity-id";
 import type { ShopOrder, ShopOrderItem } from "./shop-types";
 import { buildShoppingShippingTimeline } from "./shopping-payment-request";
@@ -321,34 +322,45 @@ export async function debitReverseCharacter(characterId: string, amount: number,
     throw new Error(payRes.error || "角色可用资产不足，本次未扣款。");
   }
 }
+function sessionMatchesReverseUserScope(session: ChatSession, scope: ReverseScope): boolean {
+  if ((session.chatAccountId || null) !== scope.chatAccountId) return false;
+  if (scope.chatAccountId) return true;
+  if (!scope.identityId) return false;
+  const ownerEntity = makeUserEntityId(scope.identityId);
+  const owners = resolveSessionOwnership(session).ownerUserIds;
+  return owners.includes(ownerEntity);
+}
 export function reverseAllowedSessions(characterId: string, scope: ReverseScope): ChatSession[] {
   const permissions = resolveReversePermissions(characterId, scope);
   const world = getCharacterWorldGroup(characterId);
   const targets = new Set(permissions.chat.targets ?? world?.memberIds ?? [characterId]);
   const characters = new Set(loadCharacters().map(character => character.id));
-  return loadChatSessions().filter(session => !session.isGroup && (session.chatAccountId || null) === scope.chatAccountId
+  return loadChatSessions().filter(session => !session.isGroup
+    && sessionMatchesReverseUserScope(session, scope)
     && targets.has(session.contactId) && characters.has(session.contactId));
 }
-function permittedSession(characterId: string, scope: ReverseScope, sessionId: string) {
-  assertReverseScope(scope);
+function permittedSession(characterId: string, scope: ReverseScope, sessionId: string, background = false) {
+  assertReverseScope(scope, { background, characterId });
   const session = reverseAllowedSessions(characterId, scope).find(item => item.id === sessionId);
   if (!session || resolveReversePermissions(characterId, scope).modes.chat !== "open") throw new Error("这个会话当前不允许查看。");
   return session;
 }
-export async function sendReverseMessage(character: Character, scope: ReverseScope, sessionId: string, text: string, operationId: string): Promise<ChatMessage> {
-  permittedSession(character.id, scope, sessionId);
+export async function sendReverseMessage(character: Character, scope: ReverseScope, sessionId: string, text: string, operationId: string, background = false): Promise<ChatMessage> {
+  permittedSession(character.id, scope, sessionId, background);
   if (!resolveReversePermissions(character.id, scope).chat.reply) throw new Error("代回复权限已关闭。");
   const existing = loadChatMessages(sessionId).find(item => item.mediaData?.reversePhoneOperationId === operationId);
   if (existing) { await chatDb.messages.put(existing); window.dispatchEvent(new CustomEvent("chat-messages-updated", { detail: { sessionId } })); return existing; }
   if (!text.trim()) throw new Error("代回复内容为空。");
+  const senderEntityId = scope.identityId ? makeUserEntityId(scope.identityId) : undefined;
   const message = pushChatMessage({ sessionId, role: "user", senderName: scope.userName, content: text.trim(),
+    ...(senderEntityId ? { senderEntityId } : {}),
     mediaData: { reversePhoneOperationId: operationId, reversePhoneActorId: character.id } });
   await chatDb.messages.put(message);
   window.dispatchEvent(new CustomEvent("chat-messages-updated", { detail: { sessionId } }));
   return message;
 }
-export async function renameReverseContact(characterId: string, scope: ReverseScope, sessionId: string, alias: string, operationId: string) {
-  permittedSession(characterId, scope, sessionId);
+export async function renameReverseContact(characterId: string, scope: ReverseScope, sessionId: string, alias: string, operationId: string, background = false) {
+  permittedSession(characterId, scope, sessionId, background);
   if (!resolveReversePermissions(characterId, scope).chat.remark) throw new Error("修改备注权限已关闭。");
   const sessions = loadChatSessions(), session = sessions.find(item => item.id === sessionId)!;
   if (session.reversePhoneRemarkOperations?.includes(operationId)) { await chatDb.sessions.put(session); return session.alias; }
@@ -386,7 +398,7 @@ async function appendReverseTransferChatTrace(params: {
 }) {
   try {
     const targetSession = loadChatSessions().find(
-      s => !s.isGroup && s.contactId === params.character.id && (s.chatAccountId || null) === params.scope.chatAccountId,
+      s => !s.isGroup && s.contactId === params.character.id && sessionMatchesReverseUserScope(s, params.scope),
     );
     if (!targetSession) return;
     const existing = loadChatMessages(targetSession.id).find(
@@ -433,8 +445,12 @@ export async function transferReverseCharacterToUser(params: {
   operationId?: string;
   source?: "wallet" | "finance" | "chat_assets";
   enforcePermission?: boolean;
+  background?: boolean;
 }): Promise<ReverseTransferResult> {
-  assertReverseScope(params.scope);
+  assertReverseScope(params.scope, { background: params.background, characterId: params.character.id });
+  if (!params.scope.identityId) {
+    return { ok: false, error: "缺少明确的目标用户身份，已拦截转账以防串户。", channel: params.channel, amount: 0, summaryText: "" };
+  }
   const amount = toPositiveInt(params.amount);
   if (amount <= 0) {
     return { ok: false, error: "转账金额必须是正整数。", channel: params.channel, amount: 0, summaryText: "" };
@@ -586,8 +602,8 @@ export async function transferReverseCharacterToUser(params: {
   };
 }
 
-export async function topUpReverseWallet(character: Character, scope: ReverseScope, amount: number, operationId: string) {
-  assertReverseScope(scope);
+export async function topUpReverseWallet(character: Character, scope: ReverseScope, amount: number, operationId: string, background = false) {
+  assertReverseScope(scope, { background, characterId: character.id });
   const intAmount = toPositiveInt(amount);
   if (intAmount <= 0) throw new Error("转账金额无效。");
   const funds = loadReverseCharacterFundsSummary(character.id, character.name);
@@ -601,6 +617,7 @@ export async function topUpReverseWallet(character: Character, scope: ReverseSco
     operationId,
     source: "chat_assets",
     enforcePermission: true,
+    background,
   });
   if (!res.ok) throw new Error(res.error || "角色余额不足，本次未转账。");
   return res;
@@ -608,8 +625,9 @@ export async function topUpReverseWallet(character: Character, scope: ReverseSco
 export function reverseCartAmount(items: Array<{ priceLabel: string; quantityLabel: string }>) {
   return items.reduce((sum, item) => sum + cents(reverseMoney(item.priceLabel)) * Math.max(1, parseInt(item.quantityLabel.replace(/\D/g, ""), 10) || 1), 0) / 100;
 }
-export async function payReverseCart(character: Character, scope: ReverseScope, itemIds: string[], operationId: string): Promise<string> {
-  assertReverseScope(scope);
+export async function payReverseCart(character: Character, scope: ReverseScope, itemIds: string[], operationId: string, background = false): Promise<string> {
+  assertReverseScope(scope, { background, characterId: character.id });
+  if (!scope.identityId) throw new Error("缺少明确的目标用户身份，已取消代付。");
   const permissions = resolveReversePermissions(character.id, scope);
   if (permissions.modes.shopping !== "open" || !permissions.shopping.cart) throw new Error("购物车查看权限已关闭。");
 
@@ -801,8 +819,8 @@ async function settlePayment(intent: PaymentIntent, startDebit: boolean) {
   await kvUpdatePersisted(paymentKey(intent.id), () => JSON.stringify({ ...intent, done: true }));
   return true;
 }
-export async function recoverReversePayments(scope: ReverseScope, sessionId: string) {
-  assertReverseScope(scope);
+export async function recoverReversePayments(scope: ReverseScope, sessionId: string, options?: { background?: boolean; characterId?: string }) {
+  assertReverseScope(scope, options);
   const receipts: Array<{ id: string; text: string }> = [];
   for (const key of kvKeysWithPrefix(paymentKey(sessionId + ":"))) {
     const intent = readReverseJson<PaymentIntent | null>(kvGet(key), null);

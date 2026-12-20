@@ -1805,6 +1805,11 @@ export function DesktopShell({ initialThemeProfile, initialThemeAssets }: Deskto
       // 绑定界面显示的即实际生效的，消灭静默兜底
       ensureGlobalBindingDefaults();
 
+      // 打开 App 水合完成后惰性结算全站超 24h 未领红包/转账并同步聊天卡片状态
+      void import("@/lib/money-expiry-settlement")
+        .then(m => m.settleAllExpiredPendingMoney({ force: true }))
+        .catch(() => undefined);
+
       // One-time cleanup of the orphaned folder-backup handle DB. The removed
       // auto-backup feature opened (and thus created) AiPhoneBackupHandleDB on
       // every launch even though it never had a UI to select a folder.

@@ -21,25 +21,39 @@ import {
   tryAutoCoverCashFromDemand,
   tryRefundBankCardTransfer,
 } from "./account-storage";
-import type {
-  AccountEarnInput,
-  AccountHotState,
-  AccountLedgerEntry,
-  AccountLifeEffectSummary,
-  AccountMutationResult,
-  AccountPayInput,
-  DailyMealState,
-  MealSlot,
-  MealTier,
-  MonthlySummary,
-  RecurringItem,
-  RecurringItemState,
-  SubCard,
-  WealthTierTag,
+import {
+  parseAccountId,
+  type AccountEarnInput,
+  type AccountHotState,
+  type AccountLedgerEntry,
+  type AccountLifeEffectSummary,
+  type AccountMutationResult,
+  type AccountPayInput,
+  type DailyMealState,
+  type MealSlot,
+  type MealTier,
+  type MonthlySummary,
+  type RecurringItem,
+  type RecurringItemState,
+  type SubCard,
+  type UnifiedTransaction,
+  type WealthTierTag,
 } from "./account-types";
 
 const MAX_OFFLINE_BACKFILL_DAYS = 40;
 const MERGE_LEDGER_THRESHOLD = 12;
+const PENDING_TX_EXPIRE_MS = 24 * 60 * 60 * 1000;
+
+function isPendingMoneyTxExpired(tx: Pick<UnifiedTransaction, "type" | "status" | "expiresAt" | "createdAt">, nowMs: number): boolean {
+  if (tx.status !== "pending") return false;
+  if (tx.type !== "red_packet" && tx.type !== "transfer") return false;
+  if (tx.expiresAt) {
+    const expMs = Date.parse(tx.expiresAt);
+    if (Number.isFinite(expMs)) return expMs <= nowMs;
+  }
+  const createdMs = Date.parse(tx.createdAt);
+  return Number.isFinite(createdMs) && createdMs + PENDING_TX_EXPIRE_MS <= nowMs;
+}
 
 // ── 日期工具 ─────────────────────────────
 
@@ -373,7 +387,7 @@ export function pay(accountId: string, input: AccountPayInput): AccountMutationR
 }
 
 /** 预留标准入账接口（供未来工作模块发工资、兼职、退款等统一调用） */
-export function earn(accountId: string, input: AccountEarnInput): AccountMutationResult {
+export function earn(accountId: string, input: AccountEarnInput, options?: { immediate?: boolean }): AccountMutationResult {
   const amount = toPositiveInt(input.amount);
   if (amount <= 0) {
     return { ok: false, code: "INVALID_AMOUNT", error: "入账金额必须是正整数。" };
@@ -394,7 +408,7 @@ export function earn(accountId: string, input: AccountEarnInput): AccountMutatio
     ...hot,
     cash: hot.cash + amount,
     ledger: [entry, ...hot.ledger],
-  });
+  }, options?.immediate ? { immediate: true } : undefined);
   return { ok: true, entry, cashAfter: saved.cash };
 }
 
@@ -563,26 +577,33 @@ export function settleAccountLazily(accountId: string, now: Date = new Date()): 
     changed = true;
   }
 
-  // 0.5 在途红包及用户间在途转账 24 小时超时惰性退回（资金守恒）
+  // 0.5 单聊/群聊在途红包及全部待领转账 24 小时超时惰性退回（严格幂等防重 + 资金守恒 + 立即落盘）
   const normalizedSelfId = resolveStorageAccountId(accountId);
+  const nowMs = now.getTime();
   const expiredPendingTxs = hot.pendingTxs.filter(
     tx =>
-      (tx.type === "red_packet" || tx.type === "transfer")
-      && tx.status === "pending"
-      && resolveStorageAccountId(tx.fromAccountId) === normalizedSelfId
-      && tx.expiresAt
-      && tx.expiresAt <= nowIso,
+      resolveStorageAccountId(tx.fromAccountId) === normalizedSelfId
+      && isPendingMoneyTxExpired(tx, nowMs),
   );
+  let hasExpiredRefund = false;
   if (expiredPendingTxs.length > 0) {
     let refundCash = 0;
     const refundEntries: AccountLedgerEntry[] = [];
     const expiredIds = new Set<string>();
+    const existingRefundTxIds = new Set(
+      hot.ledger
+        .filter(entry => entry.txId && entry.d === "in" && (entry.c.includes("退") || entry.n.includes("退回")))
+        .map(entry => entry.txId!),
+    );
     for (const tx of expiredPendingTxs) {
       expiredIds.add(tx.id);
       const refundAmount = tx.isGroupPool
         ? Math.max(0, Math.round(tx.remainingAmount ?? 0))
         : tx.amount;
-      if (refundAmount > 0) {
+      // 幂等保护：若账本中已存在同 txId 的退回入账流水，仅更新状态绝不重复退款
+      const alreadyRefunded = existingRefundTxIds.has(tx.id);
+      if (refundAmount > 0 && !alreadyRefunded) {
+        existingRefundTxIds.add(tx.id);
         const isTransfer = tx.type === "transfer";
         const refundTitle = tx.isGroupPool
           ? `群红包余额超时退回·${tx.toName}`.slice(0, 28)
@@ -610,11 +631,19 @@ export function settleAccountLazily(accountId: string, now: Date = new Date()): 
           a: refundAmount,
           c: isTransfer ? "转账退回" : "红包退回",
           n: refundedToCard ? `${refundTitle}(退原卡)`.slice(0, 28) : refundTitle,
-          src: isTransfer ? "transfer" : "red_packet",
+          src: refundedToCard ? "bank" : (isTransfer ? "transfer" : "red_packet"),
           txId: tx.id,
           ...(tx.toEntityId ? { cp: tx.toEntityId } : {}),
           ...(tx.participantIds?.length ? { participantIds: tx.participantIds } : {}),
         });
+        if (parseAccountId(hot.id).kind === "user") {
+          emitAccountNotice({
+            accountId: hot.id,
+            title: isTransfer ? "转账超时已退回" : "红包超时已退回",
+            message: `${refundTitle} ${formatCnyInt(refundAmount)}${refundedToCard ? "（已退回原银行卡）" : "（已退回钱包）"}`,
+            kind: "income",
+          });
+        }
       }
       // 同步把收款方热态里的该笔在途交易标为 expired_refund（群拼手气红包的 group: 虚拟目标不创建账户）
       if (!tx.isGroupPool && !tx.toAccountId.startsWith("group:")) {
@@ -623,10 +652,17 @@ export function settleAccountLazily(accountId: string, now: Date = new Date()): 
           const nextReceiverTxs = receiverHot.pendingTxs.map(item =>
             item.id === tx.id ? { ...item, status: "expired_refund" as const, resolvedAt: nowIso } : item,
           );
-          saveAccountHot({ ...receiverHot, pendingTxs: nextReceiverTxs });
+          saveAccountHot({ ...receiverHot, pendingTxs: nextReceiverTxs }, { immediate: true });
         }
       }
     }
+    const updatedSenderLedger = hot.ledger.map(entry => {
+      if (!entry.txId || !expiredIds.has(entry.txId)) return entry;
+      if (entry.n.includes("（待领）")) {
+        return { ...entry, n: entry.n.replace("（待领）", "（已退回）").slice(0, 28) };
+      }
+      return entry;
+    });
     hot = {
       ...hot,
       cash: hot.cash + refundCash,
@@ -640,8 +676,9 @@ export function settleAccountLazily(accountId: string, now: Date = new Date()): 
             }
           : tx,
       ),
-      ledger: [...refundEntries, ...hot.ledger],
+      ledger: [...refundEntries, ...updatedSenderLedger],
     };
+    hasExpiredRefund = true;
     changed = true;
   }
 
@@ -1015,7 +1052,7 @@ export function settleAccountLazily(accountId: string, now: Date = new Date()): 
     changed = true;
   }
 
-  const finalHot = changed ? saveAccountHot(hot) : hot;
+  const finalHot = changed ? saveAccountHot(hot, hasExpiredRefund ? { immediate: true } : undefined) : hot;
   triggerFinanceLazySettlement(accountId, now);
   return loadAccountHot(accountId) ?? finalHot;
 }

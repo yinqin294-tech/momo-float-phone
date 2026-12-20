@@ -29,7 +29,7 @@ import { getProductSwatch } from "@/lib/shop-storage";
 import type { ShopProductShareSnapshot } from "@/lib/shop-types";
 import { USER_ACCOUNT_ID } from "@/lib/account-types";
 import { resolveEffectiveUserAccountId, resolveStorageAccountId } from "@/lib/account-storage";
-import { claimGroupRedPacket, getGroupRedPacketTx } from "@/lib/account-transactions";
+import { claimGroupRedPacket, getGroupRedPacketTx, getUnifiedTxById } from "@/lib/account-transactions";
 import { getActiveChatActor } from "@/lib/chat-scope-storage";
 import { confirmIouProposal, forgiveIouContract } from "@/lib/finance-bank-engine";
 import { retryChatGeneratedImage } from "@/lib/generated-image-retry";
@@ -1041,13 +1041,15 @@ function RedPacketBubble({ msg, charName, userName, currentUserAccountId, groupS
 }) {
     const d = msg.mediaData;
     const poolTx = d?.accountTxId ? getGroupRedPacketTx(d.accountTxId) : undefined;
+    const singleTx = !poolTx && d?.accountTxId ? getUnifiedTxById(d.accountTxId) : undefined;
     const isPoolExpired = poolTx?.status === "expired_refund";
-    const isDeclined = d?.status === "declined" || isPoolExpired;
+    const isExpired = d?.status === "expired" || isPoolExpired || singleTx?.status === "expired_refund";
+    const isDeclined = d?.status === "declined" || singleTx?.status === "declined" || isExpired;
     const claimedBy = d?.claimedBy || [];
     const claimedAmounts = d?.claimedAmounts || {};
     const totalRecipients = poolTx?.totalCount || d?.count || 1;
     const claimedCount = poolTx ? Math.max(poolTx.claimedCount ?? 0, claimedBy.length) : claimedBy.length;
-    const allClaimed = d?.status === "opened" || poolTx?.status === "completed" || claimedCount >= totalRecipients;
+    const allClaimed = d?.status === "opened" || poolTx?.status === "completed" || singleTx?.status === "completed" || claimedCount >= totalRecipients;
     const isDone = allClaimed || isDeclined;
     const activeAcctId = currentUserAccountId || resolveEffectiveUserAccountId(getActiveChatActor().ownerUserId);
     const selfStorageAcctId = resolveStorageAccountId(activeAcctId);
@@ -1076,7 +1078,7 @@ function RedPacketBubble({ msg, charName, userName, currentUserAccountId, groupS
                     )}
                     {isDeclined && (
                         <div className="ts-12 mt-1 ui-text-white-70">
-                            {isPoolExpired ? "已超24h退回余款" : "已退回"}
+                            {isPoolExpired ? "已过期已退回余款" : isExpired ? "已过期已退回" : "已退回"}
                         </div>
                     )}
                 </div>
@@ -1098,8 +1100,10 @@ function TransferBubble({ msg, charName, userName, onShowDetail }: {
     onShowDetail?: (msg: ChatMessage) => void;
 }) {
     const d = msg.mediaData;
-    const isReceived = d?.status === "received";
-    const isDeclined = d?.status === "declined";
+    const unifiedTx = d?.accountTxId ? getUnifiedTxById(d.accountTxId) : undefined;
+    const isExpired = d?.status === "expired" || unifiedTx?.status === "expired_refund";
+    const isReceived = d?.status === "received" || unifiedTx?.status === "completed";
+    const isDeclined = d?.status === "declined" || unifiedTx?.status === "declined" || isExpired;
 
     const bgClass = isDeclined
         ? "bg-declined-gradient"
@@ -1126,7 +1130,7 @@ function TransferBubble({ msg, charName, userName, onShowDetail }: {
             >
                 <span>微信转账</span>
                 {isReceived && <span>已收款</span>}
-                {isDeclined && <span>已退回</span>}
+                {isDeclined && <span>{isExpired ? "已过期已退回" : "已退回"}</span>}
             </div>
         </div>
     );
@@ -2097,22 +2101,24 @@ export function MediaDetailModal({ msg, userName, isFromSelf, currentUserAccount
     const activeAcctId = currentUserAccountId || resolveEffectiveUserAccountId(getActiveChatActor().ownerUserId);
     const selfStorageAcctId = resolveStorageAccountId(activeAcctId);
 
-    // ── Red packet state ──
+    // ── Red packet & transfer unified ledger state ──
     const groupPoolTx = isRedPacket && d?.accountTxId ? getGroupRedPacketTx(d.accountTxId) : undefined;
+    const unifiedTx = !groupPoolTx && (isRedPacket || isTransfer) && d?.accountTxId ? getUnifiedTxById(d.accountTxId) : undefined;
     const isGroupPool = Boolean(groupPoolTx?.isGroupPool);
     const isPoolExpired = Boolean(groupPoolTx && groupPoolTx.status === "expired_refund");
+    const isExpired = d?.status === "expired" || isPoolExpired || unifiedTx?.status === "expired_refund";
     const claimedBy = d?.claimedBy || [];
     const claimedAmounts = d?.claimedAmounts || {};
     const totalRecipients = groupPoolTx?.totalCount || d?.count || 1;
     const claimedCount = groupPoolTx ? Math.max(groupPoolTx.claimedCount ?? 0, claimedBy.length) : claimedBy.length;
-    const allClaimed = d?.status === "opened" || groupPoolTx?.status === "completed" || claimedCount >= totalRecipients;
+    const allClaimed = d?.status === "opened" || groupPoolTx?.status === "completed" || (isRedPacket && unifiedTx?.status === "completed") || claimedCount >= totalRecipients;
     const poolSelfShare = groupPoolTx?.claimedMap && Object.prototype.hasOwnProperty.call(groupPoolTx.claimedMap, selfStorageAcctId)
         ? groupPoolTx.claimedMap[selfStorageAcctId]
         : undefined;
     const alreadyClaimed = isGroupPool ? poolSelfShare !== undefined : claimedBy.includes(userName);
     const userShare = isGroupPool ? poolSelfShare : claimedAmounts[userName];
-    const isDeclined = d?.status === "declined" || isPoolExpired;
-    const isReceived = d?.status === "received";
+    const isDeclined = d?.status === "declined" || unifiedTx?.status === "declined" || isExpired;
+    const isReceived = d?.status === "received" || (isTransfer && unifiedTx?.status === "completed");
     const isPaid = d?.status === "paid";
 
     // ── Transfer state ──
@@ -2149,7 +2155,7 @@ export function MediaDetailModal({ msg, userName, isFromSelf, currentUserAccount
             });
             if (!claimRes.ok) {
                 if (claimRes.expired) {
-                    const expiredData = { ...d, status: "declined" as const };
+                    const expiredData = { ...d, status: "expired" as const };
                     updateMessageMediaData(msg.id, expiredData);
                 } else if (claimRes.exhausted) {
                     const doneData = { ...d, status: "opened" as const };
@@ -2173,6 +2179,20 @@ export function MediaDetailModal({ msg, userName, isFromSelf, currentUserAccount
             onAccept({ ...msg, mediaData: updatedData }, `${userName}领取了${senderDisplay}的红包，金额:${share}元`, "accept_red_packet");
             return;
         }
+        // 单聊红包领取前先核验账本最新状态，防止已超 24h 退回后被乐观标记为已领
+        if (d?.accountTxId) {
+            const latestTx = getUnifiedTxById(d.accountTxId);
+            if (latestTx?.status === "expired_refund") {
+                updateMessageMediaStatus(msg.id, "expired");
+                setPaymentError("该红包已超过 24 小时并自动退回发送者。");
+                return;
+            }
+            if (latestTx && latestTx.status !== "pending") {
+                updateMessageMediaStatus(msg.id, latestTx.status === "completed" ? "opened" : "declined");
+                setPaymentError("该红包已处理。");
+                return;
+            }
+        }
         const share = totalRecipients > 1 ? calcLegacyShare() : (d?.amount || 0);
         const newClaimedBy = [...claimedBy, userName];
         const newClaimedAmounts = { ...claimedAmounts, [userName]: share };
@@ -2190,6 +2210,20 @@ export function MediaDetailModal({ msg, userName, isFromSelf, currentUserAccount
     };
 
     const handleTransferAccept = () => {
+        setPaymentError("");
+        if (d?.accountTxId) {
+            const latestTx = getUnifiedTxById(d.accountTxId);
+            if (latestTx?.status === "expired_refund") {
+                updateMessageMediaStatus(msg.id, "expired");
+                setPaymentError("该笔转账已超过 24 小时并自动退回发送者。");
+                return;
+            }
+            if (latestTx && latestTx.status !== "pending") {
+                updateMessageMediaStatus(msg.id, latestTx.status === "completed" ? "received" : "declined");
+                setPaymentError("该笔转账已处理。");
+                return;
+            }
+        }
         updateMessageMediaStatus(msg.id, "received");
         const updatedData = { ...d, status: "received" as const };
         onAccept({ ...msg, mediaData: updatedData }, `${userName}领取了${senderDisplay}的转账`, "accept_transfer");
@@ -2252,20 +2286,22 @@ export function MediaDetailModal({ msg, userName, isFromSelf, currentUserAccount
     // Status label
     let statusText = "";
     if (isRedPacket) {
-        if (isPoolExpired) statusText = "已超过 24 小时，未领完余额已退回发送者";
+        if (isPoolExpired) statusText = "已超过 24 小时，未领完余额已自动退回发送者";
+        else if (isExpired) statusText = "已超过 24 小时，已自动退回发送者";
         else if (isDeclined) statusText = "已退回";
         else if (alreadyClaimed && userShare != null) statusText = `你领取了 ¥${userShare.toFixed(2)}`;
         else if (allClaimed) statusText = "红包已领完";
         else if (isFromUser) {
             statusText = isGroupPool && groupPoolTx
                 ? `你发出的群红包（剩余 ¥${groupPoolTx.remainingAmount ?? 0}，24h 未领完自动退回）`
-                : "你发出的红包";
+                : "你发出的红包（24h 未领自动退回）";
         }
     } else {
         if (isTransfer) {
             if (isReceived) statusText = "已收款";
+            else if (isExpired) statusText = "已超过 24 小时，已自动退回发送者";
             else if (isDeclined) statusText = "已退回";
-            else if (isFromUser) statusText = "你发出的转账";
+            else if (isFromUser) statusText = "你发出的转账（24h 未收自动退回）";
             else if (!isRecipient) statusText = `转给 ${d?.recipientName}`;
         } else if (isPaymentRequest) {
             if (isPaid) statusText = "已代付";
