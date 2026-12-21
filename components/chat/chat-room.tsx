@@ -2446,6 +2446,7 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
 
     const needsInitialScrollRef = useRef(true);
     const prevMsgCountRef = useRef(0);
+    const forceScrollBottomRef = useRef(false);
     const loadingMoreRef = useRef(false);
     const loadMoreScrollRestoreRef = useRef<{ scrollHeight: number; scrollTop: number } | null>(null);
     const offlineLoadMoreRestoreRef = useRef<{ scrollHeight: number; scrollTop: number } | null>(null);
@@ -2665,7 +2666,8 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                     img.addEventListener("error", onDone, { once: true });
                 }
             }
-        } else if (displayMessages.length > prevMsgCountRef.current && el) {
+        } else if ((displayMessages.length > prevMsgCountRef.current || forceScrollBottomRef.current) && el) {
+            forceScrollBottomRef.current = false;
             el.scrollTop = el.scrollHeight;
         }
         prevMsgCountRef.current = displayMessages.length;
@@ -2706,9 +2708,9 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
         followStreamScroll();
     }, [offlineStreamPreview, offlineMode, followStreamScroll]);
 
-    // 低内存保护模式：当列表 DOM 超过 80 条且用户滑回底部（距底 ≤ 120px）时，自动裁剪为最新 60 条并重设 hasMore=true
-    const LOW_MEMORY_DOM_CAP = 80;
-    const LOW_MEMORY_TRIM_KEEP = 60;
+    // 低内存保护模式：群聊收紧到 60/45（单聊 80/60），避免旧消息叠加单轮 20+ 条新气泡瞬间顶爆 iOS WebKit DOM 内存
+    const LOW_MEMORY_DOM_CAP = session.isGroup ? 60 : 80;
+    const LOW_MEMORY_TRIM_KEEP = session.isGroup ? 45 : 60;
     const trimVisibleMessagesIfNeeded = useCallback(() => {
         if (!lowMemoryProtection) return;
         if (!isNearBottomRef.current) return;
@@ -2718,7 +2720,7 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
         hasMoreRef.current = true;
         setHasMore(true);
         setMessages(trimmed);
-    }, [lowMemoryProtection]);
+    }, [lowMemoryProtection, LOW_MEMORY_DOM_CAP, LOW_MEMORY_TRIM_KEEP]);
 
     useEffect(() => {
         const el = scrollRef.current;
@@ -2738,7 +2740,7 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
             el.removeEventListener("scroll", onScrollTrim);
             if (trimTimer !== null) clearTimeout(trimTimer);
         };
-    }, [lowMemoryProtection, trimVisibleMessagesIfNeeded]);
+    }, [lowMemoryProtection, LOW_MEMORY_DOM_CAP, trimVisibleMessagesIfNeeded]);
 
     // 卸载/切会话时清理流式预览、调试 store 引用与挂起的 rAF 帧，防止内存滞留
     useEffect(() => {
@@ -3242,15 +3244,23 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
 
         const appendUniqueToState = (items: ChatMessage[]) => {
             if (items.length === 0) return;
-            let didTrim = false;
+            const prevSnapshot = visibleMessagesRef.current;
+            const prevIds = new Set(prevSnapshot.map(m => m.id));
+            let uniqueAddCount = 0;
+            for (const item of items) {
+                if (!prevIds.has(item.id)) uniqueAddCount += 1;
+            }
+            const willTrim = lowMemoryProtection && (prevSnapshot.length + uniqueAddCount) > LOW_MEMORY_DOM_CAP;
+            if (willTrim) {
+                forceScrollBottomRef.current = true;
+            }
             msgsSetter(prev => {
                 const existingIds = new Set(prev.map(m => m.id));
                 const nextAdditions = items.filter(m => !existingIds.has(m.id));
                 if (nextAdditions.length === 0) return prev;
                 const merged = [...prev, ...nextAdditions];
-                // 低内存保护：追加新气泡时当场执行 DOM 封顶裁剪（不再等用户手动滑动才裁）
-                if (lowMemoryProtection && isNearBottomRef.current && merged.length > LOW_MEMORY_DOM_CAP) {
-                    didTrim = true;
+                // 低内存保护：追加新气泡时当场执行 DOM 封顶裁剪（不再依赖滚动状态或等用户手动滑动才裁）
+                if (lowMemoryProtection && merged.length > LOW_MEMORY_DOM_CAP) {
                     const trimmed = merged.slice(-LOW_MEMORY_TRIM_KEEP);
                     visibleMessagesRef.current = trimmed;
                     return trimmed;
@@ -3258,7 +3268,7 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                 visibleMessagesRef.current = merged;
                 return merged;
             });
-            if (didTrim && !hasMoreRef.current) {
+            if (willTrim && !hasMoreRef.current) {
                 hasMoreRef.current = true;
                 setHasMore(true);
             }
@@ -3644,16 +3654,18 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
 
         // 本轮全部消息一次性批量落盘（0 逐条写盘风暴）
         flushPendingPersistItems(false);
+        // 低内存模式下内部强制兜底一次合并上屏，杜绝任何调用分支漏传 instantReveal 触发多轮重绘与同步回流
+        const effectiveInstantReveal = lowMemoryProtection || Boolean(revealOptions?.instantReveal);
         recordBlackbox(
             "group:save_done",
-            `msgs=${totalPersistedCount},reveal=${queuedForReveal.length},instant=${revealOptions?.instantReveal ? 1 : 0}`,
+            `msgs=${totalPersistedCount},reveal=${queuedForReveal.length},instant=${effectiveInstantReveal ? 1 : 0}`,
         );
 
-        // 前端轻量显现：低内存模式下一步合并上屏（避免 5-9 次整页重算与同步回流），普通模式保留按步显现；
+        // 前端轻量显现：低内存模式下一步合并上屏（避免多轮整页重算与同步回流），普通模式保留按步显现；
         // 绝不再写盘、不再广播事件、不再触发后台列表重绘；即使中途停止也会把已落盘消息补全上屏不丢消息。
         if (queuedForReveal.length > 0) {
             const lastNoticeBody = [...queuedForReveal].reverse().find(item => item.noticeBody)?.noticeBody;
-            if (queuedForReveal.length <= 1 || revealOptions?.instantReveal) {
+            if (queuedForReveal.length <= 1 || effectiveInstantReveal) {
                 appendUniqueToState(queuedForReveal.map(item => item.msg));
             } else {
                 const stepSize = queuedForReveal.length > 4 ? 2 : 1;
@@ -5572,7 +5584,7 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                         const visibleResults = parseGroupChatResponse(content, nameToId)
                             .filter(item => item.responseText.trim());
                         if (visibleResults.length > 0) {
-                            await processGroupParts(visibleResults, setMessages, generationGuard, reasoning, { instantReveal: false });
+                            await processGroupParts(visibleResults, setMessages, generationGuard, reasoning, { instantReveal: lowMemoryProtection });
                         }
 
                         throwIfGenerationStopped(generationGuard);
@@ -5614,7 +5626,7 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                     await Promise.allSettled(streamedImageReplacementTasks);
                     throwIfGenerationStopped(generationGuard);
                 }
-                await processGroupParts(results, setMessages, generationGuard, pendingGroupReasoning, { instantReveal: false });
+                await processGroupParts(results, setMessages, generationGuard, pendingGroupReasoning, { instantReveal: lowMemoryProtection });
             } else {
                 let lastSendResult: Awaited<ReturnType<typeof splitAndSaveAIMessages>> | undefined;
                 // 每轮 LLM 调用的思维链，onReasoning 先于该轮 onTextPart 触发

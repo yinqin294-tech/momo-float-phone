@@ -790,8 +790,41 @@ export function loadInstalledCustomApps(): InstalledCustomApp[] {
   }
 }
 
+let _installedAppIdsCache: { raw: string; ids: Set<string> } | null = null;
+
+function loadInstalledCustomAppIdSet(): Set<string> {
+  const raw = kvGet(CUSTOM_APPS_KEY);
+  if (!raw) {
+    _installedAppIdsCache = null;
+    return new Set();
+  }
+  if (_installedAppIdsCache && _installedAppIdsCache.raw === raw) {
+    return _installedAppIdsCache.ids;
+  }
+  const ids = new Set<string>();
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (Array.isArray(parsed)) {
+      for (const item of parsed) {
+        if (!item || typeof item !== "object") continue;
+        const record = item as Record<string, unknown>;
+        const manifest = record.manifest && typeof record.manifest === "object"
+          ? record.manifest as Record<string, unknown>
+          : undefined;
+        const id = cleanId(record.id) || cleanId(manifest?.id);
+        if (id) ids.add(id);
+      }
+    }
+  } catch {
+    // ignore corrupt payload
+  }
+  _installedAppIdsCache = { raw, ids };
+  return ids;
+}
+
 export function saveInstalledCustomApps(apps: InstalledCustomApp[], notify = true): InstalledCustomApp[] {
   const normalized = apps.map(normalizeInstalledApp).filter(Boolean) as InstalledCustomApp[];
+  _installedAppIdsCache = null;
   kvSet(CUSTOM_APPS_KEY, JSON.stringify(normalized));
   if (notify) emitUpdated();
   return normalized;
@@ -1057,8 +1090,16 @@ export function loadCustomAppTimelineEntries(
   characterId?: string,
   options?: { afterTimestamp?: string },
 ): CustomAppTimelineEntry[] {
-  const installed = loadInstalledCustomApps();
-  const entries = installed.flatMap(app => loadCustomAppTimelineForApp(app.id));
+  const timelineKeys = kvKeysWithPrefix(CUSTOM_APP_TIMELINE_PREFIX);
+  if (timelineKeys.length === 0) return [];
+  const installedIds = loadInstalledCustomAppIdSet();
+  if (installedIds.size === 0) return [];
+  const entries: CustomAppTimelineEntry[] = [];
+  for (const key of timelineKeys) {
+    const appId = key.slice(CUSTOM_APP_TIMELINE_PREFIX.length);
+    if (!installedIds.has(appId)) continue;
+    entries.push(...loadCustomAppTimelineForApp(appId));
+  }
   return entries
     .filter(entry => !characterId || entry.characterId === characterId)
     .filter(entry => !options?.afterTimestamp || entry.createdAt > options.afterTimestamp)

@@ -1021,11 +1021,23 @@ function normalizeBindingConfig(config: BindingConfig): { config: BindingConfig;
     };
 }
 
-export function loadBindingConfig(): BindingConfig {
+let _bindingConfigCache: { raw: string; config: BindingConfig } | null = null;
+
+function cloneBindingConfigShallow(config: BindingConfig): BindingConfig {
+    return {
+        ...config,
+        globalDefaults: { ...config.globalDefaults },
+        appDefaults: config.appDefaults ? { ...config.appDefaults } : {},
+        characterBindings: config.characterBindings.slice(),
+    };
+}
+
+function readBindingConfigCached(): BindingConfig {
     if (typeof window === "undefined") return { ...DEFAULT_BINDING_CONFIG };
     try {
         const raw = kvGet(BINDINGS_KEY);
         if (!raw) {
+            _bindingConfigCache = null;
             // Attempt migration from legacy overrides
             const migrated = migrateLegacyOverrides();
             if (migrated) {
@@ -1034,16 +1046,31 @@ export function loadBindingConfig(): BindingConfig {
             }
             return { ...DEFAULT_BINDING_CONFIG };
         }
+        if (_bindingConfigCache && _bindingConfigCache.raw === raw) {
+            return _bindingConfigCache.config;
+        }
         const normalized = normalizeBindingConfig(JSON.parse(raw) as BindingConfig);
-        if (normalized.changed) saveBindingConfig(normalized.config, false);
+        if (normalized.changed) {
+            saveBindingConfig(normalized.config, false);
+            const updatedRaw = kvGet(BINDINGS_KEY);
+            if (updatedRaw) _bindingConfigCache = { raw: updatedRaw, config: normalized.config };
+        } else {
+            _bindingConfigCache = { raw, config: normalized.config };
+        }
         return normalized.config;
     } catch {
+        _bindingConfigCache = null;
         return { ...DEFAULT_BINDING_CONFIG };
     }
 }
 
+export function loadBindingConfig(): BindingConfig {
+    return cloneBindingConfigShallow(readBindingConfigCached());
+}
+
 export function saveBindingConfig(config: BindingConfig, notify: boolean = true): void {
     if (typeof window === "undefined") return;
+    _bindingConfigCache = null;
     kvSet(BINDINGS_KEY, JSON.stringify(config));
     if (notify) window.dispatchEvent(new CustomEvent("settings-bindings-updated"));
 }
@@ -1214,7 +1241,7 @@ export function resolveBinding(
 export function resolveAuxiliaryApiConfig(
     field: "memorySummaryApiConfigId" | "embeddingApiConfigId" | "mascotApiConfigId" | "reasoningTranslateApiConfigId" | "qaApiConfigId"
 ): ApiConfig | null {
-    const config = loadBindingConfig();
+    const config = readBindingConfigCached();
     const apiConfigs = loadApiConfigs();
     const auxId = config[field];
     if (auxId) {
@@ -1332,21 +1359,46 @@ export function saveChatSendConfig(config: ChatSendConfig): void {
 
 // --- User Identities ──────────────────────────────────────────
 
-export function loadUserIdentities(): UserIdentity[] {
+let _userIdentitiesCache: { raw: string; items: UserIdentity[] } | null = null;
+
+function readUserIdentitiesCached(): UserIdentity[] {
     if (typeof window === "undefined") return [];
     try {
         const raw = kvGet(USER_IDENTITIES_KEY);
-        if (!raw) return [];
-        return JSON.parse(raw) as UserIdentity[];
+        if (!raw) {
+            _userIdentitiesCache = null;
+            return [];
+        }
+        if (_userIdentitiesCache && _userIdentitiesCache.raw === raw) {
+            return _userIdentitiesCache.items;
+        }
+        const parsed = JSON.parse(raw);
+        const items = Array.isArray(parsed) ? (parsed as UserIdentity[]) : [];
+        _userIdentitiesCache = { raw, items };
+        return items;
     } catch {
+        _userIdentitiesCache = null;
         return [];
     }
 }
 
+export function loadUserIdentities(): UserIdentity[] {
+    return readUserIdentitiesCached().slice();
+}
+
 export function saveUserIdentities(identities: UserIdentity[]): void {
     if (typeof window === "undefined") return;
+    _userIdentitiesCache = null;
     kvSet(USER_IDENTITIES_KEY, JSON.stringify(identities));
     window.dispatchEvent(new CustomEvent(USER_IDENTITIES_UPDATED_EVENT));
+}
+
+export function getBindingAndIdentityRawSnapshot(): { bindingsRaw: string | null; identitiesRaw: string | null } {
+    if (typeof window === "undefined") return { bindingsRaw: null, identitiesRaw: null };
+    return {
+        bindingsRaw: kvGet(BINDINGS_KEY),
+        identitiesRaw: kvGet(USER_IDENTITIES_KEY),
+    };
 }
 
 export const USER_IDENTITIES_UPDATED_EVENT = "user-identities-updated";
@@ -1357,9 +1409,9 @@ export const USER_IDENTITIES_UPDATED_EVENT = "user-identities-updated";
  * Falls back to first identity if binding has no userIdentityId set.
  */
 export function resolveUserIdentity(characterId?: string, appId?: string): UserIdentity | null {
-    const identities = loadUserIdentities();
+    const identities = readUserIdentitiesCached();
     if (identities.length === 0) return null;
-    const config = loadBindingConfig();
+    const config = readBindingConfigCached();
     const resolved = resolveBinding(config, characterId, appId);
     if (resolved.userIdentityId) {
         return identities.find(i => i.id === resolved.userIdentityId) || identities[0];

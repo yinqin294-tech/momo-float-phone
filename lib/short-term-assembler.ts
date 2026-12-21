@@ -8,7 +8,7 @@ import { facingEffectiveSettings, facingTurnText, loadFacingMeetings, loadFacing
 
 import { getSystemInstructionPromptContent, isReadingDiscussMessage, isSystemInstructionMessage, loadChatSessions, loadChatMessages, type ChatMessage } from "./chat-storage";
 import { buildGroupAdminBracketText } from "./group-admin";
-import { loadMomentPosts, loadMomentComments } from "./moments-storage";
+import { loadMomentPosts, loadAllMomentComments } from "./moments-storage";
 import { loadCharacters } from "./character-storage";
 import { resolveUserIdentity } from "./settings-storage";
 import { resolveChatAccountUserIdentity } from "./chat-scope-storage";
@@ -205,15 +205,27 @@ function* assembleNativeTimeline(
         /** 阶段 B1 多用户隔离：当前对话的目标主用户 ID 与允许用户列表（会话级过滤，不逐条判隐私） */
         targetUserId?: string | null;
         allowedUserIds?: string[];
+        /** 可选：前置按记忆来源开关跳过已关闭模块，避免无效扫描与 JSON.parse */
+        allowedSources?: MemoryConfig["shortTermAllowedSources"];
+        /** 可选：单个聊天会话仅扫描末尾最近 N 条消息（低内存群聊专用） */
+        perSessionMessageLimit?: number;
+        /** 可选：朋友圈最多扫描最近 N 条动态（loadMomentPosts 按时间倒序） */
+        maxMomentsPosts?: number;
     }
 ): Generator<void, NativeTimelineEntry[], void> {
     const entries: NativeTimelineEntry[] = [];
     let processedMessages = 0;
     const chars = loadCharacters();
+    const charNameById = new Map(chars.map(c => [c.id, c.name]));
     const userName = options?.userName ?? resolveUserIdentity(characterId, options?.appId)?.name ?? "用户";
-    const charName = chars.find(c => c.id === characterId)?.name ?? "角色";
+    const charName = charNameById.get(characterId) ?? "角色";
     const timeAware = resolvePromptTimeAware(options?.timeAware);
     const timestampOptions = options?.promptTimestampOptions;
+    const allowedRules = options?.allowedSources;
+    const isSourceAllowed = (key: keyof NonNullable<MemoryConfig["shortTermAllowedSources"]>): boolean => (
+        !allowedRules || allowedRules[key] !== false
+    );
+    const perSessionMessageLimit = options?.perSessionMessageLimit;
 
     const explicitTargetRaw = options?.targetUserId ? extractRawUserId(options.targetUserId) : null;
     const targetUserEntity = explicitTargetRaw ? makeUserEntityId(explicitTargetRaw) : null;
@@ -252,15 +264,19 @@ function* assembleNativeTimeline(
         || (session.chatAccountId || null) === options.chatAccountId
     );
     // Include direct chat session AND group sessions where this character participates
-    const directSessions = sessions.filter(s => !s.isGroup && s.contactId === characterId && matchesChatAccount(s) && s.id !== options?.excludeChatSessionId);
-    const groupSessions = sessions.filter(s => s.isGroup && s.participantIds?.includes(characterId) && matchesChatAccount(s) && s.id !== options?.excludeGroupSessionId);
+    const directSessions = isSourceAllowed("chat")
+        ? sessions.filter(s => !s.isGroup && s.contactId === characterId && matchesChatAccount(s) && s.id !== options?.excludeChatSessionId)
+        : [];
+    const groupSessions = isSourceAllowed("group_chat")
+        ? sessions.filter(s => s.isGroup && s.participantIds?.includes(characterId) && matchesChatAccount(s) && s.id !== options?.excludeGroupSessionId)
+        : [];
 
     // Process group sessions (会话级一次归属与隐私判定，不逐条消息判断)
     for (const gs of groupSessions) {
         const gsOwnership = checkSessionAllowed(gs, `group:${gs.groupName || gs.id}`);
         if (!gsOwnership) continue;
         const sessionUserName = resolveChatAccountUserIdentity(gs.chatAccountId, undefined, "group_chat")?.name || gs.userNickname || userName;
-        const messages = loadChatMessages(gs.id);
+        const messages = loadChatMessages(gs.id, perSessionMessageLimit);
         for (const msg of messages) {
             if (++processedMessages % 500 === 0) yield;
             if (msg.isRetracted) continue;
@@ -359,7 +375,7 @@ function* assembleNativeTimeline(
         const directOwnership = checkSessionAllowed(session, `direct:${session.id}`);
         if (!directOwnership) continue;
         const sessionUserName = resolveChatAccountUserIdentity(session.chatAccountId, characterId, "chat")?.name || session.userNickname || userName;
-        const messages = loadChatMessages(session.id);
+        const messages = loadChatMessages(session.id, perSessionMessageLimit);
         for (const msg of messages) {
             if (++processedMessages % 500 === 0) yield;
             if (msg.isRetracted) continue;
@@ -489,7 +505,23 @@ function* assembleNativeTimeline(
 
     // ── Moments posts & comments (grouped by post) ──
     // Each post + its comments become ONE timeline entry.
-    const posts = loadMomentPosts();
+    const allPosts = isSourceAllowed("moments") ? loadMomentPosts() : [];
+    const posts = options?.maxMomentsPosts && allPosts.length > options.maxMomentsPosts
+        ? allPosts.slice(0, options.maxMomentsPosts)
+        : allPosts;
+    const commentsByPostId = new Map<string, ReturnType<typeof loadAllMomentComments>>();
+    if (posts.length > 0) {
+        const targetPostIds = new Set(posts.map(p => p.id));
+        for (const comment of loadAllMomentComments()) {
+            if (!targetPostIds.has(comment.postId)) continue;
+            const list = commentsByPostId.get(comment.postId);
+            if (list) list.push(comment);
+            else commentsByPostId.set(comment.postId, [comment]);
+        }
+        for (const list of commentsByPostId.values()) {
+            if (list.length > 1) list.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+        }
+    }
     for (const post of posts) {
         if (++processedMessages % 500 === 0) yield;
         if (!canCharacterSeeMomentPost(post, characterId)) continue;
@@ -500,7 +532,8 @@ function* assembleNativeTimeline(
             && options?.chatAccountId !== undefined
             && (post.chatAccountId || null) !== options.chatAccountId
         ) continue;
-        const comments = getVisibleMomentCommentsForCharacter(post, characterId, loadMomentComments(post.id))
+        const postComments = commentsByPostId.get(post.id) ?? [];
+        const comments = getVisibleMomentCommentsForCharacter(post, characterId, postComments)
             .filter(comment => (
                 comment.authorType !== "user"
                 || options?.chatAccountId === undefined
@@ -523,10 +556,10 @@ function* assembleNativeTimeline(
         const wasCharacterRepliedTo = filteredComments.some(comment => comment.replyToAuthorType === "character" && comment.replyToAuthorId === characterId);
         if (!isCharPost && !isUserPost && !didCharacterLike && !didCharacterComment && !wasCharacterRepliedTo) continue;
 
-        const postAuthor = post.authorType === "character"
-            ? chars.find(ch => ch.id === post.authorId)
+        const postAuthorName = post.authorType === "character"
+            ? charNameById.get(post.authorId)
             : undefined;
-        const authorName = isUserPost ? (resolveChatAccountUserIdentity(post.chatAccountId, characterId, "chat")?.name || userName) : (post.authorId === characterId ? charName : (postAuthor?.name ?? "某人"));
+        const authorName = isUserPost ? (resolveChatAccountUserIdentity(post.chatAccountId, characterId, "chat")?.name || userName) : (post.authorId === characterId ? charName : (postAuthorName ?? "某人"));
         const postAuthorType = isUserPost ? "user" as const : "character" as const;
 
         // Skip entire post if both post and all comments are before afterTimestamp
@@ -550,7 +583,7 @@ function* assembleNativeTimeline(
             if (like.authorType === "user") return resolveChatAccountUserIdentity(like.chatAccountId, characterId, "chat")?.name || userName;
             if (like.authorId === characterId) return charName;
             if (like.authorType === "npc") return like.authorName || "未知";
-            return chars.find(ch => ch.id === like.authorId)?.name ?? "未知";
+            return charNameById.get(like.authorId) ?? "未知";
         };
 
         const likeNames = filteredLikes.map(resolveLikeName).filter(Boolean);
@@ -563,7 +596,7 @@ function* assembleNativeTimeline(
             if (c.authorType === "user") return resolveChatAccountUserIdentity(c.chatAccountId, characterId, "chat")?.name || userName;
             if (c.authorId === characterId) return charName;
             if (c.authorType === "npc") return c.authorName!;
-            return chars.find(ch => ch.id === c.authorId)?.name ?? "未知";
+            return charNameById.get(c.authorId) ?? "未知";
         };
         // Resolve reply target name
         const resolveReplyTarget = (c: typeof filteredComments[number]): string | undefined => {
@@ -576,7 +609,7 @@ function* assembleNativeTimeline(
                 const targetComment = filteredComments.find(fc => fc.id === c.replyToCommentId);
                 return targetComment?.authorName ?? c.replyToAuthorId;
             }
-            return chars.find(ch => ch.id === c.replyToAuthorId)?.name ?? "未知";
+            return charNameById.get(c.replyToAuthorId) ?? "未知";
         };
 
         // Build two-level threaded comment lines
@@ -627,293 +660,317 @@ function* assembleNativeTimeline(
     }
 
     // ── Story projections ──
-    const storyEntries = loadStoryProjectionEntries(characterId, {
-        afterTimestamp: options?.afterTimestamp,
-        userName,
-        charName,
-    });
-    for (const storyEntry of storyEntries) {
-        if (++processedMessages % 500 === 0) yield;
-        entries.push({
-            id: storyEntry.id,
-            sourceApp: "story",
-            sourceDetail: "story",
-            timestamp: storyEntry.timestamp,
-            content: formatStoredPromptEventContent(storyEntry.content, {
-                label: "事件",
-                timestamp: storyEntry.timestamp,
-                timeAware,
-                timestampOptions,
-            }),
+    if (isSourceAllowed("story")) {
+        const storyEntries = loadStoryProjectionEntries(characterId, {
+            afterTimestamp: options?.afterTimestamp,
+            userName,
+            charName,
         });
+        for (const storyEntry of storyEntries) {
+            if (++processedMessages % 500 === 0) yield;
+            entries.push({
+                id: storyEntry.id,
+                sourceApp: "story",
+                sourceDetail: "story",
+                timestamp: storyEntry.timestamp,
+                content: formatStoredPromptEventContent(storyEntry.content, {
+                    label: "事件",
+                    timestamp: storyEntry.timestamp,
+                    timeAware,
+                    timestampOptions,
+                }),
+            });
+        }
     }
 
     // ── Offline chat projections ──
-    const offlineEntries = loadChatOfflineProjectionEntries(characterId, {
-        afterTimestamp: options?.afterTimestamp,
-        excludeSessionId: options?.excludeOfflineSessionId,
-        chatAccountId: options?.chatAccountId,
-    });
-    for (const offlineEntry of offlineEntries) {
-        entries.push({
-            id: offlineEntry.id,
-            sourceApp: "chat",
-            sourceDetail: "chat_offline",
-            sessionId: offlineEntry.sessionId,
-            groupSessionId: offlineEntry.groupSessionId,
-            timestamp: offlineEntry.timestamp,
-            content: formatStoredPromptEventContent(offlineEntry.content, {
-                label: "事件",
-                timestamp: offlineEntry.timestamp,
-                timeAware,
-                timestampOptions,
-            }),
+    if (isSourceAllowed("chat") || isSourceAllowed("group_chat")) {
+        const offlineEntries = loadChatOfflineProjectionEntries(characterId, {
+            afterTimestamp: options?.afterTimestamp,
+            excludeSessionId: options?.excludeOfflineSessionId,
+            chatAccountId: options?.chatAccountId,
         });
+        for (const offlineEntry of offlineEntries) {
+            entries.push({
+                id: offlineEntry.id,
+                sourceApp: "chat",
+                sourceDetail: "chat_offline",
+                sessionId: offlineEntry.sessionId,
+                groupSessionId: offlineEntry.groupSessionId,
+                timestamp: offlineEntry.timestamp,
+                content: formatStoredPromptEventContent(offlineEntry.content, {
+                    label: "事件",
+                    timestamp: offlineEntry.timestamp,
+                    timeAware,
+                    timestampOptions,
+                }),
+            });
+        }
     }
 
     // ── Black market theater projections ──
-    const theaterEntries = loadBlackMarketTheaterProjectionEntries(characterId, {
-        afterTimestamp: options?.afterTimestamp,
-    });
-    for (const theaterEntry of theaterEntries) {
-        entries.push({
-            id: theaterEntry.id,
-            sourceApp: "story",
-            sourceDetail: "black_market_theater",
-            timestamp: theaterEntry.timestamp,
-            content: formatStoredPromptEventContent(theaterEntry.content, {
-                label: "小剧场",
-                timestamp: theaterEntry.timestamp,
-                timeAware,
-                timestampOptions,
-            }),
+    if (isSourceAllowed("story")) {
+        const theaterEntries = loadBlackMarketTheaterProjectionEntries(characterId, {
+            afterTimestamp: options?.afterTimestamp,
         });
+        for (const theaterEntry of theaterEntries) {
+            entries.push({
+                id: theaterEntry.id,
+                sourceApp: "story",
+                sourceDetail: "black_market_theater",
+                timestamp: theaterEntry.timestamp,
+                content: formatStoredPromptEventContent(theaterEntry.content, {
+                    label: "小剧场",
+                    timestamp: theaterEntry.timestamp,
+                    timeAware,
+                    timestampOptions,
+                }),
+            });
+        }
     }
 
     // ── VN projections ──
-    const vnEntries = loadVnProjectionEntries(characterId, {
-        afterTimestamp: options?.afterTimestamp,
-    });
-    for (const vnEntry of vnEntries) {
-        if (++processedMessages % 500 === 0) yield;
-        entries.push({
-            id: vnEntry.id,
-            sourceApp: "vn",
-            timestamp: vnEntry.timestamp,
-            content: formatStoredPromptEventContent(vnEntry.content, {
-                label: "事件",
-                timestamp: vnEntry.timestamp,
-                timeAware,
-                timestampOptions,
-            }),
+    if (isSourceAllowed("vn")) {
+        const vnEntries = loadVnProjectionEntries(characterId, {
+            afterTimestamp: options?.afterTimestamp,
         });
+        for (const vnEntry of vnEntries) {
+            if (++processedMessages % 500 === 0) yield;
+            entries.push({
+                id: vnEntry.id,
+                sourceApp: "vn",
+                timestamp: vnEntry.timestamp,
+                content: formatStoredPromptEventContent(vnEntry.content, {
+                    label: "事件",
+                    timestamp: vnEntry.timestamp,
+                    timeAware,
+                    timestampOptions,
+                }),
+            });
+        }
     }
 
     // ── Map adventure projections ──
-    const mapEntries = loadMapProjectionEntries(characterId, {
-        afterTimestamp: options?.afterTimestamp,
-    });
-    for (const mapEntry of mapEntries) {
-        entries.push({
-            id: mapEntry.id,
-            sourceApp: "map",
-            timestamp: mapEntry.timestamp,
-            content: formatStoredPromptEventContent(renderUserNameMacro(mapEntry.content, userName), {
-                label: "跑团游戏",
-                timestamp: mapEntry.timestamp,
-                timeAware,
-                timestampOptions,
-            }),
+    if (isSourceAllowed("adventure")) {
+        const mapEntries = loadMapProjectionEntries(characterId, {
+            afterTimestamp: options?.afterTimestamp,
         });
-    }
+        for (const mapEntry of mapEntries) {
+            entries.push({
+                id: mapEntry.id,
+                sourceApp: "map",
+                timestamp: mapEntry.timestamp,
+                content: formatStoredPromptEventContent(renderUserNameMacro(mapEntry.content, userName), {
+                    label: "跑团游戏",
+                    timestamp: mapEntry.timestamp,
+                    timeAware,
+                    timestampOptions,
+                }),
+            });
+        }
 
-    // Multi-character adventure worlds are shared context, but still part of the
-    // same recent timeline and should not ride a separate shared-memory channel.
-    const sharedMapEntries = loadMapSharedProjectionEntries([characterId], {
-        afterTimestamp: options?.afterTimestamp,
-    });
-    for (const mapEntry of sharedMapEntries) {
-        entries.push({
-            id: mapEntry.id,
-            sourceApp: "map",
-            timestamp: mapEntry.timestamp,
-            content: formatStoredPromptEventContent(renderUserNameMacro(mapEntry.content, userName), {
-                label: "跑团游戏",
-                timestamp: mapEntry.timestamp,
-                timeAware,
-                timestampOptions,
-            }),
+        // Multi-character adventure worlds are shared context, but still part of the
+        // same recent timeline and should not ride a separate shared-memory channel.
+        const sharedMapEntries = loadMapSharedProjectionEntries([characterId], {
+            afterTimestamp: options?.afterTimestamp,
         });
+        for (const mapEntry of sharedMapEntries) {
+            entries.push({
+                id: mapEntry.id,
+                sourceApp: "map",
+                timestamp: mapEntry.timestamp,
+                content: formatStoredPromptEventContent(renderUserNameMacro(mapEntry.content, userName), {
+                    label: "跑团游戏",
+                    timestamp: mapEntry.timestamp,
+                    timeAware,
+                    timestampOptions,
+                }),
+            });
+        }
     }
 
     // ── Game hall projections ──
-    const gameEntries = loadGameProjectionEntries(characterId, {
-        afterTimestamp: options?.afterTimestamp,
-    });
-    for (const gameEntry of gameEntries) {
-        if (++processedMessages % 500 === 0) yield;
-        entries.push({
-            id: gameEntry.id,
-            sourceApp: "game",
-            sourceDetail: "game",
-            authorType: "character",
-            timestamp: gameEntry.timestamp,
-            content: `${formatPromptEventLabel("小游戏", gameEntry.timestamp, timeAware, timestampOptions)} ${gameEntry.summary}`,
+    if (isSourceAllowed("game")) {
+        const gameEntries = loadGameProjectionEntries(characterId, {
+            afterTimestamp: options?.afterTimestamp,
         });
+        for (const gameEntry of gameEntries) {
+            if (++processedMessages % 500 === 0) yield;
+            entries.push({
+                id: gameEntry.id,
+                sourceApp: "game",
+                sourceDetail: "game",
+                authorType: "character",
+                timestamp: gameEntry.timestamp,
+                content: `${formatPromptEventLabel("小游戏", gameEntry.timestamp, timeAware, timestampOptions)} ${gameEntry.summary}`,
+            });
+        }
     }
 
-    // ── Diary entries ──
-    entries.push(...loadNoteReactionMemoryEntries(characterId, resolveUserIdentity()?.id ?? null)
-        .filter(entry => !options?.afterTimestamp || entry.timestamp > options.afterTimestamp));
-    const diaryEntries = loadDiaryEntries().filter(entry =>
-        entry.characterId === characterId
-        && (!options?.afterTimestamp || entry.createdAt > options.afterTimestamp)
-    );
-    for (const diaryEntry of diaryEntries) {
-        if (++processedMessages % 500 === 0) yield;
-        entries.push({
-            id: diaryEntry.id,
-            sourceApp: "diary",
-            sourceDetail: "diary_entry",
-            authorType: "character",
-            timestamp: diaryEntry.createdAt,
-            content: formatDiaryEntryForTimeline(diaryEntry, timeAware, timestampOptions),
-        });
-    }
+    // ── Diary & note wall entries ──
+    if (isSourceAllowed("diary")) {
+        entries.push(...loadNoteReactionMemoryEntries(characterId, resolveUserIdentity()?.id ?? null)
+            .filter(entry => !options?.afterTimestamp || entry.timestamp > options.afterTimestamp));
+        const diaryEntries = loadDiaryEntries().filter(entry =>
+            entry.characterId === characterId
+            && (!options?.afterTimestamp || entry.createdAt > options.afterTimestamp)
+        );
+        for (const diaryEntry of diaryEntries) {
+            if (++processedMessages % 500 === 0) yield;
+            entries.push({
+                id: diaryEntry.id,
+                sourceApp: "diary",
+                sourceDetail: "diary_entry",
+                authorType: "character",
+                timestamp: diaryEntry.createdAt,
+                content: formatDiaryEntryForTimeline(diaryEntry, timeAware, timestampOptions),
+            });
+        }
 
-    // ── Note wall projections ──
-    const noteWallEntries = loadNoteWallProjectionEntries(characterId, {
-        afterTimestamp: options?.afterTimestamp,
-    });
-    for (const noteWallEntry of noteWallEntries) {
-        if (++processedMessages % 500 === 0) yield;
-        entries.push({
-            id: noteWallEntry.id,
-            sourceApp: "diary",
-            sourceDetail: "notewall",
-            authorType: "character",
-            timestamp: noteWallEntry.timestamp,
-            content: formatStoredPromptEventContent(noteWallEntry.content, {
-                label: "便签墙",
+        // ── Note wall projections ──
+        const noteWallEntries = loadNoteWallProjectionEntries(characterId, {
+            afterTimestamp: options?.afterTimestamp,
+        });
+        for (const noteWallEntry of noteWallEntries) {
+            if (++processedMessages % 500 === 0) yield;
+            entries.push({
+                id: noteWallEntry.id,
+                sourceApp: "diary",
+                sourceDetail: "notewall",
+                authorType: "character",
                 timestamp: noteWallEntry.timestamp,
-                timeAware,
-                timestampOptions,
-            }),
-        });
+                content: formatStoredPromptEventContent(noteWallEntry.content, {
+                    label: "便签墙",
+                    timestamp: noteWallEntry.timestamp,
+                    timeAware,
+                    timestampOptions,
+                }),
+            });
+        }
     }
 
     // ── Xiaohongshu projections ──
-    const xiaohongshuEntries = loadXiaohongshuProjectionEntries(characterId, {
-        afterTimestamp: options?.afterTimestamp,
-    });
-    for (const xiaohongshuEntry of xiaohongshuEntries) {
-        if (++processedMessages % 500 === 0) yield;
-        entries.push({
-            id: xiaohongshuEntry.id,
-            sourceApp: "xiaohongshu",
-            sourceDetail: "xiaohongshu",
-            authorType: "character",
-            timestamp: xiaohongshuEntry.timestamp,
-            content: formatStoredPromptEventContent(xiaohongshuEntry.content, {
-                label: "小红书",
-                timestamp: xiaohongshuEntry.timestamp,
-                timeAware,
-                timestampOptions,
-            }),
+    if (isSourceAllowed("xiaohongshu")) {
+        const xiaohongshuEntries = loadXiaohongshuProjectionEntries(characterId, {
+            afterTimestamp: options?.afterTimestamp,
         });
+        for (const xiaohongshuEntry of xiaohongshuEntries) {
+            if (++processedMessages % 500 === 0) yield;
+            entries.push({
+                id: xiaohongshuEntry.id,
+                sourceApp: "xiaohongshu",
+                sourceDetail: "xiaohongshu",
+                authorType: "character",
+                timestamp: xiaohongshuEntry.timestamp,
+                content: formatStoredPromptEventContent(xiaohongshuEntry.content, {
+                    label: "小红书",
+                    timestamp: xiaohongshuEntry.timestamp,
+                    timeAware,
+                    timestampOptions,
+                }),
+            });
+        }
     }
 
     // ── Check phone projections ──
-    const checkPhoneEntries = loadCheckPhoneProjectionEntries(characterId, {
-        afterTimestamp: options?.afterTimestamp,
-    });
-    for (const checkPhoneEntry of checkPhoneEntries) {
-        if (++processedMessages % 500 === 0) yield;
-        const rendered = renderCharacterMacro(renderUserNameMacro(checkPhoneEntry.content, userName), charName);
-        entries.push({
-            id: checkPhoneEntry.id,
-            sourceApp: "checkphone",
-            sourceDetail: "checkphone",
-            authorType: "user",
-            timestamp: checkPhoneEntry.timestamp,
-            content: formatStoredPromptEventContent(rendered, {
-                label: "查手机",
-                timestamp: checkPhoneEntry.timestamp,
-                timeAware,
-                timestampOptions,
-            }),
+    if (isSourceAllowed("checkphone")) {
+        const checkPhoneEntries = loadCheckPhoneProjectionEntries(characterId, {
+            afterTimestamp: options?.afterTimestamp,
         });
+        for (const checkPhoneEntry of checkPhoneEntries) {
+            if (++processedMessages % 500 === 0) yield;
+            const rendered = renderCharacterMacro(renderUserNameMacro(checkPhoneEntry.content, userName), charName);
+            entries.push({
+                id: checkPhoneEntry.id,
+                sourceApp: "checkphone",
+                sourceDetail: "checkphone",
+                authorType: "user",
+                timestamp: checkPhoneEntry.timestamp,
+                content: formatStoredPromptEventContent(rendered, {
+                    label: "查手机",
+                    timestamp: checkPhoneEntry.timestamp,
+                    timeAware,
+                    timestampOptions,
+                }),
+            });
+        }
     }
 
     // ── Interview magazine projections ──
-    const interviewEntries = loadInterviewMagazineProjectionEntries(characterId, {
-        afterTimestamp: options?.afterTimestamp,
-    });
-    for (const interviewEntry of interviewEntries) {
-        if (++processedMessages % 500 === 0) yield;
-        entries.push({
-            id: interviewEntry.id,
-            sourceApp: "interview_magazine",
-            sourceDetail: interviewEntry.shared ? "interview_shared_issue" : "interview_issue",
-            authorType: "character",
-            timestamp: interviewEntry.timestamp,
-            content: formatStoredPromptEventContent(renderUserNameMacro(interviewEntry.content, userName), {
-                label: "访谈",
-                timestamp: interviewEntry.timestamp,
-                timeAware,
-                timestampOptions,
-            }),
+    if (isSourceAllowed("interview_magazine")) {
+        const interviewEntries = loadInterviewMagazineProjectionEntries(characterId, {
+            afterTimestamp: options?.afterTimestamp,
         });
+        for (const interviewEntry of interviewEntries) {
+            if (++processedMessages % 500 === 0) yield;
+            entries.push({
+                id: interviewEntry.id,
+                sourceApp: "interview_magazine",
+                sourceDetail: interviewEntry.shared ? "interview_shared_issue" : "interview_issue",
+                authorType: "character",
+                timestamp: interviewEntry.timestamp,
+                content: formatStoredPromptEventContent(renderUserNameMacro(interviewEntry.content, userName), {
+                    label: "访谈",
+                    timestamp: interviewEntry.timestamp,
+                    timeAware,
+                    timestampOptions,
+                }),
+            });
+        }
     }
 
     // ── Co-create projections ──
-    const cocreateEntries = loadCoCreateProjectionEntries(characterId, {
-        afterTimestamp: options?.afterTimestamp,
-    });
-    for (const cocreateEntry of cocreateEntries) {
-        if (++processedMessages % 500 === 0) yield;
-        entries.push({
-            id: cocreateEntry.id,
-            sourceApp: "cocreate",
-            sourceDetail: "cocreate_project",
-            authorType: "character",
-            sessionId: cocreateEntry.sessionId,
-            timestamp: cocreateEntry.timestamp,
-            content: formatStoredPromptEventContent(cocreateEntry.content, {
-                label: "共创",
-                timestamp: cocreateEntry.timestamp,
-                timeAware,
-                timestampOptions,
-            }),
+    if (isSourceAllowed("cocreate")) {
+        const cocreateEntries = loadCoCreateProjectionEntries(characterId, {
+            afterTimestamp: options?.afterTimestamp,
         });
+        for (const cocreateEntry of cocreateEntries) {
+            if (++processedMessages % 500 === 0) yield;
+            entries.push({
+                id: cocreateEntry.id,
+                sourceApp: "cocreate",
+                sourceDetail: "cocreate_project",
+                authorType: "character",
+                sessionId: cocreateEntry.sessionId,
+                timestamp: cocreateEntry.timestamp,
+                content: formatStoredPromptEventContent(cocreateEntry.content, {
+                    label: "共创",
+                    timestamp: cocreateEntry.timestamp,
+                    timeAware,
+                    timestampOptions,
+                }),
+            });
+        }
     }
 
     // ── Custom app timeline events ──
-    const customAppEntries = loadCustomAppTimelineEntries(characterId, {
-        afterTimestamp: options?.afterTimestamp,
-    });
-    for (const customEntry of customAppEntries) {
-        if (++processedMessages % 500 === 0) yield;
-        const label = customEntry.appLabel || customEntry.appName || "APP";
-        entries.push({
-            id: customEntry.id,
-            sourceApp: "custom_app",
-            sourceDetail: "custom_app_event",
-            authorType: "user",
-            timestamp: customEntry.createdAt,
-            customAppId: customEntry.appId,
-            customAppName: customEntry.appName,
-            customAppLabel: label,
-            content: formatStoredPromptEventContent(customEntry.summary, {
-                label,
-                timestamp: customEntry.createdAt,
-                timeAware,
-                timestampOptions,
-            }),
+    if (isSourceAllowed("custom_app")) {
+        const customAppEntries = loadCustomAppTimelineEntries(characterId, {
+            afterTimestamp: options?.afterTimestamp,
         });
+        for (const customEntry of customAppEntries) {
+            if (++processedMessages % 500 === 0) yield;
+            const label = customEntry.appLabel || customEntry.appName || "APP";
+            entries.push({
+                id: customEntry.id,
+                sourceApp: "custom_app",
+                sourceDetail: "custom_app_event",
+                authorType: "user",
+                timestamp: customEntry.createdAt,
+                customAppId: customEntry.appId,
+                customAppName: customEntry.appName,
+                customAppLabel: label,
+                content: formatStoredPromptEventContent(customEntry.summary, {
+                    label,
+                    timestamp: customEntry.createdAt,
+                    timeAware,
+                    timestampOptions,
+                }),
+            });
+        }
     }
 
-    {
+    if (isSourceAllowed("facing")) {
         const facingSettings = loadFacingSettings();
         const identity = options?.appId ? resolveUserIdentity(characterId, options.appId)?.id ?? null : undefined;
         const seen = new Set<string>();

@@ -441,6 +441,7 @@ async function buildGroupChatPromptMessages(
     // 群聊共享单次 Embedding 懒查询：全员共用同一份最近群聊上下文向量（4 次请求 → 最多 1 次，且 6s 超时自动降级时间排序）
     let sharedQueryEmbeddingPromise: Promise<number[] | null> | null = null;
     let didCallSharedEmbedding = false;
+    let sharedEmbeddingMs = 0;
     const resolveSharedGroupQueryEmbedding = (): Promise<number[] | null> => {
         if (sharedQueryEmbeddingPromise) return sharedQueryEmbeddingPromise;
         const embeddingApiConfig = effectiveMemberMemConfig.vectorRecallEnabled
@@ -451,9 +452,14 @@ async function buildGroupChatPromptMessages(
             return sharedQueryEmbeddingPromise;
         }
         didCallSharedEmbedding = true;
+        const embStart = Date.now();
         sharedQueryEmbeddingPromise = generateEmbedding(recentHistoryActivation, embeddingApiConfig, {
             timeoutMs: 6000,
-        }).catch(() => null);
+        })
+            .catch(() => null)
+            .finally(() => {
+                sharedEmbeddingMs = Date.now() - embStart;
+            });
         return sharedQueryEmbeddingPromise;
     };
 
@@ -461,6 +467,8 @@ async function buildGroupChatPromptMessages(
     const MEMBER_TIMELINE_TAIL_CAP = lowMemoryMode ? 120 : 400;
     const genStartAt = Date.now();
     let totalTimelineEntries = 0;
+    let totalTimelineMs = 0;
+    let totalMemoryMs = 0;
 
     const buildMemberData = async (charId: string): Promise<GroupMemberData | null> => {
         const character = charMap.get(charId);
@@ -473,6 +481,7 @@ async function buildGroupChatPromptMessages(
         const worldBooks = promptProfile?.enableWorldBooks === false
             ? []
             : (charSlot.worldBookIds || []).map(id => allWorldBooks.find(w => w.id === id)).filter(Boolean) as typeof allWorldBooks;
+        const tlStart = Date.now();
         const rawTimeline = await loadNativeTimelineAsync(charId, {
             appId: "group_chat", userName,
             excludeGroupSessionId: isOfflineMode ? undefined : session.id,
@@ -480,7 +489,10 @@ async function buildGroupChatPromptMessages(
             promptTimestampOptions: getPromptTimestampOptionsForTimeContext(memberTimeContext),
             targetUserId: targetUserEntityId,
             allowedUserIds,
+            allowedSources: memConfig.shortTermAllowedSources,
+            ...(lowMemoryMode ? { perSessionMessageLimit: MEMBER_TIMELINE_TAIL_CAP, maxMomentsPosts: 60 } : {}),
         });
+        totalTimelineMs += Date.now() - tlStart;
         const timeline = rawTimeline.length > MEMBER_TIMELINE_TAIL_CAP
             ? rawTimeline.slice(-MEMBER_TIMELINE_TAIL_CAP)
             : rawTimeline;
@@ -492,6 +504,7 @@ async function buildGroupChatPromptMessages(
             recentHistoryActivation,
         ].filter(Boolean).join("\n");
         let coreMemories = "", longTermMemories = "";
+        const memStart = Date.now();
         try {
             // 单次打开 IndexedDB 同时读取 core + long_term，且复用共享群聊 queryEmbedding（最多 1 次请求 + 6s 超时）
             const { coreMemories: coreResults, longTermMemories: results } = await retrieveCharacterMemoriesBundle(
@@ -507,6 +520,7 @@ async function buildGroupChatPromptMessages(
             coreMemories = formatCoreMemories(coreResults);
             longTermMemories = formatLongTermMemories(results);
         } catch { /* ignore */ }
+        totalMemoryMs += Date.now() - memStart;
         return {
             character,
             worldBooks,
@@ -530,9 +544,9 @@ async function buildGroupChatPromptMessages(
         }
     }
     const members = memberResults.filter(Boolean) as GroupMemberData[];
-    const memElapsedMs = Date.now() - genStartAt;
-    recordBlackbox("group:tl_done", `members=${members.length},entries=${totalTimelineEntries},ms=${memElapsedMs}`);
-    recordBlackbox("group:mem_done", `members=${members.length},tls=${timelines.size},emb=${didCallSharedEmbedding ? 1 : 0},ms=${memElapsedMs}`);
+    const totalPrepMs = Date.now() - genStartAt;
+    recordBlackbox("group:tl_done", `members=${members.length},entries=${totalTimelineEntries},ms=${totalTimelineMs}`);
+    recordBlackbox("group:mem_done", `members=${members.length},tls=${timelines.size},emb=${didCallSharedEmbedding ? 1 : 0},embMs=${sharedEmbeddingMs},ms=${totalMemoryMs},tot=${totalPrepMs}`);
     if (members.length === 0) throw new ChatEngineError("No valid group members found.");
 
     const nameToId = new Map<string, string>();

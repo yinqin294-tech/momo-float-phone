@@ -3,7 +3,7 @@ import { loadChatContacts } from "./chat-storage";
 import { isKvHydrated, kvGet, kvSet, registerKvMigration } from "./kv-db";
 import type { Character } from "./character-types";
 import type { MomentComment, MomentLike, MomentPost } from "./moments-types";
-import { loadUserIdentities, resolveUserIdentity } from "./settings-storage";
+import { getBindingAndIdentityRawSnapshot, loadUserIdentities, resolveUserIdentity } from "./settings-storage";
 import { extractRawUserId, makeCharEntityId, makeUserEntityId } from "./entity-id";
 import { resolvePrivacyPolicy } from "./privacy-settings";
 
@@ -292,13 +292,71 @@ function writeLastGoodWorldsSnapshot(groups: CharacterWorldGroup[]): void {
     }
 }
 
-export function loadCharacterWorldGroups(): CharacterWorldGroup[] {
+type CharacterWorldsCacheEntry = {
+    hydrated: boolean;
+    raw: string | null;
+    lastGoodRaw: string | null;
+    charsRef: Character[];
+    bindingsRaw: string | null;
+    identitiesRaw: string | null;
+    groups: CharacterWorldGroup[];
+    memberToGroupId: Map<string, string>;
+};
+
+let _characterWorldsCache: CharacterWorldsCacheEntry | null = null;
+
+export function invalidateCharacterWorldGroupsCache(): void {
+    _characterWorldsCache = null;
+}
+
+function buildMemberToGroupIdMap(groups: ReadonlyArray<CharacterWorldGroup>): Map<string, string> {
+    const map = new Map<string, string>();
+    for (const group of groups) {
+        for (const memberId of group.memberIds) {
+            if (!map.has(memberId)) map.set(memberId, group.id);
+        }
+    }
+    return map;
+}
+
+function getCharacterWorldsCacheEntry(): CharacterWorldsCacheEntry {
+    const hydrated = isKvHydrated();
     const characters = loadCharacters();
     const raw = kvGet(CHARACTER_WORLDS_KEY);
+    const lastGoodRaw = kvGet(CHARACTER_WORLDS_LAST_GOOD_KEY);
+    const { bindingsRaw, identitiesRaw } = getBindingAndIdentityRawSnapshot();
+
+    if (
+        _characterWorldsCache
+        && _characterWorldsCache.hydrated === hydrated
+        && _characterWorldsCache.raw === raw
+        && _characterWorldsCache.lastGoodRaw === lastGoodRaw
+        && _characterWorldsCache.charsRef === characters
+        && _characterWorldsCache.bindingsRaw === bindingsRaw
+        && _characterWorldsCache.identitiesRaw === identitiesRaw
+    ) {
+        return _characterWorldsCache;
+    }
+
+    const commitCache = (groups: CharacterWorldGroup[]): CharacterWorldsCacheEntry => {
+        const entry: CharacterWorldsCacheEntry = {
+            hydrated,
+            raw: kvGet(CHARACTER_WORLDS_KEY),
+            lastGoodRaw: kvGet(CHARACTER_WORLDS_LAST_GOOD_KEY),
+            charsRef: characters,
+            bindingsRaw,
+            identitiesRaw,
+            groups,
+            memberToGroupId: buildMemberToGroupIdMap(groups),
+        };
+        _characterWorldsCache = entry;
+        return entry;
+    };
+
     // 水合闸门：IndexedDB 尚未水合完成前，kvGet 可能返回 null 或字符表尚未就绪，
     // 绝不允许把默认的单城市「A 市」回写覆盖掉持久化中的真实城市划分与关系连线。
-    if (!isKvHydrated()) {
-        return normalizeGroups(parseGroups(raw), characters).groups;
+    if (!hydrated) {
+        return commitCache(normalizeGroups(parseGroups(raw), characters).groups);
     }
     // 损坏保护：若原存储非空但 JSON 异常解析为空，不盲目回写覆盖原数据，仅返回默认兜底。
     let parsedRaw: CharacterWorldGroup[] = [];
@@ -320,7 +378,7 @@ export function loadCharacterWorldGroups(): CharacterWorldGroup[] {
     // 防线 1（空角色表禁写保护）：角色表为空但持久化城市中仍有成员时，绝不把非默认城市洗成 0 并落盘。
     if (characters.length === 0 && countTotalWorldMembers(parsedRaw) > 0) {
         console.warn("[CharacterWorld] 角色表为空但城市存储包含既有成员，跳过清洗回写以免丢失城市归属");
-        return parsedRaw
+        const safeGroups = parsedRaw
             .filter(group => group && typeof group.id === "string" && typeof group.name === "string")
             .map(group => ({
                 ...group,
@@ -330,6 +388,7 @@ export function loadCharacterWorldGroups(): CharacterWorldGroup[] {
                 userIdentityIds: Array.isArray(group.userIdentityIds) ? group.userIdentityIds : [],
                 userNodes: group.userNodes && typeof group.userNodes === "object" ? group.userNodes : {},
             }));
+        return commitCache(safeGroups);
     }
 
     // 防线 3（last_good 异常恢复）：若主存储意外缺失/损坏或所有非默认城市被异常清空，
@@ -346,7 +405,7 @@ export function loadCharacterWorldGroups(): CharacterWorldGroup[] {
                 if (isBrowser()) {
                     kvSet(CHARACTER_WORLDS_KEY, JSON.stringify(recovered));
                 }
-                return recovered;
+                return commitCache(recovered);
             }
         }
     }
@@ -365,7 +424,7 @@ export function loadCharacterWorldGroups(): CharacterWorldGroup[] {
     );
     if (suspiciousMassWashout) {
         console.warn("[CharacterWorld] 检测到异常批量清洗（非默认城市成员将被清空），熔断自动回写以保护原城市划分");
-        return groups;
+        return commitCache(groups);
     }
 
     if (changed && !rawCorrupted && isBrowser()) {
@@ -374,7 +433,11 @@ export function loadCharacterWorldGroups(): CharacterWorldGroup[] {
     if (!rawCorrupted && characters.length > 0 && groups.length > 1 && afterNonDefault > 0) {
         writeLastGoodWorldsSnapshot(groups);
     }
-    return groups;
+    return commitCache(groups);
+}
+
+export function loadCharacterWorldGroups(): CharacterWorldGroup[] {
+    return getCharacterWorldsCacheEntry().groups.slice();
 }
 
 export function saveCharacterWorldGroups(groups: CharacterWorldGroup[]): void {
@@ -397,6 +460,7 @@ export function saveCharacterWorldGroups(groups: CharacterWorldGroup[]): void {
     if (characters.length > 0) {
         writeLastGoodWorldsSnapshot(normalized);
     }
+    invalidateCharacterWorldGroupsCache();
     dispatchUpdated();
 }
 
@@ -1047,7 +1111,8 @@ export function deleteCharacterWorldRelation(groupId: string, relationId: string
 }
 
 export function getCharacterWorldGroupId(characterId: string): string | null {
-    return loadCharacterWorldGroups().find(group => group.memberIds.includes(characterId))?.id ?? null;
+    if (!characterId) return null;
+    return getCharacterWorldsCacheEntry().memberToGroupId.get(characterId) ?? null;
 }
 
 export function getCharacterWorldGroup(characterId: string): CharacterWorldGroup | null {

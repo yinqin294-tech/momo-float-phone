@@ -37,29 +37,48 @@ export function getSystemTimeZone(): string {
   return readTimeZone();
 }
 
+const normalizedTimeZoneCache = new Map<string, string | undefined>();
+const datePartsFormatterCache = new Map<string, Intl.DateTimeFormat>();
+const weekdayFormatterCache = new Map<string, Intl.DateTimeFormat>();
+
 export function normalizeTimeZone(value: unknown): string | undefined {
   if (typeof value !== "string") return undefined;
   const timeZone = value.trim();
   if (!timeZone) return undefined;
+  if (normalizedTimeZoneCache.has(timeZone)) return normalizedTimeZoneCache.get(timeZone);
+  let resolved: string | undefined;
   try {
     new Intl.DateTimeFormat("en-US", { timeZone }).format(new Date(0));
-    return timeZone;
+    resolved = timeZone;
   } catch {
-    return undefined;
+    resolved = undefined;
   }
+  if (normalizedTimeZoneCache.size >= 64) normalizedTimeZoneCache.clear();
+  normalizedTimeZoneCache.set(timeZone, resolved);
+  return resolved;
+}
+
+function getDatePartsFormatter(timeZone: string): Intl.DateTimeFormat {
+  let formatter = datePartsFormatterCache.get(timeZone);
+  if (!formatter) {
+    formatter = new Intl.DateTimeFormat("en-US", {
+      timeZone,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+      hourCycle: "h23",
+    });
+    if (datePartsFormatterCache.size >= 64) datePartsFormatterCache.clear();
+    datePartsFormatterCache.set(timeZone, formatter);
+  }
+  return formatter;
 }
 
 function getDateParts(date: Date, timeZone: string): DateParts {
-  const formatter = new Intl.DateTimeFormat("en-US", {
-    timeZone,
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-    hourCycle: "h23",
-  });
+  const formatter = getDatePartsFormatter(timeZone);
   const values: Partial<DateParts> = {};
   for (const part of formatter.formatToParts(date)) {
     if (
@@ -95,7 +114,13 @@ export function formatZonedChineseDateTime(date: Date, timeZone: string): string
 
 export function getZonedWeekday(date: Date, timeZone: string): string {
   try {
-    const label = new Intl.DateTimeFormat("zh-CN", { timeZone, weekday: "long" }).format(date);
+    let formatter = weekdayFormatterCache.get(timeZone);
+    if (!formatter) {
+      formatter = new Intl.DateTimeFormat("zh-CN", { timeZone, weekday: "long" });
+      if (weekdayFormatterCache.size >= 64) weekdayFormatterCache.clear();
+      weekdayFormatterCache.set(timeZone, formatter);
+    }
+    const label = formatter.format(date);
     return label || WEEKDAYS[0];
   } catch {
     return WEEKDAYS[date.getDay()];

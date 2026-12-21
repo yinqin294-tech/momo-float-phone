@@ -280,7 +280,32 @@ export function loadGameState(): GameState {
   }
 }
 
+let _gameProjectionEventsCache: { raw: string; events: GameProjectionEntry[] } | null = null;
+
+function loadGameProjectionEventsCached(): GameProjectionEntry[] {
+  const raw = typeof window !== "undefined" ? kvGet(GAME_STATE_KEY) : null;
+  if (!raw) {
+    _gameProjectionEventsCache = null;
+    return [];
+  }
+  if (_gameProjectionEventsCache && _gameProjectionEventsCache.raw === raw) {
+    return _gameProjectionEventsCache.events;
+  }
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    const events = Array.isArray(parsed.gameEvents)
+      ? parsed.gameEvents.map(normalizeGameProjectionEntry).filter(Boolean).slice(-MAX_GAME_PROJECTION_EVENTS) as GameProjectionEntry[]
+      : [];
+    _gameProjectionEventsCache = { raw, events };
+    return events;
+  } catch {
+    _gameProjectionEventsCache = null;
+    return [];
+  }
+}
+
 export function saveGameState(state: GameState): GameState {
+  _gameProjectionEventsCache = null;
   const next: GameState = {
     ...state,
     displayName: cleanText(state.displayName, 80) || "本机玩家",
@@ -510,7 +535,7 @@ export function loadGameProjectionEntries(
 ): GameProjectionEntry[] {
   const id = cleanText(characterId, 160);
   if (!id) return [];
-  const entries = loadGameState().gameEvents
+  const entries = loadGameProjectionEventsCached()
     .filter(entry => entry.characterId === id)
     .sort((a, b) => a.timestamp.localeCompare(b.timestamp));
   if (!options?.afterTimestamp) return entries;
@@ -579,6 +604,7 @@ export function saveGameDrafts(drafts: GameHallDraft[]): GameHallDraft[] {
 }
 
 export function deleteAllGameData(): void {
+  _gameProjectionEventsCache = null;
   kvRemove(GAME_STATE_KEY);
   kvRemove(GAME_DRAFTS_KEY);
 }
