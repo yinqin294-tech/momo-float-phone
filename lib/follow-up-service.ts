@@ -116,6 +116,19 @@ const backgroundAbortControllers = new Map<string, AbortController>();
 // 记录因日程「睡觉/不可触达」而撤销过云端兜底的 key，避免轮询期间重复发 DELETE
 const blockedBailoutCancelledKeys = new Set<string>();
 
+type BackgroundGenerationStateListener = (sessionId: string, generating: boolean) => void;
+const backgroundGenerationStateListeners = new Set<BackgroundGenerationStateListener>();
+
+function notifyBackgroundGenerationState(sessionId: string, generating: boolean): void {
+    backgroundGenerationStateListeners.forEach((listener) => {
+        try {
+            listener(sessionId, generating);
+        } catch {
+            // ignore listener errors
+        }
+    });
+}
+
 function isSessionBackgroundBusy(sessionId: string): boolean {
     return backgroundGeneratingSessions.has(sessionId)
         || firingSet.has(sessionId)
@@ -127,15 +140,22 @@ function beginBackgroundApiRun(sessionId: string): AbortController {
     const controller = new AbortController();
     backgroundAbortControllers.set(sessionId, controller);
     cancelledBackgroundSessions.delete(sessionId);
+    const wasGenerating = backgroundGeneratingSessions.has(sessionId);
     backgroundGeneratingSessions.add(sessionId);
+    if (!wasGenerating) {
+        notifyBackgroundGenerationState(sessionId, true);
+    }
     return controller;
 }
 
 function finishBackgroundApiRun(sessionId: string, controller: AbortController | null): void {
     if (controller && backgroundAbortControllers.get(sessionId) === controller) {
         backgroundAbortControllers.delete(sessionId);
-        backgroundGeneratingSessions.delete(sessionId);
+        const hadGenerating = backgroundGeneratingSessions.delete(sessionId);
         cancelledBackgroundSessions.delete(sessionId);
+        if (hadGenerating) {
+            notifyBackgroundGenerationState(sessionId, false);
+        }
     }
 }
 
@@ -148,6 +168,21 @@ function isAbortLikeError(error: unknown): boolean {
 /** 该会话是否正有后台回复在生成（聊天室中途挂载时用来恢复输入中状态）。 */
 export function isBackgroundReplyGenerating(sessionId: string): boolean {
     return backgroundGeneratingSessions.has(sessionId);
+}
+
+/** 获取当前所有正在由 follow-up-service 后台生成的会话 ID 列表（供后台任务管理器桥接同步）。 */
+export function getBackgroundGeneratingSessionIds(): string[] {
+    return Array.from(backgroundGeneratingSessions);
+}
+
+/** 订阅 follow-up-service 后台生成状态变化（轻量桥接，不影响现有事件流）。 */
+export function subscribeBackgroundGenerationState(
+    listener: BackgroundGenerationStateListener,
+): () => void {
+    backgroundGenerationStateListeners.add(listener);
+    return () => {
+        backgroundGenerationStateListeners.delete(listener);
+    };
 }
 
 export function cancelBackgroundGeneration(sessionId: string): void {
