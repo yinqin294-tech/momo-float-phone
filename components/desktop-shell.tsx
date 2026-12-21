@@ -132,7 +132,8 @@ import {
 import { WidgetRenderer } from "@/components/widgets/widget-renderer";
 import type { DIYWidgetTemplate } from "@/lib/widget-types";
 import { FloatingTools } from "@/components/floating-tools";
-import { CHAT_MESSAGE_PUSHED_EVENT, CHAT_REQUEST_REPLY_EVENT, findChatSessionById, hydrateChatStorage, loadChatSessions, loadChatMessages, pushChatMessage, type ChatMessage, type ChatSession } from "@/lib/chat-storage";
+import { CHAT_MESSAGE_PUSHED_EVENT, CHAT_REQUEST_REPLY_EVENT, findChatSessionById, hydrateChatStorage, isLowMemoryProtectionEnabled, loadChatSessions, loadChatMessages, pushChatMessage, type ChatMessage, type ChatSession } from "@/lib/chat-storage";
+import { isChatGenerationOrLlmBusy, subscribeChatLlmIdle } from "@/lib/world-llm-queue";
 import { ensureGlobalBindingDefaults, resolveUserIdentity } from "@/lib/settings-storage";
 import { loadCharacters } from "@/lib/character-storage";
 import { generateChatCompletion, flattenCompletionResult } from "@/lib/chat-engine";
@@ -1077,6 +1078,11 @@ export function DesktopShell({ initialThemeProfile, initialThemeAssets }: Deskto
   const [customAppBadges, setCustomAppBadges] = useState<Record<string, number>>({});
   const [customAppBackgroundRuns, setCustomAppBackgroundRuns] = useState<CustomAppBackgroundEventRun[]>([]);
   const [customAppBackgroundToolRuns, setCustomAppBackgroundToolRuns] = useState<CustomAppBackgroundToolRun[]>([]);
+  const pendingCustomAppBgEventsRef = useRef<Map<string, CustomAppBackgroundEventRun>>(new Map());
+  const customAppBgRunningRef = useRef<CustomAppBackgroundEventRun[]>([]);
+  customAppBgRunningRef.current = customAppBackgroundRuns;
+  const customAppBgDrainTimerRef = useRef<number | null>(null);
+  const customAppBgLastLaunchAtRef = useRef<Map<string, number>>(new Map());
   const backgroundRunSeqRef = useRef(0);
   const pendingCustomAppBackgroundToolsRef = useRef<Map<string, PendingCustomAppBackgroundTool>>(new Map());
   const [resourcesInitialPage, setResourcesInitialPage] = useState<ResourceSubPage>("main");
@@ -1638,6 +1644,109 @@ export function DesktopShell({ initialThemeProfile, initialThemeAssets }: Deskto
     };
   }, []);
 
+  const scheduleCustomAppBgDrain = useCallback((delayMs: number) => {
+    if (customAppBgDrainTimerRef.current !== null) {
+      window.clearTimeout(customAppBgDrainTimerRef.current);
+      customAppBgDrainTimerRef.current = null;
+    }
+    customAppBgDrainTimerRef.current = window.setTimeout(() => {
+      customAppBgDrainTimerRef.current = null;
+      drainCustomAppBgQueueRef.current();
+    }, Math.max(0, delayMs));
+  }, []);
+
+  // 自定义 APP 后台事件调度器：
+  // 1. 严格限制并发隐藏 iframe 数量（低内存模式最多 1 个，普通模式最多 2 个），且同一 APP 绝不同时挂 2 个；
+  // 2. 聊天/自定义 APP 正在进行高优生成时主动避让，待全部空闲 + 1.5s 后再拉起，避免与大历史/群聊落盘叠爆堆内存；
+  // 3. 等待期间按 appId::eventName 合并保留最新事件，配合短冷却合并连发，确保不丢正常触发、不再连开多 iframe。
+  const drainCustomAppBgQueueRef = useRef<() => void>(() => {});
+  const drainCustomAppBgQueue = useCallback(() => {
+    const pending = pendingCustomAppBgEventsRef.current;
+    if (pending.size === 0) return;
+
+    const lowMemory = isLowMemoryProtectionEnabled();
+    if (isChatGenerationOrLlmBusy()) {
+      scheduleCustomAppBgDrain(2000);
+      return;
+    }
+
+    const maxConcurrent = lowMemory ? 1 : 2;
+    const running = customAppBgRunningRef.current;
+    if (running.length >= maxConcurrent) return;
+
+    const runningAppIds = new Set(running.map(item => item.app.id));
+    const cooldownMs = lowMemory ? 6000 : 2500;
+    const now = Date.now();
+    const toLaunch: CustomAppBackgroundEventRun[] = [];
+    let earliestRetryDelay = Infinity;
+
+    for (const [key, candidate] of Array.from(pending.entries())) {
+      if (running.length + toLaunch.length >= maxConcurrent) break;
+      if (activeAppRef.current === toCustomAppIconId(candidate.app.id)) {
+        pending.delete(key);
+        continue;
+      }
+      if (runningAppIds.has(candidate.app.id)) continue;
+
+      if (candidate.eventName === "chat.message.created") {
+        const lastLaunch = customAppBgLastLaunchAtRef.current.get(candidate.app.id) ?? 0;
+        const elapsed = now - lastLaunch;
+        if (elapsed < cooldownMs) {
+          earliestRetryDelay = Math.min(earliestRetryDelay, cooldownMs - elapsed);
+          continue;
+        }
+      }
+
+      pending.delete(key);
+      runningAppIds.add(candidate.app.id);
+      customAppBgLastLaunchAtRef.current.set(candidate.app.id, now);
+      toLaunch.push(candidate);
+    }
+
+    if (toLaunch.length > 0) {
+      setCustomAppBackgroundRuns(prev => {
+        const next = [...prev, ...toLaunch];
+        customAppBgRunningRef.current = next;
+        return next;
+      });
+    } else if (pending.size > 0 && Number.isFinite(earliestRetryDelay)) {
+      scheduleCustomAppBgDrain(Math.max(300, earliestRetryDelay));
+    }
+  }, [scheduleCustomAppBgDrain]);
+  drainCustomAppBgQueueRef.current = drainCustomAppBgQueue;
+
+  const enqueueCustomAppBackgroundRuns = useCallback((runs: CustomAppBackgroundEventRun[]) => {
+    if (runs.length === 0) return;
+    const pending = pendingCustomAppBgEventsRef.current;
+    for (const run of runs) {
+      // 按 appId::eventName 合并覆盖，始终保留该 APP 最新一条待处理事件，防止连续消息触发多个 iframe
+      pending.set(`${run.app.id}::${run.eventName}`, run);
+    }
+    if (isChatGenerationOrLlmBusy()) {
+      scheduleCustomAppBgDrain(2000);
+      return;
+    }
+    // 稍微合批 300ms，把紧挨着的推送合并为一次拉起
+    scheduleCustomAppBgDrain(300);
+  }, [scheduleCustomAppBgDrain]);
+
+  useEffect(() => {
+    const unsubscribe = subscribeChatLlmIdle(() => {
+      if (pendingCustomAppBgEventsRef.current.size > 0) {
+        // 全部聊天生成回归空闲后再等 1.5s，留足消息渲染与 GC 窗口再拉起后台 iframe
+        scheduleCustomAppBgDrain(1500);
+      }
+    });
+    return () => {
+      unsubscribe();
+      if (customAppBgDrainTimerRef.current !== null) {
+        window.clearTimeout(customAppBgDrainTimerRef.current);
+        customAppBgDrainTimerRef.current = null;
+      }
+      pendingCustomAppBgEventsRef.current.clear();
+    };
+  }, [scheduleCustomAppBgDrain]);
+
   useEffect(() => {
     const handleCustomAppBackgroundChatEvent = (event: Event) => {
       try {
@@ -1680,7 +1789,7 @@ export function DesktopShell({ initialThemeProfile, initialThemeAssets }: Deskto
             } satisfies CustomAppBackgroundEventRun;
           });
         if (nextRuns.length > 0) {
-          setCustomAppBackgroundRuns(prev => [...prev, ...nextRuns].slice(-12));
+          enqueueCustomAppBackgroundRuns(nextRuns);
         }
       } catch (err) {
         console.warn("[CustomAppBackground] failed to queue chat.message.created event", err);
@@ -1688,7 +1797,7 @@ export function DesktopShell({ initialThemeProfile, initialThemeAssets }: Deskto
     };
     window.addEventListener(CHAT_MESSAGE_PUSHED_EVENT, handleCustomAppBackgroundChatEvent);
     return () => window.removeEventListener(CHAT_MESSAGE_PUSHED_EVENT, handleCustomAppBackgroundChatEvent);
-  }, [activeApp, customApps]);
+  }, [activeApp, customApps, enqueueCustomAppBackgroundRuns]);
 
   // 现实桥数据事件：广播给声明订阅了 bridge.data 的自定义 APP（含后台拉起）
   useEffect(() => {
@@ -1734,7 +1843,7 @@ export function DesktopShell({ initialThemeProfile, initialThemeAssets }: Deskto
             } satisfies CustomAppBackgroundEventRun;
           });
         if (nextRuns.length > 0) {
-          setCustomAppBackgroundRuns(prev => [...prev, ...nextRuns].slice(-12));
+          enqueueCustomAppBackgroundRuns(nextRuns);
         }
       } catch (err) {
         console.warn("[RealityBridge] failed to queue bridge.data event", err);
@@ -1742,7 +1851,7 @@ export function DesktopShell({ initialThemeProfile, initialThemeAssets }: Deskto
     };
     window.addEventListener(REALITY_BRIDGE_DATA_EVENT, handleBridgeDataEvent);
     return () => window.removeEventListener(REALITY_BRIDGE_DATA_EVENT, handleBridgeDataEvent);
-  }, [activeApp, customApps]);
+  }, [activeApp, customApps, enqueueCustomAppBackgroundRuns]);
 
   useEffect(() => {
     let canceled = false;
@@ -4086,12 +4195,20 @@ html,body{margin:0;padding:0;width:100%;height:100%;background:#121110;color:rgb
   }
 
   const handleCustomAppBackgroundComplete = useCallback((runId: string, result: { ok: boolean; reason: string; errors?: string[] }) => {
-    setCustomAppBackgroundRuns(prev => prev.filter(run => run.id !== runId));
+    setCustomAppBackgroundRuns(prev => {
+      const next = prev.filter(run => run.id !== runId);
+      customAppBgRunningRef.current = next;
+      return next;
+    });
     if (!result.ok && result.reason !== "not_subscribed") {
       const message = result.errors?.[0] || result.reason;
       console.warn(`[CustomAppBackground] ${runId} failed: ${message}`);
     }
-  }, []);
+    if (pendingCustomAppBgEventsRef.current.size > 0) {
+      // 给 WebKit 卸载前一个隐藏 iframe 留出短暂 GC 窗口再拉起下一个排队任务
+      scheduleCustomAppBgDrain(350);
+    }
+  }, [scheduleCustomAppBgDrain]);
 
   const handleCustomAppBackgroundToolComplete = useCallback((runId: string, result: { ok: boolean; reason: string; result?: unknown; error?: string }) => {
     setCustomAppBackgroundToolRuns(prev => prev.filter(run => run.id !== runId));

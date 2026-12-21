@@ -46,12 +46,41 @@ interface QueuedTask {
   run: (scope: Readonly<PostReplyTaskScope>) => void | Promise<void>
 }
 
+import { kvGet } from './kv-db'
+import { isChatGenerationOrLlmBusy, subscribeChatLlmIdle } from './world-llm-queue'
+
+const CHAT_SETTINGS_KEY = 'ai_phone_chat_settings_v1'
 const DEFAULT_INITIAL_DELAY_MS = 1200
 const STAGGER_GAP_MS = 320
+const BUSY_DEFER_POLL_MS = 2000
+const IDLE_RESUME_DELAY_MS = 1500
 
 const queue: QueuedTask[] = []
 let timer: ReturnType<typeof setTimeout> | null = null
 let running = false
+let idleSubscribed = false
+
+function isLowMemoryModeForPostReply(): boolean {
+  if (typeof window === 'undefined') return true
+  try {
+    const raw = kvGet(CHAT_SETTINGS_KEY)
+    if (!raw) return true
+    const parsed = JSON.parse(raw) as { lowMemoryProtectionEnabled?: unknown }
+    return parsed?.lowMemoryProtectionEnabled !== false
+  } catch {
+    return true
+  }
+}
+
+function ensureIdleSubscription(): void {
+  if (idleSubscribed) return
+  idleSubscribed = true
+  subscribeChatLlmIdle(() => {
+    if (!running && queue.length > 0) {
+      scheduleNext(IDLE_RESUME_DELAY_MS)
+    }
+  })
+}
 
 function freezeScope(scope: PostReplyTaskScope): Readonly<PostReplyTaskScope> {
   return Object.freeze({
@@ -93,6 +122,14 @@ async function drainQueue() {
 
   if (nextIdx === -1) {
     scheduleNext(earliestReadyAt - now)
+    return
+  }
+
+  // 低内存保护：只要当前仍有活跃的聊天/自定义 App 生成任务在跑，后置重任务（记忆总结、
+  // 日程提取等）自动退让，避免与 2964 历史私聊或群聊落盘在堆上撞车触发 iOS Jetsam 强杀。
+  if (isLowMemoryModeForPostReply() && isChatGenerationOrLlmBusy()) {
+    ensureIdleSubscription()
+    scheduleNext(BUSY_DEFER_POLL_MS)
     return
   }
 

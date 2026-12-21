@@ -5,6 +5,7 @@
 
 import { kvGet, kvSet, kvRemove, registerKvMigration } from "./kv-db";
 import { recordBlackbox } from "./crash-blackbox";
+import { isChatGenerationOrLlmBusy, subscribeChatLlmIdle } from "./world-llm-queue";
 
 export type DebugInfo = {
     id: string;
@@ -26,20 +27,22 @@ export type DebugInfo = {
 // NPC 生成、剧情、地图等）共享一个环，用户想看自己刚才那次聊天时很容易已被后台调用
 // 挤掉，因此扩容；配合单条截断与体积预算控制总占用。
 const MAX_API_LOGS = 150;
-const MAX_API_LOGS_LOW_MEMORY = 30;
+const MAX_API_LOGS_LOW_MEMORY = 15;
 // 工坊环容量：只有答疑引擎写入，量小，维持原值。
 const MAX_QA_API_LOGS = 50;
 // 单环序列化字符预算：超预算时从最旧开始丢弃，控制 IndexedDB 常驻体积与序列化开销。
-// 普通模式 8MB / 150 条；低内存保护模式进一步收紧到 1MB / 30 条，
+// 普通模式 8MB / 150 条；低内存保护模式进一步收紧到 256KB / 15 条，
 // 显著压缩 _logsMemoryCache + kv-db._cache 双份常驻与 gzip 落盘峰值，防 iOS 闪退。
 const MAX_API_LOGS_SERIALIZED_CHARS = 8 * 1024 * 1024;
-const MAX_API_LOGS_SERIALIZED_CHARS_LOW_MEMORY = 1024 * 1024;
+const MAX_API_LOGS_SERIALIZED_CHARS_LOW_MEMORY = 256 * 1024;
 const MAX_QA_LOGS_SERIALIZED_CHARS = 1024 * 1024;
-// 单条文本截断上限：记忆总结类调用的完整 prompt 动辄几十 KB，写日志前先截断，
-// 控制每次 push 的 parse/stringify 写放大与常驻体积。
+// 单条文本截断上限：低内存保护模式进一步收紧，防止多路并发生成时把超长 Prompt 滞留在内存。
 const MAX_LOG_MESSAGE_CHARS = 4000;
+const MAX_LOG_MESSAGE_CHARS_LOW_MEMORY = 1200;
 const MAX_LOG_MESSAGES_TOTAL_CHARS = 96_000;
+const MAX_LOG_MESSAGES_TOTAL_CHARS_LOW_MEMORY = 12_000;
 const MAX_LOG_RESPONSE_CHARS = 8000;
+const MAX_LOG_RESPONSE_CHARS_LOW_MEMORY = 3000;
 const MAX_LOG_METADATA_CHARS = 200;
 
 const API_LOGS_KEY = "ai_phone_api_logs_v1";
@@ -107,7 +110,24 @@ function _cancelIdleFlush(key: string): void {
     }
 }
 
-function _flushLogsNow(key: string): void {
+const _deferredBusyKeys = new Set<string>();
+let _idleFlushBound = false;
+
+function _ensureIdleFlushSubscription(): void {
+    if (_idleFlushBound) return;
+    _idleFlushBound = true;
+    subscribeChatLlmIdle(() => {
+        if (_deferredBusyKeys.size === 0) return;
+        const keys = Array.from(_deferredBusyKeys);
+        _deferredBusyKeys.clear();
+        for (const key of keys) {
+            const logs = _logsMemoryCache.get(key);
+            if (logs) _scheduleSaveLogs(key, logs, 1800);
+        }
+    });
+}
+
+function _flushLogsNow(key: string, force = false): void {
     const timer = _flushTimers.get(key);
     if (timer !== undefined) {
         clearTimeout(timer);
@@ -116,6 +136,17 @@ function _flushLogsNow(key: string): void {
     _cancelIdleFlush(key);
     const logs = _logsMemoryCache.get(key);
     if (!logs) return;
+
+    // 低内存保护：非退出/切后台强制落盘时，只要仍有活跃聊天/自定义 App 生成在跑，
+    // 推迟 JSON.stringify + gzip 落盘直至全部生成空闲，避免瞬时双倍/多倍堆拷贝峰值。
+    if (!force && key === API_LOGS_KEY && isLowMemoryModeForLogs() && isChatGenerationOrLlmBusy()) {
+        _deferredBusyKeys.add(key);
+        _ensureIdleFlushSubscription();
+        _scheduleSaveLogs(key, logs, 3000);
+        return;
+    }
+    _deferredBusyKeys.delete(key);
+
     try {
         const serialized = JSON.stringify(logs);
         if (logs.length > 0) {
@@ -128,7 +159,7 @@ function _flushLogsNow(key: string): void {
     } catch { /* 日志失败不影响主流程 */ }
 }
 
-function _scheduleSaveLogs(key: string, logs: DebugInfo[]): void {
+function _scheduleSaveLogs(key: string, logs: DebugInfo[], delayMs = LOG_FLUSH_DELAY_MS): void {
     _logsMemoryCache.set(key, logs);
     const existing = _flushTimers.get(key);
     if (existing !== undefined) {
@@ -140,13 +171,13 @@ function _scheduleSaveLogs(key: string, logs: DebugInfo[]): void {
         if (typeof window !== "undefined" && typeof window.requestIdleCallback === "function") {
             const idleId = window.requestIdleCallback(() => {
                 _idleFlushHandles.delete(key);
-                _flushLogsNow(key);
+                _flushLogsNow(key, false);
             }, { timeout: 2500 });
             _idleFlushHandles.set(key, idleId);
         } else {
-            _flushLogsNow(key);
+            _flushLogsNow(key, false);
         }
-    }, LOG_FLUSH_DELAY_MS);
+    }, delayMs);
     _flushTimers.set(key, timer);
 }
 
@@ -155,9 +186,10 @@ if (typeof window !== "undefined") {
         const keys = new Set<string>([
             ...Array.from(_flushTimers.keys()),
             ...Array.from(_idleFlushHandles.keys()),
+            ...Array.from(_deferredBusyKeys.values()),
         ]);
         for (const key of keys) {
-            _flushLogsNow(key);
+            _flushLogsNow(key, true);
         }
     };
     window.addEventListener("pagehide", flushAllPendingLogs);
@@ -175,13 +207,15 @@ function truncateForLog(text: string, limit: number): string {
     return `${text.slice(0, limit)}\n…[日志截断：原文共 ${text.length} 字符]`;
 }
 
-function truncateMessagesForLog(messages: DebugInfo["messages"]): DebugInfo["messages"] {
+function truncateMessagesForLog(messages: DebugInfo["messages"], lowMemory: boolean): DebugInfo["messages"] {
+    const maxMsgChars = lowMemory ? MAX_LOG_MESSAGE_CHARS_LOW_MEMORY : MAX_LOG_MESSAGE_CHARS;
+    const maxTotalChars = lowMemory ? MAX_LOG_MESSAGES_TOTAL_CHARS_LOW_MEMORY : MAX_LOG_MESSAGES_TOTAL_CHARS;
     const truncated = messages.map(message => ({
         ...message,
-        content: truncateForLog(message.content, MAX_LOG_MESSAGE_CHARS),
+        content: truncateForLog(message.content, maxMsgChars),
     }));
     const totalChars = truncated.reduce((sum, message) => sum + message.content.length, 0);
-    if (totalChars <= MAX_LOG_MESSAGES_TOTAL_CHARS || truncated.length <= 1) return truncated;
+    if (totalChars <= maxTotalChars || truncated.length <= 1) return truncated;
 
     // 首条通常是系统提示，保留它和尽可能多的最新上下文；中间历史用一条说明代替。
     const first = truncated[0];
@@ -189,7 +223,7 @@ function truncateMessagesForLog(messages: DebugInfo["messages"]): DebugInfo["mes
     let usedChars = first.content.length;
     for (let index = truncated.length - 1; index >= 1; index -= 1) {
         const message = truncated[index];
-        if (usedChars + message.content.length > MAX_LOG_MESSAGES_TOTAL_CHARS) break;
+        if (usedChars + message.content.length > maxTotalChars) break;
         tail.push(message);
         usedChars += message.content.length;
     }
@@ -206,16 +240,17 @@ function truncateMessagesForLog(messages: DebugInfo["messages"]): DebugInfo["mes
     ];
 }
 
-function truncateEntryForLog(entry: Omit<DebugInfo, "id" | "timestamp">): Omit<DebugInfo, "id" | "timestamp"> {
+function truncateEntryForLog(entry: Omit<DebugInfo, "id" | "timestamp">, lowMemory: boolean): Omit<DebugInfo, "id" | "timestamp"> {
+    const maxRespChars = lowMemory ? MAX_LOG_RESPONSE_CHARS_LOW_MEMORY : MAX_LOG_RESPONSE_CHARS;
     return {
         ...entry,
         characterName: entry.characterName !== undefined
             ? truncateForLog(entry.characterName, MAX_LOG_METADATA_CHARS)
             : undefined,
         model: entry.model !== undefined ? truncateForLog(entry.model, MAX_LOG_METADATA_CHARS) : undefined,
-        messages: truncateMessagesForLog(entry.messages),
-        rawResponse: truncateForLog(entry.rawResponse, MAX_LOG_RESPONSE_CHARS),
-        reasoning: entry.reasoning !== undefined ? truncateForLog(entry.reasoning, MAX_LOG_RESPONSE_CHARS) : undefined,
+        messages: truncateMessagesForLog(entry.messages, lowMemory),
+        rawResponse: truncateForLog(entry.rawResponse, maxRespChars),
+        reasoning: entry.reasoning !== undefined ? truncateForLog(entry.reasoning, maxRespChars) : undefined,
     };
 }
 
@@ -296,7 +331,7 @@ export function pushApiLog(entry: Omit<DebugInfo, "id" | "timestamp">): void {
     try {
         const logs = _loadLogs(key);
         const newEntry: DebugInfo = {
-            ...truncateEntryForLog(entry),
+            ...truncateEntryForLog(entry, lowMemory),
             id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
             timestamp: new Date().toISOString(),
         };

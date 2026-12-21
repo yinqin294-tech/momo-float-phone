@@ -8,10 +8,13 @@ import { buildProviderRequest, toLlmRequestMessages } from "./llm-provider-adapt
 import {
     CHAT_MESSAGES_DELETED_EVENT,
     CHAT_MESSAGE_PUSHED_EVENT,
+    findChatSessionById,
     findOrCreateCharacterSessionForOwner,
+    isLowMemoryProtectionEnabled,
     type ChatMessage,
     loadChatMessages,
 } from "./chat-storage";
+import { isChatGenerationOrLlmBusy, subscribeChatLlmIdle } from "./world-llm-queue";
 import { loadCharacters } from "./character-storage";
 import { kvGet, kvRemove, kvSet } from "./kv-db";
 import { loadActiveAccountId } from "./account-client";
@@ -54,6 +57,8 @@ const SYNC_HASH_KV = "push_bridge_sync_hash_v1";
 const SITE_EMAIL_RELAY_KV = "push_bridge_site_email_relay_v1";
 let syncing = false;
 let debounceTimer: number | null = null;
+let deferredByBusy = false;
+let bridgeIdleSubscribed = false;
 
 function ensureSessionFor(characterId: string) {
     return findOrCreateCharacterSessionForOwner(characterId, { ensureContact: true });
@@ -369,8 +374,14 @@ async function liftPersonalBridgeDailyCap(cloudConfig: { url: string; key: strin
     } catch { /* 尽力而为 */ }
 }
 
-async function runSync(): Promise<void> {
+async function runSync(options?: { force?: boolean }): Promise<void> {
     if (syncing || typeof window === "undefined") return;
+    if (!options?.force && isLowMemoryProtectionEnabled() && isChatGenerationOrLlmBusy()) {
+        deferredByBusy = true;
+        scheduleSync(3_000);
+        return;
+    }
+    deferredByBusy = false;
     syncing = true;
     try {
         const settings = loadBridgeSettings();
@@ -503,13 +514,39 @@ function scheduleSync(delayMs: number): void {
 /** 安装同步钩子：规则变更 / 切后台 / 启动后一次。 */
 export function installBridgeServerSync(): void {
     if (typeof window === "undefined") return;
+    if (!bridgeIdleSubscribed) {
+        bridgeIdleSubscribed = true;
+        subscribeChatLlmIdle(() => {
+            if (deferredByBusy) {
+                deferredByBusy = false;
+                scheduleSync(2_000);
+            }
+        });
+    }
+    const shouldSyncForMessageEvent = (event: Event): boolean => {
+        const settings = loadBridgeSettings();
+        const screenSettings = loadScreenChatSettings();
+        if (!settings.enabled && !screenSettings.enabled) return false;
+        const detail = (event as CustomEvent<{ message?: ChatMessage; sessionId?: string }>).detail;
+        const sessionId = detail?.sessionId || detail?.message?.sessionId;
+        if (sessionId) {
+            const session = findChatSessionById(sessionId);
+            // 现实桥与屏幕速聊均仅针对单聊，群聊批量消息无需触发快照重建
+            if (session?.isGroup) return false;
+        }
+        return true;
+    };
     window.addEventListener("reality-bridge-rules-updated", () => scheduleSync(3_000));
     // 唯一聊天窗口一有新增/删除/外部合并就刷新基础快照，云端始终接着本地最新上下文。
-    window.addEventListener(CHAT_MESSAGE_PUSHED_EVENT, () => scheduleSync(3_000));
+    window.addEventListener(CHAT_MESSAGE_PUSHED_EVENT, (event) => {
+        if (shouldSyncForMessageEvent(event)) scheduleSync(3_000);
+    });
     window.addEventListener(CHAT_MESSAGES_DELETED_EVENT, () => scheduleSync(3_000));
-    window.addEventListener("chat-messages-updated", () => scheduleSync(3_000));
+    window.addEventListener("chat-messages-updated", (event) => {
+        if (shouldSyncForMessageEvent(event)) scheduleSync(3_000);
+    });
     document.addEventListener("visibilitychange", () => {
-        if (document.hidden) void runSync();
+        if (document.hidden) void runSync({ force: true });
     });
     scheduleSync(15_000);
 }

@@ -155,10 +155,22 @@ export function ChatMessageList({ defaultAppearance = false, inspection, onClose
     const [chatScope, setChatScope] = useState<ChatScopeState>(() => loadChatScope());
     const mascotSettings = useSyncExternalStore(subscribeMascotSettings, getMascotSettingsSnapshot, getMascotSettingsSnapshot);
     const mascotChat = useSyncExternalStore(subscribeMascotChat, getMascotChatSnapshot, getMascotChatSnapshot);
+    // 聊天室覆盖在列表上方时，暂停订阅全局后台生成快照，避免后台任何会话起止都在不可见底层触发全量列表重绘；
+    // 返回列表页（activeSession === null）时立即恢复实时订阅并读取最新快照。
+    const isCoveredByRoom = Boolean(activeSession);
+    const emptyGenerationSnapshotsRef = React.useRef<ReadonlyMap<string, ChatSessionGenerationSnapshot>>(new Map());
+    const subscribeGenerationsWhenVisible = React.useCallback(
+        (listener: () => void) => (isCoveredByRoom ? () => {} : subscribeAllGenerations(listener)),
+        [isCoveredByRoom],
+    );
+    const getSnapshotsWhenVisible = React.useCallback(
+        () => (isCoveredByRoom ? emptyGenerationSnapshotsRef.current : getAllGenerationSnapshots()),
+        [isCoveredByRoom],
+    );
     const generationSnapshots = useSyncExternalStore(
-        subscribeAllGenerations,
-        getAllGenerationSnapshots,
-        getAllGenerationSnapshots,
+        subscribeGenerationsWhenVisible,
+        getSnapshotsWhenVisible,
+        getSnapshotsWhenVisible,
     );
     const [mascotAvatarUrl, setMascotAvatarUrl] = useState(mascotSettings.avatarImage || DEFAULT_MASCOT_AVATAR);
 

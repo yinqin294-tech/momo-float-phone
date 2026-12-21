@@ -58,6 +58,7 @@ import {
 } from "./follow-up-service";
 import { cancelBailoutKey } from "./push-bailout-client";
 import { recordBlackbox } from "./crash-blackbox";
+import { enterActiveChatGenerationWindow } from "./world-llm-queue";
 import {
     clearChatStreamPreview,
     updateChatStreamPreview,
@@ -177,6 +178,7 @@ interface InternalOnlineRun {
     streamTimer: ReturnType<typeof setTimeout> | null;
     lastStreamParseAt: number;
     pendingReplyRequest: boolean;
+    releaseBusyWindow: () => void;
 }
 
 interface InternalOfflineRun {
@@ -188,6 +190,7 @@ interface InternalOfflineRun {
     streamAccum: string;
     streamTimer: ReturnType<typeof setTimeout> | null;
     lastStreamParseAt: number;
+    releaseBusyWindow: () => void;
 }
 
 interface MutableSessionState {
@@ -689,6 +692,7 @@ export async function startOnlineGeneration(
 
     const runId = createRunId();
     const controller = new AbortController();
+    const releaseBusyWindow = enterActiveChatGenerationWindow();
     const run: InternalOnlineRun = {
         runId,
         sessionId,
@@ -699,6 +703,7 @@ export async function startOnlineGeneration(
         streamTimer: null,
         lastStreamParseAt: 0,
         pendingReplyRequest: false,
+        releaseBusyWindow,
     };
     activeOnlineRuns.set(sessionId, run);
     clearChatStreamPreview(sessionId);
@@ -1191,6 +1196,7 @@ export async function startOnlineGeneration(
                     state.onlineRunId = null;
                 });
             }
+            releaseBusyWindow();
         }
 
         if (shouldTriggerPendingReplay) {
@@ -1238,6 +1244,7 @@ export async function startOfflineGeneration(
 
     const runId = createRunId();
     const controller = new AbortController();
+    const releaseBusyWindow = enterActiveChatGenerationWindow();
     const run: InternalOfflineRun = {
         runId,
         sessionId,
@@ -1247,6 +1254,7 @@ export async function startOfflineGeneration(
         streamAccum: "",
         streamTimer: null,
         lastStreamParseAt: 0,
+        releaseBusyWindow,
     };
     activeOfflineRuns.set(sessionId, run);
 
@@ -1357,6 +1365,7 @@ export async function startOfflineGeneration(
                     }
                 });
             }
+            releaseBusyWindow();
         }
     })();
 
@@ -1378,6 +1387,7 @@ export function stopSessionGeneration(
             clearOnlineRunTimers(onlineRun);
             onlineRun.controller.abort();
             activeOnlineRuns.delete(sessionId);
+            onlineRun.releaseBusyWindow();
             stopped = true;
             if (onlineRun.pendingNativeToolCalls.length > 0) {
                 for (const call of onlineRun.pendingNativeToolCalls) {
@@ -1421,6 +1431,7 @@ export function stopSessionGeneration(
             clearOfflineRunTimers(offlineRun);
             offlineRun.controller.abort();
             activeOfflineRuns.delete(sessionId);
+            offlineRun.releaseBusyWindow();
             stopped = true;
             commitSessionState(sessionId, (state) => {
                 state.offlineRunId = null;

@@ -32,8 +32,21 @@ type QueuedTask<T> = {
 
 let nextTaskId = 1;
 let activeChatRequests = 0;
+let activeGenerationScopes = 0;
 let runningWorldTasks = 0;
 const pendingQueue: QueuedTask<unknown>[] = [];
+const idleListeners = new Set<() => void>();
+
+function notifyIdleIfNeeded(): void {
+  if (activeChatRequests > 0 || activeGenerationScopes > 0) return;
+  idleListeners.forEach((listener) => {
+    try {
+      listener();
+    } catch {
+      // ignore listener errors
+    }
+  });
+}
 
 function getMaxConcurrency(): number {
   const configured = loadWorldScheduleSettings().maxConcurrency;
@@ -93,6 +106,35 @@ export function enterChatLlmPriorityWindow(): () => void {
     if (activeChatRequests === 0) {
       drainQueue();
     }
+    notifyIdleIfNeeded();
+  };
+}
+
+/**
+ * 登记一次完整的聊天后台生成生命周期（覆盖提示词装配、LLM 请求、解析与落盘全过程），
+ * 供 post-reply-queue / log:flush / 自定义 App 后台事件等低优先级重任务避让并发内存峰值。
+ */
+export function enterActiveChatGenerationWindow(): () => void {
+  activeGenerationScopes += 1;
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    activeGenerationScopes = Math.max(0, activeGenerationScopes - 1);
+    notifyIdleIfNeeded();
+  };
+}
+
+/** 当前是否存在任意活跃的聊天/自定义 App 生成任务或高优 LLM 请求。 */
+export function isChatGenerationOrLlmBusy(): boolean {
+  return activeChatRequests > 0 || activeGenerationScopes > 0;
+}
+
+/** 订阅全部活跃聊天生成与高优 LLM 请求归零（进入空闲）的时刻。 */
+export function subscribeChatLlmIdle(listener: () => void): () => void {
+  idleListeners.add(listener);
+  return () => {
+    idleListeners.delete(listener);
   };
 }
 
@@ -131,11 +173,13 @@ export function enqueueWorldLlmTask<T>(options: {
 
 export function getWorldLlmQueueSnapshot(): {
   activeChatRequests: number;
+  activeGenerationScopes: number;
   running: number;
   pending: number;
 } {
   return {
     activeChatRequests,
+    activeGenerationScopes,
     running: runningWorldTasks,
     pending: pendingQueue.length,
   };

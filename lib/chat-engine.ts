@@ -887,7 +887,7 @@ export async function sendLLMStreamRequest(
     const llmAbort = new AbortController();
     const llmTimeout = setTimeout(() => llmAbort.abort(), 500_000);
     const detachExternalAbort = attachExternalAbort(llmAbort, options?.signal);
-    const releaseChatPriority = pluginPurpose === "chat" || pluginPurpose === "group_chat" || pluginPurpose === "story"
+    const releaseChatPriority = pluginPurpose === "chat" || pluginPurpose === "group_chat" || pluginPurpose === "story" || pluginPurpose.startsWith("custom_app:")
         ? enterChatLlmPriorityWindow()
         : null;
 
@@ -1060,7 +1060,7 @@ export async function sendLLMRequest(
     const llmAbort = new AbortController();
     const llmTimeout = setTimeout(() => llmAbort.abort(), 500_000);
     const detachExternalAbort = attachExternalAbort(llmAbort, options?.signal);
-    const releaseChatPriority = pluginPurpose === "chat" || pluginPurpose === "group_chat" || pluginPurpose === "story"
+    const releaseChatPriority = pluginPurpose === "chat" || pluginPurpose === "group_chat" || pluginPurpose === "story" || pluginPurpose.startsWith("custom_app:")
         ? enterChatLlmPriorityWindow()
         : null;
 
@@ -1237,7 +1237,7 @@ export async function sendLLMToolStreamRequest(
     const llmAbort = new AbortController();
     const llmTimeout = setTimeout(() => llmAbort.abort(), 500_000);
     const detachExternalAbort = attachExternalAbort(llmAbort, options?.signal);
-    const releaseChatPriority = pluginPurpose === "chat" || pluginPurpose === "group_chat" || pluginPurpose === "story"
+    const releaseChatPriority = pluginPurpose === "chat" || pluginPurpose === "group_chat" || pluginPurpose === "story" || pluginPurpose.startsWith("custom_app:")
         ? enterChatLlmPriorityWindow()
         : null;
     let rawResponse = "";
@@ -1395,7 +1395,7 @@ export async function sendLLMToolRequest(
     const llmAbort = new AbortController();
     const llmTimeout = setTimeout(() => llmAbort.abort(), 500_000);
     const detachExternalAbort = attachExternalAbort(llmAbort, options?.signal);
-    const releaseChatPriority = pluginPurpose === "chat" || pluginPurpose === "group_chat" || pluginPurpose === "story"
+    const releaseChatPriority = pluginPurpose === "chat" || pluginPurpose === "group_chat" || pluginPurpose === "story" || pluginPurpose.startsWith("custom_app:")
         ? enterChatLlmPriorityWindow()
         : null;
 
