@@ -1,7 +1,7 @@
 "use client";
 
 import { forwardRef, Fragment, memo, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { ChatSession, ChatMessage, CHAT_APP_SETTINGS_UPDATED_EVENT, CHAT_INITIAL_VISIBLE_MESSAGE_COUNT, CHAT_LOAD_MORE_MESSAGE_COUNT, CHAT_REQUEST_REPLY_EVENT, loadChatAppSettings, loadChatMessages, loadChatContacts, loadChatSessions, saveChatSessions, pushChatMessage, pushChatMessagesBatch, updateChatMessage, deleteChatMessage, deleteChatMessagesFrom, deleteChatMessagesByIds, retractChatMessage, editChatMessage, updateMessageMediaData, replaceResponseBatchWithParts, replaceGroupResponseRound, resolveBatchRawResponseText, resolveRoundEditableResponseText, isReadingDiscussMessage, isSystemInstructionMessage, getSystemInstructionDisplayContent, createResponseBatchId, createResponseRoundId, getLatestStateValues, getLatestCharacterStateValues, getLatestCharacterStateValuesBatch, compareChatMessages, isSessionStreamingEnabled, resolveChatBackgroundImage, resolveChatCharacterAvatar, resolveChatUserAvatar } from "@/lib/chat-storage";
+import { ChatSession, ChatMessage, CHAT_APP_SETTINGS_UPDATED_EVENT, CHAT_INITIAL_VISIBLE_MESSAGE_COUNT, CHAT_LOAD_MORE_MESSAGE_COUNT, CHAT_REQUEST_REPLY_EVENT, loadChatAppSettings, loadChatMessages, getLastSessionMessage, loadChatContacts, loadChatSessions, saveChatSessions, pushChatMessage, pushChatMessagesBatch, updateChatMessage, deleteChatMessage, deleteChatMessagesFrom, deleteChatMessagesByIds, retractChatMessage, editChatMessage, updateMessageMediaData, replaceResponseBatchWithParts, replaceGroupResponseRound, resolveBatchRawResponseText, resolveRoundEditableResponseText, isReadingDiscussMessage, isSystemInstructionMessage, getSystemInstructionDisplayContent, createResponseBatchId, createResponseRoundId, getLatestStateValues, getLatestCharacterStateValues, getLatestCharacterStateValuesBatch, compareChatMessages, isSessionStreamingEnabled, resolveChatBackgroundImage, resolveChatCharacterAvatar, resolveChatUserAvatar } from "@/lib/chat-storage";
 import { ensureAvatarThumb, getCachedAvatarThumb } from "@/lib/avatar-thumb-cache";
 import { cleanStreamText, splitStreamPreviewSegments, stripLiteralTexts, stripXmlTagBlocks } from "@/lib/stream-preview";
 import type { StateValue } from "@/lib/chat-storage";
@@ -3224,7 +3224,7 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
             reasoningAttached = true;
             return roundReasoning;
         };
-        const imageReplacementTasks: Promise<unknown>[] = [];
+        const pendingImageTasks: Array<{ message: ChatMessage; characterId: string }> = [];
         // 单次线性扫描预取本轮全部发言角色的最新状态值，避免循环 N 次全表过滤排序
         const currentStateByCharacter = getLatestCharacterStateValuesBatch(results.map(r => r.characterId));
         const getCurrentStateForCharacter = (characterId: string): StateValue[] => {
@@ -3241,6 +3241,7 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
         const queuedForReveal: Array<{ msg: ChatMessage; noticeBody?: string }> = [];
 
         let totalPersistedCount = 0;
+        let expectedDomCount = visibleMessagesRef.current.length;
 
         const appendUniqueToState = (items: ChatMessage[]) => {
             if (items.length === 0) return;
@@ -3250,7 +3251,9 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
             for (const item of items) {
                 if (!prevIds.has(item.id)) uniqueAddCount += 1;
             }
-            const willTrim = lowMemoryProtection && (prevSnapshot.length + uniqueAddCount) > LOW_MEMORY_DOM_CAP;
+            const nextTotal = prevSnapshot.length + uniqueAddCount;
+            const willTrim = lowMemoryProtection && nextTotal > LOW_MEMORY_DOM_CAP;
+            expectedDomCount = willTrim ? LOW_MEMORY_TRIM_KEEP : nextTotal;
             if (willTrim) {
                 forceScrollBottomRef.current = true;
             }
@@ -3284,7 +3287,11 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
             for (let i = 0; i < savedList.length; i += 1) {
                 const saved = savedList[i];
                 const meta = batchSnapshot[i];
-                imageReplacementTasks.push(scheduleGeneratedImageReplacement(saved, meta.characterId, guard));
+                // 仅收集真正处于 pending 生图状态的图片气泡，绝不把普通文字/表情消息误记入生图任务，
+                // 也避免在 UI 首帧渲染前就提前并发启动多路生图请求。
+                if (isPendingChatGeneratedImageMessage(saved)) {
+                    pendingImageTasks.push({ message: saved, characterId: meta.characterId });
+                }
                 const noticeText = meta.noticeBody
                     ? `${meta.noticeSender || saved.senderName || "群成员"}: ${meta.noticeBody}`.slice(0, 80)
                     : undefined;
@@ -3343,7 +3350,13 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                     }
                 }
             }
-            if (isCalendarLinkedToApps()) {
+            const hasGroupCalendarUpdates = Boolean(
+                groupLifeStatusUpdate
+                || groupScheduleChangeProposal?.activity
+                || (groupCalendarReminders && groupCalendarReminders.length > 0)
+                || groupCommitmentUpdate,
+            );
+            if (isCalendarLinkedToApps() && hasGroupCalendarUpdates) {
                 // 群聊回复后的日程/备忘录重活入错峰队列，并锁定当次回复的 sessionId / characterId / targetUserId
                 const lockedGroupSessionId = session.id;
                 const lockedGroupCharId = r.characterId;
@@ -3699,11 +3712,20 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
 
         recordBlackbox(
             "group:render_done",
-            `dom=${visibleMessagesRef.current.length},imgTasks=${imageReplacementTasks.length}`,
+            `dom=${expectedDomCount},imgTasks=${pendingImageTasks.length}`,
         );
+        if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
+            window.requestAnimationFrame(() => {
+                recordBlackbox("group:paint_done", `dom=${visibleMessagesRef.current.length}`);
+            });
+        }
 
-        if (imageReplacementTasks.length > 0) {
-            await Promise.allSettled(imageReplacementTasks);
+        // 仅在存在真正待生图气泡时，在渲染提交后按顺序串行执行，避免并发启动多路生图与解码顶爆内存
+        if (pendingImageTasks.length > 0) {
+            for (const task of pendingImageTasks) {
+                throwIfGenerationStopped(guard);
+                await scheduleGeneratedImageReplacement(task.message, task.characterId, guard);
+            }
             throwIfGenerationStopped(guard);
         }
     };
@@ -5551,7 +5573,9 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                         if (partDrafts.length > 0) {
                             const savedMsgs = pushChatMessagesBatch(partDrafts);
                             for (const saved of savedMsgs) {
-                                streamedImageReplacementTasks.push(scheduleGeneratedImageReplacement(saved, senderInfo.characterId, generationGuard));
+                                if (isPendingChatGeneratedImageMessage(saved)) {
+                                    streamedImageReplacementTasks.push(scheduleGeneratedImageReplacement(saved, senderInfo.characterId, generationGuard));
+                                }
                             }
                             setMessages(prev => [...prev, ...savedMsgs]);
                         }
@@ -5778,8 +5802,7 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                     void triggerAIResponse();
                 } else {
                     // If user sent more messages while AI was generating, show the generate button again
-                    const latestMsgs = loadChatMessages(session.id);
-                    const last = latestMsgs[latestMsgs.length - 1];
+                    const last = getLastSessionMessage(session.id);
                     if (last && last.role === "user") {
                         setPendingGenerate(true);
                     }

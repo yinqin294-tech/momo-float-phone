@@ -1002,6 +1002,15 @@ export function getLastVisibleSessionMessage(sessionId: string): ChatMessage | n
     return last;
 }
 
+export function getLastSessionMessage(sessionId: string): ChatMessage | null {
+    let last: ChatMessage | null = null;
+    for (const msg of _messagesCache) {
+        if (msg.sessionId !== sessionId) continue;
+        if (!last || compareChatMessages(last, msg) < 0) last = msg;
+    }
+    return last;
+}
+
 // ── Storage Keys (settings & follow-up stay in localStorage) ──
 const SETTINGS_KEY = "ai_phone_chat_settings_v1";
 const DEFAULT_CHAT_APP_SETTINGS: ChatAppSettings = {

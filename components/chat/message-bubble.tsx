@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect, useCallback, useRef, useMemo, memo } from "react";
+import { Fragment, useState, useEffect, useCallback, useRef, useMemo, memo } from "react";
 import { findCustomStickerByName, resolveCustomStickerUrl } from "@/lib/custom-sticker-storage";
 import { isMediaStoreRef, loadMediaObjectUrl } from "@/lib/media-cache-storage";
 import { getChatImageFromIndexedDB } from "@/lib/chat-asset-storage";
@@ -752,6 +752,46 @@ function linkifyBareUrls(text: string): string {
     });
 }
 
+const MARKDOWN_REMARK_PLUGINS = [remarkGfm, remarkBreaks, remarkCjkFriendly];
+const MARKDOWN_REHYPE_PLUGINS = [rehypeRaw];
+// 检测是否包含 Markdown / HTML / 实体 / 链接 / 列表语法；纯文本气泡直接走零解析快路径，
+// 避免群聊单轮 30+ 条普通对话气泡在同一帧并发实例化 unified/micromark/parse5 触发 iOS OOM。
+const MARKDOWN_OR_HTML_SYNTAX_RE = /[*_`~[\]<>#|\\&]|https?:\/\/|^\s*(?:[-+*]|\d+\.)\s|^\s*={3,}\s*$|^\s*-{3,}\s*$/m;
+const PLAIN_QUOTE_SEGMENT_RE = /(“[^”\n]+”|「[^」\n]+」|"[^"\n]+")/g;
+
+function renderPlainLineWithQuotes(line: string): React.ReactNode {
+    if (!/[“「"]/.test(line)) return line;
+    const parts = line.split(PLAIN_QUOTE_SEGMENT_RE);
+    return parts.map((part, idx) => {
+        if (!part) return null;
+        if (
+            (part.startsWith("“") && part.endsWith("”"))
+            || (part.startsWith("「") && part.endsWith("」"))
+            || (part.startsWith("\"") && part.endsWith("\""))
+        ) {
+            return <q key={idx}>{part}</q>;
+        }
+        return <Fragment key={idx}>{part}</Fragment>;
+    });
+}
+
+function renderPlainTextParagraphs(text: string): React.ReactNode {
+    const paragraphs = text.split(/\n{2,}/);
+    return paragraphs.map((para, pIdx) => {
+        const lines = para.split("\n");
+        return (
+            <div key={pIdx} className="chat-markdown-paragraph">
+                {lines.map((line, lIdx) => (
+                    <Fragment key={lIdx}>
+                        {lIdx > 0 && <br />}
+                        {renderPlainLineWithQuotes(line)}
+                    </Fragment>
+                ))}
+            </div>
+        );
+    });
+}
+
 const MARKDOWN_COMPONENTS = {
     p: ({ node, className, ...props }: any) => (
         <div
@@ -823,15 +863,24 @@ function MarkdownTextContent({
     const hasHtmlBlocks = segments.some(s => s.type === "html");
 
     if (!hasHtmlBlocks) {
-        // Simple path: pure markdown — extract styles only from non-html content
+        // Simple path: pure text or pure markdown — extract styles only from non-html content
         const { styles, body } = extractStyles(cleaned);
-        const mdCleaned = wrapQuotedDialogue(linkifyBareUrls(stripPaySchemeUrls(body.trim())));
-        if (!mdCleaned && !styles && payUrls.length === 0) return null;
+        const plainBody = stripPaySchemeUrls(body.trim());
+        if (!plainBody && !styles && payUrls.length === 0) return null;
+        if (!styles && plainBody && !MARKDOWN_OR_HTML_SYNTAX_RE.test(plainBody)) {
+            return (
+                <div className="chat-markdown hide-scrollbar break-words" ref={containerRef}>
+                    {renderPlainTextParagraphs(plainBody)}
+                    {payUrls.map((u, i) => <ScanPayCard key={`pay-${i}`} url={u} />)}
+                </div>
+            );
+        }
+        const mdCleaned = wrapQuotedDialogue(linkifyBareUrls(plainBody));
         return (
             <div className="chat-markdown hide-scrollbar break-words" ref={containerRef}>
                 {styles && <style dangerouslySetInnerHTML={{ __html: styles }} />}
                 {mdCleaned && (
-                    <ReactMarkdown remarkPlugins={[remarkGfm, remarkBreaks, remarkCjkFriendly]} rehypePlugins={[rehypeRaw]} components={MARKDOWN_COMPONENTS}>
+                    <ReactMarkdown remarkPlugins={MARKDOWN_REMARK_PLUGINS} rehypePlugins={MARKDOWN_REHYPE_PLUGINS} components={MARKDOWN_COMPONENTS}>
                         {mdCleaned}
                     </ReactMarkdown>
                 )}
@@ -854,7 +903,7 @@ function MarkdownTextContent({
                     <div key={`md-${i}`}>
                         {styles && <style dangerouslySetInnerHTML={{ __html: styles }} />}
                         {mdContent && (
-                            <ReactMarkdown remarkPlugins={[remarkGfm, remarkBreaks, remarkCjkFriendly]} rehypePlugins={[rehypeRaw]} components={MARKDOWN_COMPONENTS}>
+                            <ReactMarkdown remarkPlugins={MARKDOWN_REMARK_PLUGINS} rehypePlugins={MARKDOWN_REHYPE_PLUGINS} components={MARKDOWN_COMPONENTS}>
                                 {mdContent}
                             </ReactMarkdown>
                         )}
