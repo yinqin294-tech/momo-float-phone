@@ -57,7 +57,6 @@ import {
     subscribeBackgroundGenerationState,
 } from "./follow-up-service";
 import { cancelBailoutKey } from "./push-bailout-client";
-import { kvRemove, kvSet } from "./kv-db";
 import { recordBlackbox } from "./crash-blackbox";
 import {
     clearChatStreamPreview,
@@ -206,8 +205,6 @@ interface MutableSessionState {
 }
 
 export const CHAT_GENERATION_EVENT = "chat-generation-manager-event";
-const LEGACY_GENERATING_PREFIX = "chat-generating:";
-const LEGACY_CHAT_BG_COMPLETE = "chat-bg-complete";
 
 const activeOnlineRuns = new Map<string, InternalOnlineRun>();
 const activeOfflineRuns = new Map<string, InternalOfflineRun>();
@@ -350,14 +347,6 @@ function emitEvent(event: ChatGenerationEvent): void {
     if (typeof window !== "undefined") {
         window.dispatchEvent(new CustomEvent(CHAT_GENERATION_EVENT, { detail: event }));
     }
-}
-
-function setLegacyGenerationLock(sessionId: string): void {
-    kvSet(LEGACY_GENERATING_PREFIX + sessionId, JSON.stringify({ startedAt: Date.now() }));
-}
-
-function clearLegacyGenerationLock(sessionId: string): void {
-    kvRemove(LEGACY_GENERATING_PREFIX + sessionId);
 }
 
 function createRunId(): string {
@@ -712,7 +701,6 @@ export async function startOnlineGeneration(
         pendingReplyRequest: false,
     };
     activeOnlineRuns.set(sessionId, run);
-    setLegacyGenerationLock(sessionId);
     clearChatStreamPreview(sessionId);
 
     commitSessionState(sessionId, (state) => {
@@ -1195,15 +1183,10 @@ export async function startOnlineGeneration(
             if (currentRun && currentRun.runId === runId) {
                 shouldTriggerPendingReplay = currentRun.pendingReplyRequest;
                 activeOnlineRuns.delete(sessionId);
-                clearLegacyGenerationLock(sessionId);
                 commitSessionState(sessionId, (state) => {
                     if (state.onlineRunId === runId) state.onlineRunId = null;
                 });
-                if (typeof window !== "undefined") {
-                    window.dispatchEvent(new CustomEvent(LEGACY_CHAT_BG_COMPLETE, { detail: { sessionId } }));
-                }
             } else if (!activeOnlineRuns.has(sessionId)) {
-                clearLegacyGenerationLock(sessionId);
                 commitSessionState(sessionId, (state) => {
                     state.onlineRunId = null;
                 });
@@ -1418,7 +1401,6 @@ export function stopSessionGeneration(
         cancelBackgroundGeneration(sessionId);
         cancelBailoutKey(`reply:${sessionId}`);
         clearChatStreamPreview(sessionId);
-        clearLegacyGenerationLock(sessionId);
         commitSessionState(sessionId, (state) => {
             state.onlineRunId = null;
             state.followUpGenerating = false;

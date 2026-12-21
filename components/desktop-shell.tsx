@@ -138,6 +138,7 @@ import { loadCharacters } from "@/lib/character-storage";
 import { generateChatCompletion, flattenCompletionResult } from "@/lib/chat-engine";
 import { parseAIResponse } from "@/lib/rich-message-parser";
 import { requestBackgroundChatReply, scheduleFollowUp } from "@/lib/follow-up-service";
+import { ensureChatGenerationManagerBridge, startOnlineGeneration } from "@/lib/chat-generation-manager";
 import { CHAT_MESSAGE_NOTICE_EVENT, CHAT_OPEN_SESSION_EVENT, type ChatMessageNoticeDetail } from "@/lib/chat-notification-events";
 import { startIncomingCallVibration } from "@/lib/call-vibration";
 import { installChatSoundListener, playChatSoundOnce, setMiniChatSoundSessionId, startChatSoundLoop } from "@/lib/chat-sound";
@@ -1798,10 +1799,6 @@ export function DesktopShell({ initialThemeProfile, initialThemeAssets }: Deskto
         console.warn("[Desktop] storage hydration error:", err);
       }
 
-      // Clear stale generating flags from previous browser session
-      // (if the user closed the browser while AI was generating, the flag would be stuck forever)
-      kvKeysWithPrefix("chat-generating:").forEach(k => kvRemove(k));
-
       // 全局绑定「所见即所得」归一化：API/预设/身份未设置或悬空时落位为实际兜底值，
       // 绑定界面显示的即实际生效的，消灭静默兜底
       ensureGlobalBindingDefaults();
@@ -1820,6 +1817,7 @@ export function DesktopShell({ initialThemeProfile, initialThemeAssets }: Deskto
       }
 
       if (cancelled) return;
+      ensureChatGenerationManagerBridge();
       startFollowUpService();
       startMomentsService();
       startDiaryEntryTimerService();
@@ -4551,24 +4549,14 @@ html,body{margin:0;padding:0;width:100%;height:100%;background:#121110;color:rgb
                           content: `[我拒绝了${callLabel}]`,
                         });
                         setIncomingCall(null);
-                        // Trigger AI reply after declining — fire event for chat-room, plus background fallback
+                        // Trigger AI reply after declining via global background generation manager
                         window.dispatchEvent(new CustomEvent("call-declined", { detail: { sessionId: call.sessionId } }));
-                        const sessions = loadChatSessions();
-                        const sess = sessions.find(s => s.id === call.sessionId);
+                        const sess = findChatSessionById(call.sessionId);
                         if (sess) {
-                          const sid = call.sessionId;
-                          kvSet("chat-generating:" + sid, JSON.stringify({ startedAt: Date.now() }));
-                          const msgs = loadChatMessages(sid);
-                          generateChatCompletion(sess, msgs, { appTags: ["chat", "text"] }).then(cr => { const text = flattenCompletionResult(cr);
-                            const { parts, stateValues } = parseAIResponse(text, []);
-                            for (const p of parts) {
-                              if (p.mediaType === "voice_call" || p.mediaType === "video_call") continue;
-                              pushChatMessage({ sessionId: sid, role: "assistant", content: p.content, mediaType: p.mediaType, mediaData: p.mediaData });
-                            }
-                            scheduleFollowUp(sid, 0, stateValues);
-                          }).catch(() => {}).finally(() => {
-                            kvRemove("chat-generating:" + sid);
-                            window.dispatchEvent(new CustomEvent("chat-bg-complete", { detail: { sessionId: sid } }));
+                          void startOnlineGeneration(sess.id, {
+                            enableTools: false,
+                            autoReplyOnDecline: false,
+                            sessionFallback: sess,
                           });
                         }
                       }}

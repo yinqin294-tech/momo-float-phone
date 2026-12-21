@@ -11,6 +11,7 @@ import {
     getChatPluginRuntime,
     setChatPluginSafeMode,
 } from "@/lib/chat-plugin-runtime";
+import { ensureChatGenerationManagerBridge } from "@/lib/chat-generation-manager";
 
 const EMERGENCY_BLOCKED_PLUGIN_IDS = new Set([
     "image-api-floating-ball",
@@ -22,6 +23,10 @@ export function ChatPluginBootstrap() {
         void (async () => {
             // 先读取 iOS 桌面 Web App 自己的本地数据库，再启动任何插件。
             await hydrateKvDb();
+
+            // 应用冷启动即初始化全局聊天后台生成桥接（接管 CHAT_REQUEST_REPLY_EVENT 与 follow-up 状态同步），
+            // 不依赖用户是否打开过聊天 APP 或任何 ChatRoom。
+            ensureChatGenerationManagerBridge();
 
             // 只要已确认会锁死触控的插件仍处于启用状态，就进入安全模式。
             // 这里只改变插件启动状态，不删除角色、聊天、图片、API 或备份数据。

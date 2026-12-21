@@ -1,18 +1,21 @@
 "use client";
 
-import { memo, useState, useEffect, useRef, useMemo } from "react";
+import { memo, useCallback, useState, useEffect, useRef, useMemo } from "react";
 import { ChatMessageList } from "./chat-message-list";
 import { ChatContactsList } from "./chat-contacts-list";
 import { MomentsFeed } from "./moments-feed";
 import { ChatRoom } from "./chat-room";
 import { MascotChatRoom } from "./mascot-chat-room";
 import { UserProfilePanel } from "./user-profile-panel";
+import { VoiceCallScreen } from "./voice-call-screen";
+import { VideoCallScreen } from "./video-call-screen";
 import { MessageCircle, Users, Aperture, UserRound } from "lucide-react";
 import { ChatSession, type ChatMessage, loadChatSessions, pushChatMessage, hydrateChatStorage, markChatSessionRead, setActiveChatSessionId, loadChatAppSettings, isLowMemoryProtectionEnabled, CHAT_APP_SETTINGS_UPDATED_EVENT } from "@/lib/chat-storage";
 import type { MomentPost } from "@/lib/moments-types";
 import { useMascotScene } from "@/components/mascot/use-mascot-scene";
 import { notifyMascotPageContext } from "@/lib/mascot-events";
-import { loadCharacters } from "@/lib/character-storage";
+import { CHARACTERS_UPDATED_EVENT, loadCharacters } from "@/lib/character-storage";
+import type { Character } from "@/lib/character-types";
 import { SessionCustomCSS } from "@/components/ui/session-custom-css";
 import { CHAT_APPEARANCE_OPEN, loadChatNightMode, saveChatNightMode } from "@/lib/chat-appearance";
 import "@/styles/chat-night.css";
@@ -27,9 +30,20 @@ import type { ReverseChatControl, ReverseScope } from "@/lib/reverse-phone-types
 import { resolveReverseUserAccountId, reverseAllowedSessions } from "@/lib/reverse-phone-actions";
 import { resolveReversePermissions } from "@/lib/reverse-phone-storage";
 import { getCharacterWorldGroup } from "@/lib/character-world-storage";
+import { cancelFollowUp } from "@/lib/follow-up-service";
+import { ensureChatGenerationManagerBridge, startOnlineGeneration } from "@/lib/chat-generation-manager";
 import { WalletPanel } from "./wallet-panel";
 
 type TabKey = "messages" | "contacts" | "feeds" | "me";
+
+type ActiveDirectCall = {
+    id: string;
+    session: ChatSession;
+    character: Character;
+    type: "voice" | "video";
+    initiator: "user" | "character";
+    minimized: boolean;
+};
 
 function sameGroupMembers(a?: string[], b?: string[]): boolean {
     const left = [...(a || [])].sort();
@@ -82,7 +96,8 @@ export const PhoneChatApp = memo(function PhoneChatApp({ onClose, initialSession
     const [activeSession, setActiveSession] = useState<ChatSession | null>(null);
     const [activeMascot, setActiveMascot] = useState(false);
     const [contactProfileOpen, setContactProfileOpen] = useState(false);
-    const [contactCall, setContactCall] = useState<{ id: string; sessionId: string; type: "voice" | "video" } | null>(null);
+    // 提升至 PhoneChatApp 层的单聊通话态（含最小化浮窗）：切回消息列表或进入其他聊天室时通话不断线
+    const [activeDirectCall, setActiveDirectCall] = useState<ActiveDirectCall | null>(null);
     // Chat app-level custom CSS (affects all chat pages, lower priority than per-session CSS)
     const [chatAppCSS, setChatAppCSS] = useState(() =>
         typeof window !== "undefined" ? kvGet("chat-app-custom-css") || "" : ""
@@ -97,8 +112,6 @@ export const PhoneChatApp = memo(function PhoneChatApp({ onClose, initialSession
         () => !inspectionControl && loadChatAppSettings().globalChatUiStyle === "imessage",
         [inspectionControl, chatAppSettingsRev]
     );
-    // Cache all visited sessions so their ChatRoom stays mounted (hidden)
-    const [visitedSessions, setVisitedSessions] = useState<Map<string, ChatSession>>(new Map());
     const [dbReady, setDbReady] = useState(false);
     const [inspectionRevision, setInspectionRevision] = useState(0);
     useEffect(() => {
@@ -122,13 +135,23 @@ export const PhoneChatApp = memo(function PhoneChatApp({ onClose, initialSession
             const updated = id ? resolveSessionInCurrentScope(id) : null;
             if (!updated) return;
             setActiveSession(current => current?.id === updated.id ? updated : current);
-            setVisitedSessions(current => {
-                if (!current.has(updated.id)) return current;
-                const next = new Map(current); next.set(updated.id, updated); return next;
-            });
+            setActiveDirectCall(current => current?.session.id === updated.id ? { ...current, session: updated } : current);
         };
         window.addEventListener("reverse-phone-contact-updated", refresh);
         return () => window.removeEventListener("reverse-phone-contact-updated", refresh);
+    }, []);
+
+    useEffect(() => {
+        const refreshCallCharacter = () => {
+            setActiveDirectCall(current => {
+                if (!current) return null;
+                const latest = loadCharacters().find(item => item.id === current.character.id);
+                if (!latest) return current;
+                return { ...current, character: latest };
+            });
+        };
+        window.addEventListener(CHARACTERS_UPDATED_EVENT, refreshCallCharacter);
+        return () => window.removeEventListener(CHARACTERS_UPDATED_EVENT, refreshCallCharacter);
     }, []);
     useEffect(() => {
         if (!inspectionControl || !dbReady) return;
@@ -156,6 +179,7 @@ export const PhoneChatApp = memo(function PhoneChatApp({ onClose, initialSession
 
     // Hydrate IndexedDB → in-memory caches on mount
     useEffect(() => {
+        ensureChatGenerationManagerBridge();
         hydrateChatStorage().then(() => {
             setDbReady(true);
             // Resolve initial session after hydration
@@ -205,36 +229,25 @@ export const PhoneChatApp = memo(function PhoneChatApp({ onClose, initialSession
         return () => window.removeEventListener(CHAT_OPEN_SESSION_EVENT, handler);
     }, [Boolean(inspectionControl)]);
 
-    // 切换主号/小号后，旧账号的聊天室不能继续留在前台或挂载缓存中（后台反查渲染不受全局切号干扰）。
+    // 切换主号/小号后，旧账号的聊天室与通话不能继续留在前台（后台反查渲染不受全局切号干扰）。
     useEffect(() => {
         if (inspectionControl) return;
         const handler = (event: Event) => {
             const scope = (event as CustomEvent<ChatScopeState>).detail || loadChatScope();
-            setContactCall(null);
+            setActiveDirectCall(current => current && sessionMatchesChatScope(current.session, scope) ? current : null);
             setActiveSession(current => current && sessionMatchesChatScope(current, scope) ? current : null);
-            setVisitedSessions(current => {
-                const next = new Map(
-                    [...current.entries()].filter(([, session]) => sessionMatchesChatScope(session, scope)),
-                );
-                return next.size === current.size ? current : next;
-            });
         };
         window.addEventListener(CHAT_SCOPE_UPDATED_EVENT, handler);
         return () => window.removeEventListener(CHAT_SCOPE_UPDATED_EVENT, handler);
     }, []);
 
-    // 重复会话被合并：被删会话的聊天室缓存一并卸载
+    // 重复会话被合并：被删会话退出前台并清理关联通话
     useEffect(() => {
         const handler = (e: Event) => {
             const removed = (e as CustomEvent<ChatSessionsMergedDetail>).detail?.removedSessionIds;
             if (!removed?.length) return;
             const removedSet = new Set(removed);
-            setVisitedSessions(prev => {
-                if (![...prev.keys()].some(id => removedSet.has(id))) return prev;
-                const next = new Map(prev);
-                removedSet.forEach(id => next.delete(id));
-                return next;
-            });
+            setActiveDirectCall(prev => (prev && removedSet.has(prev.session.id) ? null : prev));
             setActiveSession(prev => (prev && removedSet.has(prev.id) ? null : prev));
         };
         window.addEventListener(CHAT_SESSIONS_MERGED_EVENT, handler);
@@ -270,44 +283,76 @@ export const PhoneChatApp = memo(function PhoneChatApp({ onClose, initialSession
         ? { sessionId: activeSession.id, contactId: activeSession.contactId }
         : {}, sceneVisible && !activeMascot, 0);
 
-    // Notify parent of session changes and cache visited sessions
-    // 低内存保护模式下将常驻聊天室上限压至 1（切走即卸载非生成中的聊天室，立即释放 DOM 与解码位图显存）
+    // Phase 3：彻底拆除多房间 display:none 保活，切走即卸载 ChatRoom DOM，内存中永远最多 1 个聊天室。
+    // 后台 AI 生成与流式预览由 lib/chat-generation-manager.ts 与 chat-stream-preview 外部 Store 接管。
+    const prevActiveSessionRef = useRef<ChatSession | null>(null);
     useEffect(() => {
         onSessionChange?.(activeSession);
+        const prev = prevActiveSessionRef.current;
+        prevActiveSessionRef.current = activeSession;
         const lowMemory = isLowMemoryProtectionEnabled();
+
+        if (prev && prev.id !== activeSession?.id) {
+            recordBlackbox(
+                "chat:leave_room",
+                `sid=${prev.id.slice(-8)},group=${prev.isGroup ? 1 : 0},rooms=${activeSession ? 1 : 0},lm=${lowMemory ? 1 : 0}`,
+            );
+        }
         if (activeSession) {
             setActiveMascot(false);
-            setVisitedSessions(prev => {
-                const maxCachedRooms = lowMemory ? 1 : 6;
-                const next = new Map(prev);
-                // 刷新 LRU 顺序：把当前会话移到末尾
-                next.delete(activeSession.id);
-                next.set(activeSession.id, activeSession);
-                while (next.size > maxCachedRooms) {
-                    const oldestId = next.keys().next().value;
-                    if (!oldestId || oldestId === activeSession.id) break;
-                    next.delete(oldestId);
-                }
+            if (prev?.id !== activeSession.id) {
                 recordBlackbox(
                     "chat:enter_room",
-                    `sid=${activeSession.id.slice(-8)},group=${activeSession.isGroup ? 1 : 0},rooms=${next.size},lm=${lowMemory ? 1 : 0}`,
+                    `sid=${activeSession.id.slice(-8)},group=${activeSession.isGroup ? 1 : 0},rooms=1,lm=${lowMemory ? 1 : 0}`,
                 );
-                return next;
-            });
-        } else if (lowMemory) {
-            // 返回列表页时卸载未在生成中的聊天室，释放显存与 React Fiber 树
-            setVisitedSessions(prev => {
-                if (prev.size === 0) return prev;
-                const next = new Map<string, ChatSession>();
-                for (const [id, sess] of prev.entries()) {
-                    if (kvGet(`chat-generating:${id}`)) {
-                        next.set(id, sess);
-                    }
-                }
-                return next.size === prev.size ? prev : next;
-            });
+            }
         }
     }, [activeSession]); // eslint-disable-line react-hooks/exhaustive-deps
+
+    useEffect(() => () => {
+        const prev = prevActiveSessionRef.current;
+        if (prev) {
+            const lowMemory = isLowMemoryProtectionEnabled();
+            recordBlackbox(
+                "chat:leave_room",
+                `sid=${prev.id.slice(-8)},group=${prev.isGroup ? 1 : 0},rooms=0,lm=${lowMemory ? 1 : 0}`,
+            );
+        }
+    }, []);
+
+    const handleStartDirectCall = useCallback((req: {
+        session: ChatSession;
+        character: Character;
+        type: "voice" | "video";
+        initiator: "user" | "character";
+    }) => {
+        if (inspectionControl || req.session.isGroup) return;
+        cancelFollowUp(req.session.id);
+        setActiveDirectCall(current => {
+            if (current && current.session.id === req.session.id && current.type === req.type) {
+                return { ...current, session: req.session, character: req.character, minimized: false };
+            }
+            return {
+                id: `direct-call-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+                session: req.session,
+                character: req.character,
+                type: req.type,
+                initiator: req.initiator,
+                minimized: false,
+            };
+        });
+    }, [Boolean(inspectionControl)]);
+
+    const handleEndDirectCall = useCallback((endedSession: ChatSession) => {
+        setActiveDirectCall(null);
+        window.dispatchEvent(new CustomEvent("chat-messages-updated", { detail: { sessionId: endedSession.id } }));
+        if (inspectionControl) return;
+        void startOnlineGeneration(endedSession.id, {
+            enableTools: false,
+            theaterMode: kvGet(`chat-theater-mode:${endedSession.id}`) === "1",
+            sessionFallback: endedSession,
+        });
+    }, [Boolean(inspectionControl)]);
 
     useEffect(() => {
         const sessionId = activeSession?.id ?? null;
@@ -449,8 +494,13 @@ export const PhoneChatApp = memo(function PhoneChatApp({ onClose, initialSession
                         selectForShare={Boolean(sharePayload)}
                         onSubpageChange={setContactProfileOpen}
                         onStartCall={(session, type) => {
-                            setContactCall({ id: `contact-call-${Date.now()}-${Math.random().toString(36).slice(2)}`, sessionId: session.id, type });
-                            setActiveMascot(false); setActiveSession(session); setActiveTab("messages");
+                            const char = loadCharacters().find(c => c.id === session.contactId);
+                            setActiveMascot(false);
+                            setActiveSession(session);
+                            setActiveTab("messages");
+                            if (char && !session.isGroup) {
+                                handleStartDirectCall({ session, character: char, type, initiator: "user" });
+                            }
                         }}
                         onSelectMascot={handleSelectMascot}
                         pendingAddContactId={pendingAddContactId}
@@ -503,28 +553,24 @@ export const PhoneChatApp = memo(function PhoneChatApp({ onClose, initialSession
                 </button>
             </nav>
 
-            {/* Chat Rooms — all visited sessions stay mounted, only active one is visible */}
-            {[...visitedSessions.values()].filter(sess => !inspectionControl || (sess.id === activeSession?.id && inspectionList?.sessionIds.includes(sess.id))).map(sess => (
-                <div key={sess.id} style={{ display: activeSession?.id === sess.id ? undefined : 'none' }} className="chat-room-layer absolute inset-0">
+            {/* Single Active ChatRoom — 切走即真正卸载 DOM，内存中永远最多只有 1 个聊天室 */}
+            {activeSession && (!inspectionControl || inspectionList?.sessionIds.includes(activeSession.id)) && (
+                <div className="chat-room-layer absolute inset-0">
                     <ChatRoom
-                        session={sess}
+                        key={activeSession.id}
+                        session={activeSession}
                         inspection={inspectionControl}
-                        contactCallRequest={contactCall?.sessionId === sess.id ? contactCall : undefined}
-                        onContactCallHandled={() => setContactCall(null)}
+                        hasActiveDirectCall={Boolean(activeDirectCall && !activeDirectCall.minimized)}
+                        onStartDirectCall={handleStartDirectCall}
                         onBack={() => setActiveSession(null)}
-                        onUserMessageSent={message => onUserMessageSent?.(message, sess)}
+                        onUserMessageSent={message => onUserMessageSent?.(message, activeSession)}
                         onDeleted={() => {
-                            // 会话已删除：把缓存的聊天室一并卸载，避免僵尸挂载
-                            setVisitedSessions(prev => {
-                                const next = new Map(prev);
-                                next.delete(sess.id);
-                                return next;
-                            });
+                            setActiveDirectCall(curr => (curr?.session.id === activeSession.id ? null : curr));
                             setActiveSession(null);
                         }}
                     />
                 </div>
-            ))}
+            )}
             {activeMascot && (
                 <div className="chat-room-layer absolute inset-0">
                     <MascotChatRoom
@@ -532,6 +578,33 @@ export const PhoneChatApp = memo(function PhoneChatApp({ onClose, initialSession
                         onDeleted={() => setActiveMascot(false)}
                     />
                 </div>
+            )}
+            {/* 提升至 PhoneChatApp 层的单聊语音/视频通话（含最小化浮窗）：
+                脱离 ChatRoom 生命周期与 session 自定义 CSS 作用域，返回列表或切进其他聊天室时通话不断线 */}
+            {!inspectionControl && activeDirectCall && (
+                activeDirectCall.type === "voice" ? (
+                    <VoiceCallScreen
+                        key={activeDirectCall.id}
+                        session={activeDirectCall.session}
+                        character={activeDirectCall.character}
+                        initiator={activeDirectCall.initiator}
+                        minimized={activeDirectCall.minimized}
+                        onMinimize={() => setActiveDirectCall(curr => (curr ? { ...curr, minimized: true } : null))}
+                        onRestore={() => setActiveDirectCall(curr => (curr ? { ...curr, minimized: false } : null))}
+                        onEnd={() => handleEndDirectCall(activeDirectCall.session)}
+                    />
+                ) : (
+                    <VideoCallScreen
+                        key={activeDirectCall.id}
+                        session={activeDirectCall.session}
+                        character={activeDirectCall.character}
+                        initiator={activeDirectCall.initiator}
+                        minimized={activeDirectCall.minimized}
+                        onMinimize={() => setActiveDirectCall(curr => (curr ? { ...curr, minimized: true } : null))}
+                        onRestore={() => setActiveDirectCall(curr => (curr ? { ...curr, minimized: false } : null))}
+                        onEnd={() => handleEndDirectCall(activeDirectCall.session)}
+                    />
+                )
             )}
         </div>
     );
