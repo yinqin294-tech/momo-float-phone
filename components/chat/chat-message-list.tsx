@@ -44,6 +44,11 @@ import {
     subscribeMascotChat,
 } from "@/lib/mascot-chat-store";
 import {
+    getAllGenerationSnapshots,
+    subscribeAllGenerations,
+    type ChatSessionGenerationSnapshot,
+} from "@/lib/chat-generation-manager";
+import {
     DEFAULT_MASCOT_AVATAR,
     getMascotSettingsSnapshot,
     resolveMascotImageRef,
@@ -150,6 +155,11 @@ export function ChatMessageList({ defaultAppearance = false, inspection, onClose
     const [chatScope, setChatScope] = useState<ChatScopeState>(() => loadChatScope());
     const mascotSettings = useSyncExternalStore(subscribeMascotSettings, getMascotSettingsSnapshot, getMascotSettingsSnapshot);
     const mascotChat = useSyncExternalStore(subscribeMascotChat, getMascotChatSnapshot, getMascotChatSnapshot);
+    const generationSnapshots = useSyncExternalStore(
+        subscribeAllGenerations,
+        getAllGenerationSnapshots,
+        getAllGenerationSnapshots,
+    );
     const [mascotAvatarUrl, setMascotAvatarUrl] = useState(mascotSettings.avatarImage || DEFAULT_MASCOT_AVATAR);
 
     useEffect(() => {
@@ -416,7 +426,13 @@ export function ChatMessageList({ defaultAppearance = false, inspection, onClose
                             })
                             .map(s => (
                                 <div key={s.id}>
-                                    <SessionItem session={s} onSelect={() => onSelectSession(s)} isPinned={!!s.isPinned} isIMessage={isIMessage} />
+                                    <SessionItem
+                                        session={s}
+                                        onSelect={() => onSelectSession(s)}
+                                        isPinned={!!s.isPinned}
+                                        isIMessage={isIMessage}
+                                        generationSnapshot={inspection ? undefined : generationSnapshots.get(s.id)}
+                                    />
                                 </div>
                             ));
                             if (!showMascot && regularItems.length === 0) {
@@ -896,7 +912,19 @@ function ContactPicker({ onClose, onSelect }: { onClose: () => void; onSelect: (
     );
 }
 
-function SessionItem({ session, onSelect, isPinned, isIMessage }: { session: ChatSession, onSelect: () => void, isPinned?: boolean, isIMessage?: boolean }) {
+function SessionItem({
+    session,
+    onSelect,
+    isPinned,
+    isIMessage,
+    generationSnapshot,
+}: {
+    session: ChatSession;
+    onSelect: () => void;
+    isPinned?: boolean;
+    isIMessage?: boolean;
+    generationSnapshot?: ChatSessionGenerationSnapshot;
+}) {
     const chars = loadCharacters();
     const identities = loadUserIdentities();
     const activeActor = getActiveChatActor();
@@ -982,9 +1010,42 @@ function SessionItem({ session, onSelect, isPinned, isIMessage }: { session: Cha
                     </span>
                 </div>
                 <div className="flex justify-between items-center gap-2">
-                    <span className="ts-13 text-[var(--c-text)] opacity-80 truncate font-normal">
-                        {preview || getLastNonEmptyPreview(session.id)}
-                    </span>
+                    {(() => {
+                        const isGeneratingNow = Boolean(
+                            generationSnapshot?.isGenerating || generationSnapshot?.isOfflineGenerating,
+                        );
+                        const hasGenError = !isGeneratingNow
+                            && generationSnapshot?.status === "error"
+                            && Boolean(generationSnapshot.lastError);
+                        if (isGeneratingNow) {
+                            const statusLabel = generationSnapshot?.isOfflineGenerating
+                                ? "正在线下生成..."
+                                : (isGroup ? "群成员正在回复..." : "对方正在输入...");
+                            return (
+                                <span
+                                    className="ts-13 truncate font-medium text-[var(--c-accent,#007aff)]"
+                                    data-generation-status="generating"
+                                >
+                                    {statusLabel}
+                                </span>
+                            );
+                        }
+                        if (hasGenError) {
+                            return (
+                                <span
+                                    className="ts-13 truncate font-medium text-[#ff3b30]"
+                                    data-generation-status="error"
+                                >
+                                    ⚠️ 回复生成失败
+                                </span>
+                            );
+                        }
+                        return (
+                            <span className="ts-13 text-[var(--c-text)] opacity-80 truncate font-normal">
+                                {preview || getLastNonEmptyPreview(session.id)}
+                            </span>
+                        );
+                    })()}
                     {!isIMessage && session.unreadCount > 0 && (
                         <span
                             className="min-w-[18px] h-[18px] px-1 rounded-full bg-[#ff3b30] text-white text-[10px] leading-[18px] text-center font-semibold shrink-0"

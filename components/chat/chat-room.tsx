@@ -90,7 +90,24 @@ import type { UserIdentity } from "@/components/settings/user-identity";
 import { AlertCircle, Blocks, Bookmark, Check, FileSignature, Trash2, User, ChevronLeft, ChevronRight, Clapperboard, Clock, Gift, Languages, Loader2, MessageCircle, MoreHorizontal, PhoneCall, X } from "lucide-react";
 import { setDebugChatState, clearDebugChatState } from "@/lib/debug-store";
 import { recordBlackbox } from "@/lib/crash-blackbox";
-import { ChatStreamPreview, updateChatStreamPreview, clearChatStreamPreview } from "./chat-stream-preview";
+import { ChatStreamPreview, subscribeChatStreamPreview } from "./chat-stream-preview";
+import {
+    clearSessionError,
+    clearSessionImageFailure,
+    getSessionGenerationSnapshot,
+    hasPendingUserMessageForReply,
+    removeSessionTransientMessage,
+    startOfflineGeneration,
+    startOnlineGeneration,
+    stopSessionGeneration,
+    subscribeChatGenerationEvents,
+    subscribeSessionGeneration,
+    updateSessionTransientMessage,
+} from "@/lib/chat-generation-manager";
+import {
+    persistHiddenToolResult as persistHiddenToolResultBg,
+    persistToolNotice as persistToolNoticeBg,
+} from "@/lib/chat-response-processor";
 import { enqueuePostReplyTask } from "@/lib/post-reply-queue";
 import { SessionCustomCSS } from "@/components/ui/session-custom-css";
 import { setChatActive } from "@/lib/music-action-queue";
@@ -401,32 +418,11 @@ function isHiddenChatFlowMessage(msg: ChatMessage, displayContent?: string): boo
         && !msg.reasoningText;
 }
 
-// ── Background generation tracking ──────────────────────────
-const GENERATING_PREFIX = "chat-generating:";
-const CHAT_BG_COMPLETE = "chat-bg-complete";
+// ── Background generation constants ──────────────────────────
 const CHAT_OFFLINE_MODE_PREFIX = "chat-offline-mode:";
 const CHAT_THEATER_MODE_PREFIX = "chat-theater-mode:";
-const GENERATING_LOCK_TTL_MS = 5 * 60 * 1000;
 const OFFLINE_INITIAL_LOAD = 10;
 const OFFLINE_LOAD_MORE_COUNT = 10;
-
-type PendingNativeToolCall = {
-    id: string;
-    name: string;
-};
-
-type ActiveGenerationRun = {
-    runId: string;
-    controller: AbortController;
-    pendingNativeToolCalls: PendingNativeToolCall[];
-};
-
-type GenerationRunGuard = {
-    signal?: AbortSignal;
-    isActive?: () => boolean;
-};
-
-type AssistantMessageDraft = Omit<ChatMessage, "id" | "createdAt" | "status"> & { status?: ChatMessage["status"] };
 
 type ManagedGenerationOptions = {
     history: ChatMessage[];
@@ -435,136 +431,6 @@ type ManagedGenerationOptions = {
     /** 仅本次生成使用，不落为可见消息或聊天记录。 */
     retryInstruction?: string;
 };
-
-const activeGenerationRuns = new Map<string, ActiveGenerationRun>();
-const activeOfflineGenerationRuns = new Map<string, Omit<ActiveGenerationRun, "pendingNativeToolCalls">>();
-
-function generationLockKey(sessionId: string): string {
-    return GENERATING_PREFIX + sessionId;
-}
-
-function setGenerationLock(sessionId: string): void {
-    kvSet(generationLockKey(sessionId), JSON.stringify({ startedAt: Date.now() }));
-}
-
-function clearGenerationLock(sessionId: string): void {
-    kvRemove(generationLockKey(sessionId));
-}
-
-function hasActiveGenerationLock(sessionId: string): boolean {
-    const key = generationLockKey(sessionId);
-    const raw = kvGet(key);
-    if (!raw) return false;
-    let startedAt = 0;
-    try {
-        const parsed = JSON.parse(raw);
-        startedAt = Number(parsed?.startedAt) || 0;
-    } catch {
-        startedAt = 0;
-    }
-    if (!startedAt || Date.now() - startedAt > GENERATING_LOCK_TTL_MS) {
-        kvRemove(key);
-        return false;
-    }
-    return true;
-}
-
-function createGenerationRun(sessionId: string): ActiveGenerationRun {
-    const existing = activeGenerationRuns.get(sessionId);
-    existing?.controller.abort();
-    const run: ActiveGenerationRun = {
-        runId: `${Date.now()}-${Math.random().toString(36).slice(2)}`,
-        controller: new AbortController(),
-        pendingNativeToolCalls: [],
-    };
-    activeGenerationRuns.set(sessionId, run);
-    return run;
-}
-
-function isGenerationRunActive(sessionId: string, runId: string): boolean {
-    const run = activeGenerationRuns.get(sessionId);
-    return Boolean(run && run.runId === runId && !run.controller.signal.aborted);
-}
-
-function finishGenerationRun(sessionId: string, runId: string): boolean {
-    const run = activeGenerationRuns.get(sessionId);
-    if (!run || run.runId !== runId) return false;
-    activeGenerationRuns.delete(sessionId);
-    return true;
-}
-
-function trackNativeToolCalls(sessionId: string, runId: string, calls: PendingNativeToolCall[]): void {
-    const run = activeGenerationRuns.get(sessionId);
-    if (!run || run.runId !== runId) return;
-    const existingIds = new Set(run.pendingNativeToolCalls.map(call => call.id));
-    for (const call of calls) {
-        if (call.id && !existingIds.has(call.id)) {
-            run.pendingNativeToolCalls.push(call);
-            existingIds.add(call.id);
-        }
-    }
-}
-
-function resolveNativeToolCall(sessionId: string, runId: string, toolCallId: string): void {
-    const run = activeGenerationRuns.get(sessionId);
-    if (!run || run.runId !== runId) return;
-    run.pendingNativeToolCalls = run.pendingNativeToolCalls.filter(call => call.id !== toolCallId);
-}
-
-function cancelGenerationRun(sessionId: string): ActiveGenerationRun | null {
-    const run = activeGenerationRuns.get(sessionId);
-    if (!run) return null;
-    run.controller.abort();
-    activeGenerationRuns.delete(sessionId);
-    return run;
-}
-
-function isAbortLikeError(error: unknown): boolean {
-    if (!error) return false;
-    if (error instanceof DOMException && error.name === "AbortError") return true;
-    if (error instanceof Error) {
-        return error.name === "AbortError" || /aborted|abort/i.test(error.message);
-    }
-    return false;
-}
-
-function throwIfGenerationStopped(guard?: GenerationRunGuard): void {
-    throwIfAborted(guard?.signal);
-    if (guard?.isActive && !guard.isActive()) {
-        throw new DOMException("Aborted", "AbortError");
-    }
-}
-
-function createOfflineGenerationRun(sessionId: string): Omit<ActiveGenerationRun, "pendingNativeToolCalls"> {
-    const existing = activeOfflineGenerationRuns.get(sessionId);
-    existing?.controller.abort();
-    const run = {
-        runId: `${Date.now()}-${Math.random().toString(36).slice(2)}`,
-        controller: new AbortController(),
-    };
-    activeOfflineGenerationRuns.set(sessionId, run);
-    return run;
-}
-
-function isOfflineGenerationRunActive(sessionId: string, runId: string): boolean {
-    const run = activeOfflineGenerationRuns.get(sessionId);
-    return Boolean(run && run.runId === runId && !run.controller.signal.aborted);
-}
-
-function finishOfflineGenerationRun(sessionId: string, runId: string): boolean {
-    const run = activeOfflineGenerationRuns.get(sessionId);
-    if (!run || run.runId !== runId) return false;
-    activeOfflineGenerationRuns.delete(sessionId);
-    return true;
-}
-
-function cancelOfflineGenerationRun(sessionId: string): boolean {
-    const run = activeOfflineGenerationRuns.get(sessionId);
-    if (!run) return false;
-    run.controller.abort();
-    activeOfflineGenerationRuns.delete(sessionId);
-    return true;
-}
 
 // ── Rich media reprocessing on mount ──────────────────────────
 
@@ -1298,7 +1164,26 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
     }, [session.id, session.isGroup, session.contactId, !!inspection]);
     const [liveCSS, setLiveCSS] = useState(session.customCSS || "");
     const [messages, setMessages] = useState<ChatMessage[]>([]);
-    const [transientMessages, setTransientMessages] = useState<ChatMessage[]>([]);
+    const subscribeGeneration = useCallback(
+        (listener: () => void) => subscribeSessionGeneration(session.id, listener),
+        [session.id],
+    );
+    const getGenerationSnapshot = useCallback(
+        () => getSessionGenerationSnapshot(session.id),
+        [session.id],
+    );
+    const generationSnapshot = useSyncExternalStore(
+        subscribeGeneration,
+        getGenerationSnapshot,
+        getGenerationSnapshot,
+    );
+    const transientMessages = generationSnapshot.transientMessages;
+    const [weixinGenerating, setWeixinGenerating] = useState(false);
+    const isGenerating = generationSnapshot.isGenerating || weixinGenerating;
+    const isOfflineGenerating = generationSnapshot.isOfflineGenerating;
+    const pendingOfflineUserText = generationSnapshot.pendingOfflineUserText;
+    const offlineStreamPreview = generationSnapshot.offlineStreamPreview;
+    const imageGenerationFailure = generationSnapshot.imageGenerationFailure;
     const [stickerReady, setStickerReady] = useState(false);
     const isUserPeerSession = !session.isGroup && session.peerKind === "user";
     const [activeUserRevision, setActiveUserRevision] = useState(0);
@@ -1308,26 +1193,12 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
         return chars.find(c => c.id === session.contactId) || null;
     });
     const [showMusicPanel, setShowMusicPanel] = useState(false);
-    const [isGenerating, setIsGenerating] = useState(false);
     const [offlineMode, setOfflineMode] = useState(false);
     const [theaterMode, setTheaterMode] = useState(() => kvGet(CHAT_THEATER_MODE_PREFIX + session.id) === "1");
     const [offlineTurns, setOfflineTurns] = useState<ChatOfflineTurn[]>([]);
     const [offlineVisibleCount, setOfflineVisibleCount] = useState(OFFLINE_INITIAL_LOAD);
-    const [pendingOfflineUserText, setPendingOfflineUserText] = useState("");
-    const [isOfflineGenerating, setIsOfflineGenerating] = useState(false);
     // 低内存保护模式开关（默认开启）：限制 DOM 封顶、流式节流、生成期关闭毛玻璃
     const [lowMemoryProtection, setLowMemoryProtection] = useState(() => isLowMemoryProtectionEnabled());
-    // 线上流式生成预览已抽离到独立外部 store（ChatStreamPreview），避免每 16ms 带动 ChatRoom 整页重绘
-    const [offlineStreamPreview, setOfflineStreamPreview] = useState<null | { content: string; summary: string }>(null);
-    const streamAccumRef = useRef("");
-    const offlineStreamAccumRef = useRef("");
-    // 群聊/单聊流式预览解析的 rAF 合并帧（限频：一帧最多解析一次全文）
-    const streamParseFrameRef = useRef(0);
-    // 群聊流式解析的 100ms 节流定时器（将 parseGroupChatResponse + cleanStreamText + followStreamScroll 前置节流，避免每 16ms 帧空转）
-    const groupStreamThrottleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-    const lastGroupStreamParseAtRef = useRef(0);
-    // 线下模式流式预览解析的 rAF 合并帧（独立于线上，避免互相干扰）
-    const offlineStreamFrameRef = useRef(0);
     const [activeOfflineTarget, setActiveOfflineTarget] = useState<OfflineActionTarget | null>(null);
     const [editingOfflineTarget, setEditingOfflineTarget] = useState<OfflineActionTarget | null>(null);
     const [editingOfflineContent, setEditingOfflineContent] = useState("");
@@ -1340,13 +1211,8 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
     }, []);
     // Whether there are unsent user messages waiting for AI generation
     const [pendingGenerate, setPendingGenerate] = useState(false);
-    // 生成期间又来了一次回复请求（如拉黑/解除拉黑事件）且被判定为忙碌丢弃：
-    // 记一笔，等当前这轮生成收尾后强制补跑一轮，不能靠 pendingGenerate（它只认「最后一条是用户消息」）
-    const pendingReplyRequestRef = useRef(false);
     const [chatToast, setChatToast] = useState<string | null>(null);
     const chatToastTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
-    // 自动生图失败：弹一次弹窗提示，关掉即消失（同一轮里多张失败只提示第一条）
-    const [imageGenerationFailure, setImageGenerationFailure] = useState<string | null>(null);
     const [cloudDeletePending, setCloudDeletePending] = useState<{ count: number } | null>(null);
     const [showPlusMenu, setShowPlusMenu] = useState(false);
     const [customPlusActions, setCustomPlusActions] = useState<RegisteredCustomAppChatPlusAction[]>(() => loadCustomAppChatPlusActions());
@@ -1594,29 +1460,7 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
             }
             if (msg.mediaType || !msg.content) continue;
             const hit = matchChatScreenEffectRule(msg.content);
-            if (!hit) continue;
-            if (hit.effect === "dice") {
-                // 单独一条骰子图标（角色发的）：原地转成骰子气泡（内容保持图标），
-                // 点数由系统旁白公布，避免结果挂在角色消息上被模仿
-                const face = rollChatDiceFace();
-                const patch = {
-                    mediaType: "dice" as const,
-                    mediaData: { ...msg.mediaData, diceFace: face },
-                };
-                updateChatMessage(msg.id, patch);
-                setMessages(prev => prev.map(m => (m.id === msg.id ? { ...m, ...patch } : m)));
-                const diceAside = pushChatMessage({
-                    sessionId: session.id,
-                    role: "system",
-                    content: formatChatDiceResultMessage(face),
-                });
-                setMessages(prev => [...prev, diceAside]);
-                if (!fired) {
-                    setActiveScreenEffect({ runId: msg.id, effect: "dice", emojis: "", diceFace: face });
-                    fired = true;
-                }
-                continue;
-            }
+            if (!hit || hit.effect === "dice") continue;
             if (fired) continue;
             setActiveScreenEffect({ runId: msg.id, ...hit });
             fired = true;
@@ -1706,9 +1550,11 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
     const scrollRef = useRef<HTMLDivElement>(null);
     const mountedRef = useRef(true);
     const isGeneratingRef = useRef(false);
+    isGeneratingRef.current = isGenerating;
     const visibleMessagesRef = useRef<ChatMessage[]>([]);
     const hasMoreRef = useRef(false);
-    const offlineGenerationInputRef = useRef("");
+    const isNearBottomRef = useRef(true);
+    const forceScrollBottomRef = useRef(false);
     useEffect(() => () => { mountedRef.current = false; }, []);
     useEffect(() => { visibleMessagesRef.current = messages; }, [messages]);
     useEffect(() => { hasMoreRef.current = hasMore; }, [hasMore]);
@@ -1746,12 +1592,17 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
     }, [!!inspection]);
 
     const applyStoredMessageWindow = useCallback((allMsgs: ChatMessage[]) => {
-        const { nextMessages, nextHasMore } = selectStoredMessageWindow(allMsgs);
+        const { nextMessages: rawNext, nextHasMore: rawHasMore } = selectStoredMessageWindow(allMsgs);
+        const cap = session.isGroup ? 60 : 80;
+        const keep = session.isGroup ? 45 : 60;
+        const shouldTrim = !inspection && lowMemoryProtection && isNearBottomRef.current && rawNext.length > cap;
+        const nextMessages = shouldTrim ? rawNext.slice(-keep) : rawNext;
+        const nextHasMore = shouldTrim ? true : rawHasMore;
         visibleMessagesRef.current = nextMessages;
         hasMoreRef.current = nextHasMore;
         setHasMore(nextHasMore);
         setMessages(nextMessages);
-    }, [selectStoredMessageWindow]);
+    }, [inspection, lowMemoryProtection, selectStoredMessageWindow, session.isGroup]);
 
     const syncMessagesFromStorage = useCallback(() => {
         applyStoredMessageWindow(loadChatMessages(session.id));
@@ -1829,47 +1680,74 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
         return () => { setChatActive(false); };
     }, [session.id]);
 
-    // --- Follow-up: listen for background service events ---
-    useEffect(() => {
-        const onStarted = (e: Event) => {
-            const detail = (e as CustomEvent).detail;
-            if (detail?.sessionId === session.id) {
-                console.log("[ChatRoom] followup-started received, setting isGenerating=true");
-                setIsGenerating(true);
+    // 低内存保护模式：群聊收紧到 60/45（单聊 80/60），避免旧消息叠加单轮 20+ 条新气泡瞬间顶爆 iOS WebKit DOM 内存
+    const LOW_MEMORY_DOM_CAP = session.isGroup ? 60 : 80;
+    const LOW_MEMORY_TRIM_KEEP = session.isGroup ? 45 : 60;
+
+    // 增量合并后台落盘消息：按 id 严格去重，并立即执行低内存 DOM 封顶裁剪与滚底保序
+    const appendPersistedMessagesWithDomCap = useCallback((items: ChatMessage[]) => {
+        if (items.length === 0) return;
+        const prevSnapshot = visibleMessagesRef.current;
+        const prevIds = new Set(prevSnapshot.map(m => m.id));
+        let uniqueAddCount = 0;
+        for (const item of items) {
+            if (!prevIds.has(item.id)) uniqueAddCount += 1;
+        }
+        if (uniqueAddCount === 0) return;
+
+        const nextTotal = prevSnapshot.length + uniqueAddCount;
+        const willTrim = lowMemoryProtection && nextTotal > LOW_MEMORY_DOM_CAP;
+        const expectedDomCount = willTrim ? LOW_MEMORY_TRIM_KEEP : nextTotal;
+        if (willTrim) {
+            forceScrollBottomRef.current = true;
+        }
+        setMessages(prev => {
+            const existingIds = new Set(prev.map(m => m.id));
+            const nextAdditions = items.filter(m => !existingIds.has(m.id));
+            if (nextAdditions.length === 0) return prev;
+            const merged = [...prev, ...nextAdditions];
+            if (lowMemoryProtection && merged.length > LOW_MEMORY_DOM_CAP) {
+                const trimmed = merged.slice(-LOW_MEMORY_TRIM_KEEP);
+                visibleMessagesRef.current = trimmed;
+                return trimmed;
             }
-        };
+            visibleMessagesRef.current = merged;
+            return merged;
+        });
+        if (willTrim && !hasMoreRef.current) {
+            hasMoreRef.current = true;
+            setHasMore(true);
+        }
+        if (session.isGroup) {
+            recordBlackbox("group:render_done", `dom=${expectedDomCount},added=${uniqueAddCount}`);
+            if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
+                window.requestAnimationFrame(() => {
+                    recordBlackbox("group:paint_done", `dom=${visibleMessagesRef.current.length}`);
+                });
+            }
+        }
+    }, [LOW_MEMORY_DOM_CAP, LOW_MEMORY_TRIM_KEEP, lowMemoryProtection, session.isGroup]);
+
+    // --- Follow-up: listen for background service message events (generating state bridged by chat-generation-manager) ---
+    useEffect(() => {
         const onMessageSaved = (e: Event) => {
             const detail = (e as CustomEvent<{ sessionId?: string; message?: ChatMessage }>).detail;
             if (detail?.sessionId !== session.id || !detail.message) return;
-            setMessages(prev => (
-                prev.some(item => item.id === detail.message!.id)
-                    ? prev
-                    : [...prev, detail.message!]
-            ));
+            appendPersistedMessagesWithDomCap([detail.message]);
         };
         const onFired = (e: Event) => {
             const detail = (e as CustomEvent).detail;
             if (detail?.sessionId === session.id) {
-                console.log("[ChatRoom] followup-fired received, reloading messages, setting isGenerating=false");
-                // Reload messages from storage (the service already saved them)
                 syncMessagesFromStorage();
-                setIsGenerating(false);
             }
         };
-        window.addEventListener("followup-started", onStarted);
         window.addEventListener("followup-message-saved", onMessageSaved);
         window.addEventListener("followup-fired", onFired);
-        // 生成中途才进入聊天室会错过 followup-started 事件，
-        // 挂载时主动查一次后台生成状态，把「正在输入」补回来
-        if (isBackgroundReplyGenerating(session.id)) {
-            setIsGenerating(true);
-        }
         return () => {
-            window.removeEventListener("followup-started", onStarted);
             window.removeEventListener("followup-message-saved", onMessageSaved);
             window.removeEventListener("followup-fired", onFired);
         };
-    }, [session.id, syncMessagesFromStorage]);
+    }, [appendPersistedMessagesWithDomCap, session.id, syncMessagesFromStorage]);
 
     // Listen for live CSS updates from 小卷
     useEffect(() => {
@@ -1894,8 +1772,7 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
         const onWeixinGenerating = (e: Event) => {
             const detail = (e as CustomEvent).detail;
             if (detail?.sessionId === session.id) {
-                setIsGenerating(Boolean(detail.generating));
-                isGeneratingRef.current = Boolean(detail.generating);
+                setWeixinGenerating(Boolean(detail.generating));
             }
         };
         window.addEventListener("weixin-messages-updated", onWeixinUpdate);
@@ -1916,21 +1793,6 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
         };
         window.addEventListener("chat-messages-updated", onExternalMessageUpdate);
         return () => window.removeEventListener("chat-messages-updated", onExternalMessageUpdate);
-    }, [session.id, syncMessagesFromStorage]);
-
-    // --- Background generation: reload messages when a bg API call completes ---
-    useEffect(() => {
-        const handler = (e: Event) => {
-            const detail = (e as CustomEvent).detail;
-            if (detail?.sessionId === session.id) {
-                syncMessagesFromStorage();
-                isGeneratingRef.current = false;
-                setIsGenerating(false);
-                clearGenerationLock(session.id);
-            }
-        };
-        window.addEventListener(CHAT_BG_COMPLETE, handler);
-        return () => window.removeEventListener(CHAT_BG_COMPLETE, handler);
     }, [session.id, syncMessagesFromStorage]);
 
 
@@ -2354,12 +2216,11 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
 
     useEffect(() => {
         setUserIdentity(resolveRoomUserIdentity());
-        setTransientMessages([]);
+        setWeixinGenerating(false);
+        clearSessionError(session.id);
         setOfflineMode(!inspection && kvGet(CHAT_OFFLINE_MODE_PREFIX + session.id) === "1");
         setOfflineVisibleCount(OFFLINE_INITIAL_LOAD);
         offlineTextInputRef.current?.clear();
-        setPendingOfflineUserText("");
-        setIsOfflineGenerating(false);
         setActiveOfflineTarget(null);
         setContextMenuAnchor(null);
         setIsMultiSelectMode(false);
@@ -2396,31 +2257,24 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
             setMessages(msgs);
         });
 
-        // If a background generation is still in progress, show loading indicator.
-        // Old or expired locks are cleared so the room cannot stay frozen forever.
-        if (hasActiveGenerationLock(session.id)) {
-            isGeneratingRef.current = true;
-            setIsGenerating(true);
-        } else {
-            isGeneratingRef.current = false;
-            setIsGenerating(false);
-        }
-
         // Auto-reply logic for newly added friends with a greeting
         if (inspection || isUserPeerSession) return;
         const freshSession = loadChatSessions().find(s => s.id === session.id);
         const alreadyReplied = freshSession?.autoReplied;
 
         if (session.isGroup && !alreadyReplied && msgs.length === 1 && msgs[0].role === "system") {
-            // Group chat initial greeting: single API call for all members
             const sessions2 = loadChatSessions();
             const sessIdx2 = sessions2.findIndex(s => s.id === session.id);
             if (sessIdx2 !== -1) {
                 sessions2[sessIdx2].autoReplied = true;
                 saveChatSessions(sessions2);
             }
-
-            void runManagedGeneration({ history: msgs });
+            void startOnlineGeneration(session.id, {
+                history: msgs,
+                enableTools: false,
+                theaterMode: kvGet(CHAT_THEATER_MODE_PREFIX + session.id) === "1",
+                sessionFallback: session,
+            });
         } else if (!session.isGroup && !alreadyReplied &&
             msgs.length === 2 &&
             msgs[0].role === "system" && msgs[0].content.includes("已添加了") &&
@@ -2432,21 +2286,31 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                 sessions[sessIdx].autoReplied = true;
                 saveChatSessions(sessions);
             }
-
-            void runManagedGeneration({ history: msgs, onDecline: triggerReply });
+            void startOnlineGeneration(session.id, {
+                history: msgs,
+                enableTools: false,
+                autoReplyOnDecline: true,
+                theaterMode: kvGet(CHAT_THEATER_MODE_PREFIX + session.id) === "1",
+                sessionFallback: session,
+            });
         }
 
         // Friend request accepted: trigger AI reply (localStorage flag set by handleAcceptFriendRequest)
         const pendingKey = PENDING_REPLY_PREFIX + session.id;
         if (kvGet(pendingKey)) {
             kvRemove(pendingKey);
-            void runManagedGeneration({ history: msgs, onDecline: triggerReply });
+            void startOnlineGeneration(session.id, {
+                history: msgs,
+                enableTools: false,
+                autoReplyOnDecline: true,
+                theaterMode: kvGet(CHAT_THEATER_MODE_PREFIX + session.id) === "1",
+                sessionFallback: session,
+            });
         }
     }, [session.id]);
 
     const needsInitialScrollRef = useRef(true);
     const prevMsgCountRef = useRef(0);
-    const forceScrollBottomRef = useRef(false);
     const loadingMoreRef = useRef(false);
     const loadMoreScrollRestoreRef = useRef<{ scrollHeight: number; scrollTop: number } | null>(null);
     const offlineLoadMoreRestoreRef = useRef<{ scrollHeight: number; scrollTop: number } | null>(null);
@@ -2681,7 +2545,6 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
 
     // 流式预览增量更新时跟随滚动到底：仅在用户本来就停在底部附近时跟随，
     // 用户上翻历史/查看旧消息时绝不拽回底部（否则长回复生成中根本无法阅读）。
-    const isNearBottomRef = useRef(true);
     useEffect(() => {
         const el = scrollRef.current;
         if (!el) return;
@@ -2708,9 +2571,6 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
         followStreamScroll();
     }, [offlineStreamPreview, offlineMode, followStreamScroll]);
 
-    // 低内存保护模式：群聊收紧到 60/45（单聊 80/60），避免旧消息叠加单轮 20+ 条新气泡瞬间顶爆 iOS WebKit DOM 内存
-    const LOW_MEMORY_DOM_CAP = session.isGroup ? 60 : 80;
-    const LOW_MEMORY_TRIM_KEEP = session.isGroup ? 45 : 60;
     const trimVisibleMessagesIfNeeded = useCallback(() => {
         if (!lowMemoryProtection) return;
         if (!isNearBottomRef.current) return;
@@ -2742,20 +2602,17 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
         };
     }, [lowMemoryProtection, LOW_MEMORY_DOM_CAP, trimVisibleMessagesIfNeeded]);
 
-    // 卸载/切会话时清理流式预览、调试 store 引用与挂起的 rAF 帧，防止内存滞留
+    // 线上流式预览增量更新时同步跟随滚底（不带动 ChatRoom 重绘，仅挂轻量回调）
+    useEffect(() => {
+        return subscribeChatStreamPreview(session.id, followStreamScroll);
+    }, [session.id, followStreamScroll]);
+
+    // 卸载时仅清理组件级调试 store 引用与 rAF 滚底句柄；
+    // 绝不调用 clearChatStreamPreview(session.id) 或中止后台生成任务，确保切走卸载后后台无损续跑
     useEffect(() => {
         return () => {
-            clearChatStreamPreview(session.id);
             clearDebugChatState();
-            if (streamParseFrameRef.current) cancelAnimationFrame(streamParseFrameRef.current);
-            if (groupStreamThrottleTimerRef.current !== null) {
-                clearTimeout(groupStreamThrottleTimerRef.current);
-                groupStreamThrottleTimerRef.current = null;
-            }
-            if (offlineStreamFrameRef.current) cancelAnimationFrame(offlineStreamFrameRef.current);
             if (streamFollowRef.current) cancelAnimationFrame(streamFollowRef.current);
-            streamParseFrameRef.current = 0;
-            offlineStreamFrameRef.current = 0;
             streamFollowRef.current = 0;
         };
     }, []);
@@ -2766,7 +2623,7 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
         return () => { setDebugChatState(null); };
     }, [session, messages]);
 
-    // Listen for AI-initiated call triggers from follow-up service
+    // Listen for AI-initiated call triggers from follow-up service / background generation manager
     useEffect(() => {
         const handler = (e: Event) => {
             const detail = (e as CustomEvent).detail;
@@ -2774,6 +2631,7 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                 // Only handle call if this ChatRoom is currently visible
                 if (!isChatRoomElementVisible(wrapperRef.current)) return;
                 setCallInitiator("character");
+                if (detail.characterName) setCallInitiatorName(detail.characterName);
                 if (detail.type === "voice") setShowVoiceCall(true);
                 else if (detail.type === "video") setShowVideoCall(true);
                 // Dismiss the global incoming-call bar (if showing)
@@ -2784,995 +2642,9 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
         return () => window.removeEventListener("ai-call-trigger", handler);
     }, [session.id]);
 
-    // Helper: handle AI accepting/declining user's red packet or transfer
-    const buildAssistantActionEditMeta = (rawResponseText: string) => ({
-        responseBatchId: createResponseBatchId(),
-        rawResponseText,
-    });
+    // AI 回复解析、金融/群管动作与落盘逻辑已抽离至 lib/chat-response-processor.ts 与 lib/chat-generation-manager.ts
 
-    const handleAIMediaAction = (actionType: string, charN: string, userN: string) => {
-        // 从持久存储读取最新消息，避免 React 闭包陈旧导致找不到刚发送的 accountTxId
-        const targetMediaType = actionType.includes("payment_request")
-            ? "payment_request"
-            : actionType.includes("red_packet") ? "red_packet" : "transfer";
-        const latestSessionMsgs = loadChatMessages(session.id);
-        const searchPool = latestSessionMsgs.length > 0 ? latestSessionMsgs : messages;
-        const targetMsg = [...searchPool].reverse().find(
-            m => m.role === "user" && m.mediaType === targetMediaType && m.mediaData?.status === "pending"
-        );
-        if (!targetMsg) return;
 
-        let newStatus: "opened" | "received" | "declined" | "paid";
-        let sysText: string;
-        let rawResponseText: string;
-        if (actionType === "accept_red_packet") {
-            newStatus = "opened";
-            const amt = targetMsg.mediaData?.amount;
-            const amtStr = amt != null ? `，金额:${amt}元` : "";
-            sysText = `${charN}领取了${userN}的红包${amtStr}`;
-            rawResponseText = `[${charN}领取了${userN}的红包]`;
-        } else if (actionType === "decline_red_packet") {
-            newStatus = "declined";
-            sysText = `${charN}退回了${userN}的红包`;
-            rawResponseText = `[${charN}退回了${userN}的红包]`;
-        } else if (actionType === "accept_transfer") {
-            newStatus = "received";
-            sysText = `${charN}领取了${userN}的转账`;
-            rawResponseText = `[${charN}领取了${userN}的转账]`;
-        } else if (actionType === "accept_payment_request") {
-            const settled = settleShoppingPaymentRequest({
-                orderId: targetMsg.mediaData?.shoppingOrderId,
-                requestId: targetMsg.mediaData?.paymentRequestId,
-                accepted: true,
-                payerCharacterId: session.contactId,
-                payerCharacterName: charN,
-            });
-            if (settled && settled.paymentStatus !== "paid_by_character") {
-                newStatus = "declined";
-                sysText = `${charN}尝试代付但余额不足，代付未完成`;
-                rawResponseText = `[${charN}代付失败：余额不足]`;
-            } else {
-                newStatus = "paid";
-                sysText = `${charN}接受了${userN}的代付请求`;
-                rawResponseText = `[${charN}接受了${userN}的代付]`;
-            }
-        } else if (actionType === "decline_payment_request") {
-            newStatus = "declined";
-            sysText = `${charN}拒绝了${userN}的代付请求`;
-            rawResponseText = `[${charN}拒绝了${userN}的代付]`;
-            settleShoppingPaymentRequest({
-                orderId: targetMsg.mediaData?.shoppingOrderId,
-                requestId: targetMsg.mediaData?.paymentRequestId,
-                accepted: false,
-                payerCharacterId: session.contactId,
-                payerCharacterName: charN,
-            });
-        } else {
-            newStatus = "declined";
-            sysText = `${charN}拒收了${userN}的转账`;
-            rawResponseText = `[${charN}拒收了${userN}的转账]`;
-        }
-
-        const refundReason = actionType === "decline_red_packet" ? "红包退回" : actionType === "decline_transfer" ? "转账退回" : null;
-        const charAccountId = !session.isGroup && session.contactId ? getCharAccountId(session.contactId) : null;
-        const accountTxId = targetMsg.mediaData?.accountTxId || targetMsg.mediaData?.walletTransactionId;
-        const txType: "red_packet" | "transfer" = targetMediaType === "red_packet" ? "red_packet" : "transfer";
-        const rawAmt = Math.round(Number(targetMsg.mediaData?.amount ?? 0));
-        let nextBaseMediaData = targetMsg.mediaData;
-        const senderUserAccountId = resolveRoomEffectiveUserAccountId(targetMsg.senderEntityId || currentUserId);
-        if (charAccountId && (actionType === "accept_red_packet" || actionType === "accept_transfer")) {
-            let settled: { ok: boolean; expired?: boolean } = accountTxId ? acceptUnifiedTx(accountTxId, charAccountId) : { ok: false };
-            if (!settled.ok && settled.expired) {
-                const expiredData = { ...targetMsg.mediaData, status: "expired" as const };
-                updateMessageMediaData(targetMsg.id, expiredData);
-                setMessages(prev => prev.map(m => m.id === targetMsg.id ? { ...m, mediaData: expiredData } : m));
-                return;
-            }
-            if (!settled.ok) {
-                settled = resolvePendingTxByFallback({
-                    fromAccountId: senderUserAccountId,
-                    toAccountId: charAccountId,
-                    type: txType,
-                    amount: rawAmt,
-                    accept: true,
-                });
-                if (!settled.ok && settled.expired) {
-                    const expiredData = { ...targetMsg.mediaData, status: "expired" as const };
-                    updateMessageMediaData(targetMsg.id, expiredData);
-                    setMessages(prev => prev.map(m => m.id === targetMsg.id ? { ...m, mediaData: expiredData } : m));
-                    return;
-                }
-            }
-            if (!settled.ok && !accountTxId && rawAmt > 0) {
-                // 兼容历史旧消息（账本里没有在途记录时补记角色入账）
-                earnRealAccount(charAccountId, {
-                    amount: rawAmt,
-                    title: actionType === "accept_red_packet" ? `领取${userN}红包` : `收${userN}转账`,
-                    category: actionType === "accept_red_packet" ? "红包" : "转账",
-                    source: actionType === "accept_red_packet" ? "red_packet" : "transfer",
-                });
-            }
-        } else if (charAccountId && (actionType === "decline_red_packet" || actionType === "decline_transfer")) {
-            let declined = accountTxId ? declineUnifiedTx(accountTxId, charAccountId) : { ok: false };
-            if (!declined.ok) {
-                declined = resolvePendingTxByFallback({
-                    fromAccountId: senderUserAccountId,
-                    toAccountId: charAccountId,
-                    type: txType,
-                    amount: rawAmt,
-                    accept: false,
-                });
-            }
-            if (declined.ok) {
-                nextBaseMediaData = { ...targetMsg.mediaData, walletRefundTransactionId: `acct_refund_${accountTxId || "fallback"}` };
-            } else if (refundReason && !accountTxId) {
-                nextBaseMediaData = refundOutgoingMoneyMessage(targetMsg, refundReason);
-            }
-        } else if (refundReason) {
-            nextBaseMediaData = refundOutgoingMoneyMessage(targetMsg, refundReason);
-        }
-        const updatedMediaData = {
-            ...nextBaseMediaData,
-            status: newStatus,
-            ...(targetMediaType === "payment_request" ? {
-                paymentResolvedAt: new Date().toISOString(),
-                paymentPayerId: session.contactId,
-                paymentPayerName: charN,
-            } : {}),
-        };
-        updateMessageMediaData(targetMsg.id, updatedMediaData);
-        setMessages(prev => prev.map(m =>
-            m.id === targetMsg.id ? { ...m, mediaData: updatedMediaData } : m
-        ));
-        // Insert action notification (correct role + mediaType for prompt formatting)
-        const effectiveMediaType =
-            actionType === "accept_payment_request" && newStatus === "declined"
-                ? "decline_payment_request"
-                : actionType;
-        const sysMsg = pushChatMessage({
-            sessionId: session.id,
-            role: "assistant",
-            content: sysText,
-            mediaType: effectiveMediaType as ChatMessage["mediaType"],
-            ...buildAssistantActionEditMeta(rawResponseText),
-        });
-        setMessages(prev => [...prev, sysMsg]);
-    };
-
-    // ── 群聊红包/转账动作处理 ──
-    // 获取消息发送人显示名（user→用户名，assistant→角色名）
-    const getMsgSender = (m: ChatMessage) =>
-        m.role === "user" ? (userIdentity?.name || "你") : (m.senderName || "未知");
-
-    // 红包：按 ownerName 匹配发送人，领取/退回
-    // 拼手气红包：随机分配金额（二倍均值法）
-    const calcRedPacketShare = (totalAmount: number, claimedAmounts: Record<string, number>, totalRecipients: number): number => {
-        const claimedTotal = Object.values(claimedAmounts).reduce((s, v) => s + v, 0);
-        const remaining = totalAmount - claimedTotal;
-        const claimedCount = Object.keys(claimedAmounts).length;
-        const leftCount = totalRecipients - claimedCount;
-        if (leftCount <= 1) return Math.round(remaining * 100) / 100; // 最后一个人拿剩余
-        const avg = remaining / leftCount;
-        const max = avg * 2;
-        const share = Math.max(0.01, Math.random() * max);
-        return Math.round(Math.min(share, remaining - 0.01 * (leftCount - 1)) * 100) / 100;
-    };
-
-    const handleGroupRedPacketAction = (action: "accept" | "decline", claimerName: string, ownerName?: string, claimerCharacterId?: string) => {
-        // 从 localStorage 读最新数据，避免 processGroupParts 循环中多人领取时闭包过期
-        const freshMessages = loadChatMessages(session.id);
-        const targetMsg = [...freshMessages].reverse().find(m => {
-            if (m.mediaType !== "red_packet") return false;
-            if (m.mediaData?.status !== "pending" && m.mediaData?.status !== "opened") return false;
-            // 已被领完的跳过
-            if (m.mediaData?.status === "opened") {
-                const cnt = m.mediaData?.count || 1;
-                if ((m.mediaData?.claimedBy?.length || 0) >= cnt) return false;
-            }
-            if (!ownerName) return true;
-            return getMsgSender(m) === ownerName;
-        });
-        if (!targetMsg) return;
-        // 已领过的不能重复领
-        if (targetMsg.mediaData?.claimedBy?.includes(claimerName)) return;
-        const owner = ownerName || getMsgSender(targetMsg);
-        const ownerDisplay = owner === (userIdentity?.name) ? "你" : owner;
-        // 发红包的人自己不能领
-        if (claimerName === owner) return;
-        const totalRecipients = targetMsg.mediaData?.count || 1;
-        // 已领满则拒绝
-        if ((targetMsg.mediaData?.claimedBy?.length || 0) >= totalRecipients) return;
-        if (action === "accept") {
-            const prevAmounts = targetMsg.mediaData?.claimedAmounts || {};
-            const poolTx = targetMsg.mediaData?.accountTxId ? getGroupRedPacketTx(targetMsg.mediaData.accountTxId) : undefined;
-            let share: number;
-            let allClaimed: boolean;
-            if (poolTx?.isGroupPool) {
-                // 新式群聊拼手气红包：按 AI 成员各自账户走统一在途账本，整数分配且严格幂等防重领
-                const resolvedCharId = claimerCharacterId || groupCharacters.find(c => c.name === claimerName)?.id;
-                if (!resolvedCharId) return;
-                const claimRes = claimRealGroupRedPacket({
-                    txId: poolTx.id,
-                    fromAccountId: poolTx.fromAccountId,
-                    claimerAccountId: getCharAccountId(resolvedCharId),
-                    claimerName,
-                });
-                if (!claimRes.ok) {
-                    if (claimRes.expired) {
-                        const expiredData = { ...targetMsg.mediaData, status: "expired" as const };
-                        updateMessageMediaData(targetMsg.id, expiredData);
-                        setMessages(prev => prev.map(m => m.id === targetMsg.id ? { ...m, mediaData: expiredData } : m));
-                    } else if (claimRes.exhausted) {
-                        const doneData = { ...targetMsg.mediaData, status: "opened" as const };
-                        updateMessageMediaData(targetMsg.id, doneData);
-                        setMessages(prev => prev.map(m => m.id === targetMsg.id ? { ...m, mediaData: doneData } : m));
-                    }
-                    return;
-                }
-                // 幂等保护：该角色账户已领过，不重复发系统消息也不重复入账
-                if (claimRes.alreadyClaimed) return;
-                share = claimRes.claimedAmount ?? 0;
-                allClaimed = (claimRes.remainingCount ?? 0) <= 0 || ((targetMsg.mediaData?.claimedBy?.length || 0) + 1) >= totalRecipients;
-            } else {
-                // 改造前已发出的旧式群红包或纯剧情红包：保持原行为，不做迁移
-                share = calcRedPacketShare(targetMsg.mediaData?.amount || 0, prevAmounts, totalRecipients);
-                allClaimed = ((targetMsg.mediaData?.claimedBy?.length || 0) + 1) >= totalRecipients;
-            }
-            const claimedBy = [...(targetMsg.mediaData?.claimedBy || []), claimerName];
-            const claimedAmounts = { ...prevAmounts, [claimerName]: share };
-            // 所有人都领完才标记 opened，否则保持 pending 让其他人继续领
-            const newStatus = allClaimed ? "opened" as const : "pending" as const;
-            const updatedData = { ...targetMsg.mediaData, status: newStatus, claimedBy, claimedAmounts };
-            updateMessageMediaData(targetMsg.id, updatedData);
-            setMessages(prev => prev.map(m => m.id === targetMsg.id ? { ...m, mediaData: updatedData } : m));
-            const sysMsg = pushChatMessage({
-                sessionId: session.id,
-                role: "assistant",
-                content: `${claimerName}领取了${ownerDisplay}的红包，金额:${share}元`,
-                mediaType: "accept_red_packet",
-                mediaData: { claimer: claimerName, owner: ownerDisplay },
-                senderName: claimerName,
-                ...buildAssistantActionEditMeta(`[${claimerName}领取了${ownerDisplay}的红包]`),
-            });
-            setMessages(prev => [...prev, sysMsg]);
-        } else {
-            const sysMsg = pushChatMessage({
-                sessionId: session.id,
-                role: "assistant",
-                content: `${claimerName}退回了${ownerDisplay}的红包`,
-                mediaType: "decline_red_packet",
-                mediaData: { claimer: claimerName, owner: ownerDisplay },
-                senderName: claimerName,
-                ...buildAssistantActionEditMeta(`[${claimerName}退回了${ownerDisplay}的红包]`),
-            });
-            setMessages(prev => [...prev, sysMsg]);
-        }
-    };
-
-    // 转账：按 ownerName 匹配发送人，且验证 claimerName === recipientName，并同步核销统一账本防重退/漏入账
-    const handleGroupTransferAction = (action: "accept" | "decline", claimerName: string, ownerName?: string, claimerCharacterId?: string) => {
-        const freshMessages = loadChatMessages(session.id);
-        const targetMsg = [...freshMessages].reverse().find(m => {
-            if (m.mediaType !== "transfer" || m.mediaData?.status !== "pending") return false;
-            if (!ownerName) return true;
-            const sender = m.mediaData?.senderName || getMsgSender(m);
-            return sender === ownerName;
-        });
-        if (!targetMsg) return;
-        // 验证：只有收款人才能接受/拒收
-        const recipient = targetMsg.mediaData?.recipientName;
-        if (recipient && recipient !== claimerName) return; // 非收款人，操作无效
-        const owner = ownerName || targetMsg.mediaData?.senderName || getMsgSender(targetMsg);
-        const ownerDisplay = owner === (userIdentity?.name) ? "你" : owner;
-        const isAccept = action === "accept";
-        const accountTxId = targetMsg.mediaData?.accountTxId;
-        const resolvedCharId = claimerCharacterId
-            || (targetMsg.mediaData?.recipientId && !targetMsg.mediaData.recipientId.startsWith("user:") ? targetMsg.mediaData.recipientId : undefined)
-            || groupCharacters.find(c => c.name === claimerName)?.id;
-        const receiverAccountId = resolvedCharId ? getCharAccountId(resolvedCharId) : null;
-
-        let nextBaseMediaData = targetMsg.mediaData;
-        if (accountTxId && receiverAccountId) {
-            if (isAccept) {
-                const res = acceptUnifiedTx(accountTxId, receiverAccountId);
-                if (!res.ok) {
-                    if (res.expired) {
-                        const expiredData = { ...targetMsg.mediaData, status: "expired" as const };
-                        updateMessageMediaData(targetMsg.id, expiredData);
-                        setMessages(prev => prev.map(m => m.id === targetMsg.id ? { ...m, mediaData: expiredData } : m));
-                    }
-                    return;
-                }
-            } else {
-                const res = declineUnifiedTx(accountTxId, receiverAccountId);
-                if (res.ok) {
-                    nextBaseMediaData = { ...targetMsg.mediaData, walletRefundTransactionId: `acct_refund_${accountTxId}` };
-                }
-            }
-        } else if (!isAccept && targetMsg.role === "user" && !accountTxId) {
-            // 仅兼容历史无 accountTxId 的旧式群转账退款（有 accountTxId 的已由 declineUnifiedTx 原路退回，严禁双倍退款）
-            nextBaseMediaData = refundOutgoingMoneyMessage(targetMsg, "转账退回");
-        }
-
-        const newStatus = isAccept ? "received" as const : "declined" as const;
-        const updatedData = { ...nextBaseMediaData, status: newStatus };
-        updateMessageMediaData(targetMsg.id, updatedData);
-        setMessages(prev => prev.map(m => m.id === targetMsg.id ? { ...m, mediaData: updatedData } : m));
-        const sysText = isAccept
-            ? `${claimerName}领取了${ownerDisplay}的转账`
-            : `${claimerName}退回了${ownerDisplay}的转账`;
-        const sysMsg = pushChatMessage({
-            sessionId: session.id,
-            role: "assistant",
-            content: sysText,
-            mediaType: isAccept ? "accept_transfer" : "decline_transfer",
-            mediaData: { claimer: claimerName, owner: ownerDisplay },
-            senderName: claimerName,
-            ...buildAssistantActionEditMeta(
-                isAccept
-                    ? `[${claimerName}领取了${ownerDisplay}的转账]`
-                    : `[${claimerName}退回了${ownerDisplay}的转账]`
-            ),
-        });
-        setMessages(prev => [...prev, sysMsg]);
-    };
-
-    const handleGroupPaymentRequestAction = (action: "accept" | "decline", claimerName: string, ownerName?: string) => {
-        const freshMessages = loadChatMessages(session.id);
-        const targetMsg = [...freshMessages].reverse().find(m => {
-            if (m.mediaType !== "payment_request" || m.mediaData?.status !== "pending") return false;
-            if (!ownerName) return true;
-            const sender = m.mediaData?.paymentRequesterName || m.mediaData?.senderName || getMsgSender(m);
-            return sender === ownerName;
-        });
-        if (!targetMsg) return;
-        const owner = ownerName || targetMsg.mediaData?.paymentRequesterName || targetMsg.mediaData?.senderName || getMsgSender(targetMsg);
-        const ownerDisplay = owner === (userIdentity?.name) ? "你" : owner;
-        const isAccept = action === "accept";
-        let paymentInsufficient = false;
-        if (targetMsg.role === "user") {
-            const settled = settleShoppingPaymentRequest({
-                orderId: targetMsg.mediaData?.shoppingOrderId,
-                requestId: targetMsg.mediaData?.paymentRequestId,
-                accepted: isAccept,
-                payerCharacterName: claimerName,
-            });
-            if (isAccept && settled && settled.paymentStatus !== "paid_by_character") {
-                paymentInsufficient = true;
-            }
-        }
-        const effectivePaid = isAccept && !paymentInsufficient;
-        const updatedData = {
-            ...targetMsg.mediaData,
-            status: effectivePaid ? "paid" as const : "declined" as const,
-            paymentResolvedAt: new Date().toISOString(),
-            paymentPayerName: claimerName,
-        };
-        updateMessageMediaData(targetMsg.id, updatedData);
-        setMessages(prev => prev.map(m => m.id === targetMsg.id ? { ...m, mediaData: updatedData } : m));
-        const sysText = paymentInsufficient
-            ? `${claimerName}尝试接受${ownerDisplay}的代付请求，但余额不足扣款失败`
-            : isAccept
-                ? `${claimerName}接受了${ownerDisplay}的代付请求`
-                : `${claimerName}拒绝了${ownerDisplay}的代付请求`;
-        const sysMsg = pushChatMessage({
-            sessionId: session.id,
-            role: "assistant",
-            content: sysText,
-            mediaType: isAccept ? "accept_payment_request" : "decline_payment_request",
-            mediaData: { claimer: claimerName, owner: ownerDisplay },
-            senderName: claimerName,
-            ...buildAssistantActionEditMeta(
-                isAccept
-                    ? `[${claimerName}接受了${ownerDisplay}的代付]`
-                    : `[${claimerName}拒绝了${ownerDisplay}的代付]`
-            ),
-        });
-        setMessages(prev => [...prev, sysMsg]);
-    };
-
-    // Group admin action from AI output: validate permission + apply.
-    // Returns display fields, or null when the tag must be silently dropped.
-    const applyAIGroupAdminAction = (actorCharacterId: string, data: ChatMessage["mediaData"]) => {
-        if (!session.isGroup || !data?.adminAction) return null;
-        const action = data.adminAction as GroupAdminAction;
-        const userN = userIdentity?.name || "用户";
-        const actorKey = resolveGroupMemberKeyByName(session, data.adminActorName || "", userN);
-        // 执行人必须是输出该标签的角色本人
-        if (!actorKey || actorKey !== actorCharacterId) return null;
-        const targetKey = resolveGroupMemberKeyByName(session, data.adminTargetName || "", userN, { includeOutsiders: action === "invite" });
-        if (!targetKey) return null;
-        if (!canGroupAdminAct(session, actorKey, action, targetKey)) return null;
-        applyGroupAdminAction(session, action, actorKey, targetKey, data.adminMuteMinutes);
-        const actorDisplay = getGroupMemberDisplayName(actorKey, userN);
-        const targetDisplay = getGroupMemberDisplayName(targetKey, userN);
-        return {
-            content: buildGroupAdminNoticeText(action, actorDisplay, targetDisplay, data.adminMuteMinutes),
-            mediaData: {
-                adminAction: action,
-                adminActorName: actorDisplay,
-                adminTargetName: targetDisplay,
-                ...(action === "mute" ? { adminMuteMinutes: data.adminMuteMinutes || 10 } : {}),
-            } as ChatMessage["mediaData"],
-            senderName: actorDisplay,
-        };
-    };
-
-    // Helper: process group chat AI response parts with media filtering
-    const processGroupParts = async (
-        results: { characterId: string; characterName: string; responseText: string }[],
-        msgsSetter: typeof setMessages,
-        guard?: GenerationRunGuard,
-        roundReasoning?: string,
-        // 流式生成已让用户看着内容长出来了：落库改为立即放出，跳过 800ms 模拟打字节奏，
-        // 否则预览流完一遍后消息又逐条「重播」一遍，观感像两次流式
-        revealOptions?: { instantReveal?: boolean },
-    ) => {
-        throwIfGenerationStopped(guard);
-        const responseRoundId = createResponseRoundId();
-        const editableResponseText = buildEditableGroupRoundText(results);
-        let roundEditableAttached = !editableResponseText;
-        const takeRoundEditableText = (): string | undefined => {
-            if (roundEditableAttached) return undefined;
-            roundEditableAttached = true;
-            return editableResponseText;
-        };
-        // 群聊一轮回复只有一份思维链，挂到本轮第一条落库消息上
-        let reasoningAttached = !roundReasoning;
-        const takeRoundReasoning = (): string | undefined => {
-            if (reasoningAttached) return undefined;
-            reasoningAttached = true;
-            return roundReasoning;
-        };
-        const pendingImageTasks: Array<{ message: ChatMessage; characterId: string }> = [];
-        // 单次线性扫描预取本轮全部发言角色的最新状态值，避免循环 N 次全表过滤排序
-        const currentStateByCharacter = getLatestCharacterStateValuesBatch(results.map(r => r.characterId));
-        const getCurrentStateForCharacter = (characterId: string): StateValue[] => {
-            return currentStateByCharacter.get(characterId) || [];
-        };
-
-        type PendingGroupPersistItem = {
-            draft: AssistantMessageDraft;
-            characterId: string;
-            noticeSender?: string;
-            noticeBody?: string;
-        };
-        const pendingPersistItems: PendingGroupPersistItem[] = [];
-        const queuedForReveal: Array<{ msg: ChatMessage; noticeBody?: string }> = [];
-
-        let totalPersistedCount = 0;
-        let expectedDomCount = visibleMessagesRef.current.length;
-
-        const appendUniqueToState = (items: ChatMessage[]) => {
-            if (items.length === 0) return;
-            const prevSnapshot = visibleMessagesRef.current;
-            const prevIds = new Set(prevSnapshot.map(m => m.id));
-            let uniqueAddCount = 0;
-            for (const item of items) {
-                if (!prevIds.has(item.id)) uniqueAddCount += 1;
-            }
-            const nextTotal = prevSnapshot.length + uniqueAddCount;
-            const willTrim = lowMemoryProtection && nextTotal > LOW_MEMORY_DOM_CAP;
-            expectedDomCount = willTrim ? LOW_MEMORY_TRIM_KEEP : nextTotal;
-            if (willTrim) {
-                forceScrollBottomRef.current = true;
-            }
-            msgsSetter(prev => {
-                const existingIds = new Set(prev.map(m => m.id));
-                const nextAdditions = items.filter(m => !existingIds.has(m.id));
-                if (nextAdditions.length === 0) return prev;
-                const merged = [...prev, ...nextAdditions];
-                // 低内存保护：追加新气泡时当场执行 DOM 封顶裁剪（不再依赖滚动状态或等用户手动滑动才裁）
-                if (lowMemoryProtection && merged.length > LOW_MEMORY_DOM_CAP) {
-                    const trimmed = merged.slice(-LOW_MEMORY_TRIM_KEEP);
-                    visibleMessagesRef.current = trimmed;
-                    return trimmed;
-                }
-                visibleMessagesRef.current = merged;
-                return merged;
-            });
-            if (willTrim && !hasMoreRef.current) {
-                hasMoreRef.current = true;
-                setHasMore(true);
-            }
-        };
-
-        // 一次性批量落盘当前攒好的草稿：1 次 bulkPut、1 次 session 更新、1 次事件广播；
-        // flushToUiImmediately 仅在紧跟同轮红包/转账/代付状态变更前启用，确保账本动作与 UI 严格保序。
-        const flushPendingPersistItems = (flushToUiImmediately = false) => {
-            if (pendingPersistItems.length === 0) return;
-            const batchSnapshot = pendingPersistItems.splice(0, pendingPersistItems.length);
-            const savedList = pushChatMessagesBatch(batchSnapshot.map(item => item.draft));
-            totalPersistedCount += savedList.length;
-            for (let i = 0; i < savedList.length; i += 1) {
-                const saved = savedList[i];
-                const meta = batchSnapshot[i];
-                // 仅收集真正处于 pending 生图状态的图片气泡，绝不把普通文字/表情消息误记入生图任务，
-                // 也避免在 UI 首帧渲染前就提前并发启动多路生图请求。
-                if (isPendingChatGeneratedImageMessage(saved)) {
-                    pendingImageTasks.push({ message: saved, characterId: meta.characterId });
-                }
-                const noticeText = meta.noticeBody
-                    ? `${meta.noticeSender || saved.senderName || "群成员"}: ${meta.noticeBody}`.slice(0, 80)
-                    : undefined;
-                queuedForReveal.push({ msg: saved, noticeBody: noticeText });
-            }
-            if (flushToUiImmediately && queuedForReveal.length > 0) {
-                const toShow = queuedForReveal.splice(0, queuedForReveal.length);
-                appendUniqueToState(toShow.map(item => item.msg));
-            }
-        };
-
-        for (const r of results) {
-            throwIfGenerationStopped(guard);
-            // 被踢出或禁言中的角色本轮不再发声
-            if (!(session.participantIds || []).includes(r.characterId)) continue;
-            if (isGroupMuted(session, r.characterId)) continue;
-            const responseBatchId = createResponseBatchId();
-            let batchRawAttached = !r.responseText;
-            const takeBatchRawText = (): string | undefined => {
-                if (batchRawAttached) return undefined;
-                batchRawAttached = true;
-                return r.responseText;
-            };
-            const groupResponseText = applyListeningRoomReply(r.responseText, session.id, r.characterId, responseBatchId);
-            const {
-                parts: rawParts,
-                stateValues,
-                freshStateValues,
-                statusPanel,
-                innerMonologue,
-                lifeStatusUpdate: groupLifeStatusUpdate,
-                scheduleChangeProposal: groupScheduleChangeProposal,
-                lifeCommitmentUpdate: groupCommitmentUpdate,
-                calendarReminders: groupCalendarReminders,
-                accountProposals: groupAccountProposals,
-            } = parseAIResponse(groupResponseText, getCurrentStateForCharacter(r.characterId));
-            const groupShopShareParts: ParsedMessagePart[] = [];
-            if (groupAccountProposals && groupAccountProposals.length > 0) {
-                for (const prop of groupAccountProposals) {
-                    if (prop.kind === "shop_share_product") {
-                        const snap = resolveRealShopProductForCharacterShare(
-                            prop.query,
-                            r.characterId,
-                            prop.skuHint,
-                        );
-                        if (snap) {
-                            groupShopShareParts.push({
-                                content: formatShopProductShareForPrompt(snap),
-                                mediaType: "shop_product_share",
-                                mediaData: {
-                                    shopProductShare: snap,
-                                    label: snap.name,
-                                },
-                            });
-                        }
-                    }
-                }
-            }
-            const hasGroupCalendarUpdates = Boolean(
-                groupLifeStatusUpdate
-                || groupScheduleChangeProposal?.activity
-                || (groupCalendarReminders && groupCalendarReminders.length > 0)
-                || groupCommitmentUpdate,
-            );
-            if (isCalendarLinkedToApps() && hasGroupCalendarUpdates) {
-                // 群聊回复后的日程/备忘录重活入错峰队列，并锁定当次回复的 sessionId / characterId / targetUserId
-                const lockedGroupSessionId = session.id;
-                const lockedGroupCharId = r.characterId;
-                const lockedGroupTargetUserId = resolveSessionTargetOwnerEntityId(session) || currentUserId || "";
-                const lockedGroupName = session.groupName || "群聊";
-                const lockedParticipantIds = [...(session.participantIds || [r.characterId])].filter(Boolean);
-                const lockedLifeStatus = groupLifeStatusUpdate;
-                const lockedScheduleProposal = groupScheduleChangeProposal;
-                const lockedCalendarReminders = [...(groupCalendarReminders || [])];
-                const lockedCommitment = groupCommitmentUpdate;
-                enqueuePostReplyTask({
-                    id: `group-calendar-sync:${lockedGroupSessionId}:${lockedGroupCharId}`,
-                    delayMs: 1200,
-                    scope: {
-                        sessionId: lockedGroupSessionId,
-                        characterId: lockedGroupCharId,
-                        targetUserId: lockedGroupTargetUserId,
-                    },
-                    run: (scope) => {
-                        if (lockedLifeStatus) {
-                            recordChatLifeDecision(scope.characterId, lockedLifeStatus);
-                        }
-                        const groupChange = lockedScheduleProposal ?? lockedLifeStatus;
-                        if (groupChange?.activity) {
-                            proposeScheduleChangeFromInteraction({
-                                characterId: scope.characterId,
-                                source: "chat",
-                                activity: groupChange.activity,
-                                location: groupChange.location,
-                                availability: groupChange.availability,
-                                durationMinutes: groupChange.durationMinutes,
-                                note: lockedScheduleProposal?.note,
-                            });
-                        }
-                        const remindersToSave = [...lockedCalendarReminders];
-                        if (lockedCommitment?.kind === "once" && lockedCommitment.targetDate) {
-                            remindersToSave.push({
-                                date: lockedCommitment.targetDate,
-                                startTime: "10:00",
-                                endTime: "11:30",
-                                title: lockedCommitment.title,
-                                location: "",
-                            });
-                        }
-                        if (remindersToSave.length > 0) {
-                            const count = recordCalendarRemindersFromInteraction({
-                                characterIds: lockedParticipantIds,
-                                reminders: remindersToSave,
-                                source: "group_chat",
-                                alsoWriteUserCalendar: true,
-                                sourceLabel: `群聊「${lockedGroupName}」约定`,
-                            });
-                            for (const cid of lockedParticipantIds) {
-                                for (const rem of remindersToSave) {
-                                    upsertLifeCommitment(cid, {
-                                        kind: "once",
-                                        title: rem.title,
-                                        targetDate: rem.date,
-                                        detail: rem.location ? `地点：${rem.location}` : undefined,
-                                    });
-                                }
-                            }
-                            if (count > 0 && mountedRef.current) {
-                                showChatToast(`📌 已记入日历备忘：${remindersToSave[0].date.slice(5)} ${remindersToSave[0].title}`);
-                            }
-                        }
-                    },
-                });
-            }
-            const parts = [...stripInvalidStickerParts(rawParts, r.characterId), ...groupShopShareParts];
-            let attachedState = false;
-            for (const part of parts) {
-                throwIfGenerationStopped(guard);
-                // Filter action types
-                if (part.mediaType === "voice_call" || part.mediaType === "video_call") {
-                    if (session.isSpectator) continue; // 围观群不能把用户卷进群通话
-                    const callType = part.mediaType === "voice_call" ? "voice" : "video";
-                    const isHidden = !mountedRef.current || !isChatRoomElementVisible(wrapperRef.current);
-                    if (isHidden) {
-                        window.dispatchEvent(new CustomEvent("ai-call-trigger", {
-                            detail: { sessionId: session.id, type: callType, characterName: r.characterName },
-                        }));
-                    } else {
-                        setCallInitiator("character");
-                        setCallInitiatorName(r.characterName);
-                        if (callType === "voice") setShowVoiceCall(true);
-                        else setShowVideoCall(true);
-                    }
-                    continue;
-                }
-                if (part.mediaType === "accept_red_packet") {
-                    throwIfGenerationStopped(guard);
-                    // 先把同轮前置草稿（如刚发出的群红包）落盘，保证紧随其后的领取动作能精准找到并守恒入账
-                    flushPendingPersistItems(true);
-                    const claimer = part.mediaData?.claimer || r.characterName;
-                    const owner = part.mediaData?.owner;
-                    handleGroupRedPacketAction("accept", claimer, owner, claimer === r.characterName ? r.characterId : undefined);
-                    continue;
-                }
-                if (part.mediaType === "decline_red_packet") {
-                    throwIfGenerationStopped(guard);
-                    flushPendingPersistItems(true);
-                    const claimer = part.mediaData?.claimer || r.characterName;
-                    const owner = part.mediaData?.owner;
-                    handleGroupRedPacketAction("decline", claimer, owner, claimer === r.characterName ? r.characterId : undefined);
-                    continue;
-                }
-                if (part.mediaType === "accept_transfer") {
-                    throwIfGenerationStopped(guard);
-                    flushPendingPersistItems(true);
-                    const claimer = part.mediaData?.claimer || r.characterName;
-                    const owner = part.mediaData?.owner;
-                    handleGroupTransferAction("accept", claimer, owner, claimer === r.characterName ? r.characterId : undefined);
-                    continue;
-                }
-                if (part.mediaType === "decline_transfer") {
-                    throwIfGenerationStopped(guard);
-                    flushPendingPersistItems(true);
-                    const claimer = part.mediaData?.claimer || r.characterName;
-                    const owner = part.mediaData?.owner;
-                    handleGroupTransferAction("decline", claimer, owner, claimer === r.characterName ? r.characterId : undefined);
-                    continue;
-                }
-                if (part.mediaType === "accept_payment_request") {
-                    throwIfGenerationStopped(guard);
-                    flushPendingPersistItems(true);
-                    const claimer = part.mediaData?.claimer || r.characterName;
-                    const owner = part.mediaData?.owner;
-                    handleGroupPaymentRequestAction("accept", claimer, owner);
-                    continue;
-                }
-                if (part.mediaType === "decline_payment_request") {
-                    throwIfGenerationStopped(guard);
-                    flushPendingPersistItems(true);
-                    const claimer = part.mediaData?.claimer || r.characterName;
-                    const owner = part.mediaData?.owner;
-                    handleGroupPaymentRequestAction("decline", claimer, owner);
-                    continue;
-                }
-                if (part.mediaType === "group_admin_notice") {
-                    throwIfGenerationStopped(guard);
-                    const applied = applyAIGroupAdminAction(r.characterId, part.mediaData);
-                    if (!applied) continue; // 无权限/名字不合法：整个标签静默丢弃
-                    pendingPersistItems.push({
-                        characterId: r.characterId,
-                        draft: {
-                            sessionId: session.id, role: "assistant",
-                            content: applied.content,
-                            mediaType: "group_admin_notice",
-                            mediaData: applied.mediaData,
-                            responseBatchId,
-                            rawResponseText: takeBatchRawText(),
-                            responseRoundId,
-                            editableResponseText: takeRoundEditableText(),
-                            // 系统小字样式不显示面板，不在这里挂载（见 canCarryFoldedPanel）
-                            senderCharacterId: r.characterId,
-                            senderName: applied.senderName,
-                        },
-                    });
-                    continue;
-                }
-                // Poke: keep it as a poke media message so UI renders it as a system notice.
-                if (part.mediaType === "poke") {
-                    const pokeSender = (part.mediaData?.pokeSender === "我" ? r.characterName : part.mediaData?.pokeSender) || r.characterName;
-                    const pokeTarget = part.mediaData?.pokeTarget || "某人";
-                    throwIfGenerationStopped(guard);
-                    const pokeContent = `${pokeSender} 拍了拍 ${pokeTarget}`;
-                    pendingPersistItems.push({
-                        characterId: r.characterId,
-                        noticeSender: pokeSender,
-                        noticeBody: pokeContent,
-                        draft: {
-                            sessionId: session.id, role: "assistant",
-                            content: pokeContent,
-                            mediaType: "poke",
-                            mediaData: { pokeSender, pokeTarget },
-                            responseBatchId,
-                            rawResponseText: takeBatchRawText(),
-                            responseRoundId,
-                            editableResponseText: takeRoundEditableText(),
-                            // 系统小字样式不显示面板，不在这里挂载（见 canCarryFoldedPanel）
-                            senderCharacterId: r.characterId,
-                            senderName: pokeSender,
-                        },
-                    });
-                    continue;
-                }
-                throwIfGenerationStopped(guard);
-                let effectivePartMediaData = part.mediaData;
-                // 群聊 AI 发拼手气红包：改走统一在途账本（正整数总和守恒、24h 超时自动退回发送角色），校验未通过则纯剧情不动钱
-                if (part.mediaType === "red_packet") {
-                    const rawAmount = Math.round(Number(part.mediaData?.amount ?? 0));
-                    const rawCount = Math.max(1, Math.round(Number(part.mediaData?.count) || 1));
-                    const poolRes = rawAmount > 0 && rawAmount >= rawCount
-                        ? sendRealGroupRedPacket({
-                            fromAccountId: getCharAccountId(r.characterId),
-                            amount: rawAmount,
-                            count: rawCount,
-                            groupId: session.id,
-                            groupName: session.groupName || "群聊",
-                            note: part.mediaData?.label,
-                        })
-                        : { ok: false };
-                    effectivePartMediaData = {
-                        ...part.mediaData,
-                        ...(rawAmount > 0 ? { amount: rawAmount } : {}),
-                        count: rawCount,
-                        senderName: part.mediaData?.senderName || r.characterName,
-                        ...(poolRes.ok && poolRes.tx
-                            ? { accountTxId: poolRes.tx.id, walletTransactionId: poolRes.tx.id }
-                            : { walletTransactionId: "story_only" }),
-                    };
-                }
-                // 群聊 AI 发定向转账：走统一在途账本（24h 未收自动退回发送角色，校验未通过标为 story_only 防止凭空生钱）
-                if (part.mediaType === "transfer") {
-                    const rawAmount = Math.round(Number(part.mediaData?.amount ?? 0));
-                    const recipientName = part.mediaData?.recipientName?.trim();
-                    const matchedChar = recipientName ? groupCharacters.find(c => c.name === recipientName) : undefined;
-                    const matchedUser = !matchedChar && recipientName
-                        ? Array.from(groupUserMap.values()).find(u => u.name === recipientName)
-                        : (!matchedChar && (!recipientName || recipientName === userIdentity?.name || recipientName === "你")
-                            ? { ownerUserId: currentUserId || "", name: userIdentity?.name || "你" }
-                            : undefined);
-                    const toAccountId = matchedChar
-                        ? getCharAccountId(matchedChar.id)
-                        : (matchedUser?.ownerUserId ? resolveRoomEffectiveUserAccountId(matchedUser.ownerUserId) : null);
-                    const trRes = rawAmount > 0 && toAccountId
-                        ? sendRealTransfer({
-                            fromAccountId: getCharAccountId(r.characterId),
-                            toAccountId,
-                            amount: rawAmount,
-                            note: part.mediaData?.label,
-                            requireAcceptance: true,
-                        })
-                        : { ok: false };
-                    effectivePartMediaData = {
-                        ...part.mediaData,
-                        ...(rawAmount > 0 ? { amount: rawAmount } : {}),
-                        senderName: part.mediaData?.senderName || r.characterName,
-                        ...(matchedChar ? { recipientId: matchedChar.id, recipientName: matchedChar.name } : {}),
-                        ...(matchedUser?.ownerUserId ? { recipientId: makeRoomUserEntityId(matchedUser.ownerUserId), recipientName: matchedUser.name } : {}),
-                        ...(trRes.ok && trRes.tx
-                            ? { accountTxId: trRes.tx.id, walletTransactionId: trRes.tx.id }
-                            : { walletTransactionId: "story_only" }),
-                    };
-                }
-                const attachHere = !attachedState && canCarryFoldedPanel(part);
-                const draft = buildAssistantMessageDraft(part, {
-                    sessionId: session.id,
-                    role: "assistant",
-                    content: part.content,
-                    mediaType: part.mediaType,
-                    mediaData: effectivePartMediaData,
-                    responseBatchId,
-                    rawResponseText: takeBatchRawText(),
-                    responseRoundId,
-                    editableResponseText: takeRoundEditableText(),
-                    statusPanel: attachHere && statusPanel ? statusPanel : undefined,
-                    statusRegionMode: customStatusActive && attachHere && statusPanel ? "custom" as const : undefined,
-                    innerMonologue: attachHere && innerMonologue ? innerMonologue : undefined,
-                    reasoningText: takeRoundReasoning(),
-                    stateValues: attachHere && stateValues.length > 0 ? stateValues : undefined,
-                    freshStateValues: attachHere ? freshStateValues : undefined,
-                    senderCharacterId: r.characterId,
-                    senderName: r.characterName,
-                }, guard);
-                throwIfGenerationStopped(guard);
-                if (attachHere) attachedState = true;
-                const body = draft.content.trim()
-                    || (draft.mediaType === "media_file" && draft.mediaData?.fileType === "image" && draft.mediaData?.label
-                        ? `发了一张照片: ${draft.mediaData.label}`
-                        : (draft.mediaType ? "发来一条消息" : ""));
-                pendingPersistItems.push({
-                    characterId: r.characterId,
-                    noticeSender: r.characterName,
-                    noticeBody: body || undefined,
-                    draft,
-                });
-            }
-            // 面板没落到任何正常气泡上（纯静默，或整段只有拍一拍/群管理通知）→ 补空消息驮面板
-            if (!attachedState && (statusPanel || innerMonologue || stateValues.length > 0)) {
-                throwIfGenerationStopped(guard);
-                pendingPersistItems.push({
-                    characterId: r.characterId,
-                    draft: {
-                        sessionId: session.id,
-                        role: "assistant",
-                        content: "",
-                        responseBatchId,
-                        rawResponseText: takeBatchRawText(),
-                        responseRoundId,
-                        editableResponseText: takeRoundEditableText(),
-                        statusPanel,
-                        statusRegionMode: customStatusActive && statusPanel ? "custom" as const : undefined,
-                        innerMonologue,
-                        reasoningText: takeRoundReasoning(),
-                        stateValues: stateValues.length > 0 ? stateValues : undefined,
-                        freshStateValues,
-                        senderCharacterId: r.characterId,
-                        senderName: r.characterName,
-                    },
-                });
-            }
-            if (stateValues.length > 0) {
-                currentStateByCharacter.set(r.characterId, stateValues);
-            }
-        }
-
-        // 本轮全部消息一次性批量落盘（0 逐条写盘风暴）
-        flushPendingPersistItems(false);
-        // 低内存模式下内部强制兜底一次合并上屏，杜绝任何调用分支漏传 instantReveal 触发多轮重绘与同步回流
-        const effectiveInstantReveal = lowMemoryProtection || Boolean(revealOptions?.instantReveal);
-        recordBlackbox(
-            "group:save_done",
-            `msgs=${totalPersistedCount},reveal=${queuedForReveal.length},instant=${effectiveInstantReveal ? 1 : 0}`,
-        );
-
-        // 前端轻量显现：低内存模式下一步合并上屏（避免多轮整页重算与同步回流），普通模式保留按步显现；
-        // 绝不再写盘、不再广播事件、不再触发后台列表重绘；即使中途停止也会把已落盘消息补全上屏不丢消息。
-        if (queuedForReveal.length > 0) {
-            const lastNoticeBody = [...queuedForReveal].reverse().find(item => item.noticeBody)?.noticeBody;
-            if (queuedForReveal.length <= 1 || effectiveInstantReveal) {
-                appendUniqueToState(queuedForReveal.map(item => item.msg));
-            } else {
-                const stepSize = queuedForReveal.length > 4 ? 2 : 1;
-                let revealedCount = 0;
-                try {
-                    while (revealedCount < queuedForReveal.length) {
-                        if (revealedCount > 0) {
-                            await abortableDelay(300, guard?.signal);
-                        }
-                        throwIfGenerationStopped(guard);
-                        const slice = queuedForReveal.slice(revealedCount, revealedCount + stepSize);
-                        revealedCount += slice.length;
-                        appendUniqueToState(slice.map(item => item.msg));
-                    }
-                } finally {
-                    // 若中途被取消但组件仍挂载，把已经安全落盘的剩余消息补齐到 UI，绝不丢气泡
-                    if (revealedCount < queuedForReveal.length && mountedRef.current) {
-                        appendUniqueToState(queuedForReveal.slice(revealedCount).map(item => item.msg));
-                    }
-                }
-            }
-            if (lastNoticeBody) {
-                dispatchChatMessageNotice({
-                    sessionId: session.id,
-                    senderName: session.groupName || "群聊",
-                    body: lastNoticeBody,
-                    isGroup: true,
-                });
-            }
-        }
-
-        recordBlackbox(
-            "group:render_done",
-            `dom=${expectedDomCount},imgTasks=${pendingImageTasks.length}`,
-        );
-        if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
-            window.requestAnimationFrame(() => {
-                recordBlackbox("group:paint_done", `dom=${visibleMessagesRef.current.length}`);
-            });
-        }
-
-        // 仅在存在真正待生图气泡时，在渲染提交后按顺序串行执行，避免并发启动多路生图与解码顶爆内存
-        if (pendingImageTasks.length > 0) {
-            for (const task of pendingImageTasks) {
-                throwIfGenerationStopped(guard);
-                await scheduleGeneratedImageReplacement(task.message, task.characterId, guard);
-            }
-            throwIfGenerationStopped(guard);
-        }
-    };
-
-    // AI auto-play: search & play a song by title/artist when AI recommends music
-    const autoPlayMusic = async (title: string, charName: string, artist?: string) => {
-        const musicBridge = getMusicControlBridge();
-        if (!musicBridge) { console.warn("[AutoPlay] MusicPlayer not available"); return; }
-        try {
-            const found = await findPlayableMatch(title, artist);
-            if (!found) {
-                const playMsg = pushChatMessage({ sessionId: session.id, role: "system", content: `${charName}播放了「${title}」`, mediaType: "music_notify" });
-                const failMsg = pushChatMessage({ sessionId: session.id, role: "system", content: "没有找到这个音乐哦~", mediaType: "music_not_found", mediaData: { musicTitle: title } });
-                setMessages(prev => [...prev, playMsg, failMsg]);
-                return;
-            }
-
-            let playedTitle = title;
-            const { result: match, playUrl } = found;
-            if (match.source === "local" && match.localTrack) {
-                await musicBridge.playTrack(match.localTrack);
-                playedTitle = match.localTrack.title;
-            } else if (match.source === "netease" && match.neteaseResult && playUrl) {
-                const r = match.neteaseResult;
-                const detail = await getNeteaseSongDetail(r.id);
-                const lyrics = await getNeteaseLyrics(r.id);
-                playedTitle = detail?.name || r.name;
-                await musicBridge.playTrack({
-                    id: `netease_${r.id}`,
-                    title: playedTitle,
-                    artist: detail?.artists || r.artists,
-                    duration: r.duration / 1000,
-                    coverUrl: detail?.coverUrl,
-                    lyrics,
-                    liked: false,
-                    addedAt: new Date().toISOString(),
-                });
-            }
-            const okMsg = pushChatMessage({ sessionId: session.id, role: "system", content: `${charName}播放了「${playedTitle}」`, mediaType: "music_notify" });
-            setMessages(prev => [...prev, okMsg]);
-        } catch (err) {
-            console.warn("[AutoPlay] Failed:", err);
-            const playMsg = pushChatMessage({ sessionId: session.id, role: "system", content: `${charName}播放了「${title}」`, mediaType: "music_notify" });
-            const failMsg = pushChatMessage({ sessionId: session.id, role: "system", content: "没有找到这个音乐哦~" });
-            setMessages(prev => [...prev, playMsg, failMsg]);
-        }
-    };
 
     // ── Toast helper ──
     const clearChatToast = () => {
@@ -3794,131 +2666,24 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
     };
 
     const clearStuckGeneration = () => {
-        const cancelledRun = cancelGenerationRun(session.id);
-        cancelBackgroundGeneration(session.id);
-        cancelBailoutKey(`reply:${session.id}`);
-        if (cancelledRun?.pendingNativeToolCalls.length) {
-            for (const call of cancelledRun.pendingNativeToolCalls) {
-                pushChatMessage({
-                    sessionId: session.id,
-                    role: "tool",
-                    content: "本次动作已被用户取消。",
-                    mediaType: "tool_result",
-                    nativeToolResult: {
-                        toolCallId: call.id,
-                        name: call.name,
-                        content: "本次动作已被用户取消。",
-                    },
-                });
-            }
-        }
-        isGeneratingRef.current = false;
-        setIsGenerating(false);
-        clearGenerationLock(session.id);
+        const stopped = stopSessionGeneration(session.id, { mode: "online", silent: true });
+        setWeixinGenerating(false);
         setPendingGenerate(true);
         syncMessagesFromStorage();
-        showChatToast("已停止本轮生成");
+        if (stopped || isGenerating) {
+            showChatToast("已停止本轮生成");
+        }
     };
 
     const clearOfflineGeneration = () => {
-        const cancelled = cancelOfflineGenerationRun(session.id);
-        if (!cancelled && !isOfflineGenerating) return;
-        const pendingText = offlineGenerationInputRef.current || pendingOfflineUserText;
-        offlineTextInputRef.current?.restoreIfEmpty(pendingText);
-        setPendingOfflineUserText("");
-        offlineGenerationInputRef.current = "";
-        setIsOfflineGenerating(false);
-        showChatToast("已停止线下生成");
-    };
-
-    const stripEditableToolTags = (text: string) => text
-        .replace(/\[[^\]]*?(?:获取指令|获取工具)[:：][^\]]*\]/g, "")
-        .replace(/\[[^\]]*?(?:执行动作|工具调用)[:：][^\]]*?[（(][\s\S]*?[)）]\]/g, "")
-        .replace(/\n{3,}/g, "\n\n")
-        .trim();
-
-    const cleanEditableAssistantText = (text: string) => {
-        const { cleanText } = parseActionTags(text);
-        return stripEditableToolTags(cleanText);
+        stopSessionGeneration(session.id, { mode: "offline" });
     };
 
     const hasKnownGroupSenderPrefix = (text: string) => {
         return groupCharacters.some((groupCharacter) => {
-            const escapedName = groupCharacter.name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+            const escapedName = groupCharacter.name.replace(/[.*+?^${}()|[\]\\]/g, (m) => `\\${m}`);
             return new RegExp(`^\\[${escapedName}\\]:\\s*`, "m").test(text);
         });
-    };
-
-    const buildAssistantMessageDraft = (
-        part: ParsedMessagePart,
-        draft: AssistantMessageDraft,
-        guard?: GenerationRunGuard,
-    ): AssistantMessageDraft => {
-        if (draft.mediaType === "tool_notice") return draft;
-
-        if (part.mediaType === "location") {
-            const rawLabel = part.mediaData?.label?.trim();
-            if (!rawLabel) return draft;
-            const resolved = resolveOrAutoPlaceLocationForChat({
-                label: rawLabel,
-                role: "assistant",
-                characterId: draft.senderCharacterId || session.contactId,
-                characterName: draft.senderName || character?.name || "对方",
-                identityId: userIdentity?.id ?? null,
-                userName: userIdentity?.name || "你",
-            });
-            return {
-                ...draft,
-                mediaType: "location",
-                mediaData: {
-                    ...draft.mediaData,
-                    label: resolved.location.name || rawLabel,
-                    ...(resolved.location.atlasId ? { locationAtlasId: resolved.location.atlasId } : {}),
-                    ...(resolved.location.atlasName ? { locationAtlasName: resolved.location.atlasName } : {}),
-                    ...(resolved.location.pageId ? { locationPageId: resolved.location.pageId } : {}),
-                    ...(resolved.location.placeId ? { locationPlaceId: resolved.location.placeId } : {}),
-                    ...(typeof resolved.location.x === "number" ? { locationX: Math.round(resolved.location.x) } : {}),
-                    ...(typeof resolved.location.y === "number" ? { locationY: Math.round(resolved.location.y) } : {}),
-                    ...(resolved.location.address ? { locationAddress: resolved.location.address } : {}),
-                    ...(resolved.location.district ? { locationDistrict: resolved.location.district } : {}),
-                    ...(resolved.distance && resolved.distance.meters >= 0 ? {
-                        locationDistanceMeters: resolved.distance.meters,
-                        locationDistanceText: resolved.distance.text,
-                        locationDistanceTargetName: resolved.distanceTargetName,
-                        locationDistanceDetail: resolved.distance.detail,
-                    } : {}),
-                },
-            };
-        }
-
-        if (part.mediaType !== "image") return draft;
-
-        const description = part.mediaData?.label?.trim();
-        if (!description) return draft;
-
-        throwIfGenerationStopped(guard);
-        return {
-            ...draft,
-            mediaType: "image",
-            mediaData: createPendingChatGeneratedImageData(part.mediaData, description),
-        };
-    };
-
-    const scheduleGeneratedImageReplacement = (
-        message: ChatMessage,
-        characterId?: string,
-        guard?: GenerationRunGuard,
-    ): Promise<ChatMessage | null> => {
-        if (!isPendingChatGeneratedImageMessage(message)) return Promise.resolve(null);
-        return generateAndApplyChatGeneratedImage(message, characterId || session.contactId, { signal: guard?.signal })
-            .catch(error => {
-                if (!isAbortLikeError(error)) {
-                    console.warn("[ImageGeneration] Failed to generate chat image:", error);
-                    const reason = error instanceof Error ? error.message : String(error);
-                    setImageGenerationFailure(prev => prev ?? reason);
-                }
-                return null;
-            });
     };
 
     // ── Music Card Click-to-Play ──
@@ -4018,725 +2783,21 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
         if(pending&&record?.status==="completed")void launchForcedOfflineStory(pending.description,pending.source,pending.kind);
     };
 
-    // Helper: Split AI response by \n\n into multiple messages (online chat mode)
-    // Uses shared parseAIResponse for rich-media support.
-    // Returns { hasVisible, stateValues, hasDecline } — hasVisible is false if the AI chose [静默].
-    const splitAndSaveAIMessages = async (
-        aiResponseText: string,
-        options?: {
-            responseBatchId?: string;
-            rawResponseText?: string;
-            reasoningText?: string;
-            /** 流式生成场景：用户已看过内容逐段长出，落库立即放出、跳过模拟打字节奏 */
-            instantReveal?: boolean;
-        } & GenerationRunGuard,
-    ): Promise<{ hasVisible: boolean; stateValues: StateValue[]; triggerCall?: "voice" | "video"; hasDecline?: boolean }> => {
-        throwIfGenerationStopped(options);
-        const responseBatchId = options?.responseBatchId || createResponseBatchId();
-        const automaticActions=extractChatAutomation(aiResponseText);
-        aiResponseText=automaticActions.text;
-        aiResponseText = applyListeningRoomReply(aiResponseText, session.id, session.contactId, responseBatchId);
-        const rawResponseText=options?.rawResponseText?extractChatAutomation(options.rawResponseText).text:aiResponseText;
-        const previousState = session.isGroup
-            ? getLatestStateValues(session.id)
-            : getLatestCharacterStateValues(session.contactId);
-
-        const {
-            parts: rawParts,
-            stateValues,
-            freshStateValues,
-            statusPanel,
-            innerMonologue,
-            characterRemarkForUser,
-            lifeStatusUpdate,
-            scheduleChangeProposal,
-            locationShareUpdate,
-            lifeCommitmentUpdate,
-            calendarReminders,
-            accountProposals,
-        } = parseAIResponse(aiResponseText, previousState);
-        const validatedShopShareParts: ParsedMessagePart[] = [];
-        if (!session.isGroup && session.contactId && accountProposals && accountProposals.length > 0) {
-            const charAcctId = getCharAccountId(session.contactId);
-            const sessionOwnerEntityId = resolveSessionTargetOwnerEntityId(session);
-            const targetUserAcctId = resolveEffectiveUserAccountId(sessionOwnerEntityId || undefined);
-            for (const prop of accountProposals) {
-                if (prop.kind === "spend") {
-                    validateAndApplyAiProposal({
-                        kind: "spend",
-                        charAccountId: charAcctId,
-                        amount: prop.amount,
-                        title: prop.title,
-                        category: prop.category,
-                    });
-                } else if (prop.kind === "propose_subcard") {
-                    const res = validateAndApplyAiProposal({
-                        kind: "propose_subcard_to_user",
-                        charAccountId: charAcctId,
-                        targetUserAccountId: targetUserAcctId,
-                        monthlyLimit: prop.monthlyLimit,
-                        singleLimit: prop.singleLimit,
-                        note: prop.note,
-                    });
-                    if (res.applied) {
-                        showChatToast(`💳 ${character?.name || "对方"}提议为你开通副卡，请到钱包确认`);
-                    }
-                } else if (prop.kind === "request_payment") {
-                    const res = validateAndApplyAiProposal({
-                        kind: "request_user_payment",
-                        charAccountId: charAcctId,
-                        targetUserAccountId: targetUserAcctId,
-                        amount: prop.amount,
-                        requestKind: prop.requestKind,
-                        title: prop.title,
-                        note: prop.note,
-                    });
-                    if (res.applied) {
-                        showChatToast(`💰 ${character?.name || "对方"}发起收款请求，请到钱包确认`);
-                    }
-                } else if (prop.kind === "bank_deposit") {
-                    validateAndApplyAiProposal({
-                        kind: "bank_deposit",
-                        charAccountId: charAcctId,
-                        amount: prop.amount,
-                    });
-                } else if (prop.kind === "bank_withdraw") {
-                    validateAndApplyAiProposal({
-                        kind: "bank_withdraw",
-                        charAccountId: charAcctId,
-                        amount: prop.amount,
-                    });
-                } else if (prop.kind === "stock_buy") {
-                    validateAndApplyAiProposal({
-                        kind: "stock_buy",
-                        charAccountId: charAcctId,
-                        code: prop.code,
-                        shares: prop.shares,
-                    });
-                } else if (prop.kind === "stock_sell") {
-                    validateAndApplyAiProposal({
-                        kind: "stock_sell",
-                        charAccountId: charAcctId,
-                        code: prop.code,
-                        shares: prop.shares,
-                    });
-                } else if (prop.kind === "company_reduce_stake") {
-                    validateAndApplyAiProposal({
-                        kind: "company_reduce_stake",
-                        charAccountId: charAcctId,
-                        companyNameOrId: prop.companyNameOrId,
-                        reduceRatio: prop.reduceRatio,
-                    });
-                } else if (prop.kind === "shop_buy") {
-                    const buyRes = await executeCharShopBuyProposal({
-                        characterId: session.contactId,
-                        productName: prop.productName,
-                        amount: prop.amount,
-                    });
-                    if (buyRes.ok && buyRes.order) {
-                        showChatToast(`🛍️ ${character?.name || "对方"}下单购买了「${prop.productName}」`);
-                    }
-                } else if (prop.kind === "shop_gift") {
-                    const giftRes = await executeCharGiftToUserProposal({
-                        characterId: session.contactId,
-                        productName: prop.productName,
-                        amount: prop.amount,
-                        giftNote: prop.giftNote,
-                        targetUserAccountId: targetUserAcctId,
-                    });
-                    if (giftRes.ok && giftRes.order) {
-                        showChatToast(`🎁 ${character?.name || "对方"}给你寄出了一份神秘礼物包裹，可在商城订单查看物流`);
-                    }
-                } else if (prop.kind === "shop_pay_for_me") {
-                    const pfmRes = createCharPayForMeRequest({
-                        characterId: session.contactId,
-                        productName: prop.productName,
-                        amount: prop.amount,
-                        note: prop.note,
-                        targetUserAccountId: targetUserAcctId,
-                    });
-                    if (pfmRes.ok) {
-                        showChatToast(`💳 ${character?.name || "对方"}发起了「${prop.productName}」代付请求，请到商城/钱包确认`);
-                    }
-                } else if (prop.kind === "shop_cancel") {
-                    const cancelRes = executeCharCancelOrderProposal({
-                        characterId: session.contactId,
-                        keyword: prop.keyword,
-                    });
-                    if (cancelRes.ok) {
-                        showChatToast(`📦 ${character?.name || "对方"}已取消未发货订单`);
-                    }
-                } else if (prop.kind === "shop_refund") {
-                    const refundRes = await executeCharRefundProposal({
-                        characterId: session.contactId,
-                        keyword: prop.keyword,
-                        reasonDetail: prop.reason,
-                    });
-                    if (refundRes.ok) {
-                        showChatToast(`↩️ ${character?.name || "对方"}已提交售后退款申请`);
-                    }
-                } else if (prop.kind === "shop_share_product") {
-                    const snap = resolveRealShopProductForCharacterShare(
-                        prop.query,
-                        session.contactId,
-                        prop.skuHint,
-                    );
-                    if (snap) {
-                        validatedShopShareParts.push({
-                            content: formatShopProductShareForPrompt(snap),
-                            mediaType: "shop_product_share",
-                            mediaData: {
-                                shopProductShare: snap,
-                                label: snap.name,
-                            },
-                        });
-                    }
-                } else if (prop.kind === "intel_commission") {
-                    const intelRes = applyAiIntelProposal({
-                        clientCharacterId: session.contactId,
-                        targetName: prop.targetName,
-                        channelHint: prop.channelHint,
-                        gradeHint: prop.gradeHint,
-                        executorHint: prop.executorHint,
-                    });
-                    if (intelRes.ok && intelRes.commission) {
-                        showChatToast(`🕵️ ${character?.name || "对方"}已委托${intelRes.commission.executorName}调查「${intelRes.commission.targetName}」（预计 ${intelRes.commission.durationHours}h）`);
-                    }
-                }
-            }
-        }
-        if (!session.isGroup && isCalendarLinkedToApps()) {
-            consumeJustRecoveredContext(session.contactId);
-            if (locationShareUpdate !== undefined) {
-                setCharacterLocationShared(session.contactId, locationShareUpdate);
-                showChatToast(locationShareUpdate ? `📍 ${character?.name || "对方"}已向你开启地图位置共享` : `📍 ${character?.name || "对方"}已关闭地图位置共享`);
-            }
-            if (lifeStatusUpdate) {
-                recordChatLifeDecision(session.contactId, lifeStatusUpdate);
-            }
-            const changeProposal = scheduleChangeProposal ?? lifeStatusUpdate;
-            if (changeProposal?.activity) {
-                proposeScheduleChangeFromInteraction({
-                    characterId: session.contactId,
-                    source: "chat",
-                    activity: changeProposal.activity,
-                    location: changeProposal.location,
-                    availability: changeProposal.availability,
-                    durationMinutes: changeProposal.durationMinutes,
-                    note: scheduleChangeProposal?.note,
-                });
-            }
-            if (lifeCommitmentUpdate) {
-                upsertLifeCommitment(session.contactId, lifeCommitmentUpdate);
-            }
-            const remindersToSave = [...(calendarReminders || [])];
-            if (lifeCommitmentUpdate?.kind === "once" && lifeCommitmentUpdate.targetDate) {
-                remindersToSave.push({
-                    date: lifeCommitmentUpdate.targetDate,
-                    startTime: "10:00",
-                    endTime: "11:30",
-                    title: lifeCommitmentUpdate.title,
-                    location: "",
-                });
-            }
-            if (remindersToSave.length > 0) {
-                const count = recordCalendarRemindersFromInteraction({
-                    characterIds: [session.contactId],
-                    reminders: remindersToSave,
-                    source: "chat",
-                    alsoWriteUserCalendar: true,
-                    sourceLabel: `与${character?.name || "TA"}的约定`,
-                });
-                for (const rem of remindersToSave) {
-                    upsertLifeCommitment(session.contactId, {
-                        kind: "once",
-                        title: rem.title,
-                        targetDate: rem.date,
-                        detail: rem.location ? `地点：${rem.location}` : undefined,
-                    });
-                }
-                if (count > 0) {
-                    showChatToast(`📌 已记入日历备忘：${remindersToSave[0].date.slice(5)} ${remindersToSave[0].title}`);
-                }
-            }
-        }
-        if (!session.isGroup && characterRemarkForUser) {
-            const normalizedRemark = characterRemarkForUser.replace(/[\r\n]/g, " ").trim().slice(0, 20);
-            if (normalizedRemark) {
-                const updatedAt = new Date().toISOString();
-                const sessions = loadChatSessions();
-                const index = sessions.findIndex(item => item.id === session.id);
-                if (index >= 0) {
-                    sessions[index] = {
-                        ...sessions[index],
-                        characterRemarkForUser: normalizedRemark,
-                        characterRemarkForUserUpdatedAt: updatedAt,
-                    };
-                    saveChatSessions(sessions);
-                }
-                Object.assign(session, {
-                    characterRemarkForUser: normalizedRemark,
-                    characterRemarkForUserUpdatedAt: updatedAt,
-                });
-                window.dispatchEvent(new CustomEvent("chat-character-remark-updated", {
-                    detail: { sessionId: session.id, remark: normalizedRemark, updatedAt },
-                }));
-            }
-        }
-        const parts = [...stripInvalidStickerParts(rawParts), ...validatedShopShareParts];
-        throwIfGenerationStopped(options);
-
-        // Detect call triggers and AI media actions, filter them out
-        let triggerCall: "voice" | "video" | undefined;
-        let hasDecline = false;
-        const charN = character?.name || "对方";
-        const userN = userIdentity?.name || "你";
-        const filteredParts: typeof parts = [];
-        const afterPublishEffects: Array<((message: ChatMessage) => void) | undefined> = [];
-        const pushFilteredPart = (part: (typeof parts)[number], afterPublish?: (message: ChatMessage) => void) => {
-            filteredParts.push(part);
-            afterPublishEffects.push(afterPublish);
-        };
-        for (const p of parts) {
-            throwIfGenerationStopped(options);
-            if (p.mediaType === "voice_call") { triggerCall = "voice"; continue; }
-            if (p.mediaType === "video_call") { triggerCall = "video"; continue; }
-            if (p.mediaType === "meeting_invite") {
-                // 仅允许私聊角色发起；把角色快照写进卡片，避免角色改名后旧邀请失去归属。
-                if (session.isGroup) continue;
-                pushFilteredPart({
-                    ...p,
-                    content: p.content || `${charN}发出了线下见面邀请`,
-                    mediaData: {
-                        ...p.mediaData,
-                        meetingInviteStatus: "pending",
-                        meetingInviteCharacterId: session.contactId,
-                        meetingInviteCharacterName: charN,
-                    },
-                });
-                continue;
-            }
-            if (p.mediaType === "accept_iou" || p.mediaType === "decline_iou" || p.mediaType === "forgive_iou") {
-                if (!session.isGroup && session.contactId) {
-                    const charAcctId = getCharAccountId(session.contactId);
-                    if (p.mediaType === "forgive_iou") {
-                        const res = validateAndApplyAiProposal({
-                            kind: "forgive_iou",
-                            charAccountId: charAcctId,
-                        });
-                        if (res.applied) {
-                            const sys = pushChatMessage({
-                                sessionId: session.id,
-                                role: "system",
-                                content: `${charN}免除了借条，转为赠与记录`,
-                            });
-                            setMessages(prev => [...prev, sys]);
-                        }
-                    } else {
-                        const accept = p.mediaType === "accept_iou";
-                        const res = validateAndApplyAiProposal({
-                            kind: "respond_iou",
-                            charAccountId: charAcctId,
-                            accept,
-                        });
-                        if (res.applied) {
-                            const sys = pushChatMessage({
-                                sessionId: session.id,
-                                role: "system",
-                                content: accept ? `${charN}已确认借条，借条正式生效` : `${charN}拒绝了借条提议`,
-                            });
-                            setMessages(prev => [...prev, sys]);
-                        }
-                    }
-                }
-                continue;
-            }
-            if (p.mediaType === "accept_red_packet" || p.mediaType === "decline_red_packet"
-                || p.mediaType === "accept_transfer" || p.mediaType === "decline_transfer"
-                || p.mediaType === "accept_payment_request" || p.mediaType === "decline_payment_request") {
-                if (p.mediaType === "decline_red_packet" || p.mediaType === "decline_transfer" || p.mediaType === "decline_payment_request") {
-                    hasDecline = true;
-                }
-                throwIfGenerationStopped(options);
-                handleAIMediaAction(p.mediaType, charN, userN);
-                continue;
-            }
-            // Music: convert to plain text [音乐:xxx] (stays in history for AI), auto-play
-            if (p.mediaType === "music") {
-                const mTitle = p.mediaData?.musicTitle || p.mediaData?.label;
-                if (mTitle) {
-                    pushFilteredPart(
-                        { content: `[音乐:${mTitle}]` },
-                        () => autoPlayMusic(mTitle, charN, p.mediaData?.musicArtist || undefined),
-                    );
-                    continue;
-                }
-            }
-            // Poke: keep mediaType so UI renders it as a system notice, while preserving response order.
-            if (p.mediaType === "poke") {
-                const pokeSender = (p.mediaData?.pokeSender === "我" ? charN : p.mediaData?.pokeSender) || charN;
-                const pokeTarget = p.mediaData?.pokeTarget || userN;
-                pushFilteredPart({
-                    content: `${pokeSender} 拍了拍 ${pokeTarget}`,
-                    mediaType: "poke",
-                    mediaData: { pokeSender, pokeTarget },
-                });
-                continue;
-            }
-            // 真实账户系统：AI 发出的红包/转账/代付请求/借条须经代码严格校验，不合理则纯剧情不动钱
-            if (!session.isGroup && session.contactId && (p.mediaType === "red_packet" || p.mediaType === "transfer" || p.mediaType === "payment_request" || p.mediaType === "iou")) {
-                const charAcctId = getCharAccountId(session.contactId);
-                const sessOwnerEntityId = resolveSessionTargetOwnerEntityId(session);
-                const targetUserAcctId = sessOwnerEntityId ? resolveEffectiveUserAccountId(sessOwnerEntityId) : activeUserAccountId;
-                const rawAmount = Math.round(Number(p.mediaData?.amount ?? 0));
-                if (p.mediaType === "red_packet") {
-                    const checked = validateAndApplyAiProposal({
-                        kind: "red_packet_to_user",
-                        charAccountId: charAcctId,
-                        targetUserAccountId: targetUserAcctId,
-                        amount: rawAmount,
-                        note: p.mediaData?.label,
-                    });
-                    pushFilteredPart({
-                        ...p,
-                        mediaData: {
-                            ...p.mediaData,
-                            ...(checked.applied && checked.tx
-                                ? { accountTxId: checked.tx.id }
-                                : { walletTransactionId: "story_only" }),
-                        },
-                    });
-                    continue;
-                }
-                if (p.mediaType === "transfer") {
-                    const checked = validateAndApplyAiProposal({
-                        kind: "transfer_to_user",
-                        charAccountId: charAcctId,
-                        targetUserAccountId: targetUserAcctId,
-                        amount: rawAmount,
-                        note: p.mediaData?.label,
-                    });
-                    pushFilteredPart({
-                        ...p,
-                        mediaData: {
-                            ...p.mediaData,
-                            ...(checked.applied && checked.tx
-                                ? { accountTxId: checked.tx.id }
-                                : { walletTransactionId: "story_only" }),
-                        },
-                    });
-                    continue;
-                }
-                if (p.mediaType === "payment_request") {
-                    validateAndApplyAiProposal({
-                        kind: "request_user_payment",
-                        charAccountId: charAcctId,
-                        targetUserAccountId: targetUserAcctId,
-                        amount: rawAmount,
-                        requestKind: "pay_for_me",
-                        title: p.mediaData?.paymentRequestItemsText?.slice(0, 24) || "代付请求",
-                        note: p.mediaData?.label,
-                    });
-                    pushFilteredPart(p);
-                    continue;
-                }
-                if (p.mediaType === "iou") {
-                    const isCharLending = p.mediaData?.iouDirection === "lend";
-                    const checked = validateAndApplyAiProposal({
-                        kind: "propose_iou",
-                        charAccountId: charAcctId,
-                        targetUserAccountId: targetUserAcctId,
-                        direction: isCharLending ? "char_lends" : "char_borrows",
-                        amount: rawAmount,
-                        annualRate: p.mediaData?.iouAnnualRate ?? 0,
-                        termDays: p.mediaData?.iouTermDays ?? 30,
-                        note: p.mediaData?.label,
-                    });
-                    pushFilteredPart({
-                        ...p,
-                        mediaData: {
-                            ...p.mediaData,
-                            status: checked.iouContract ? "accepted" : "pending",
-                            ...(checked.iouProposal ? {
-                                iouProposalId: checked.iouProposal.id,
-                                iouLenderId: checked.iouProposal.lenderAccountId,
-                                iouLenderName: checked.iouProposal.lenderName,
-                                iouBorrowerId: checked.iouProposal.borrowerAccountId,
-                                iouBorrowerName: checked.iouProposal.borrowerName,
-                            } : {}),
-                            ...(checked.iouContract ? {
-                                iouContractId: checked.iouContract.id,
-                                iouDueDate: checked.iouContract.endDate,
-                            } : {}),
-                            ...(!checked.applied ? { walletTransactionId: "story_only" } : {}),
-                        },
-                    });
-                    continue;
-                }
-            }
-            pushFilteredPart(p);
-        }
-
-        if (filteredParts.length === 0) {
-            // Silence: only status panel / inner monologue / reasoning, no visible chat text
-            if (statusPanel || innerMonologue || options?.reasoningText) {
-                throwIfGenerationStopped(options);
-                const aiMsg = pushChatMessage({
-                    sessionId: session.id,
-                    role: "assistant",
-                    content: "",
-                    responseBatchId,
-                    rawResponseText,
-                    statusPanel,
-                    statusRegionMode: customStatusActive && statusPanel ? "custom" as const : undefined,
-                    innerMonologue,
-                    reasoningText: options?.reasoningText,
-                    stateValues: stateValues.length > 0 ? stateValues : undefined,
-                    freshStateValues,
-                });
-                setMessages(prev => [...prev, aiMsg]);
-            }
-            void processChatAutomation(automaticActions,responseBatchId);
-            return { hasVisible: false, stateValues, triggerCall, hasDecline };
-        }
-
-        // Build rich-media drafts first, then publish them in the same order as the UI display.
-        const messageDrafts: Array<{ draft: AssistantMessageDraft; afterPublish?: (message: ChatMessage) => Promise<unknown> | void }> = [];
-        const imageReplacementTasks: Promise<unknown>[] = [];
-        // 面板挂到第一条能显示它的消息上；全是拍一拍等系统样式时补空消息驮面板
-        let metaIdx = filteredParts.findIndex(canCarryFoldedPanel);
-        if (metaIdx === -1 && (statusPanel || innerMonologue || stateValues.length > 0)) {
-            pushFilteredPart({ content: "" });
-            metaIdx = filteredParts.length - 1;
-        }
-        for (let idx = 0; idx < filteredParts.length; idx += 1) {
-            throwIfGenerationStopped(options);
-            const part = filteredParts[idx];
-            const mediaType = part.mediaType;
-            const draft = buildAssistantMessageDraft(part, {
-                sessionId: session.id,
-                role: "assistant",
-                content: part.content,
-                mediaType,
-                mediaData: part.mediaData,
-                responseBatchId,
-                rawResponseText: idx === 0 ? rawResponseText : undefined,
-                statusPanel: idx === metaIdx && statusPanel ? statusPanel : undefined,
-                statusRegionMode: customStatusActive && idx === metaIdx && statusPanel ? "custom" as const : undefined,
-                innerMonologue: idx === metaIdx && innerMonologue ? innerMonologue : undefined,
-                reasoningText: idx === metaIdx ? options?.reasoningText : undefined,
-                stateValues: idx === metaIdx && stateValues.length > 0 ? stateValues : undefined,
-                freshStateValues: idx === metaIdx ? freshStateValues : undefined,
-            }, options);
-            throwIfGenerationStopped(options);
-            messageDrafts.push({
-                draft,
-                afterPublish: isPendingChatGeneratedImageMessage(draft)
-                    ? (message) => scheduleGeneratedImageReplacement(message, session.contactId, options)
-                    : afterPublishEffects[idx],
-            });
-        }
-
-        const mediaLabels: Record<string, string> = {
-            red_packet: "发了一个红包",
-            transfer: "发了一笔转账",
-            payment_request: "发起了代付请求",
-            iou: "发来一张借条",
-            sticker: "发了一个表情",
-            image: "发了一张照片",
-            location: "分享了位置",
-            audio: "发了一条语音",
-            music_share: "分享了音乐",
-            xiaohongshu_note_share: "分享了一条小红书帖子",
-            shop_product_share: "分享了一件商品",
-            app_card: "分享了一张应用卡片",
-            quote: "引用回复",
-        };
-        const getNoticeBody = (m: ChatMessage): string => {
-            const text = m.content.trim();
-            if (text) return text;
-            if (!m.mediaType) return "";
-            if (m.mediaType === "sticker") return `发了一个表情 ${m.mediaData?.label || ""}`.trim();
-            if (m.mediaType === "image") return m.mediaData?.label ? `发了一张照片: ${m.mediaData.label}` : "发了一张照片";
-            if (m.mediaType === "media_file" && m.mediaData?.fileType === "image") {
-                return m.mediaData?.label ? `发了一张照片: ${m.mediaData.label}` : "发了一张照片";
-            }
-            if (m.mediaType === "location") return `分享了位置: ${m.mediaData?.label || ""}`.trim();
-            if (m.mediaType === "audio") return `发了一条语音: ${m.mediaData?.label || ""}`.trim();
-            if (m.mediaType === "music_share") return `分享了音乐: ${m.mediaData?.musicTitle || ""}`.trim();
-            if (m.mediaType === "xiaohongshu_note_share") return `分享了一条小红书帖子: ${m.mediaData?.xiaohongshuTitle || ""}`.trim();
-            if (m.mediaType === "shop_product_share") return `分享了商品: ${m.mediaData?.shopProductShare?.name || m.mediaData?.label || ""}`.trim();
-            if (m.mediaType === "app_card") return `分享了${m.mediaData?.appName || "APP"}卡片: ${m.mediaData?.appCardTitle || m.mediaData?.appCardSummary || ""}`.trim();
-            if (m.mediaType === "quote") return `引用回复: ${m.mediaData?.quotePreview || ""}`.trim();
-            if (m.mediaType === "payment_request") return `发起了代付请求: ${m.mediaData?.paymentRequestAmountLabel || m.mediaData?.amount || ""}`.trim();
-            return mediaLabels[m.mediaType] || "";
-        };
-        const dispatchVisibleNotice = (m: ChatMessage): void => {
-            const body = getNoticeBody(m);
-            if (!body) return;
-            dispatchChatMessageNotice({
-                sessionId: session.id,
-                senderName: charN,
-                avatar: effectiveCharacterAvatar || null,
-                body: body.slice(0, 80),
-            });
-        };
-
-        const publishVisibleMessage = (entry: { draft: AssistantMessageDraft; afterPublish?: (message: ChatMessage) => void }): ChatMessage => {
-            throwIfGenerationStopped(options);
-            const msg = pushChatMessage(entry.draft);
-            setMessages(prev => [...prev, msg]);
-            dispatchVisibleNotice(msg);
-            const body = getNoticeBody(msg);
-            if (body) {
-                sendBrowserNotification(charN, { body: body.slice(0, 60), icon: effectiveCharacterAvatar || undefined });
-            }
-            const afterPublishResult = entry.afterPublish?.(msg);
-            if (afterPublishResult) imageReplacementTasks.push(Promise.resolve(afterPublishResult));
-            return msg;
-        };
-
-        // Display messages one by one with staggered delays; update preview and notice with the same rhythm.
-        // 流式预览已经按段展示过一遍时（instantReveal）直接全部放出，避免二次「重播」。
-        if (messageDrafts.length <= 1 || options?.instantReveal) {
-            messageDrafts.forEach(publishVisibleMessage);
-        } else {
-            publishVisibleMessage(messageDrafts[0]);
-            for (let i = 1; i < messageDrafts.length; i++) {
-                await abortableDelay(800, options?.signal);
-                throwIfGenerationStopped(options);
-                publishVisibleMessage(messageDrafts[i]);
-            }
-        }
-        if (imageReplacementTasks.length > 0) {
-            await Promise.allSettled(imageReplacementTasks);
-            throwIfGenerationStopped(options);
-        }
-        void processChatAutomation(automaticActions,responseBatchId);
-        return { hasVisible: true, stateValues, triggerCall, hasDecline };
-    };
-
-    // Helper: handle AI-triggered call from splitAndSaveAIMessages result
-    const handleCallTrigger = (triggerCall?: "voice" | "video") => {
-        if (!triggerCall) return;
-        setCallInitiator("character");
-        if (triggerCall === "voice") setShowVoiceCall(true);
-        else setShowVideoCall(true);
-    };
-
     const persistHiddenToolResult = (content?: string, toolExecutionId?: string) => {
-        if (!content) return;
-        pushChatMessage({
-            sessionId: session.id,
-            role: "tool",
-            content,
-            mediaType: "tool_result",
-            toolExecutionId,
-        });
-    };
-
-    const persistHiddenAssistantToolCall = (content?: string, options?: {
-        responseBatchId?: string;
-        responseRoundId?: string;
-        senderCharacterId?: string;
-        senderName?: string;
-    }) => {
-        if (!content) return;
-        pushChatMessage({
-            sessionId: session.id,
-            role: "assistant",
-            content,
-            mediaType: "tool_call",
-            responseBatchId: options?.responseBatchId,
-            responseRoundId: options?.responseRoundId,
-            senderCharacterId: options?.senderCharacterId,
-            senderName: options?.senderName,
-        });
+        persistHiddenToolResultBg(session.id, content, toolExecutionId);
     };
 
     const persistToolNotice = (content?: string) => {
-        if (!content) return;
-        const msg = pushChatMessage({
-            sessionId: session.id,
-            role: "system",
-            content,
-            mediaType: "tool_notice",
-        });
-        setMessages(prev => [...prev, msg]);
-    };
-
-    const finishMomentsCoverChange = async (change: ChatCompletionResult["coverChange"], guard: GenerationRunGuard) => {
-        if (!change) return;
-        try {
-            throwIfGenerationStopped(guard);
-            if (change.action.kind === "generate") showChatToast("正在生成朋友圈封面…");
-            const applied = await applyChatMomentsCover(session, change.request, change.action, guard.signal);
-            if (applied) persistToolNotice("已更换朋友圈封面");
-        } catch (error) {
-            if (!guard.signal?.aborted && !isAbortLikeError(error)) {
-                persistToolNotice(`朋友圈封面更新失败：${error instanceof Error ? error.message : "请稍后重试"}`);
-            }
-        }
-    };
-
-    const appendTransientMessage = (
-        role: ChatMessage["role"],
-        content: string,
-        mediaType?: ChatMessage["mediaType"],
-        mediaData?: ChatMessage["mediaData"],
-    ) => {
-        const transientMsg: ChatMessage = {
-            id: `${TRANSIENT_MESSAGE_PREFIX}${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-            sessionId: session.id,
-            role,
-            content,
-            status: "sent",
-            createdAt: new Date().toISOString(),
-            ...(mediaType ? { mediaType } : {}),
-            ...(mediaData ? { mediaData } : {}),
-        };
-        setTransientMessages(prev => [...prev, transientMsg]);
+        const msg = persistToolNoticeBg(session.id, content);
+        if (msg) appendPersistedMessagesWithDomCap([msg]);
     };
 
     const updateTransientMessage = (msgId: string, updater: (msg: ChatMessage) => ChatMessage) => {
-        setTransientMessages(prev => prev.map(msg => msg.id === msgId ? updater(msg) : msg));
+        updateSessionTransientMessage(session.id, msgId, updater);
     };
 
     const removeTransientMessage = (msgId: string) => {
-        setTransientMessages(prev => prev.filter(msg => msg.id !== msgId));
-    };
-
-    const handleToolExecution = (results: ToolResult[], guard?: GenerationRunGuard, toolExecutionId?: string) => {
-        throwIfGenerationStopped(guard);
-        const pending = results.find(result => result.pendingApproval && result.pendingRequest);
-        if (pending?.pendingRequest) {
-            throwIfGenerationStopped(guard);
-            appendTransientMessage("system", pending.pendingRequest.content, "memory_write_request", {
-                memoryContent: pending.pendingRequest.content,
-                memoryReason: pending.pendingRequest.reason,
-                memoryImportance: pending.pendingRequest.importance,
-                memoryRequestStatus: "pending",
-            });
-        }
-        for (const result of results) {
-            for (const att of result.mediaAttachments || []) {
-                throwIfGenerationStopped(guard);
-                const msg = pushChatMessage({
-                    sessionId: session.id,
-                    role: "assistant",
-                    content: att.title || "",
-                    mediaType: "media_file",
-                    mediaUrl: att.url,
-                    mediaData: { fileType: att.type, fileName: att.title },
-                    toolExecutionId,
-                    ...(session.isGroup ? {
-                        senderCharacterId: result.actorCharacterId,
-                        senderName: result.actorName,
-                    } : {}),
-                });
-                setMessages(prev => [...prev, msg]);
-            }
-        }
+        removeSessionTransientMessage(session.id, msgId);
     };
 
     const handleApproveMemoryWrite = async (msg: ChatMessage) => {
@@ -4832,195 +2893,15 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
         retryInstruction,
     }: ManagedGenerationOptions) => {
         if (inspection || reversePhone || reverseInvitation || isUserPeerSession) return;
-        if (isGeneratingRef.current) {
-            if (activeGenerationRuns.has(session.id)) return;
-            // 上一轮被外部取消/顶替后收尾提前返回过，标记已是陈旧状态：复位后继续本次请求
-            isGeneratingRef.current = false;
-            setIsGenerating(false);
-            clearGenerationLock(session.id);
-        }
-
-        const generationRun = createGenerationRun(session.id);
-        const generationRunId = generationRun.runId;
-        const isCurrentGeneration = () => isGenerationRunActive(session.id, generationRunId);
-        const generationGuard: GenerationRunGuard = { signal: generationRun.controller.signal, isActive: isCurrentGeneration };
-        let shouldRunDeclineReply = false;
-
-        isGeneratingRef.current = true;
-        setIsGenerating(true);
-        setGenerationLock(session.id);
-
-        try {
-            // 先让输入区与生成状态完成绘制，再开始本地上下文装配。
-            await new Promise<void>(resolve => requestAnimationFrame(() => { setTimeout(resolve, 0); }));
-            if (!isCurrentGeneration()) return;
-            const trimmedRetryInstruction = retryInstruction?.trim();
-            let generationHistory: ChatMessage[] = trimmedRetryInstruction
-                ? [...history, {
-                    id: `_instruction_retry_${Date.now()}`,
-                    sessionId: session.id,
-                    role: "system",
-                    content: `【本次重新生成额外要求】\n${trimmedRetryInstruction}\n只在本次重新生成中遵守；不要复述、解释或向用户展示这段隐藏要求。`,
-                    status: "sent",
-                    createdAt: new Date().toISOString(),
-                }]
-                : history;
-            const latestSession = loadChatSessions().find((item) => item.id === session.id);
-            if (!session.isGroup && latestSession) {
-                generationHistory = [...generationHistory, {
-                    id: `_forced_story_capability_${Date.now()}`,
-                    sessionId: session.id,
-                    role: "system",
-                    content: chatAutomationPrompt(latestSession),
-                    status: "sent",
-                    createdAt: new Date().toISOString(),
-                }];
-            }
-            if (session.isGroup) {
-                let roundReasoning: string | undefined;
-                const results = await generateGroupChatCompletion(
-                    session,
-                    generationHistory,
-                    {
-                        onReasoning: (t) => { roundReasoning = t; },
-                        onStreamDelta: (delta) => {
-                            if (!isCurrentGeneration()) return;
-                            streamAccumRef.current += delta;
-                            // 群聊全文解析与滚底回流前置 100ms 节流，不再每 16ms 帧空转
-                            const runGroupStreamParse = () => {
-                                if (!isCurrentGeneration()) return;
-                                lastGroupStreamParseAtRef.current = Date.now();
-                                const nameToId = new Map(groupCharacters.map(item => [item.name, item.id]));
-                                const rawParts = parseGroupChatResponse(streamAccumRef.current, nameToId);
-                                const parts = rawParts
-                                    .filter(item => item.responseText.trim())
-                                    .map(item => ({
-                                        characterId: item.characterId,
-                                        characterName: item.characterName,
-                                        texts: splitStreamPreviewSegments(cleanStreamText(item.responseText, { stripXmlTags: streamPreviewTagConfig.online, stripLiterals: streamPreviewTagConfig.stripTexts })),
-                                    }));
-                                updateChatStreamPreview(session.id, { parts }, lowMemoryProtection);
-                                followStreamScroll();
-                            };
-                            const now = Date.now();
-                            const elapsed = now - lastGroupStreamParseAtRef.current;
-                            if (elapsed >= 100 && groupStreamThrottleTimerRef.current === null) {
-                                runGroupStreamParse();
-                                return;
-                            }
-                            if (groupStreamThrottleTimerRef.current === null) {
-                                const waitMs = Math.max(16, 100 - elapsed);
-                                groupStreamThrottleTimerRef.current = setTimeout(() => {
-                                    groupStreamThrottleTimerRef.current = null;
-                                    runGroupStreamParse();
-                                }, waitMs);
-                            }
-                        },
-                        onTextPart: () => {
-                            if (streamParseFrameRef.current) {
-                                cancelAnimationFrame(streamParseFrameRef.current);
-                                streamParseFrameRef.current = 0;
-                            }
-                            if (groupStreamThrottleTimerRef.current !== null) {
-                                clearTimeout(groupStreamThrottleTimerRef.current);
-                                groupStreamThrottleTimerRef.current = null;
-                            }
-                            streamAccumRef.current = "";
-                            clearChatStreamPreview(session.id);
-                        },
-                    },
-                    {
-                        signal: generationRun.controller.signal,
-                        appTags: theaterMode ? ["group_chat"] : undefined,
-                    },
-                );
-                if (!isCurrentGeneration()) return;
-                // 群聊统一稳态非流式生成 + 一次性批量落盘；低内存模式一步合并上屏，避免连续多次整页重算与回流
-                await processGroupParts(results, setMessages, generationGuard, roundReasoning, { instantReveal: lowMemoryProtection });
-            } else {
-                let capturedReasoning: string | undefined;
-                const cr = await generateChatCompletion(
-                    session,
-                    generationHistory,
-                    {
-                        appTags: theaterMode ? ["chat"] : ["chat", "text"],
-                        allowMomentsCoverChange: true,
-                        signal: generationRun.controller.signal,
-                    },
-                    {
-                        onReasoning: (t) => { capturedReasoning = t; },
-                        onStreamDelta: (delta) => {
-                            if (!isCurrentGeneration()) return;
-                            streamAccumRef.current += delta;
-                            // 预览更新合并到 rAF 下一帧：每帧最多一次全文净化+setState，避免高频增量卡顿
-                            if (streamParseFrameRef.current) return;
-                            streamParseFrameRef.current = window.requestAnimationFrame(() => {
-                                streamParseFrameRef.current = 0;
-                                if (!isCurrentGeneration()) return;
-                                updateChatStreamPreview(
-                                    session.id,
-                                    { texts: splitStreamPreviewSegments(cleanStreamText(stripForcedStoryPreview(streamAccumRef.current), { stripXmlTags: streamPreviewTagConfig.online, stripLiterals: streamPreviewTagConfig.stripTexts })) },
-                                    lowMemoryProtection,
-                                );
-                                followStreamScroll();
-                            });
-                        },
-                        onTextPart: () => {
-                            if (streamParseFrameRef.current) {
-                                cancelAnimationFrame(streamParseFrameRef.current);
-                                streamParseFrameRef.current = 0;
-                            }
-                            streamAccumRef.current = "";
-                            clearChatStreamPreview(session.id);
-                        },
-                    },
-                );
-                if (!isCurrentGeneration()) return;
-                const result = await splitAndSaveAIMessages(flattenCompletionResult(cr), { ...generationGuard, reasoningText: capturedReasoning, instantReveal: isSessionStreamingEnabled(session, true) });
-                await finishMomentsCoverChange(cr.coverChange, generationGuard);
-                if (!isCurrentGeneration()) return;
-                scheduleFollowUp(session.id, 0, result.stateValues);
-                handleCallTrigger(result.triggerCall);
-                shouldRunDeclineReply = Boolean(result.hasDecline);
-            }
-        } catch (error: any) {
-            if (!isCurrentGeneration() || isAbortLikeError(error)) return;
-            const detail = error?.message || String(error);
-            showChatToast(`${errorPrefix}：${detail}`, 3500);
-            const errorMsg = pushChatMessage({
-                sessionId: session.id,
-                role: "system",
-                content: `⚠️ ${errorPrefix}: ${detail}`,
-            });
-            setMessages(prev => [...prev, errorMsg]);
-        } finally {
-            if (streamParseFrameRef.current) {
-                cancelAnimationFrame(streamParseFrameRef.current);
-                streamParseFrameRef.current = 0;
-            }
-            if (groupStreamThrottleTimerRef.current !== null) {
-                clearTimeout(groupStreamThrottleTimerRef.current);
-                groupStreamThrottleTimerRef.current = null;
-            }
-            streamAccumRef.current = "";
-            clearChatStreamPreview(session.id);
-            if (finishGenerationRun(session.id, generationRunId)) {
-                isGeneratingRef.current = false;
-                setIsGenerating(false);
-                clearGenerationLock(session.id);
-                if (!mountedRef.current) {
-                    window.dispatchEvent(new CustomEvent(CHAT_BG_COMPLETE, { detail: { sessionId: session.id } }));
-                }
-            } else if (!activeGenerationRuns.has(session.id)) {
-                // 本轮被外部取消且没有新一轮接手：仍需复位，否则「生成中」标记永久卡死，
-                // 后续联动/追问的回复请求会被静默吞掉
-                isGeneratingRef.current = false;
-                setIsGenerating(false);
-                clearGenerationLock(session.id);
-            }
-        }
-
-        if (shouldRunDeclineReply && onDecline) await onDecline();
+        await startOnlineGeneration(session.id, {
+            history,
+            errorPrefix,
+            retryInstruction,
+            theaterMode,
+            enableTools: false,
+            autoReplyOnDecline: Boolean(onDecline),
+            sessionFallback: session,
+        });
     };
 
     // Helper: trigger one AI reply based on current chat history (for events like call connect/hangup, decline)
@@ -5406,416 +3287,17 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
 
     const triggerAIResponse = async (options?: { bypassUnreachable?: boolean }) => {
         if (inspection || reversePhone || reverseInvitation || isUserPeerSession) return;
-        if (!session.isGroup && !options?.bypassUnreachable) {
-            const block = getActiveUnreachableBlock(session.contactId);
-            if (block.blocked && block.status) {
-                setLifeState(loadCharacterLifeState(session.contactId));
-                showChatToast(`${character?.name || "对方"}正在${block.status.activity}，暂时没看到手机，可点击上方「跳过等待」`);
-                return;
-            }
-        }
-        if (isGeneratingRef.current) {
-            if (activeGenerationRuns.has(session.id)) return;
-            // 上一轮被外部取消/顶替后收尾提前返回过，标记已是陈旧状态：复位后继续本次请求
-            isGeneratingRef.current = false;
-            setIsGenerating(false);
-            clearGenerationLock(session.id);
-        }
-        const generationRun = createGenerationRun(session.id);
-        const generationRunId = generationRun.runId;
-        const isCurrentGeneration = () => isGenerationRunActive(session.id, generationRunId);
-        const generationGuard: GenerationRunGuard = { signal: generationRun.controller.signal, isActive: isCurrentGeneration };
-        let shouldRunDeclineReply = false;
-        isGeneratingRef.current = true;
-        setIsGenerating(true);
         setPendingGenerate(false);
-        setGenerationLock(session.id);
-        streamAccumRef.current = "";
-        clearChatStreamPreview(session.id);
-        try {
-            let latestMessages = loadChatMessages(session.id);
-            const latestSession = loadChatSessions().find((item) => item.id === session.id);
-            if (!session.isGroup && latestSession) {
-                latestMessages = [...latestMessages, {
-                    id: `_forced_story_capability_${Date.now()}`,
-                    sessionId: session.id,
-                    role: "system",
-                    content: chatAutomationPrompt(latestSession),
-                    status: "sent",
-                    createdAt: new Date().toISOString(),
-                }];
-            }
-            if (session.isGroup) {
-                const streamedImageReplacementTasks: Promise<unknown>[] = [];
-                // 每轮 LLM 调用的思维链：中间轮挂到该轮首条气泡，最终轮传给 processGroupParts
-                let pendingGroupReasoning: string | undefined;
-                const attachedEditableRoundIds = new Set<string>();
-                const results = await generateGroupChatCompletion(session, latestMessages, {
-                    onReasoning: (t) => { pendingGroupReasoning = t; },
-                    onStreamDelta: (delta) => {
-                        if (!isCurrentGeneration()) return;
-                        streamAccumRef.current += delta;
-                        // 群聊全文解析与滚底回流前置 100ms 节流，不再每 16ms 帧空转
-                        const runGroupStreamParse = () => {
-                            if (!isCurrentGeneration()) return;
-                            lastGroupStreamParseAtRef.current = Date.now();
-                            const nameToId = new Map(groupCharacters.map(item => [item.name, item.id]));
-                            const rawParts = parseGroupChatResponse(streamAccumRef.current, nameToId);
-                            const parts = rawParts
-                                .filter(item => item.responseText.trim())
-                                .map(item => ({
-                                    characterId: item.characterId,
-                                    characterName: item.characterName,
-                                    texts: splitStreamPreviewSegments(cleanStreamText(item.responseText, { stripXmlTags: streamPreviewTagConfig.online, stripLiterals: streamPreviewTagConfig.stripTexts })),
-                                }));
-                            updateChatStreamPreview(session.id, { parts }, lowMemoryProtection);
-                            followStreamScroll();
-                        };
-                        const now = Date.now();
-                        const elapsed = now - lastGroupStreamParseAtRef.current;
-                        if (elapsed >= 100 && groupStreamThrottleTimerRef.current === null) {
-                            runGroupStreamParse();
-                            return;
-                        }
-                        if (groupStreamThrottleTimerRef.current === null) {
-                            const waitMs = Math.max(16, 100 - elapsed);
-                            groupStreamThrottleTimerRef.current = setTimeout(() => {
-                                groupStreamThrottleTimerRef.current = null;
-                                runGroupStreamParse();
-                            }, waitMs);
-                        }
-                    },
-                    onTextPart: async (text, senderInfo, options) => {
-                        if (!isCurrentGeneration()) return;
-                        // 本轮群聊内容经 onTextPart 落库后重置，供下一轮（工具轮）重新预览
-                        if (streamParseFrameRef.current) {
-                            cancelAnimationFrame(streamParseFrameRef.current);
-                            streamParseFrameRef.current = 0;
-                        }
-                        if (groupStreamThrottleTimerRef.current !== null) {
-                            clearTimeout(groupStreamThrottleTimerRef.current);
-                            groupStreamThrottleTimerRef.current = null;
-                        }
-                        streamAccumRef.current = "";
-                        clearChatStreamPreview(session.id);
-                        if (!text.trim() || !senderInfo) return;
-                        const cleanedEditableText = cleanEditableAssistantText(text);
-                        if (!cleanedEditableText) return;
-                        const roundReasoning = pendingGroupReasoning;
-                        pendingGroupReasoning = undefined;
-                        const responseBatchId = options?.responseBatchId || createResponseBatchId();
-                        const rawResponseText = options?.rawResponseText ?? text;
-                        const responseRoundId = senderInfo.responseRoundId || createResponseRoundId();
-                        const editableResponseText = senderInfo.editableResponseText || `[${senderInfo.characterName}]: ${cleanedEditableText}`;
-                        let batchRawAttached = !rawResponseText;
-                        const takeBatchRawText = (): string | undefined => {
-                            if (batchRawAttached) return undefined;
-                            batchRawAttached = true;
-                            return rawResponseText;
-                        };
-                        const takeRoundEditableText = (): string | undefined => {
-                            if (!editableResponseText || attachedEditableRoundIds.has(responseRoundId)) return undefined;
-                            attachedEditableRoundIds.add(responseRoundId);
-                            return editableResponseText;
-                        };
-                        const previousState = getLatestCharacterStateValues(senderInfo.characterId);
-                        const { parts: rawParts, stateValues, freshStateValues, statusPanel, innerMonologue } = parseAIResponse(text, previousState);
-                        const parts = stripInvalidStickerParts(rawParts, senderInfo.characterId);
-                        let attachedState = false;
-                        const partDrafts: AssistantMessageDraft[] = [];
-                        for (const part of parts) {
-                            throwIfGenerationStopped(generationGuard);
-                            if (!part.content.trim() && !part.mediaType) continue;
-                            const draft = buildAssistantMessageDraft(part, {
-                                sessionId: session.id,
-                                role: "assistant",
-                                content: part.content,
-                                mediaType: part.mediaType,
-                                mediaData: part.mediaData,
-                                responseBatchId,
-                                rawResponseText: takeBatchRawText(),
-                                responseRoundId,
-                                editableResponseText: takeRoundEditableText(),
-                                statusPanel: !attachedState && statusPanel ? statusPanel : undefined,
-                                statusRegionMode: customStatusActive && !attachedState && statusPanel ? "custom" as const : undefined,
-                                innerMonologue: !attachedState && innerMonologue ? innerMonologue : undefined,
-                                reasoningText: !attachedState ? roundReasoning : undefined,
-                                stateValues: !attachedState && stateValues.length > 0 ? stateValues : undefined,
-                                freshStateValues: !attachedState ? freshStateValues : undefined,
-                                senderCharacterId: senderInfo.characterId,
-                                senderName: senderInfo.characterName,
-                            }, generationGuard);
-                            throwIfGenerationStopped(generationGuard);
-                            partDrafts.push(draft);
-                            attachedState = true;
-                        }
-                        if (partDrafts.length === 0 && (statusPanel || innerMonologue || roundReasoning)) {
-                            throwIfGenerationStopped(generationGuard);
-                            partDrafts.push({
-                                sessionId: session.id,
-                                role: "assistant",
-                                content: "",
-                                mediaType: undefined,
-                                responseBatchId,
-                                rawResponseText: takeBatchRawText(),
-                                responseRoundId,
-                                editableResponseText: takeRoundEditableText(),
-                                statusPanel,
-                                statusRegionMode: customStatusActive && statusPanel ? "custom" as const : undefined,
-                                innerMonologue,
-                                reasoningText: roundReasoning,
-                                stateValues: stateValues.length > 0 ? stateValues : undefined,
-                                freshStateValues,
-                                senderCharacterId: senderInfo.characterId,
-                                senderName: senderInfo.characterName,
-                            });
-                        }
-                        if (partDrafts.length > 0) {
-                            const savedMsgs = pushChatMessagesBatch(partDrafts);
-                            for (const saved of savedMsgs) {
-                                if (isPendingChatGeneratedImageMessage(saved)) {
-                                    streamedImageReplacementTasks.push(scheduleGeneratedImageReplacement(saved, senderInfo.characterId, generationGuard));
-                                }
-                            }
-                            setMessages(prev => [...prev, ...savedMsgs]);
-                        }
-                    },
-                    onToolNotice: (notice) => {
-                        if (!isCurrentGeneration()) return;
-                        persistToolNotice(notice);
-                    },
-                    onToolResult: (content, options) => {
-                        if (!isCurrentGeneration()) return;
-                        pushChatMessage({
-                            sessionId: session.id,
-                            role: "tool",
-                            content,
-                            mediaType: "tool_result",
-                            toolExecutionId: options?.toolExecutionId,
-                        });
-                    },
-                    onToolAssistantTurn: (content, options) => {
-                        if (!isCurrentGeneration()) return;
-                        persistHiddenAssistantToolCall(content, options);
-                    },
-                    onToolExecution: (results, _historyContent, options) => {
-                        if (!isCurrentGeneration()) return;
-                        handleToolExecution(results, generationGuard, options?.toolExecutionId);
-                    },
-                    onNativeToolAssistantTurn: async ({ content, rawContent, reasoning, openRouterReasoningDetails, toolCalls }) => {
-                        if (!isCurrentGeneration()) return;
-                        const nameToId = new Map(groupCharacters.map(item => [item.name, item.id]));
-                        const visibleResults = parseGroupChatResponse(content, nameToId)
-                            .filter(item => item.responseText.trim());
-                        if (visibleResults.length > 0) {
-                            await processGroupParts(visibleResults, setMessages, generationGuard, reasoning, { instantReveal: lowMemoryProtection });
-                        }
-
-                        throwIfGenerationStopped(generationGuard);
-                        const firstActorName = typeof toolCalls[0]?.args?.actorName === "string"
-                            ? toolCalls[0].args.actorName.trim()
-                            : "";
-                        const firstActor = groupCharacters.find(item => item.name === firstActorName);
-                        pushChatMessage({
-                            sessionId: session.id,
-                            role: "assistant",
-                            content: "",
-                            rawResponseText: rawContent,
-                            nativeToolCalls: toolCalls,
-                            nativeToolReasoning: reasoning,
-                            nativeToolOpenRouterReasoningDetails: openRouterReasoningDetails,
-                            senderCharacterId: firstActor?.id,
-                            senderName: firstActorName || firstActor?.name,
-                        });
-                        trackNativeToolCalls(session.id, generationRunId, toolCalls.map(call => ({ id: call.id, name: call.name })));
-                    },
-                    onNativeToolResult: ({ toolCallId, name, content, toolExecutionId }) => {
-                        if (!isCurrentGeneration()) return;
-                        pushChatMessage({
-                            sessionId: session.id,
-                            role: "tool",
-                            content,
-                            mediaType: "tool_result",
-                            toolExecutionId,
-                            nativeToolResult: { toolCallId, name, content },
-                        });
-                        resolveNativeToolCall(session.id, generationRunId, toolCallId);
-                    },
-                }, {
-                    signal: generationRun.controller.signal,
-                    appTags: theaterMode ? ["group_chat"] : undefined,
-                });
-                if (!isCurrentGeneration()) return;
-                if (streamedImageReplacementTasks.length > 0) {
-                    await Promise.allSettled(streamedImageReplacementTasks);
-                    throwIfGenerationStopped(generationGuard);
-                }
-                await processGroupParts(results, setMessages, generationGuard, pendingGroupReasoning, { instantReveal: lowMemoryProtection });
-            } else {
-                let lastSendResult: Awaited<ReturnType<typeof splitAndSaveAIMessages>> | undefined;
-                // 每轮 LLM 调用的思维链，onReasoning 先于该轮 onTextPart 触发
-                let pendingReasoning: string | undefined;
-
-                const result = await generateChatCompletion(session, latestMessages, {
-                    appTags: theaterMode ? ["chat"] : ["chat", "text"],
-                    allowMomentsCoverChange: true,
-                    signal: generationRun.controller.signal,
-                }, {
-                    onReasoning: (t) => { pendingReasoning = t; },
-                    onStreamDelta: (delta) => {
-                        if (!isCurrentGeneration()) return;
-                        streamAccumRef.current += delta;
-                        // 预览更新合并到 rAF 下一帧：每帧最多一次全文净化+setState，避免高频增量卡顿
-                        if (streamParseFrameRef.current) return;
-                        streamParseFrameRef.current = window.requestAnimationFrame(() => {
-                            streamParseFrameRef.current = 0;
-                            if (!isCurrentGeneration()) return;
-                            updateChatStreamPreview(
-                                session.id,
-                                { texts: splitStreamPreviewSegments(cleanStreamText(stripForcedStoryPreview(streamAccumRef.current), { stripXmlTags: streamPreviewTagConfig.online, stripLiterals: streamPreviewTagConfig.stripTexts })) },
-                                lowMemoryProtection,
-                            );
-                            followStreamScroll();
-                        });
-                    },
-                    onTextPart: async (text, _senderInfo, options) => {
-                        if (!isCurrentGeneration()) return;
-                        // 本轮流式已结束且内容经 splitAndSaveAIMessages 落库：清掉预览、重置累积，
-                        // 供下一轮（工具轮）重新累积预览
-                        if (streamParseFrameRef.current) {
-                            cancelAnimationFrame(streamParseFrameRef.current);
-                            streamParseFrameRef.current = 0;
-                        }
-                        streamAccumRef.current = "";
-                        clearChatStreamPreview(session.id);
-                        if (text.trim()) {
-                            const reasoningText = pendingReasoning;
-                            pendingReasoning = undefined;
-                            lastSendResult = await splitAndSaveAIMessages(text, { ...options, ...generationGuard, reasoningText, instantReveal: isSessionStreamingEnabled(session, true) });
-                        }
-                    },
-                    onToolNotice: (notice) => {
-                        if (!isCurrentGeneration()) return;
-                        persistToolNotice(notice);
-                    },
-                    onToolResult: (content, options) => {
-                        if (!isCurrentGeneration()) return;
-                        // Persist to history for future LLM context, hidden from UI
-                        persistHiddenToolResult(content, options?.toolExecutionId);
-                    },
-                    onToolAssistantTurn: (content, options) => {
-                        if (!isCurrentGeneration()) return;
-                        persistHiddenAssistantToolCall(content, options);
-                    },
-                    onNativeToolAssistantTurn: async ({ content, rawContent, reasoning, openRouterReasoningDetails, toolCalls }) => {
-                        if (!isCurrentGeneration()) return;
-                        // Publish the visible turn (text + stickers / images / red packets /
-                        // etc.) through the same splitter as normal replies, so rich media
-                        // isn't dropped and blank-line-separated text becomes separate
-                        // bubbles. The native tool-call metadata then rides on a separate
-                        // empty carrier message — mirroring the group-chat path above.
-                        if (content.trim()) {
-                            await splitAndSaveAIMessages(content, { ...generationGuard, reasoningText: reasoning, instantReveal: isSessionStreamingEnabled(session, true) });
-                        }
-                        if (!isCurrentGeneration()) return;
-                        const carrier = pushChatMessage({
-                            sessionId: session.id,
-                            role: "assistant",
-                            content: "",
-                            rawResponseText: rawContent,
-                            nativeToolCalls: toolCalls,
-                            nativeToolReasoning: reasoning,
-                            nativeToolOpenRouterReasoningDetails: openRouterReasoningDetails,
-                        });
-                        setMessages(prev => [...prev, carrier]);
-                        trackNativeToolCalls(session.id, generationRunId, toolCalls.map(call => ({ id: call.id, name: call.name })));
-                    },
-                    onNativeToolResult: ({ toolCallId, name, content, toolExecutionId }) => {
-                        if (!isCurrentGeneration()) return;
-                        const msg = pushChatMessage({
-                            sessionId: session.id,
-                            role: "tool",
-                            content,
-                            mediaType: "tool_result",
-                            toolExecutionId,
-                            nativeToolResult: { toolCallId, name, content },
-                        });
-                        setMessages(prev => [...prev, msg]);
-                        resolveNativeToolCall(session.id, generationRunId, toolCallId);
-                    },
-                    onToolExecution: (results, _historyContent, options) => {
-                        if (!isCurrentGeneration()) return;
-                        handleToolExecution(results, generationGuard, options?.toolExecutionId);
-                    },
-                });
-                if (!isCurrentGeneration()) return;
-
-                await finishMomentsCoverChange(result.coverChange, generationGuard);
-                if (!isCurrentGeneration()) return;
-
-                if (lastSendResult) {
-                    scheduleFollowUp(session.id, 0, lastSendResult.stateValues);
-                    const isHidden = !mountedRef.current || !isChatRoomElementVisible(wrapperRef.current);
-                    if (isHidden && lastSendResult.triggerCall) {
-                        window.dispatchEvent(new CustomEvent("ai-call-trigger", {
-                            detail: { sessionId: session.id, type: lastSendResult.triggerCall },
-                        }));
-                    } else {
-                        handleCallTrigger(lastSendResult.triggerCall);
-                    }
-                    shouldRunDeclineReply = Boolean(lastSendResult.hasDecline);
-                }
-            }
-        } catch (error: any) {
-            if (!isCurrentGeneration() || isAbortLikeError(error)) return;
-            const detail = error?.message || String(error);
-            showChatToast(`生成失败：${detail}`, 3500);
-            const errorMsg = pushChatMessage({
-                sessionId: session.id,
-                role: "system",
-                content: `⚠️ 发送失败: ${detail}`
-            });
-            setMessages(prev => [...prev, errorMsg]);
-        } finally {
-            if (streamParseFrameRef.current) {
-                cancelAnimationFrame(streamParseFrameRef.current);
-                streamParseFrameRef.current = 0;
-            }
-            if (groupStreamThrottleTimerRef.current !== null) {
-                clearTimeout(groupStreamThrottleTimerRef.current);
-                groupStreamThrottleTimerRef.current = null;
-            }
-            streamAccumRef.current = "";
-            clearChatStreamPreview(session.id);
-            if (finishGenerationRun(session.id, generationRunId)) {
-                isGeneratingRef.current = false;
-                setIsGenerating(false);
-                clearGenerationLock(session.id);
-                if (!mountedRef.current) {
-                    window.dispatchEvent(new CustomEvent(CHAT_BG_COMPLETE, { detail: { sessionId: session.id } }));
-                }
-                // 生成期间被丢弃的回复请求（拉黑/解除拉黑等系统事件）优先补跑一轮，
-                // 保证角色不会对生成期间发生的事件浑然不知；这类请求不满足下面
-                // 「最后一条是用户消息」的 pendingGenerate 兜底条件，必须单独处理
-                if (pendingReplyRequestRef.current) {
-                    pendingReplyRequestRef.current = false;
-                    void triggerAIResponse();
-                } else {
-                    // If user sent more messages while AI was generating, show the generate button again
-                    const last = getLastSessionMessage(session.id);
-                    if (last && last.role === "user") {
-                        setPendingGenerate(true);
-                    }
-                }
-            } else if (!activeGenerationRuns.has(session.id)) {
-                // 本轮被外部取消且没有新一轮接手：仍需复位，否则「生成中」标记永久卡死，
-                // 后续联动/追问的回复请求会被静默吞掉
-                isGeneratingRef.current = false;
-                setIsGenerating(false);
-                clearGenerationLock(session.id);
-            }
+        const res = await startOnlineGeneration(session.id, {
+            theaterMode,
+            enableTools: true,
+            bypassUnreachable: options?.bypassUnreachable,
+            autoReplyOnDecline: true,
+            sessionFallback: session,
+        });
+        if (!res.started && res.skippedReason === "unreachable" && !session.isGroup) {
+            setLifeState(loadCharacterLifeState(session.contactId));
         }
-        if (shouldRunDeclineReply) await triggerReply();
     };
 
     // 收起键盘（或关掉表情/加号面板）并安静 N 秒后自动触发回复，
@@ -5829,39 +3311,47 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
         onTrigger: () => { void triggerAIResponse(); },
     });
 
+    // 订阅后台任务管理器事件流（增量同步落盘消息、线下记录、Toast、自动剧情/反查动作；
+    // CHAT_REQUEST_REPLY_EVENT 已统一收敛到 chat-generation-manager 全局单点监听，避免双触发）
+    const processChatAutomationRef = useRef(processChatAutomation);
+    processChatAutomationRef.current = processChatAutomation;
     useEffect(() => {
-        const handleCustomAppReplyRequest = (event: Event) => {
-            const detail = (event as CustomEvent<{
-                sessionId?: string;
-                characterId?: string;
-                handled?: boolean;
-                busy?: boolean;
-            }>).detail;
-            const requestSessionId = typeof detail?.sessionId === "string" ? detail.sessionId : "";
-            const requestCharacterId = typeof detail?.characterId === "string" ? detail.characterId : "";
-            const matches = requestSessionId
-                ? requestSessionId === session.id
-                : Boolean(requestCharacterId && !session.isGroup && requestCharacterId === session.contactId);
-            if (!matches || detail?.handled) return;
-
-            if (detail) detail.handled = true;
-            syncMessagesFromStorage();
-            // 真在生成中：如实告知调用方（避免记成「已生成回应」）。
-            // 注意：pendingGenerate 兜底只在「最后一条是用户消息」时才会补触发（见 finally 块），
-            // 拉黑/解除拉黑等系统事件触发的回复请求最后一条是 role:"system"，走不到那条兜底——
-            // 若这里直接丢弃，角色就会对生成期间发生的拉黑事件浑然不知（旧回复照常送达，
-            // 且不会再补一轮「知情反应」）。用 pendingReplyRequestRef 记一笔，本轮结束后强制补跑。
-            if (isGeneratingRef.current && activeGenerationRuns.has(session.id)) {
-                if (detail) detail.busy = true;
-                pendingReplyRequestRef.current = true;
+        return subscribeChatGenerationEvents((event) => {
+            if (event.sessionId !== session.id) return;
+            if (event.type === "messages_persisted") {
+                appendPersistedMessagesWithDomCap(event.messages);
                 return;
             }
-            void triggerAIResponse();
-        };
-
-        window.addEventListener(CHAT_REQUEST_REPLY_EVENT, handleCustomAppReplyRequest);
-        return () => window.removeEventListener(CHAT_REQUEST_REPLY_EVENT, handleCustomAppReplyRequest);
-    }, [session.contactId, session.id, session.isGroup, syncMessagesFromStorage, triggerAIResponse]);
+            if (event.type === "completed") {
+                if (event.mode === "online") {
+                    if (hasPendingUserMessageForReply(session.id)) {
+                        setPendingGenerate(true);
+                    }
+                    syncMessagesFromStorage();
+                }
+                return;
+            }
+            if (event.type === "offline_turn_saved") {
+                setOfflineTurns(loadChatOfflineTurns(session.id));
+                return;
+            }
+            if (event.type === "offline_failed_restore_input") {
+                offlineTextInputRef.current?.restoreIfEmpty(event.text);
+                return;
+            }
+            if (event.type === "toast") {
+                if (isChatRoomElementVisible(wrapperRef.current)) {
+                    showChatToast(event.text, event.durationMs ?? 2000);
+                }
+                return;
+            }
+            if (event.type === "automation") {
+                if (isChatRoomElementVisible(wrapperRef.current)) {
+                    void processChatAutomationRef.current(event.actions, event.source);
+                }
+            }
+        });
+    }, [appendPersistedMessagesWithDomCap, session.id, syncMessagesFromStorage]);
 
     // 围观群/被禁言时用户不能发言
     const ensureGroupSpeakPermission = (): boolean => {
@@ -6260,72 +3750,11 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
         setShowEmojiPanel(false);
         setShowStickerPanel(false);
         setRichModal(null);
-        setPendingOfflineUserText(currentText);
-        offlineGenerationInputRef.current = currentText;
-        setIsOfflineGenerating(true);
-        offlineStreamAccumRef.current = "";
-        setOfflineStreamPreview(null);
-        const offlineRun = createOfflineGenerationRun(session.id);
-        const offlineRunId = offlineRun.runId;
-        const isCurrentOfflineRun = () => isOfflineGenerationRunActive(session.id, offlineRunId);
-
-        void (async () => {
-            try {
-                const history = buildOfflinePromptHistory(offlineTurns, currentText);
-                const onOfflineDelta = (delta: string) => {
-                    if (!isCurrentOfflineRun()) return;
-                    offlineStreamAccumRef.current += delta;
-                    // 线下预览解析合并到 rAF 下一帧：每帧最多一次全文解析+setState
-                    if (offlineStreamFrameRef.current) return;
-                    offlineStreamFrameRef.current = window.requestAnimationFrame(() => {
-                        offlineStreamFrameRef.current = 0;
-                        if (!isCurrentOfflineRun()) return;
-                        // 与引擎顺序一致：先按预设 strip_texts 清洗原文，再解析（避免剔除文本影响 XML 结构时预览与最终结果不一致）
-                        const previewRaw = stripLiteralTexts(offlineStreamAccumRef.current, streamPreviewTagConfig.stripTexts);
-                        const parsed = parseOfflineResponse(previewRaw, streamPreviewTagConfig.summaryTag);
-                        // 流式碎片阶段 XML 标签可能未闭合：content 提取不到时，剥掉开标签残片直接显示原文；
-                        // 思维链/自定义摘要标签按当前预设整块隐藏，避免生成过程中闪现（与引擎最终清洗同源）
-                        const previewContent = (parsed.content
-                            ? stripXmlTagBlocks(parsed.content, [streamPreviewTagConfig.summaryTag, ...streamPreviewTagConfig.offlineThinking])
-                            : stripXmlTagBlocks(previewRaw, [streamPreviewTagConfig.summaryTag, ...streamPreviewTagConfig.offlineThinking])
-                                .replace(/<\/?(?:content|summary|thinking|thought|think)>/gi, "")
-                                .replace(/<[^>]+>/g, "")
-                        ).trim();
-                        setOfflineStreamPreview({ content: previewContent, summary: parsed.summary });
-                    });
-                };
-                const result = session.isGroup
-                    ? await generateGroupOfflineChatCompletion(session, history, { signal: offlineRun.controller.signal, onStreamDelta: onOfflineDelta })
-                    : await generateOfflineChatCompletion(session, history, { signal: offlineRun.controller.signal, onStreamDelta: onOfflineDelta });
-                if (!isCurrentOfflineRun()) return;
-                const assistantContent = result.content.trim() || result.rawText.trim();
-                if (!assistantContent) throw new Error("AI 没有返回线下正文");
-                if (!result.summary.trim()) showChatToast(`未提取到 <${result.summaryTag}> 摘要`);
-                const saved = appendChatOfflineTurn({
-                    sessionId: session.id,
-                    userContent: currentText,
-                    assistantContent,
-                    summary: result.summary.trim(),
-                    summaryTag: result.summaryTag,
-                    rawText: result.rawText,
-                    reasoningText: result.reasoning,
-                    thinkingText: result.thinking,
-                    thinkingTag: result.thinkingTag,
-                });
-                setOfflineTurns(prev => [...prev, saved]);
-            } catch (error: any) {
-                if (!isCurrentOfflineRun() || isAbortLikeError(error)) return;
-                offlineTextInputRef.current?.setText(currentText);
-                showChatToast(`线下生成失败: ${error?.message || String(error)}`, 3000);
-            } finally {
-                if (!finishOfflineGenerationRun(session.id, offlineRunId)) return;
-                setPendingOfflineUserText("");
-                offlineGenerationInputRef.current = "";
-                setIsOfflineGenerating(false);
-                offlineStreamAccumRef.current = "";
-                setOfflineStreamPreview(null);
-            }
-        })();
+        void startOfflineGeneration(session.id, {
+            inputText: currentText,
+            turns: offlineTurns,
+            sessionFallback: session,
+        });
         return true;
     };
 
@@ -6409,72 +3838,13 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
         setShowEmojiPanel(false);
         setShowStickerPanel(false);
         setRichModal(null);
-        saveChatOfflineTurns(session.id, baseTurns);
         setOfflineTurns(baseTurns);
-        setPendingOfflineUserText(retryInput);
-        offlineGenerationInputRef.current = retryInput;
-        setIsOfflineGenerating(true);
-        offlineStreamAccumRef.current = "";
-        setOfflineStreamPreview(null);
-        const offlineRun = createOfflineGenerationRun(session.id);
-        const offlineRunId = offlineRun.runId;
-        const isCurrentOfflineRun = () => isOfflineGenerationRunActive(session.id, offlineRunId);
-
-        try {
-            const history = buildOfflinePromptHistory(baseTurns, retryInput);
-            const onOfflineDelta = (delta: string) => {
-                if (!isCurrentOfflineRun()) return;
-                offlineStreamAccumRef.current += delta;
-                // 线下预览解析合并到 rAF 下一帧：每帧最多一次全文解析+setState（与首次发送路径对齐）
-                if (offlineStreamFrameRef.current) return;
-                offlineStreamFrameRef.current = window.requestAnimationFrame(() => {
-                    offlineStreamFrameRef.current = 0;
-                    if (!isCurrentOfflineRun()) return;
-                    // 与引擎顺序一致：先按预设 strip_texts 清洗原文，再解析（避免剔除文本影响 XML 结构时预览与最终结果不一致）
-                    const previewRaw = stripLiteralTexts(offlineStreamAccumRef.current, streamPreviewTagConfig.stripTexts);
-                    const parsed = parseOfflineResponse(previewRaw, streamPreviewTagConfig.summaryTag);
-                    // 流式碎片阶段 XML 标签可能未闭合：content 提取不到时，剥掉开标签残片直接显示原文；
-                    // 思维链/自定义摘要标签按当前预设整块隐藏，避免生成过程中闪现（与引擎最终清洗同源）
-                    const previewContent = (parsed.content
-                        ? stripXmlTagBlocks(parsed.content, [streamPreviewTagConfig.summaryTag, ...streamPreviewTagConfig.offlineThinking])
-                        : stripXmlTagBlocks(previewRaw, [streamPreviewTagConfig.summaryTag, ...streamPreviewTagConfig.offlineThinking])
-                            .replace(/<\/?(?:content|summary|thinking|thought|think)>/gi, "")
-                            .replace(/<[^>]+>/g, "")
-                    ).trim();
-                    setOfflineStreamPreview({ content: previewContent, summary: parsed.summary });
-                });
-            };
-            const result = session.isGroup
-                ? await generateGroupOfflineChatCompletion(session, history, { signal: offlineRun.controller.signal, onStreamDelta: onOfflineDelta })
-                : await generateOfflineChatCompletion(session, history, { signal: offlineRun.controller.signal, onStreamDelta: onOfflineDelta });
-            if (!isCurrentOfflineRun()) return;
-            const assistantContent = result.content.trim() || result.rawText.trim();
-            if (!assistantContent) throw new Error("AI 没有返回线下正文");
-            if (!result.summary.trim()) showChatToast(`未提取到 <${result.summaryTag}> 摘要`);
-            const saved = appendChatOfflineTurn({
-                sessionId: session.id,
-                userContent: retryInput,
-                assistantContent,
-                summary: result.summary.trim(),
-                summaryTag: result.summaryTag,
-                rawText: result.rawText,
-                reasoningText: result.reasoning,
-                thinkingText: result.thinking,
-                thinkingTag: result.thinkingTag,
-            });
-            setOfflineTurns([...baseTurns, saved]);
-        } catch (error: any) {
-            if (!isCurrentOfflineRun() || isAbortLikeError(error)) return;
-            offlineTextInputRef.current?.setText(retryInput);
-            showChatToast(`线下重试失败: ${error?.message || String(error)}`, 3000);
-        } finally {
-            if (!finishOfflineGenerationRun(session.id, offlineRunId)) return;
-            setPendingOfflineUserText("");
-            offlineGenerationInputRef.current = "";
-            setIsOfflineGenerating(false);
-            offlineStreamAccumRef.current = "";
-            setOfflineStreamPreview(null);
-        }
+        await startOfflineGeneration(session.id, {
+            inputText: retryInput,
+            turns: offlineTurns,
+            retryFromTurnId: turnId,
+            sessionFallback: session,
+        });
     };
 
     const handleRetry = async (msgId: string, retryInstruction?: string) => {
@@ -6957,10 +4327,12 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
 
     const handleDeleteMessagesFrom = (msgId: string) => {
         if (isTransientMessage(msgId)) {
-            setTransientMessages(prev => {
-                const idx = prev.findIndex(m => m.id === msgId);
-                return idx >= 0 ? prev.slice(0, idx) : prev;
-            });
+            const idx = transientMessages.findIndex(m => m.id === msgId);
+            if (idx >= 0) {
+                for (let i = idx; i < transientMessages.length; i += 1) {
+                    removeSessionTransientMessage(session.id, transientMessages[i].id);
+                }
+            }
             setActiveMessageId(null);
             return;
         }
@@ -9457,7 +6829,7 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
             {imageGenerationFailure && (
                 <GeneratedImageErrorDialog
                     message={imageGenerationFailure}
-                    onClose={() => setImageGenerationFailure(null)}
+                    onClose={() => clearSessionImageFailure(session.id)}
                 />
             )}
 

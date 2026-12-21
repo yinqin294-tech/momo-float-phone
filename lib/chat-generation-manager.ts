@@ -9,6 +9,7 @@
 // 后续一切流式、落盘、金融、日历、记忆与生图回调严禁再回查全局当前活跃账号。
 
 import {
+    CHAT_REQUEST_REPLY_EVENT,
     type ChatMessage,
     type ChatSession,
     createResponseBatchId,
@@ -17,9 +18,11 @@ import {
     getLatestCharacterStateValues,
     isSessionStreamingEnabled,
     loadChatMessages,
+    loadChatSessions,
     pushChatMessage,
     pushChatMessagesBatch,
 } from "./chat-storage";
+import { loadChatScope, sessionMatchesChatScope } from "./chat-scope-storage";
 import {
     generateChatCompletion,
     generateOfflineChatCompletion,
@@ -217,6 +220,7 @@ const eventSubscribers = new Set<(event: ChatGenerationEvent) => void>();
 
 let allSnapshotsCache: ReadonlyMap<string, ChatSessionGenerationSnapshot> = new Map();
 let followUpBridgeInitialized = false;
+let replyRequestListenerBound = false;
 
 function buildSnapshotFromState(state: MutableSessionState): ChatSessionGenerationSnapshot {
     const isOnlineGenerating = Boolean(state.onlineRunId);
@@ -463,25 +467,82 @@ function buildProcessorHooks(sessionId: string): ChatProcessorHooks {
     };
 }
 
+function resolveReplyRequestTargetSession(
+    requestSessionId: string,
+    requestCharacterId: string,
+): ChatSession | null {
+    const sessions = loadChatSessions();
+    if (requestSessionId) {
+        return sessions.find(item => item.id === requestSessionId) ?? null;
+    }
+    if (!requestCharacterId) return null;
+    const scope = loadChatScope();
+    const scopedMatch = sessions.find(item => (
+        !item.isGroup
+        && item.contactId === requestCharacterId
+        && sessionMatchesChatScope(item, scope)
+    ));
+    if (scopedMatch) return scopedMatch;
+    return sessions.find(item => !item.isGroup && item.contactId === requestCharacterId) ?? null;
+}
+
 /**
- * 幂等初始化与 follow-up-service 的状态桥接。
- * 保证追问/定时唤醒/经期关心等后台任务能统一反映在 manager 的状态快照中。
+ * 幂等初始化全局后台桥接：
+ * 1. 订阅 follow-up-service 后台生成状态并投影到 manager 快照；
+ * 2. 全局接管 CHAT_REQUEST_REPLY_EVENT（防双触发 + 支持未挂载聊天室时后台响应）。
  */
 export function ensureChatGenerationManagerBridge(): void {
-    if (followUpBridgeInitialized) return;
-    followUpBridgeInitialized = true;
+    if (!followUpBridgeInitialized) {
+        followUpBridgeInitialized = true;
 
-    for (const sid of getBackgroundGeneratingSessionIds()) {
-        commitSessionState(sid, (state) => {
-            state.followUpGenerating = true;
+        for (const sid of getBackgroundGeneratingSessionIds()) {
+            commitSessionState(sid, (state) => {
+                state.followUpGenerating = true;
+            });
+        }
+
+        subscribeBackgroundGenerationState((sessionId, generating) => {
+            commitSessionState(sessionId, (state) => {
+                state.followUpGenerating = generating;
+            });
         });
     }
 
-    subscribeBackgroundGenerationState((sessionId, generating) => {
-        commitSessionState(sessionId, (state) => {
-            state.followUpGenerating = generating;
+    if (!replyRequestListenerBound && typeof window !== "undefined") {
+        replyRequestListenerBound = true;
+        window.addEventListener(CHAT_REQUEST_REPLY_EVENT, (event: Event) => {
+            const detail = (event as CustomEvent<{
+                sessionId?: string;
+                characterId?: string;
+                handled?: boolean;
+                busy?: boolean;
+            }>).detail;
+            if (!detail || detail.handled) return;
+
+            const requestSessionId = typeof detail.sessionId === "string" ? detail.sessionId : "";
+            const requestCharacterId = typeof detail.characterId === "string" ? detail.characterId : "";
+            const targetSession = resolveReplyRequestTargetSession(requestSessionId, requestCharacterId);
+            if (!targetSession) return;
+
+            // 先标 handled，杜绝同一事件被任何后续监听器重复处理
+            detail.handled = true;
+
+            if (activeOnlineRuns.has(targetSession.id) || isBackgroundReplyGenerating(targetSession.id)) {
+                detail.busy = true;
+                markPendingReplyRequestIfBusy(targetSession.id);
+                return;
+            }
+
+            void startOnlineGeneration(targetSession.id, {
+                enableTools: true,
+                sessionFallback: targetSession,
+            });
         });
-    });
+    }
+}
+
+if (typeof window !== "undefined") {
+    ensureChatGenerationManagerBridge();
 }
 
 // ── 订阅与查询 API（严格满足 useSyncExternalStore 不可变引用契约） ──
