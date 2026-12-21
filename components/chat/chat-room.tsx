@@ -1215,7 +1215,9 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, hasAct
         return () => window.removeEventListener(CHAT_APP_SETTINGS_UPDATED_EVENT, sync);
     }, []);
     // Whether there are unsent user messages waiting for AI generation
-    const [pendingGenerate, setPendingGenerate] = useState(false);
+    const [pendingGenerate, setPendingGenerate] = useState(
+        () => !inspection && !isUserPeerSession && hasPendingUserMessageForReply(session.id),
+    );
     const [chatToast, setChatToast] = useState<string | null>(null);
     const chatToastTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
     const [cloudDeletePending, setCloudDeletePending] = useState<{ count: number } | null>(null);
@@ -2232,6 +2234,7 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, hasAct
     useEffect(() => {
         setUserIdentity(resolveRoomUserIdentity());
         setWeixinGenerating(false);
+        setPendingGenerate(!inspection && !isUserPeerSession && hasPendingUserMessageForReply(session.id));
         clearSessionError(session.id);
         setOfflineMode(!inspection && kvGet(CHAT_OFFLINE_MODE_PREFIX + session.id) === "1");
         setOfflineVisibleCount(OFFLINE_INITIAL_LOAD);

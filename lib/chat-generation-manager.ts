@@ -67,6 +67,7 @@ import { parseAIResponse } from "./rich-message-parser";
 import { isPendingChatGeneratedImageMessage } from "./generated-image-retry";
 import {
     buildAssistantMessageDraft,
+    canCarryFoldedPanel,
     captureChatGenerationContext,
     cleanEditableAssistantText,
     expandAssistantDraftWithDiceIfNeeded,
@@ -893,6 +894,7 @@ export async function startOnlineGeneration(
                             for (const part of parts) {
                                 throwIfGenerationStopped(guard);
                                 if (!part.content.trim() && !part.mediaType) continue;
+                                const attachHere = !attachedState && canCarryFoldedPanel(part);
                                 const draft = buildAssistantMessageDraft(ctx, part, {
                                     sessionId,
                                     role: "assistant",
@@ -903,20 +905,20 @@ export async function startOnlineGeneration(
                                     rawResponseText: takeBatchRawText(),
                                     responseRoundId,
                                     editableResponseText: takeRoundEditableText(),
-                                    statusPanel: !attachedState && statusPanel ? statusPanel : undefined,
-                                    statusRegionMode: ctx.customStatusActive && !attachedState && statusPanel ? "custom" as const : undefined,
-                                    innerMonologue: !attachedState && innerMonologue ? innerMonologue : undefined,
-                                    reasoningText: !attachedState ? roundReasoning : undefined,
-                                    stateValues: !attachedState && stateValues.length > 0 ? stateValues : undefined,
-                                    freshStateValues: !attachedState ? freshStateValues : undefined,
+                                    statusPanel: attachHere && statusPanel ? statusPanel : undefined,
+                                    statusRegionMode: ctx.customStatusActive && attachHere && statusPanel ? "custom" as const : undefined,
+                                    innerMonologue: attachHere && innerMonologue ? innerMonologue : undefined,
+                                    reasoningText: attachHere ? roundReasoning : undefined,
+                                    stateValues: attachHere && stateValues.length > 0 ? stateValues : undefined,
+                                    freshStateValues: attachHere ? freshStateValues : undefined,
                                     senderCharacterId: senderInfo.characterId,
                                     senderName: senderInfo.characterName,
                                 }, guard);
                                 throwIfGenerationStopped(guard);
                                 partDrafts.push(...expandAssistantDraftWithDiceIfNeeded(sessionId, draft));
-                                attachedState = true;
+                                if (attachHere) attachedState = true;
                             }
-                            if (partDrafts.length === 0 && (statusPanel || innerMonologue || roundReasoning)) {
+                            if (!attachedState && (statusPanel || innerMonologue || roundReasoning || stateValues.length > 0)) {
                                 throwIfGenerationStopped(guard);
                                 partDrafts.push({
                                     sessionId,
