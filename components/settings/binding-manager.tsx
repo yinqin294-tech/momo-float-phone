@@ -94,7 +94,7 @@ const AUX_FIELD_VISUALS: Record<AuxBindingField, { icon: LucideIcon; color: stri
 };
 
 const APP_OVERRIDE_COLORS = CONTENT_APP_ACCENTS;
-const REGEX_BINDABLE_APP_IDS: ContentAppId[] = ["chat", "group_chat", "story", "facing"];
+const REGEX_BINDABLE_APP_IDS: ContentAppId[] = ["chat", "group_chat", "story", "facing", "calendar"];
 
 const bindingAccentStyle = (color: string): CSSProperties => ({
     "--binding-accent": color,
@@ -208,11 +208,18 @@ export function BindingManager() {
             }
             return [s, changed];
         };
-        const cleanAppSlot = (slot: BindingSlot): [BindingSlot, boolean] => {
+        const cleanAppSlot = (slot: BindingSlot, stripUserIdentity = false): [BindingSlot, boolean] => {
             const [s, slotChanged] = cleanSlot(slot);
-            if (!s.voiceConfigId) return [s, slotChanged];
-            s.voiceConfigId = undefined;
-            return [s, true];
+            let changed = slotChanged;
+            if (s.voiceConfigId) {
+                s.voiceConfigId = undefined;
+                changed = true;
+            }
+            if (stripUserIdentity && s.userIdentityId) {
+                s.userIdentityId = undefined;
+                changed = true;
+            }
+            return [s, changed];
         };
         setConfig(prev => {
             let dirty = false;
@@ -226,7 +233,8 @@ export function BindingManager() {
             const newAppDefaults: Record<string, BindingSlot> = {};
             for (const [appId, slot] of Object.entries(prev.appDefaults ?? {})) {
                 if (!slot) continue;
-                const [cleaned, aChanged] = cleanAppSlot(slot);
+                // 全局 APP 绑定严禁保存用户身份，顺手清理历史残留字段以保证多用户隔离
+                const [cleaned, aChanged] = cleanAppSlot(slot, true);
                 if (aChanged) dirty = true;
                 newAppDefaults[appId] = cleaned;
             }
@@ -394,14 +402,13 @@ export function BindingManager() {
         else if (level === "app") updateAppSlot(field, value);
     };
 
-    // Count how many fields are overridden in an app slot
+    // Count how many fields are overridden in an app slot (userIdentityId is unified at character top-level)
     const countOverrides = (slot?: BindingSlot, appId?: string): number => {
         if (!slot) return 0;
         let count = 0;
         if (slot.apiConfigId) count++;
         if (slot.imageConfigId) count++;
         if (slot.presetId) count++;
-        if (slot.userIdentityId) count++;
         if (slot.worldBookIds && slot.worldBookIds.length > 0) count++;
         if ((!appId || canBindRegexInApp(appId)) && slot.regexIds && slot.regexIds.length > 0) count++;
         return count;
@@ -1186,11 +1193,12 @@ export function BindingManager() {
                     <section className="flex flex-col gap-3">
                         <div className="flex flex-col gap-1">
                             <p className="settings-menu-section-title">App Binding</p>
-                            <p className="binding-priority-note">调用优先级：角色绑定 ＞ APP绑定 ＞ 全局绑定</p>
+                            <p className="binding-priority-note">调用优先级：角色绑定 ＞ APP绑定 ＞ 全局绑定（用户身份严格按多用户隔离规则在各角色顶层绑定）</p>
                         </div>
                         {renderBindingSlotCards(currentSlot, inheritLabel, setActiveSlotSheetField, {
                             includeRegex: canBindRegexInApp(selectedAppId),
                             includeVoice: false,
+                            includeUserIdentity: false,
                         })}
                     </section>
 

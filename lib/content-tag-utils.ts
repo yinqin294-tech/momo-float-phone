@@ -45,6 +45,12 @@ const EXTRA_TAG_LABELS: Record<string, string> = {
     article: "成刊",
     archive: "结束章节",
     write: "正文创作",
+    weekly: "周计划生成",
+    rolling: "滚动日程",
+    world_finance: "世界事件与金融",
+    sudden_event: "突发事件",
+    facing: "面对面",
+    world_encounter: "世界相遇",
 };
 
 export type TagProfile = {
@@ -144,7 +150,27 @@ export const CONTENT_SCOPE_TAG_GROUPS: TagGroupProfile[] = [
     },
     { id: "story", label: "剧情", tags: ["story"], minors: [commonMinor("story", ["story"])] },
     { id: "vn", label: "漫卷", tags: ["vn"], minors: [commonMinor("vn", ["vn"])] },
-    { id: "calendar", label: "日历", tags: ["calendar"], minors: [commonMinor("calendar", ["calendar"])] },
+    {
+        id: "facing",
+        label: "面对面",
+        tags: ["facing"],
+        minors: [
+            commonMinor("facing", ["facing"]),
+            profile("facing", "world_encounter", "世界相遇", ["facing", "world_encounter"]),
+        ],
+    },
+    {
+        id: "calendar",
+        label: "日历",
+        tags: ["calendar"],
+        minors: [
+            commonMinor("calendar", ["calendar"]),
+            profile("calendar", "weekly", "周计划生成", ["calendar", "weekly"]),
+            profile("calendar", "rolling", "滚动日程", ["calendar", "rolling"]),
+            profile("calendar", "world_finance", "世界事件与金融", ["calendar", "world_finance"]),
+            profile("calendar", "sudden_event", "突发事件", ["calendar", "sudden_event"]),
+        ],
+    },
     { id: "adventure", label: "冒险", tags: ["adventure"], minors: [commonMinor("adventure", ["adventure"])] },
     { id: "game", label: "游戏", tags: ["game"], minors: [commonMinor("game", ["game"])] },
     { id: "add_friend", label: "加好友", tags: ["add_friend"], minors: [commonMinor("add_friend", ["add_friend"])] },

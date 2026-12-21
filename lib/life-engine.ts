@@ -7,9 +7,9 @@ import {
   loadRegexes,
   loadWorldBooks,
   resolveBinding,
-  resolveUserIdentity,
 } from "./settings-storage";
-import { assemblePromptPayload, type AssemblerInput, type LLMMessage } from "./llm-prompt-assembler";
+import { applyOutputRegex, assemblePromptPayload, type AssemblerInput, type LLMMessage } from "./llm-prompt-assembler";
+import { MacroEngine } from "./macro-engine";
 import { loadMemoryConfig } from "./memory-storage";
 import { retrieveCoreMemoriesForPrompt, retrieveMemoriesForPrompt } from "./memory-service";
 import { formatCoreMemories, formatLongTermMemories } from "./memory-injector";
@@ -609,19 +609,15 @@ async function runLifeSimulationInternal(
     fromDate = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0);
   }
 
-  // API 解析：优先「日历」绑定，未绑定时自动回退「聊天」绑定
+  // 统一走「日历 (calendar)」绑定：角色日历覆盖 > 角色默认 > 日历 APP 绑定 > 全局绑定（不混入聊天绑定，用户身份独立隔离）
   const bindings = loadBindingConfig();
-  let activeSlot = resolveBinding(bindings, characterId, "calendar");
-  if (!activeSlot.apiConfigId) {
-    activeSlot = resolveBinding(bindings, characterId, "chat");
-  }
-  if (!activeSlot.apiConfigId) {
-    return { success: false, error: "未绑定日历或聊天 API，请先在设置中配置 API。" };
-  }
-
-  const apiConfig = loadApiConfigs().find(entry => entry.id === activeSlot.apiConfigId);
+  const activeSlot = resolveBinding(bindings, characterId, "calendar");
+  const apiConfigs = loadApiConfigs();
+  const apiConfig = (activeSlot.apiConfigId
+    ? apiConfigs.find(entry => entry.id === activeSlot.apiConfigId)
+    : null) ?? apiConfigs[0] ?? null;
   if (!apiConfig) {
-    return { success: false, error: "绑定的 API 配置不存在。" };
+    return { success: false, error: "未找到可用文本 API，请先在 API 设置中配置。" };
   }
 
   const presets = loadPresets();
@@ -672,6 +668,11 @@ async function runLifeSimulationInternal(
   const requestStartOngoingUpdatedAt = state.ongoingEvent?.lastUpdatedAt ?? null;
   const requestStartBypassUntil = state.unreachableNotice.bypassUntil;
 
+  // 精准匹配「日历 · 滚动日程」及按需匹配「日历 · 突发事件」，并禁用无标签全通用聊天长预设，防 Token 浪费
+  const lifeAppTags = suddenDirective && suddenDirective.action !== "none"
+    ? ["calendar", "rolling", "sudden_event"]
+    : ["calendar", "rolling"];
+
   const baseMessages = assemblePromptPayload({
     character,
     history: [],
@@ -681,6 +682,8 @@ async function runLifeSimulationInternal(
     userIdentity,
     targetUserId: boundTargetUserId,
     appId: "calendar",
+    appTags: lifeAppTags,
+    requireTaggedPrompts: true,
     coreMemories,
     longTermMemories,
     worldBookActivationContext: prepared.wbActivationContext || undefined,
@@ -717,7 +720,7 @@ async function runLifeSimulationInternal(
     messages,
     regexes,
     { characterName: `生活轨迹:${character.name}`, userName },
-    { appId: "calendar", appTags: ["calendar"], skipOutputRegex: true },
+    { appId: "calendar", appTags: lifeAppTags, skipOutputRegex: true },
   );
 
   const payload = parseLifeSimulationJson(rawText);
@@ -768,6 +771,25 @@ async function runLifeSimulationInternal(
 
     if (!isCalendarTimeRangeAllowed(startTime, endTime)) continue;
 
+    const macroEngine = regexes.length > 0 ? new MacroEngine(character.name, userName) : undefined;
+    const applyDisplayRegex = (text: string): string => {
+      if (!text || regexes.length === 0) return text;
+      try {
+        const processed = applyOutputRegex(text, regexes, { macroEngine, activeTags: lifeAppTags }).trim();
+        return processed || text;
+      } catch {
+        return text;
+      }
+    };
+    const rawDetail = typeof b.detail === "string" && b.detail.trim()
+      ? applyDisplayRegex(b.detail.trim()).slice(0, 220)
+      : (String(b.location || "").trim()
+        ? `在${String(b.location || "").trim()}进行「${title.slice(0, 40)}」，按自己的节奏度过这段时间。`
+        : `进行「${title.slice(0, 40)}」，按自己的节奏度过这段时间。`);
+    const rawMoodNote = typeof b.moodNote === "string" && b.moodNote.trim()
+      ? applyDisplayRegex(b.moodNote.trim()).slice(0, 120)
+      : "状态平稳";
+
     validRawBlocks.push({
       date,
       startTime,
@@ -778,14 +800,8 @@ async function runLifeSimulationInternal(
       availability: normalizeAvailability(b.availability),
       kind: normalizeItemKind(b.kind),
       importanceTier: normalizeImportanceTier(b.importanceTier, Boolean(b.isSuddenEvent || b.kind === "event")),
-      detail: typeof b.detail === "string" && b.detail.trim()
-        ? b.detail.trim().slice(0, 220)
-        : (String(b.location || "").trim()
-          ? `在${String(b.location || "").trim()}进行「${title.slice(0, 40)}」，按自己的节奏度过这段时间。`
-          : `进行「${title.slice(0, 40)}」，按自己的节奏度过这段时间。`),
-      moodNote: typeof b.moodNote === "string" && b.moodNote.trim()
-        ? b.moodNote.trim().slice(0, 120)
-        : "状态平稳",
+      detail: rawDetail,
+      moodNote: rawMoodNote,
       placeTier: normalizePlaceTier(b.placeTier),
       isSuddenEvent: Boolean(b.isSuddenEvent || b.kind === "event"),
     });

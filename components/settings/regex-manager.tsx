@@ -151,6 +151,9 @@ const BASE_REGEX_SCOPE_TAG_PROFILES = [
     { id: "group_chat", label: "群聊", tags: ["group_chat", "text"] },
     { id: "story", label: "剧情", tags: ["story"] },
     { id: "offline", label: "线下", tags: ["offline"] },
+    { id: "facing", label: "面对面", tags: ["facing"] },
+    { id: "facing_world_encounter", label: "面对面 · 世界相遇", tags: ["facing", "world_encounter"] },
+    { id: "calendar", label: "日历", tags: ["calendar"] },
 ];
 
 const DEFAULT_REGEX_TAGS = BASE_REGEX_SCOPE_TAG_PROFILES[0].tags;

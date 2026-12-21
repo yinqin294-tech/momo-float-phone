@@ -11,8 +11,11 @@ import {
   loadWorldBooks,
   loadRegexes,
   resolveBinding,
-  resolveUserIdentity,
 } from "./settings-storage";
+import {
+  getActiveUserIdentity,
+  resolveStrictCharacterBoundUserIdentity,
+} from "./chat-scope-storage";
 import { assemblePromptPayload } from "./llm-prompt-assembler";
 import { loadMemoryConfig } from "./memory-storage";
 import { retrieveCoreMemoriesForPrompt, retrieveMemoriesForPrompt } from "./memory-service";
@@ -170,11 +173,14 @@ async function resolveCalendarAssemblerInput(
     .map(id => allRegexes.find(entry => entry.id === id))
     .filter(Boolean) as RegexConfig[];
 
-  const userIdentity = resolveUserIdentity(ownerType === "character" ? ownerId : undefined, "calendar");
+  // 严格多用户隔离：角色日历只认角色显式绑定用户（绝不走 APP/全局兜底），用户自身日历认当前操作用户
+  const userIdentity = ownerType === "character"
+    ? resolveStrictCharacterBoundUserIdentity(ownerId, "calendar")
+    : getActiveUserIdentity();
   const character =
     ownerType === "character"
       ? loadCharacters().find(entry => entry.id === ownerId)
-      : buildSyntheticUserCharacter(resolveUserIdentity(undefined, "calendar"));
+      : buildSyntheticUserCharacter(userIdentity);
 
   if (!character) {
     throw new Error("日历目标不存在。");
@@ -214,6 +220,7 @@ async function resolveCalendarAssemblerInput(
     userIdentity,
     targetUserId,
     appId: "calendar",
+    appTags: ["calendar", "weekly"],
     scheduleSummary,
     coreMemories,
     longTermMemories,
@@ -265,7 +272,7 @@ export async function generateWeeklyCalendarSchedule(
       messages,
       resolved.regexes,
       { characterName: `日历:${resolved.ownerName}` },
-      { appId: "calendar", appTags: ["calendar"] },
+      { appId: "calendar", appTags: ["calendar", "weekly"] },
     );
 
     const items = parseScheduleLines(rawText, weekStart);

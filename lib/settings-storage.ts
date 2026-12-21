@@ -181,7 +181,7 @@ function preserveCustomAppPresetPrompts(fresh: PresetConfig, previous: PresetCon
 
 // --- Presets ──────────────────────────────────────────
 
-/** 非破坏性补齐并自愈真实账户系统内置条目（不升 BUILTIN_PRESET_VERSION，绝不覆盖用户自定义的其他预设条目） */
+/** 非破坏性增量补齐内置预设条目（不升 BUILTIN_PRESET_VERSION，绝不覆盖用户自定义修改过的旧条目） */
 function patchMissingBuiltinAccountEntries(existing: PresetConfig): { preset: PresetConfig; changed: boolean } {
     if (typeof window === "undefined") return { preset: existing, changed: false };
 
@@ -189,10 +189,28 @@ function patchMissingBuiltinAccountEntries(existing: PresetConfig): { preset: Pr
     const targetSpecs: Array<{ id: string; afterId: string }> = [
         { id: "accountStatus", afterId: "calendarSchedule" },
         { id: "chat_account_proposal", afterId: "chat_optional_actions" },
+        { id: "calendar_rolling_schedule", afterId: "calendar_plan_generation" },
+        { id: "calendar_world_finance_event", afterId: "calendar_rolling_schedule" },
+        { id: "calendar_sudden_event", afterId: "calendar_world_finance_event" },
+        { id: "facing_world_encounter", afterId: "calendar_sudden_event" },
     ];
     let nextPrompts = [...(existing.prompts ?? [])];
     let nextOrder = [...(existing.prompt_order ?? [])];
     let changed = false;
+
+    // 老存档兼容：将原「日历周计划生成」默认标签 ["calendar"] 无损细化为 ["calendar", "weekly"]，不改动用户自定义正文与开关
+    const weeklyIdx = nextPrompts.findIndex(p => p.identifier === "calendar_plan_generation");
+    if (weeklyIdx >= 0) {
+        const currWeekly = nextPrompts[weeklyIdx];
+        const currTags = normalizeTags(currWeekly.tags) ?? [];
+        if (areTagsEqual(currTags, ["calendar"])) {
+            nextPrompts[weeklyIdx] = {
+                ...currWeekly,
+                tags: ["calendar", "weekly"],
+            };
+            changed = true;
+        }
+    }
 
     for (const spec of targetSpecs) {
         const template = fresh.prompts.find(p => p.identifier === spec.id);
@@ -1203,19 +1221,19 @@ export function resolveBinding(
         regexIds: global.regexIds ? [...global.regexIds] : undefined,
     };
 
-    const applySlot = (slot: BindingSlot, includeVoice = true): void => {
+    const applySlot = (slot: BindingSlot, includeVoice = true, includeUserIdentity = true): void => {
         if (slot.apiConfigId) resolved.apiConfigId = slot.apiConfigId;
         if (slot.imageConfigId) resolved.imageConfigId = slot.imageConfigId;
         if (includeVoice && slot.voiceConfigId) resolved.voiceConfigId = slot.voiceConfigId;
         if (slot.presetId) resolved.presetId = slot.presetId;
-        if (slot.userIdentityId) resolved.userIdentityId = slot.userIdentityId;
+        if (includeUserIdentity && slot.userIdentityId) resolved.userIdentityId = slot.userIdentityId;
         if (slot.worldBookIds && slot.worldBookIds.length > 0) resolved.worldBookIds = [...slot.worldBookIds];
         if (slot.regexIds && slot.regexIds.length > 0) resolved.regexIds = [...slot.regexIds];
     };
 
-    // APP 默认高于全局默认；即使没有角色（例如群聊），也必须生效。
+    // APP 默认高于全局默认；但严禁走 APP 默认兜底用户身份（严格多用户隔离铁律）。
     if (appId && config.appDefaults?.[appId]) {
-        applySlot(config.appDefaults[appId]!, false);
+        applySlot(config.appDefaults[appId]!, false, false);
     }
 
     // Apply character defaults

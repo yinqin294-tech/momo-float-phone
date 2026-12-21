@@ -35,8 +35,19 @@ import {
   loadApiConfigs,
   loadBindingConfig,
   loadPresets,
+  loadRegexes,
+  loadWorldBooks,
   resolveBinding,
 } from "./settings-storage";
+import type {
+  ApiConfig,
+  PresetConfig,
+  RegexConfig,
+  WorldBookConfig,
+} from "./settings-types";
+import { getPromptTags, matchesActiveTags } from "./content-tag-utils";
+import { applyOutputRegex } from "./llm-prompt-assembler";
+import { MacroEngine, postProcessTrim } from "./macro-engine";
 import { getLogisticsWeatherForCity } from "./shop-geo-engine";
 import { loadShopGeo } from "./shop-storage";
 import {
@@ -1333,24 +1344,204 @@ export function ensureImmediateCoverageForEligibleCharacters(now = new Date()): 
   return covered;
 }
 
-// ── 6. LLM 批量滚动生成（合并调用 + 精简世界快照 + 重试 1 次 + 降级） ────────────
+// ── 6. LLM 批量滚动生成（日历统一绑定 + 子标签精准预设 + 合并调用 + 重试 + 降级） ──
 
-function resolveWorldScheduleApiConfig(characterIds: string[]) {
+type CalendarBindingBundle = {
+  apiConfig: ApiConfig;
+  imageConfigId?: string;
+  preset: PresetConfig | null;
+  worldBooks: WorldBookConfig[];
+  regexes: RegexConfig[];
+};
+
+/**
+ * 统一解析「日历 (calendar)」配置绑定：
+ * 优先级：角色日历覆盖 > 角色默认 > 日历 APP 绑定 > 全局绑定；
+ * 世界书自动与全局叠加；用户身份严禁走 APP/全局兜底（由 resolveCohabitingUserPresence 独立隔离）。
+ */
+function resolveCalendarBindingBundle(characterIds: string[]): CalendarBindingBundle | null {
   const bindings = loadBindingConfig();
   const apiConfigs = loadApiConfigs();
   const presets = loadPresets();
+  const allWorldBooks = loadWorldBooks();
+  const allRegexes = loadRegexes();
+
+  let chosenApi: ApiConfig | null = null;
+  let chosenImageConfigId: string | undefined;
+  let chosenPreset: PresetConfig | null = null;
+  const wbIdSet = new Set<string>();
+  const regexIdSet = new Set<string>();
+
   for (const cid of characterIds) {
     const slot = resolveBinding(bindings, cid, "calendar");
-    if (slot.apiConfigId) {
-      const api = apiConfigs.find(a => a.id === slot.apiConfigId);
-      if (api) {
-        const preset = slot.presetId ? presets.find(p => p.id === slot.presetId) ?? null : null;
-        return { apiConfig: api, preset };
+    if (!chosenApi && slot.apiConfigId) {
+      chosenApi = apiConfigs.find(a => a.id === slot.apiConfigId) ?? null;
+    }
+    if (!chosenImageConfigId && slot.imageConfigId) {
+      chosenImageConfigId = slot.imageConfigId;
+    }
+    if (!chosenPreset && slot.presetId) {
+      chosenPreset = presets.find(p => p.id === slot.presetId) ?? null;
+    }
+    for (const wbId of slot.worldBookIds ?? []) wbIdSet.add(wbId);
+    for (const rxId of slot.regexIds ?? []) regexIdSet.add(rxId);
+  }
+
+  if (!chosenApi) {
+    const fallbackSlot = resolveBinding(bindings, undefined, "calendar");
+    chosenApi = (fallbackSlot.apiConfigId ? apiConfigs.find(a => a.id === fallbackSlot.apiConfigId) : null)
+      ?? apiConfigs[0]
+      ?? null;
+    if (!chosenPreset && fallbackSlot.presetId) {
+      chosenPreset = presets.find(p => p.id === fallbackSlot.presetId) ?? null;
+    }
+    for (const wbId of fallbackSlot.worldBookIds ?? []) wbIdSet.add(wbId);
+    for (const rxId of fallbackSlot.regexIds ?? []) regexIdSet.add(rxId);
+  }
+  if (!chosenApi) return null;
+
+  if (!chosenPreset) {
+    chosenPreset = presets.find(p => p.builtIn) ?? null;
+  }
+
+  const worldBooks = wbIdSet.size > 0
+    ? allWorldBooks.filter(wb => wbIdSet.has(wb.id))
+    : [];
+  const regexes = regexIdSet.size > 0
+    ? allRegexes.filter(rx => regexIdSet.has(rx.id))
+    : [];
+
+  return {
+    apiConfig: chosenApi,
+    imageConfigId: chosenImageConfigId,
+    preset: chosenPreset,
+    worldBooks,
+    regexes,
+  };
+}
+
+/**
+ * 精准提取带「日历」及其子标签的预设条目：
+ * 严格跳过无标签（全通用）条目，避免外部聊天长预设灌入后台时间线浪费 Token。
+ */
+function extractScopedCalendarPresetPrompt(
+  preset: PresetConfig | null,
+  activeTags: string[],
+  macroEngine: MacroEngine,
+  maxChars = 2400,
+): string {
+  if (!preset || !Array.isArray(preset.prompts) || preset.prompts.length === 0) return "";
+  const promptById = new Map(preset.prompts.map(p => [p.identifier, p]));
+  const orderedEntries = Array.isArray(preset.prompt_order) && preset.prompt_order.length > 0
+    ? preset.prompt_order
+    : preset.prompts.map(p => ({ identifier: p.identifier, enabled: p.enabled !== false }));
+
+  const chunks: string[] = [];
+  let totalLen = 0;
+
+  for (const orderEntry of orderedEntries) {
+    if (orderEntry.enabled === false) continue;
+    const p = promptById.get(orderEntry.identifier);
+    if (!p || p.marker || p.enabled === false) continue;
+    const entryTags = getPromptTags(p);
+    // 铁律：后台滚动日程/改日程不拉入无标签全通用条目，仅精准匹配显式带 calendar 及子标签的条目
+    if (entryTags.length === 0 || !matchesActiveTags(entryTags, activeTags)) continue;
+
+    const expanded = postProcessTrim(macroEngine.expand(p.content || "")).trim();
+    if (!expanded) continue;
+    const remaining = maxChars - totalLen;
+    if (remaining <= 60) break;
+    const piece = expanded.length > remaining ? `${expanded.slice(0, remaining - 1)}…` : expanded;
+    chunks.push(piece);
+    totalLen += piece.length + 2;
+  }
+
+  return chunks.join("\n\n").trim();
+}
+
+/** 从绑定的日历/角色/全局世界书中按当前地点与角色关键词紧凑激活设定（严控 Token） */
+function extractCompactCalendarWorldBookContext(
+  worldBooks: WorldBookConfig[],
+  activationText: string,
+  macroEngine: MacroEngine,
+  maxChars = 700,
+): string {
+  if (!worldBooks.length) return "";
+  const lowerAct = activationText.toLowerCase();
+  const matched: Array<{ order: number; text: string }> = [];
+  const seen = new Set<string>();
+
+  for (const wb of worldBooks) {
+    for (const entry of wb.entries ?? []) {
+      if (entry.disable || !entry.content?.trim()) continue;
+      let hit = Boolean(entry.constant);
+      if (!hit && entry.key?.trim()) {
+        const keys = entry.key.split(/[,，]/).map(k => k.trim()).filter(Boolean);
+        for (const key of keys) {
+          if (entry.use_regex) {
+            try {
+              if (new RegExp(key, "i").test(activationText)) {
+                hit = true;
+                break;
+              }
+            } catch {
+              // ignore invalid regex
+            }
+          } else if (lowerAct.includes(key.toLowerCase())) {
+            hit = true;
+            break;
+          }
+        }
       }
+      if (!hit) continue;
+      const expanded = postProcessTrim(macroEngine.expand(entry.content)).replace(/\s+/g, " ").trim();
+      if (!expanded || seen.has(expanded)) continue;
+      seen.add(expanded);
+      matched.push({ order: Number(entry.insertion_order) || 100, text: expanded.slice(0, 180) });
     }
   }
-  const globalApi = apiConfigs[0] ?? null;
-  return globalApi ? { apiConfig: globalApi, preset: null } : null;
+
+  matched.sort((a, b) => a.order - b.order);
+  const lines: string[] = [];
+  let used = 0;
+  for (const item of matched) {
+    if (used + item.text.length > maxChars) {
+      const left = maxChars - used;
+      if (left > 40) lines.push(`- ${item.text.slice(0, left - 3)}…`);
+      break;
+    }
+    lines.push(`- ${item.text}`);
+    used += item.text.length + 3;
+  }
+  return lines.join("\n");
+}
+
+function applyCalendarDisplayRegexToBlocks(
+  items: CalendarScheduleItem[],
+  regexes: RegexConfig[],
+  activeTags: string[],
+  characterName: string,
+  userName: string,
+): CalendarScheduleItem[] {
+  if (!regexes.length || !items.length) return items;
+  const macroEngine = new MacroEngine(characterName, userName);
+  return items.map(item => {
+    let nextDetail = item.detail;
+    let nextMood = item.moodNote;
+    try {
+      if (nextDetail) {
+        const processed = applyOutputRegex(nextDetail, regexes, { macroEngine, activeTags }).trim();
+        if (processed) nextDetail = processed.slice(0, 220);
+      }
+      if (nextMood) {
+        const processedMood = applyOutputRegex(nextMood, regexes, { macroEngine, activeTags }).trim();
+        if (processedMood) nextMood = processedMood.slice(0, 80);
+      }
+    } catch {
+      // 忽略异常正则，保留原始展示文本
+    }
+    return { ...item, detail: nextDetail, moodNote: nextMood };
+  });
 }
 
 function extractJsonObject(raw: string): unknown {
@@ -1410,7 +1601,7 @@ function buildCompactBatchRollPrompt(
   windowMaxMinutes: number,
   minEventMinutes: number,
   options?: { retryHint?: string; allowGlobalEvent?: boolean },
-): string {
+): { prompt: string; hasFinanceHints: boolean; hasSuddenActive: boolean; activationText: string } {
   const todayIso = formatIsoDate(now);
   const dayCtx = getRealCalendarDayContext(todayIso);
   const geo = loadShopGeo();
@@ -1418,34 +1609,40 @@ function buildCompactBatchRollPrompt(
   const weather = getLogisticsWeatherForCity(localCity, todayIso);
   const recentEvents = loadRecentWorldEvents(5);
   const allCharacters = loadCharacters();
+  let hasFinanceHints = false;
+  let hasSuddenActive = false;
+  const activationParts: string[] = [localCity, dayCtx.summaryText];
 
   const charSnapshots = candidates.map(c => {
     const mood = applyMoodDecay(c.lifeState.mood, now);
     const nodeTable = c.nodes.slice(0, 14).map(n => `${n.id}=${n.name}(${n.category})`).join("; ");
     const anchors = c.lifeState.pendingAnchors.slice(-2).map(a => `${a.activity}${a.location ? `@${a.location}` : ""}`).join("；");
     const financeHints = collectFinanceScheduleHintsForCharacter(c.characterId, now);
+    if (financeHints.length > 0) hasFinanceHints = true;
+    if (c.suddenDirective && c.suddenDirective.action !== "none") hasSuddenActive = true;
     const shoppingHints = collectShoppingScheduleHintsForCharacter(c.characterId, now);
     const intelHints = collectIntelScheduleHintsForCharacter(c.characterId, now);
     const associatedNpcsLine = formatAssociatedNpcsForSchedule(c.characterId, allCharacters, now);
     const cohab = resolveCohabitingUserPresence(c.characterId, now);
     const cohabLine = cohab.cohabiting
       ? (cohab.isHomeWithCharacter
-        ? `与绑定用户「${cohab.boundUserName}」同居，且${cohab.boundUserName}此刻在家未外出（角色处于居家/在家时段时，请自然带上${cohab.boundUserName}，写入 detail 互动并在 companions 中加入"${cohab.boundUserName}"；不要写成独居，且严禁出现其他用户）`
+        ? `与绑定用户「${cohab.boundUserName}」同居，且${cohab.boundUserName}此刻在家未外出（居家时段请自然带上${cohab.boundUserName}并列入 companions；严禁出现其他用户）`
         : `与绑定用户「${cohab.boundUserName}」同居，但${cohab.boundUserName}当前暂时外出（${cohab.awayLocation || cohab.awaySnippet || "不在家"}），居家时段按独处安排`)
       : (cohab.boundUser
         ? `未与绑定用户「${cohab.boundUserName}」同居（仅明确见面或锚点提及才同框，严禁串入其他用户）`
         : "无同居用户");
     const imprints = (c.lifeState.lifeImprints ?? []).map(i => i.text).join("；");
+    activationParts.push(c.characterName, c.previousNode.name, anchors, c.lastBlock?.title || "");
     return [
       `- id=${c.characterId}｜名=${c.characterName}｜人设=${c.personaBrief}`,
       `  上一事件=${c.lastBlock ? `${c.lastBlock.startTime}-${c.lastBlock.endTime} ${c.lastBlock.title}@${c.previousNode.name}(${c.previousNode.id})` : "无"}｜新事件起始=${formatHHMM(new Date(c.startFromMs))}`,
       `  心情=愉悦${mood.pleasure}/活力${mood.energy}｜待办锚点=${anchors || "无"}${imprints ? `｜人生烙印=${imprints}` : ""}`,
       `  同居与在场状态=${cohabLine}`,
-      associatedNpcsLine ? `  身边关联NPC（按情境自然互动并将同行/在场者姓名填入 companions）：${associatedNpcsLine}` : "",
-      c.suddenDirective ? `  突发事件裁定（必须严格服从代码裁定）：${c.suddenDirective.promptDirective}` : "",
-      intelHints.length > 0 ? `  真实情报动态（须据实衔接，严禁凭空编造未核实的结论）：${intelHints.join("；")}` : "",
-      financeHints.length > 0 ? `  近期财务与市场参考素材（仅供参考，按情境自然采纳）：${financeHints.join("；")}` : "",
-      shoppingHints.length > 0 ? `  购物与快递参考素材（可自然安排逛街/去商场/取快递/大促囤货）：${shoppingHints.join("；")}` : "",
+      associatedNpcsLine ? `  身边关联NPC（合情理时自然互动并填入 companions）：${associatedNpcsLine}` : "",
+      c.suddenDirective ? `  突发事件裁定（必须严格服从）：${c.suddenDirective.promptDirective}` : "",
+      intelHints.length > 0 ? `  真实情报动态（须据实衔接）：${intelHints.join("；")}` : "",
+      financeHints.length > 0 ? `  近期财务与市场参考素材：${financeHints.join("；")}` : "",
+      shoppingHints.length > 0 ? `  购物与快递参考素材：${shoppingHints.join("；")}` : "",
       `  可选地点节点=[${nodeTable}]`,
     ].filter(Boolean).join("\n");
   }).join("\n");
@@ -1454,35 +1651,29 @@ function buildCompactBatchRollPrompt(
     ? recentEvents.map(e => `${e.actorName || e.actorType}:${e.summary}`).join("；")
     : "无";
 
-  const globalEventRule = options?.allowGlobalEvent
-    ? `8. 若认为此刻适合发生一条低频宏观/行业新闻或央行动向，可顺带在顶层输出可选字段 "globalEvent":{"type":"央行利率|行业新闻","summary":"不超过24字","industry?":"...","company?":"...","direction":"up|down|neutral","intensity":1|2|3}；无需触发时填 null。`
+  const globalEventSchemaHint = options?.allowGlobalEvent
+    ? `本轮允许可选输出顶层 "globalEvent":{"type":"央行利率|行业新闻","summary":"<=24字","industry?":"...","company?":"...","direction":"up|down|neutral","intensity":1|2|3}（无则 null）。`
     : "";
 
-  return [
-    `你是世界时间线「事件」调度器。请以【完整事件】为单位，判断每个角色从「新事件起始」开始接下来自然要做的【下一件完整事件】，按现实生活估算它需要多久，并一次性生成该事件及其内部子步骤（subSteps）。`,
+  const prompt = [
     `【世界快照】时间=${todayIso} ${formatHHMM(now)}｜日历=${dayCtx.summaryText}｜城市天气=${localCity}/${weather.label}｜近期世界事件=${eventLines}`,
-    `【常见事件现实耗时参考（请按人设与情境自然估算，代码仅做 ${minEventMinutes}~${windowMaxMinutes} 分钟上下限夹取）】`,
-    `- 洗漱整理/简单准备：20~35 分钟｜吃早餐/喝咖啡/买日常用品：30~45 分钟`,
-    `- 吃正餐（午饭/晚饭，含往返与点餐）：60~90 分钟｜通勤/短途出行：15~45 分钟（通常放进主事件的第一个 subStep）`,
-    `- 居家休闲/看剧/打游戏/阅读/做饭：60~150 分钟｜逛街/看电影/健身/聚会约会：90~180 分钟`,
-    `- 上班/上课/深度办公：120~240 分钟（进入后由代码自动续约至午休或下班，勿切碎）`,
-    `- 夜间就寝入睡：直接填 activityState="sleeping"（进入后由代码自动续约至次日起床，勿切碎也勿重复生成）`,
+    `【本轮时长夹取范围】每个角色严格输出 1 个完整事件（${minEventMinutes}~${windowMaxMinutes} 分钟，睡觉/上班由系统自动续约；locationNodeId 必须来自对应可选地点节点）。`,
     `【角色状态与可用节点】\n${charSnapshots}`,
-    `【硬性规则】`,
-    `1. 只能从对应角色的「可选地点节点」中选择 locationNodeId，严禁编造不在列表里的地点。`,
-    `2. 每个角色在 blocks 中严格只输出 1 个完整主事件（绝不把同一件事拆成多条顶层块）。若该事件有多个连贯阶段（如出门→办事/就餐→返回），全部放进该块的 subSteps 数组，日历只显示一条主事件。`,
-    `3. 自然承接「上一事件」，不要无故重复生成与上一事件完全同名同内容的事件。`,
-    `4. 必须填写 detail（1~2句具体生活经过与细节，严禁留空）和 moodNote（简短情绪）；activityState 仅限 home|out|moving|sleeping|working|other；availability 仅限 available|busy|unreachable。`,
-    `5. 严格服从每个角色的「突发事件裁定」：未触发时不要自行编造戏剧冲突；中/大事件触发、延续或收尾时填写 ongoingEventUpdate；大事件收尾时顺带输出一句 <=20 字的 lifeImprint；若事件涉及花销可提议 moneyProposal，涉及通知短信可提议 phoneNotice（均由代码校验）。`,
-    `6. 严格遵守每个角色的「同居与在场状态」：若同居且绑定用户在家未外出，角色居家时段应自然与该同居用户产生同处细节并将其姓名列入 companions；绝不串入任何其他用户。`,
-    `7. 若角色有「身边关联NPC」，请在工作（如助理/同事）、居家（如家人/管家）、外出/聚会（如好友/司机）或到访营业中店铺（如店长）等合情理的场景中，自然让对应 NPC 参与互动并将其姓名写入 companions（便于地图同步跟随位置），但不要每件事都强行塞人。`,
-    globalEventRule,
+    globalEventSchemaHint,
     options?.retryHint ? `【上次校验未通过，请修正】${options.retryHint}` : "",
-    `只输出严格 JSON，不要解释文字，格式如下：`,
+    // 最精简 JSON 结构防崩兜底：即使预设条目被用户关闭或改写，依然保证可解析的 JSON 输出
+    `【硬性 JSON 输出协议】只输出严格合法 JSON，不要解释文字或多余文本；每块必须含非空 detail 与 moodNote，activityState 限 home|out|moving|sleeping|working|other，availability 限 available|busy|unreachable：`,
     options?.allowGlobalEvent
-      ? `{"plans":[{"characterId":"...","blocks":[{"durationMinutes":75,"locationNodeId":"...","activity":"吃午饭","detail":"...","moodNote":"...","activityState":"out","availability":"available","companions":[],"emoji":"🍽️","isSuddenEvent":false,"subSteps":[{"durationMinutes":12,"title":"出发前往","locationNodeId":"...","activityState":"moving"},{"durationMinutes":50,"title":"点餐吃午饭","locationNodeId":"...","activityState":"out"},{"durationMinutes":13,"title":"散步返回","locationNodeId":"...","activityState":"moving"}],"eventTag":null}],"ongoingEventUpdate":null,"lifeImprint":null,"moneyProposal":null,"phoneNotice":null,"moodDelta":null}],"globalEvent":null}`
-      : `{"plans":[{"characterId":"...","blocks":[{"durationMinutes":75,"locationNodeId":"...","activity":"吃午饭","detail":"...","moodNote":"...","activityState":"out","availability":"available","companions":[],"emoji":"🍽️","isSuddenEvent":false,"subSteps":[{"durationMinutes":12,"title":"出发前往","locationNodeId":"...","activityState":"moving"},{"durationMinutes":50,"title":"点餐吃午饭","locationNodeId":"...","activityState":"out"},{"durationMinutes":13,"title":"散步返回","locationNodeId":"...","activityState":"moving"}],"eventTag":null}],"ongoingEventUpdate":null,"lifeImprint":null,"moneyProposal":null,"phoneNotice":null,"moodDelta":null}]}`,
+      ? `{"plans":[{"characterId":"...","blocks":[{"durationMinutes":75,"locationNodeId":"...","activity":"吃午饭","detail":"...","moodNote":"...","activityState":"out","availability":"available","companions":[],"emoji":"🍽️","isSuddenEvent":false,"subSteps":[{"durationMinutes":12,"title":"出发前往","locationNodeId":"...","activityState":"moving"},{"durationMinutes":50,"title":"点餐吃午饭","locationNodeId":"...","activityState":"out"}],"eventTag":null}],"ongoingEventUpdate":null,"lifeImprint":null,"moneyProposal":null,"phoneNotice":null,"moodDelta":null}],"globalEvent":null}`
+      : `{"plans":[{"characterId":"...","blocks":[{"durationMinutes":75,"locationNodeId":"...","activity":"吃午饭","detail":"...","moodNote":"...","activityState":"out","availability":"available","companions":[],"emoji":"🍽️","isSuddenEvent":false,"subSteps":[{"durationMinutes":12,"title":"出发前往","locationNodeId":"...","activityState":"moving"},{"durationMinutes":50,"title":"点餐吃午饭","locationNodeId":"...","activityState":"out"}],"eventTag":null}],"ongoingEventUpdate":null,"lifeImprint":null,"moneyProposal":null,"phoneNotice":null,"moodDelta":null}]}`,
   ].filter(Boolean).join("\n");
+
+  return {
+    prompt,
+    hasFinanceHints,
+    hasSuddenActive,
+    activationText: activationParts.filter(Boolean).join(" "),
+  };
 }
 
 async function runBatchAiRoll(
@@ -1491,7 +1682,7 @@ async function runBatchAiRoll(
   windowMaxMinutes: number,
   minEventMinutes: number,
 ): Promise<{ rolledByAi: number; fallbackCount: number }> {
-  const apiBundle = resolveWorldScheduleApiConfig(candidates.map(c => c.characterId));
+  const apiBundle = resolveCalendarBindingBundle(candidates.map(c => c.characterId));
   if (!apiBundle) {
     for (const c of candidates) {
       applyDeterministicExtension({
@@ -1516,11 +1707,24 @@ async function runBatchAiRoll(
   for (let attempt = 0; attempt < 2 && remaining.length > 0; attempt += 1) {
     const retryHint = attempt === 1 ? "请返回合法 JSON，每个角色输出 1 个完整事件块（含 detail 叙述），且 locationNodeId 必须来自可选节点。" : undefined;
     const allowGlobalEvent = attempt === 0 && !globalEventEmittedInBatch && canEmitGlobalWorldEventNow(now);
-    const prompt = buildCompactBatchRollPrompt(remaining, now, windowMaxMinutes, minEventMinutes, { retryHint, allowGlobalEvent });
+    const built = buildCompactBatchRollPrompt(remaining, now, windowMaxMinutes, minEventMinutes, { retryHint, allowGlobalEvent });
 
     const batchUserName = remaining.length === 1
       ? (resolveCohabitingUserPresence(remaining[0].characterId, now).boundUserName || "用户")
       : "系统";
+    const batchCharName = remaining.length === 1 ? remaining[0].characterName : "世界时间线";
+    const activeTags = ["calendar", "rolling"];
+    if (allowGlobalEvent || built.hasFinanceHints) activeTags.push("world_finance");
+    if (built.hasSuddenActive) activeTags.push("sudden_event");
+
+    const macroEngine = new MacroEngine(batchCharName, batchUserName);
+    const presetInstructions = extractScopedCalendarPresetPrompt(apiBundle.preset, activeTags, macroEngine, 2400);
+    const worldBookContext = extractCompactCalendarWorldBookContext(apiBundle.worldBooks, built.activationText, macroEngine, 700);
+    const systemPrompt = [
+      presetInstructions || "你是世界时间线事件调度器。请结合角色人设与世界快照，为每个角色生成自然连贯的下一件完整事件并严格输出 JSON。",
+      worldBookContext ? `【相关世界书设定】\n${worldBookContext}` : "",
+    ].filter(Boolean).join("\n\n");
+
     let rawText = "";
     try {
       rawText = await enqueueWorldLlmTask({
@@ -1530,10 +1734,13 @@ async function runBatchAiRoll(
         run: () => sendLLMRequest(
           apiBundle.apiConfig,
           apiBundle.preset,
-          [{ role: "user", content: prompt }],
+          [
+            { role: "system", content: systemPrompt },
+            { role: "user", content: built.prompt },
+          ],
           [],
           { characterName: "世界时间线", userName: batchUserName },
-          { appId: "calendar", appTags: ["calendar"], skipOutputRegex: true },
+          { appId: "calendar", appTags: activeTags, skipOutputRegex: true },
         ),
       });
     } catch (err) {
@@ -1604,11 +1811,18 @@ async function runBatchAiRoll(
         blockSource: "rolling",
       });
       if (checked.valid) {
+        const finalItems = applyCalendarDisplayRegexToBlocks(
+          checked.items,
+          apiBundle.regexes,
+          activeTags,
+          c.characterName,
+          cohabPresence.boundUserName || "用户",
+        );
         commitValidatedTimelineBlocks({
           characterId: c.characterId,
           characterName: c.characterName,
           cutoff: new Date(c.startFromMs),
-          items: checked.items,
+          items: finalItems,
           emittedEventTags: checked.emittedEventTags,
           eventSource: "schedule",
           clearPendingAnchors: true,
@@ -1867,11 +2081,23 @@ export async function rollWorldSchedulesTick(options?: {
     let rolledByAi = 0;
     let fallbackCount = 0;
     const batchSize = Math.max(1, settings.maxBatchCharacters);
-    for (let i = 0; i < aiCandidates.length; i += batchSize) {
-      const batch = aiCandidates.slice(i, i + batchSize);
-      const res = await runBatchAiRoll(batch, now, settings.windowMaxMinutes, settings.minEventMinutes);
-      rolledByAi += res.rolledByAi;
-      fallbackCount += res.fallbackCount;
+    // 按 (apiConfigId, presetId) 分组批量合并：同绑定角色继续合并为 1 次调用省额度，不同专属绑定角色精准隔离不串配置
+    const bindingsSnapshot = loadBindingConfig();
+    const groupedCandidates = new Map<string, BatchRollCandidate[]>();
+    for (const cand of aiCandidates) {
+      const slot = resolveBinding(bindingsSnapshot, cand.characterId, "calendar");
+      const groupKey = `${slot.apiConfigId || "__default__"}::${slot.presetId || "__default__"}`;
+      const list = groupedCandidates.get(groupKey) ?? [];
+      list.push(cand);
+      groupedCandidates.set(groupKey, list);
+    }
+    for (const group of groupedCandidates.values()) {
+      for (let i = 0; i < group.length; i += batchSize) {
+        const batch = group.slice(i, i + batchSize);
+        const res = await runBatchAiRoll(batch, now, settings.windowMaxMinutes, settings.minEventMinutes);
+        rolledByAi += res.rolledByAi;
+        fallbackCount += res.fallbackCount;
+      }
     }
 
     notifyTimelineUpdated({ tickAt: lastTickAt });
@@ -1990,13 +2216,28 @@ async function executeMergedScheduleChange(
   // 角色级冷却检查：冷却期内避免循环 AI 调用，直接本地校验落地立刻生效
   const lastAiMs = lastChatChangeAiAtByChar.get(characterId) ?? 0;
   const inCooldown = now.getTime() - lastAiMs < settings.chatScheduleChangeCooldownSec * 1000;
-  const apiBundle = inCooldown ? null : resolveWorldScheduleApiConfig([characterId]);
+  const apiBundle = inCooldown ? null : resolveCalendarBindingBundle([characterId]);
 
   if (!apiBundle) {
     return { applied: applyLocalDeterministicChange(), usedAi: false };
   }
 
   lastChatChangeAiAtByChar.set(characterId, now.getTime());
+  const changeAppTags = ["calendar", "rolling"];
+  const changeUserName = cohabPresence.boundUserName || "用户";
+  const changeMacro = new MacroEngine(characterName, changeUserName);
+  const presetInstructions = extractScopedCalendarPresetPrompt(apiBundle.preset, changeAppTags, changeMacro, 2000);
+  const worldBookContext = extractCompactCalendarWorldBookContext(
+    apiBundle.worldBooks,
+    `${characterName} ${targetNode.name} ${previousNode.name} ${mergedNotes}`,
+    changeMacro,
+    500,
+  );
+  const systemPrompt = [
+    presetInstructions || "你是世界时间线即时改日程调度器。请严格从此刻往后重排下一件完整事件并输出严格 JSON。",
+    worldBookContext ? `【相关世界书设定】\n${worldBookContext}` : "",
+  ].filter(Boolean).join("\n\n");
+
   const nodeTable = nodes.slice(0, 14).map(n => `${n.id}=${n.name}(${n.category})`).join("; ");
   const associatedNpcsLine = formatAssociatedNpcsForSchedule(characterId, loadCharacters(), now);
   const cohabLine = cohabPresence.cohabiting && cohabPresence.boundUserName
@@ -2008,7 +2249,8 @@ async function executeMergedScheduleChange(
     cohabLine,
     associatedNpcsLine ? `身边关联NPC（合情理时可同行并写入 companions）：${associatedNpcsLine}` : "",
     `可选地点节点：[${nodeTable}]`,
-    `只输出严格 JSON（务必填写 detail 叙述与 moodNote）：{"blocks":[{"durationMinutes":60,"locationNodeId":"...","activity":"...","detail":"1~2句自然生活经过","moodNote":"简短情绪","activityState":"out","availability":"available","companions":[],"emoji":"✨","subSteps":[],"eventTag":null}]}`,
+    // 最精简 JSON 结构防崩兜底
+    `【硬性 JSON 输出协议】只输出严格合法 JSON（务必填写非空 detail 叙述与 moodNote）：{"blocks":[{"durationMinutes":60,"locationNodeId":"...","activity":"...","detail":"1~2句自然生活经过","moodNote":"简短情绪","activityState":"out","availability":"available","companions":[],"emoji":"✨","subSteps":[],"eventTag":null}]}`,
   ].filter(Boolean).join("\n");
 
   try {
@@ -2019,10 +2261,13 @@ async function executeMergedScheduleChange(
       run: () => sendLLMRequest(
         apiBundle.apiConfig,
         apiBundle.preset,
-        [{ role: "user", content: prompt }],
+        [
+          { role: "system", content: systemPrompt },
+          { role: "user", content: prompt },
+        ],
         [],
-        { characterName: `改日程:${characterName}`, userName: cohabPresence.boundUserName || "用户" },
-        { appId: "calendar", appTags: ["calendar"], skipOutputRegex: true },
+        { characterName: `改日程:${characterName}`, userName: changeUserName },
+        { appId: "calendar", appTags: changeAppTags, skipOutputRegex: true },
       ),
     });
     const parsed = extractJsonObject(rawText) as { blocks?: RawAiTimelineBlock[] } | null;
@@ -2041,11 +2286,18 @@ async function executeMergedScheduleChange(
       allowTravelOverflow: true,
     });
     if (checked.valid) {
+      const finalItems = applyCalendarDisplayRegexToBlocks(
+        checked.items,
+        apiBundle.regexes,
+        changeAppTags,
+        characterName,
+        changeUserName,
+      );
       commitValidatedTimelineBlocks({
         characterId,
         characterName,
         cutoff: new Date(floorToMinuteMs(now.getTime())),
-        items: checked.items,
+        items: finalItems,
         emittedEventTags: checked.emittedEventTags,
         eventSource: latest.source,
         minEventMinutes: settings.minEventMinutes,
