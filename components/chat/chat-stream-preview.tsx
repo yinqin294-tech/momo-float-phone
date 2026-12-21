@@ -1,13 +1,16 @@
 'use client'
 
-import React, { useSyncExternalStore } from 'react'
+import React, { useCallback, useSyncExternalStore } from 'react'
 
 /**
- * 独立流式回复外部 Store + 隔离渲染组件
+ * 独立多槽位流式回复外部 Store + 隔离渲染组件
  *
- * 目标：流式吐字期间不再通过 ChatRoom 根组件的 useState 高频 setState，
- * 避免带动 9000 行 ChatRoom 与历史消息列表每 16ms 全量 diff。
- * 通过 useSyncExternalStore 仅重绘本轻量预览节点，并按低内存保护模式做 100ms / 50ms 节流。
+ * 目标：
+ * 1. 流式吐字期间不再通过 ChatRoom 根组件的 useState 高频 setState，
+ *    避免带动 9000 行 ChatRoom 与历史消息列表每 16ms 全量 diff；
+ * 2. 按 sessionId 独立分槽位存储与节流（低内存 100ms / 普通 50ms），
+ *    支持多聊天室并发后台生成互不覆盖、精准通知单个会话订阅者；
+ * 3. 聊天室切走卸载再切回时，只要后台仍在生成，挂载瞬间即可恢复流式预览。
  */
 
 export interface ChatStreamGroupPart {
@@ -28,22 +31,43 @@ export interface ChatStreamPreviewState {
   payload: ChatStreamPreviewPayload | null
 }
 
-const EMPTY_STATE: ChatStreamPreviewState = Object.freeze({
-  sessionId: '',
-  payload: null,
-})
+interface SessionStreamSlot {
+  payload: ChatStreamPreviewPayload | null
+  pending: ChatStreamPreviewPayload | null
+  timer: ReturnType<typeof setTimeout> | null
+  lastEmitAt: number
+}
 
-let currentState: ChatStreamPreviewState = EMPTY_STATE
-let pendingState: ChatStreamPreviewState | null = null
-let throttleTimer: ReturnType<typeof setTimeout> | null = null
-let lastEmitAt = 0
+const slots = new Map<string, SessionStreamSlot>()
+const sessionListeners = new Map<string, Set<() => void>>()
+const globalListeners = new Set<() => void>()
 
-const listeners = new Set<() => void>()
+function getOrCreateSlot(sessionId: string): SessionStreamSlot {
+  let slot = slots.get(sessionId)
+  if (!slot) {
+    slot = {
+      payload: null,
+      pending: null,
+      timer: null,
+      lastEmitAt: 0,
+    }
+    slots.set(sessionId, slot)
+  }
+  return slot
+}
 
-function emitNow(next: ChatStreamPreviewState) {
-  currentState = next
-  lastEmitAt = Date.now()
-  listeners.forEach((listener) => {
+function notifySession(sessionId: string): void {
+  const scoped = sessionListeners.get(sessionId)
+  if (scoped) {
+    scoped.forEach((listener) => {
+      try {
+        listener()
+      } catch {
+        // ignore listener errors
+      }
+    })
+  }
+  globalListeners.forEach((listener) => {
     try {
       listener()
     } catch {
@@ -52,8 +76,36 @@ function emitNow(next: ChatStreamPreviewState) {
   })
 }
 
+function emitSlotNow(sessionId: string, nextPayload: ChatStreamPreviewPayload | null): void {
+  if (!nextPayload) {
+    const existing = slots.get(sessionId)
+    if (!existing) return
+    if (existing.timer !== null) {
+      clearTimeout(existing.timer)
+      existing.timer = null
+    }
+    const hadPayload = existing.payload !== null
+    existing.payload = null
+    existing.pending = null
+    slots.delete(sessionId)
+    if (hadPayload) {
+      notifySession(sessionId)
+    }
+    return
+  }
+
+  const slot = getOrCreateSlot(sessionId)
+  // 构造新对象引用，保证 useSyncExternalStore 稳定感知变更
+  slot.payload = {
+    ...(nextPayload.texts ? { texts: nextPayload.texts } : {}),
+    ...(nextPayload.parts ? { parts: nextPayload.parts } : {}),
+  }
+  slot.lastEmitAt = Date.now()
+  notifySession(sessionId)
+}
+
 /**
- * 更新流式预览载荷（带节流）。
+ * 更新指定会话的流式预览载荷（按 sessionId 独立节流，多会话并发互不干扰）。
  * lowMemoryProtection 为 true 时按 100ms 节流，否则按 50ms 节流。
  */
 export function updateChatStreamPreview(
@@ -61,73 +113,117 @@ export function updateChatStreamPreview(
   payload: ChatStreamPreviewPayload | null,
   lowMemoryProtection = true
 ): void {
+  if (!sessionId) return
   if (!payload || (!payload.texts?.length && !payload.parts?.length)) {
     clearChatStreamPreview(sessionId)
     return
   }
 
-  const next: ChatStreamPreviewState = {
-    sessionId,
-    payload,
-  }
-
+  const slot = getOrCreateSlot(sessionId)
   const intervalMs = lowMemoryProtection ? 100 : 50
   const now = Date.now()
-  const elapsed = now - lastEmitAt
+  const elapsed = now - slot.lastEmitAt
 
-  if (elapsed >= intervalMs && throttleTimer === null) {
-    pendingState = null
-    emitNow(next)
+  if (elapsed >= intervalMs && slot.timer === null) {
+    slot.pending = null
+    emitSlotNow(sessionId, payload)
     return
   }
 
-  pendingState = next
-  if (throttleTimer === null) {
+  slot.pending = payload
+  if (slot.timer === null) {
     const waitMs = Math.max(16, intervalMs - elapsed)
-    throttleTimer = setTimeout(() => {
-      throttleTimer = null
-      if (pendingState) {
-        const toEmit = pendingState
-        pendingState = null
-        emitNow(toEmit)
+    slot.timer = setTimeout(() => {
+      const currentSlot = slots.get(sessionId)
+      if (!currentSlot) return
+      currentSlot.timer = null
+      if (currentSlot.pending) {
+        const toEmit = currentSlot.pending
+        currentSlot.pending = null
+        emitSlotNow(sessionId, toEmit)
       }
     }, waitMs)
   }
 }
 
 /**
- * 立即清空流式预览（回复完成、报错或切换会话时调用）。
+ * 立即清空指定会话的流式预览（不传 sessionId 时清空全部会话槽位）。
  */
 export function clearChatStreamPreview(sessionId?: string): void {
-  if (sessionId && currentState.sessionId && currentState.sessionId !== sessionId) {
-    if (pendingState && pendingState.sessionId === sessionId) {
-      pendingState = null
+  if (sessionId) {
+    const slot = slots.get(sessionId)
+    if (!slot) return
+    if (slot.timer !== null) {
+      clearTimeout(slot.timer)
+      slot.timer = null
+    }
+    const hadPayload = slot.payload !== null
+    slot.payload = null
+    slot.pending = null
+    slots.delete(sessionId)
+    if (hadPayload) {
+      notifySession(sessionId)
     }
     return
   }
-  if (throttleTimer !== null) {
-    clearTimeout(throttleTimer)
-    throttleTimer = null
+
+  const affectedSessionIds: string[] = []
+  for (const [sid, slot] of slots.entries()) {
+    if (slot.timer !== null) {
+      clearTimeout(slot.timer)
+      slot.timer = null
+    }
+    if (slot.payload !== null) {
+      affectedSessionIds.push(sid)
+    }
+    slot.payload = null
+    slot.pending = null
   }
-  pendingState = null
-  if (currentState !== EMPTY_STATE) {
-    emitNow(EMPTY_STATE)
+  slots.clear()
+  for (const sid of affectedSessionIds) {
+    notifySession(sid)
   }
 }
 
-function subscribe(listener: () => void): () => void {
-  listeners.add(listener)
+/**
+ * 读取指定会话当前的流式预览载荷快照（无预览时返回 null）。
+ */
+export function getChatStreamPreview(sessionId: string): ChatStreamPreviewPayload | null {
+  if (!sessionId) return null
+  return slots.get(sessionId)?.payload ?? null
+}
+
+/**
+ * 订阅指定会话的流式预览变更（仅在该 sessionId 槽位更新时触发）。
+ */
+export function subscribeChatStreamPreview(
+  sessionId: string,
+  listener: () => void
+): () => void {
+  if (!sessionId) {
+    globalListeners.add(listener)
+    return () => {
+      globalListeners.delete(listener)
+    }
+  }
+  let scoped = sessionListeners.get(sessionId)
+  if (!scoped) {
+    scoped = new Set()
+    sessionListeners.set(sessionId, scoped)
+  }
+  scoped.add(listener)
   return () => {
-    listeners.delete(listener)
+    const current = sessionListeners.get(sessionId)
+    if (!current) return
+    current.delete(listener)
+    if (current.size === 0) {
+      sessionListeners.delete(sessionId)
+    }
   }
 }
 
-function getSnapshot(): ChatStreamPreviewState {
-  return currentState
-}
-
-function getServerSnapshot(): ChatStreamPreviewState {
-  return EMPTY_STATE
+function getServerSnapshot(): ChatStreamPreviewPayload | null {
+  return null
 }
 
 export interface ChatStreamPreviewProps {
@@ -139,8 +235,8 @@ export interface ChatStreamPreviewProps {
 }
 
 /**
- * 独立订阅流式预览状态的轻量气泡组件。
- * 流式吐字期间仅本组件重绘，ChatRoom 与历史消息列表 0 重绘。
+ * 独立订阅指定会话流式预览状态的轻量气泡组件。
+ * 流式吐字期间仅本组件重绘，ChatRoom、历史消息列表与其他会话 0 重绘。
  */
 export const ChatStreamPreview: React.FC<ChatStreamPreviewProps> = React.memo(
   function ChatStreamPreview({
@@ -150,8 +246,15 @@ export const ChatStreamPreview: React.FC<ChatStreamPreviewProps> = React.memo(
     renderSingleAvatar,
     fallbackAvatar,
   }) {
-    const state = useSyncExternalStore(subscribe, getSnapshot, getServerSnapshot)
-    const preview = state.sessionId === sessionId ? state.payload : null
+    const subscribe = useCallback(
+      (listener: () => void) => subscribeChatStreamPreview(sessionId, listener),
+      [sessionId]
+    )
+    const getSnapshot = useCallback(
+      () => getChatStreamPreview(sessionId),
+      [sessionId]
+    )
+    const preview = useSyncExternalStore(subscribe, getSnapshot, getServerSnapshot)
 
     if (!preview) {
       return null

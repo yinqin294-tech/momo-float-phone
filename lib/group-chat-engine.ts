@@ -74,7 +74,7 @@ import {
     resolveStatusRegionComposition,
     resolveStatusRegionFullExample,
 } from "./chat-status-region";
-import { loadMemoryConfig, incrementEventCounter } from "./memory-storage";
+import { loadMemoryConfig, incrementEventCounter, getLastSummarizedTimestamp } from "./memory-storage";
 import { retrieveCharacterMemoriesBundle } from "./memory-service";
 import { generateEmbedding, resolveEmbeddingModel } from "./memory-embedding";
 import { resolveAuxiliaryApiConfig } from "./settings-storage";
@@ -294,16 +294,36 @@ function scheduleGroupMemorySummarization(
 
     const uniqueParticipantIds = [...new Set(participantIds)];
     const lockedTargetUserId = targetUserId || "";
+    const memConfig = loadMemoryConfig();
+    const lowMemoryMode = isLowMemoryProtectionEnabled();
+
+    type SummaryCandidate = {
+        characterId: string;
+        characterName: string;
+        counter: number;
+    };
+    const candidates: SummaryCandidate[] = [];
+
     for (const characterId of uniqueParticipantIds) {
         const character = chars.find(c => c.id === characterId);
         if (!character) continue;
 
-        // 合并为单次计数落盘，避免 N 成员 × M 条消息产生数十次同步 kvSet 写盘
-        incrementEventCounter(characterId, totalNewEvents);
+        // 合并为单次计数落盘，避免 N 成员 × M 条消息产生数十次同步 kvSet 写盘；
+        // 低内存限流时也必须全员累加计数，保证未轮到的成员下轮顺位触发、不丢事件。
+        const nextCounter = incrementEventCounter(characterId, totalNewEvents);
+        candidates.push({
+            characterId,
+            characterName: character.name,
+            counter: nextCounter,
+        });
+    }
 
-        // 全员长期记忆总结迁入回复后错峰队列（串行执行 + 延迟 2.5s），
+    if (!memConfig.autoSummarizeEnabled || candidates.length === 0) return;
+
+    const enqueueMemberSummary = (candidate: SummaryCandidate) => {
+        const { characterId, characterName } = candidate;
+        // 长期记忆总结迁入回复后错峰队列（串行执行 + 延迟 2.5s），
         // 避免在群聊气泡显现瞬间并发全库扫时间线并发起多路总结请求触发内存峰值
-        const characterName = character.name;
         enqueuePostReplyTask({
             id: `group-memory-summary:${sessionId}:${characterId}`,
             dedupeKey: `group-memory-summary:${characterId}`,
@@ -321,6 +341,31 @@ function scheduleGroupMemorySummarization(
                 );
             },
         });
+    };
+
+    if (lowMemoryMode) {
+        // 低内存模式：群聊每轮最多排 1 个达到阈值的角色入队，避免多角色背靠背总结抬高内存底噪；
+        // 其余已达标成员保留计数器水位，下一轮回复自动轮转总结。
+        const reached = candidates.filter(item => item.counter >= memConfig.summarizationEventInterval);
+        if (reached.length === 0) return;
+        reached.sort((a, b) => {
+            if (b.counter !== a.counter) return b.counter - a.counter;
+            const aTs = getLastSummarizedTimestamp(a.characterId) || "";
+            const bTs = getLastSummarizedTimestamp(b.characterId) || "";
+            return aTs.localeCompare(bTs);
+        });
+        enqueueMemberSummary(reached[0]);
+        if (reached.length > 1) {
+            recordBlackbox(
+                "group:mem_sum_throttled",
+                `sid=${sessionId.slice(-8)},picked=${reached[0].characterName.slice(0, 12)},reached=${reached.length}`,
+            );
+        }
+        return;
+    }
+
+    for (const candidate of candidates) {
+        enqueueMemberSummary(candidate);
     }
 }
 
