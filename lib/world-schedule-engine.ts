@@ -1431,14 +1431,13 @@ function resolveCalendarBindingBundle(characterIds: string[]): CalendarBindingBu
 }
 
 /**
- * 精准提取带「日历」及其子标签的预设条目：
- * 严格跳过无标签（全通用）条目，避免外部聊天长预设灌入后台时间线浪费 Token。
+ * 按标准 matchesActiveTags 逻辑完整提取日历预设条目（不做硬字数截断）：
+ * 同时完整保留无标签全通用条目（含基础人设、用户设定、记忆等）与命中对应 calendar 子标签的条目。
  */
 function extractScopedCalendarPresetPrompt(
   preset: PresetConfig | null,
   activeTags: string[],
   macroEngine: MacroEngine,
-  maxChars = 2400,
 ): string {
   if (!preset || !Array.isArray(preset.prompts) || preset.prompts.length === 0) return "";
   const promptById = new Map(preset.prompts.map(p => [p.identifier, p]));
@@ -1447,23 +1446,19 @@ function extractScopedCalendarPresetPrompt(
     : preset.prompts.map(p => ({ identifier: p.identifier, enabled: p.enabled !== false }));
 
   const chunks: string[] = [];
-  let totalLen = 0;
 
   for (const orderEntry of orderedEntries) {
     if (orderEntry.enabled === false) continue;
     const p = promptById.get(orderEntry.identifier);
     if (!p || p.marker || p.enabled === false) continue;
+
     const entryTags = getPromptTags(p);
-    // 铁律：后台滚动日程/改日程不拉入无标签全通用条目，仅精准匹配显式带 calendar 及子标签的条目
-    if (entryTags.length === 0 || !matchesActiveTags(entryTags, activeTags)) continue;
+    // 标准 matchesActiveTags：无标签全通用条目 + 显式命中 activeTags 的条目均完整放行
+    if (!matchesActiveTags(entryTags, activeTags)) continue;
 
     const expanded = postProcessTrim(macroEngine.expand(p.content || "")).trim();
     if (!expanded) continue;
-    const remaining = maxChars - totalLen;
-    if (remaining <= 60) break;
-    const piece = expanded.length > remaining ? `${expanded.slice(0, remaining - 1)}…` : expanded;
-    chunks.push(piece);
-    totalLen += piece.length + 2;
+    chunks.push(expanded);
   }
 
   return chunks.join("\n\n").trim();
@@ -1742,7 +1737,18 @@ async function runBatchAiRoll(
     if (built.hasSuddenActive) activeTags.push("sudden_event");
 
     const macroEngine = new MacroEngine(batchCharName, batchUserName);
-    const presetInstructions = extractScopedCalendarPresetPrompt(apiBundle.preset, activeTags, macroEngine, 2400);
+    if (remaining.length === 1) {
+      const singleChar = loadCharacters().find(item => item.id === remaining[0].characterId);
+      const singleCohab = resolveCohabitingUserPresence(remaining[0].characterId, now);
+      if (singleChar) {
+        macroEngine.description = singleChar.persona ?? "";
+        macroEngine.personality = singleChar.personality ?? "";
+      }
+      if (singleCohab.boundUser?.bio) {
+        macroEngine.persona = singleCohab.boundUser.bio;
+      }
+    }
+    const presetInstructions = extractScopedCalendarPresetPrompt(apiBundle.preset, activeTags, macroEngine);
     const worldBookContext = extractCompactCalendarWorldBookContext(apiBundle.worldBooks, built.activationText, macroEngine, 700);
     const systemPrompt = [
       presetInstructions || "你是世界时间线事件调度器。请结合角色人设与世界快照，为每个角色生成自然连贯的下一件完整事件并严格输出 JSON。",
@@ -2270,7 +2276,14 @@ async function executeMergedScheduleChange(
   const changeAppTags = ["calendar", "rolling"];
   const changeUserName = cohabPresence.boundUserName || "用户";
   const changeMacro = new MacroEngine(characterName, changeUserName);
-  const presetInstructions = extractScopedCalendarPresetPrompt(apiBundle.preset, changeAppTags, changeMacro, 2000);
+  if (char) {
+    changeMacro.description = char.persona ?? "";
+    changeMacro.personality = char.personality ?? "";
+  }
+  if (cohabPresence.boundUser?.bio) {
+    changeMacro.persona = cohabPresence.boundUser.bio;
+  }
+  const presetInstructions = extractScopedCalendarPresetPrompt(apiBundle.preset, changeAppTags, changeMacro);
   const worldBookContext = extractCompactCalendarWorldBookContext(
     apiBundle.worldBooks,
     `${characterName} ${targetNode.name} ${previousNode.name} ${mergedNotes}`,

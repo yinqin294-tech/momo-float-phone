@@ -64,8 +64,6 @@ export interface AssemblerInput {
     appId?: string;
     /** Multi-tag filtering: entry is included only when ALL its tags ⊆ appTags. Overrides appId for tag matching. */
     appTags?: string[];
-    /** When true, skip untagged universal prompts and only inject non-marker entries that explicitly carry matching tags. */
-    requireTaggedPrompts?: boolean;
     featureFilterEnabled?: boolean;
     nativeToolHistory?: boolean;
     initialStateValues?: StateValue[];
@@ -806,7 +804,6 @@ export function assemblePromptPayload(input: AssemblerInput): LLMMessage[] {
             // Tag-based filtering: entry's tags must ALL be present in activeTags
             if (filterEnabled && !p.marker) {
                 const entryTags = getPromptTags(p);
-                if (input.requireTaggedPrompts && (!entryTags || entryTags.length === 0)) continue;
                 if (entryTags && !entryTags.every(t => activeTags.includes(t))) continue;
             }
 

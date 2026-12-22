@@ -668,7 +668,7 @@ async function runLifeSimulationInternal(
   const requestStartOngoingUpdatedAt = state.ongoingEvent?.lastUpdatedAt ?? null;
   const requestStartBypassUntil = state.unreachableNotice.bypassUntil;
 
-  // 精准匹配「日历 · 滚动日程」及按需匹配「日历 · 突发事件」，并禁用无标签全通用聊天长预设，防 Token 浪费
+  // 标准 matchesActiveTags 匹配：完整注入无标签全通用预设条目 + 「日历 · 通用」「日历 · 滚动日程」及按需「日历 · 突发事件」
   const lifeAppTags = suddenDirective && suddenDirective.action !== "none"
     ? ["calendar", "rolling", "sudden_event"]
     : ["calendar", "rolling"];
@@ -683,7 +683,6 @@ async function runLifeSimulationInternal(
     targetUserId: boundTargetUserId,
     appId: "calendar",
     appTags: lifeAppTags,
-    requireTaggedPrompts: true,
     coreMemories,
     longTermMemories,
     worldBookActivationContext: prepared.wbActivationContext || undefined,

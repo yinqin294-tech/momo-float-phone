@@ -704,32 +704,26 @@ function resolveEncounterBindingBundle(candidate: WorldEncounterCandidate): Enco
   };
 }
 
-const SKIP_PRESET_FOR_JSON_RE = /(?:output_format|reply_format|chat_optional|account_proposal|status_region|tool|function_call|xml|json|segments|follow_up|bilingual|思维链|输出格式|状态栏|工具调用|消息气泡|分段标签|回复长度)/i;
-
 /**
- * 从面对面绑定预设中分层提取提示词：
- * 1. scopedInstructions：精准命中「面对面 · 世界相遇」及「面对面 · 通用」的显式标签条目；
- * 2. styleGuidance：可选通用文风与防 OOC 条目（自动过滤聊天格式/工具协议，保护 JSON 输出并严控 Token）。
+ * 按标准 matchesActiveTags 逻辑完整提取面对面绑定预设提示词（不做黑名单拦截与硬字数截断）：
+ * 1. scopedInstructions：完整保留命中 ["facing"] 与 ["facing", "world_encounter"] 的显式标签条目；
+ * 2. universalGuidance：完整保留无标签全通用条目（含基础人设、用户设定、记忆与文风约束等）；
+ * 最终 JSON 输出结构由 userPrompt 末尾的硬性 JSON 协议兜底保护。
  */
 function extractEncounterPresetSections(
   preset: PresetConfig | null,
   macroEngine: MacroEngine,
-  options?: { maxScopedChars?: number; maxStyleChars?: number },
-): { scopedInstructions: string; styleGuidance: string } {
+): { scopedInstructions: string; universalGuidance: string } {
   if (!preset || !Array.isArray(preset.prompts) || preset.prompts.length === 0) {
-    return { scopedInstructions: "", styleGuidance: "" };
+    return { scopedInstructions: "", universalGuidance: "" };
   }
-  const maxScoped = options?.maxScopedChars ?? 1600;
-  const maxStyle = options?.maxStyleChars ?? 700;
   const promptById = new Map(preset.prompts.map(p => [p.identifier, p]));
   const orderedEntries = Array.isArray(preset.prompt_order) && preset.prompt_order.length > 0
     ? preset.prompt_order
     : preset.prompts.map(p => ({ identifier: p.identifier, enabled: p.enabled !== false }));
 
   const scopedChunks: string[] = [];
-  const styleChunks: string[] = [];
-  let scopedLen = 0;
-  let styleLen = 0;
+  const universalChunks: string[] = [];
 
   for (const orderEntry of orderedEntries) {
     if (orderEntry.enabled === false) continue;
@@ -737,36 +731,22 @@ function extractEncounterPresetSections(
     if (!p || p.marker || p.enabled === false) continue;
 
     const entryTags = getPromptTags(p);
-    if (entryTags.length > 0) {
-      if (!matchesActiveTags(entryTags, ENCOUNTER_APP_TAGS)) continue;
-      const expanded = postProcessTrim(macroEngine.expand(p.content || "")).replace(/\n{3,}/g, "\n\n").trim();
-      if (!expanded) continue;
-      const remaining = maxScoped - scopedLen;
-      if (remaining <= 40) continue;
-      const piece = expanded.length > remaining ? `${expanded.slice(0, remaining - 1)}…` : expanded;
-      scopedChunks.push(piece);
-      scopedLen += piece.length + 2;
-      continue;
-    }
+    // 标准 matchesActiveTags：无标签全通用条目 + 显式命中 ["facing"] / ["facing", "world_encounter"] 均完整放行
+    if (!matchesActiveTags(entryTags, ENCOUNTER_APP_TAGS)) continue;
 
-    // 无标签通用条目：仅摘取安全文风/防OOC规则，过滤掉聊天格式与工具协议，防止干扰 JSON 输出
-    const metaText = `${p.identifier} ${p.name || ""}`;
-    if (SKIP_PRESET_FOR_JSON_RE.test(metaText)) continue;
-    let expanded = postProcessTrim(macroEngine.expand(p.content || "")).trim();
+    const expanded = postProcessTrim(macroEngine.expand(p.content || "")).replace(/\n{3,}/g, "\n\n").trim();
     if (!expanded) continue;
-    if (/\[状态值[:：]|<thinking>|\[转账[:：]|\[工具|segments.*dialogue/i.test(expanded)) continue;
-    expanded = expanded.replace(/\n{3,}/g, "\n\n");
 
-    const remaining = maxStyle - styleLen;
-    if (remaining <= 40) continue;
-    const piece = expanded.length > remaining ? `${expanded.slice(0, remaining - 1)}…` : expanded;
-    styleChunks.push(piece);
-    styleLen += piece.length + 1;
+    if (entryTags.length > 0) {
+      scopedChunks.push(expanded);
+    } else {
+      universalChunks.push(expanded);
+    }
   }
 
   return {
     scopedInstructions: scopedChunks.join("\n\n").trim(),
-    styleGuidance: styleChunks.join("\n").trim(),
+    universalGuidance: universalChunks.join("\n\n").trim(),
   };
 }
 
@@ -971,6 +951,13 @@ async function generateAndApplyEncounter(
   const userName = bundle.userIdentity?.name?.trim() || "你";
   const targetUserId = bundle.userIdentity?.id ? makeUserEntityId(bundle.userIdentity.id) : null;
   const macroEngine = new MacroEngine(primaryChar?.name || candidate.actorNames[0] || "角色", userName);
+  if (primaryChar) {
+    macroEngine.description = primaryChar.persona ?? "";
+    macroEngine.personality = primaryChar.personality ?? "";
+  }
+  if (bundle.userIdentity?.bio) {
+    macroEngine.persona = bundle.userIdentity.bio;
+  }
 
   const actorProfiles = candidate.actorIds
     .map(id => {
@@ -1000,10 +987,7 @@ async function generateAndApplyEncounter(
     : "";
 
   const relationshipContext = buildEncounterRelationshipContext(candidate, charById, bundle.userIdentity, now);
-  const { scopedInstructions, styleGuidance } = extractEncounterPresetSections(bundle.preset, macroEngine, {
-    maxScopedChars: 1600,
-    maxStyleChars: 700,
-  });
+  const { scopedInstructions, universalGuidance } = extractEncounterPresetSections(bundle.preset, macroEngine);
   const activationText = [
     candidate.placeName,
     candidate.actorNames.join(" "),
@@ -1019,8 +1003,8 @@ async function generateAndApplyEncounter(
   );
 
   const systemSections = [
+    universalGuidance ? `【绑定预设通用配置与文风约束（输出格式仍严格服从下方 JSON 协议）】\n${universalGuidance}` : "",
     scopedInstructions || `你是世界事件微剧情编剧，正在为「${candidate.placeName}」的一次自然相遇撰写偶遇事件卡（90~170字）。必须严格遵守在场人物的真实关系、人设与说话风格。`,
-    styleGuidance ? `【绑定预设文风与防OOC规则（仅采纳文风与人设约束，输出格式仍严格服从下方 JSON 协议）】\n${styleGuidance}` : "",
     memoryContext ? `【角色相关记忆摘录】\n${memoryContext}` : "",
     worldBookContext ? `【相关世界书设定】\n${worldBookContext}` : "",
   ].filter(Boolean).join("\n\n");
