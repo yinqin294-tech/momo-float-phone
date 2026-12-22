@@ -1,7 +1,10 @@
+import type { UserIdentity } from "@/components/settings/user-identity";
 import { loadCharacters } from "./character-storage";
+import type { Character } from "./character-types";
 import { recordBlackbox } from "./crash-blackbox";
 import { getRealCalendarDayContext } from "./calendar-china";
 import {
+  buildCalendarScheduleMarker,
   isCharacterLifeAutoSyncEnabled,
   loadCalendarConfig,
   replaceCharacterFutureScheduleItems,
@@ -9,13 +12,18 @@ import {
 import type { CalendarAvailability, CalendarScheduleItem } from "./calendar-types";
 import {
   formatIsoDate,
+  getWeekStartIso,
   getWeekdayLabel,
   isCalendarTimeRangeAllowed,
   pickScheduleColorKey,
   sanitizeScheduleEmoji,
 } from "./calendar-utils";
 import { sendLLMRequest } from "./chat-engine";
+import { resolveStrictCharacterBoundUserIdentity } from "./chat-scope-storage";
 import { getCharacterWorldGroup } from "./character-world-storage";
+import { getCustomStickerExample, getCustomStickerNames } from "./custom-sticker-storage";
+import { loadDwellingLayout } from "./dwelling-storage";
+import { makeUserEntityId } from "./entity-id";
 import { listAtlasPlacesFlattened } from "./facing-map-location";
 import {
   calculateMapLocationDistance,
@@ -27,10 +35,14 @@ import {
 import { simulateCharacterLifeToNow } from "./life-engine";
 import {
   applyMoodDecay,
+  buildEffectiveCurrentScheduleText,
   loadCharacterLifeState,
   saveCharacterLifeState,
 } from "./life-engine-storage";
 import type { CharacterLifeState } from "./life-engine-types";
+import { formatCoreMemories, formatLongTermMemories } from "./memory-injector";
+import { retrieveCoreMemoriesForPrompt, retrieveMemoriesForPrompt } from "./memory-service";
+import { loadMemoryConfig } from "./memory-storage";
 import {
   loadApiConfigs,
   loadBindingConfig,
@@ -45,9 +57,14 @@ import type {
   RegexConfig,
   WorldBookConfig,
 } from "./settings-types";
-import { getPromptTags, matchesActiveTags } from "./content-tag-utils";
-import { applyOutputRegex } from "./llm-prompt-assembler";
-import { MacroEngine, postProcessTrim } from "./macro-engine";
+import { prepareShortTermContext } from "./short-term-assembler";
+import {
+  applyOutputRegex,
+  assemblePromptPayload,
+  type AssemblerInput,
+  type LLMMessage,
+} from "./llm-prompt-assembler";
+import { MacroEngine } from "./macro-engine";
 import { getLogisticsWeatherForCity } from "./shop-geo-engine";
 import { loadShopGeo } from "./shop-storage";
 import {
@@ -1354,171 +1371,118 @@ export function ensureImmediateCoverageForEligibleCharacters(now = new Date()): 
   return covered;
 }
 
-// ── 6. LLM 批量滚动生成（日历统一绑定 + 子标签精准预设 + 合并调用 + 重试 + 降级） ──
+// ── 6. LLM 单角色滚动生成（对齐 calendar-engine 标准 assemblePromptPayload 管线） ──
 
-type CalendarBindingBundle = {
+type CalendarAssemblerResolved = {
   apiConfig: ApiConfig;
   imageConfigId?: string;
   preset: PresetConfig | null;
-  worldBooks: WorldBookConfig[];
   regexes: RegexConfig[];
+  llmMessages: LLMMessage[];
+  userIdentity: UserIdentity | null;
+  userName: string;
 };
 
 /**
- * 统一解析「日历 (calendar)」配置绑定：
- * 优先级：角色日历覆盖 > 角色默认 > 日历 APP 绑定 > 全局绑定；
- * 世界书自动与全局叠加；用户身份严禁走 APP/全局兜底（由 resolveCohabitingUserPresence 独立隔离）。
+ * 对齐 lib/calendar-engine.ts 的标准预设装配管线：
+ * 1. 按单角色解析「日历 (calendar)」配置绑定（角色日历覆盖 > 角色默认 > 日历 APP 绑定 > 全局绑定）；
+ * 2. 严格遵循多用户隔离（仅认该角色显式绑定用户，绝不走 APP/全局兜底）；
+ * 3. 预热栖所布局缓存并拉取核心记忆、长期记忆、短期记忆与本周日程，统一交由 assemblePromptPayload
+ *    按预设顺序展开所有 Marker（用户人设、世界书前/后、角色描述、角色性格、角色关系、栖所、日程、财务状态、核心记忆、长期记忆、短期记忆）。
  */
-function resolveCalendarBindingBundle(characterIds: string[]): CalendarBindingBundle | null {
+async function resolveWorldCalendarAssemblerPayload(params: {
+  character: Character;
+  now: Date;
+  appTags: string[];
+  extraActivationContext?: string;
+}): Promise<CalendarAssemblerResolved | null> {
+  const { character, now, appTags, extraActivationContext } = params;
   const bindings = loadBindingConfig();
+  const activeSlot = resolveBinding(bindings, character.id, "calendar");
   const apiConfigs = loadApiConfigs();
+  const fallbackSlot = !activeSlot.apiConfigId ? resolveBinding(bindings, undefined, "calendar") : null;
+
+  const apiConfig = (activeSlot.apiConfigId
+    ? apiConfigs.find(entry => entry.id === activeSlot.apiConfigId) ?? null
+    : null)
+    ?? (fallbackSlot?.apiConfigId ? apiConfigs.find(entry => entry.id === fallbackSlot.apiConfigId) ?? null : null)
+    ?? apiConfigs[0]
+    ?? null;
+  if (!apiConfig) return null;
+
   const presets = loadPresets();
+  let preset = activeSlot.presetId
+    ? presets.find(entry => entry.id === activeSlot.presetId) ?? null
+    : (fallbackSlot?.presetId ? presets.find(entry => entry.id === fallbackSlot.presetId) ?? null : null);
+  if (!preset) preset = presets.find(entry => entry.builtIn) ?? null;
+
   const allWorldBooks = loadWorldBooks();
+  const worldBooks = (activeSlot.worldBookIds || [])
+    .map(id => allWorldBooks.find(entry => entry.id === id))
+    .filter(Boolean) as WorldBookConfig[];
+
   const allRegexes = loadRegexes();
+  const regexes = (activeSlot.regexIds || [])
+    .map(id => allRegexes.find(entry => entry.id === id))
+    .filter(Boolean) as RegexConfig[];
 
-  let chosenApi: ApiConfig | null = null;
-  let chosenImageConfigId: string | undefined;
-  let chosenPreset: PresetConfig | null = null;
-  const wbIdSet = new Set<string>();
-  const regexIdSet = new Set<string>();
+  // 严格多用户隔离：角色日程只认角色显式绑定用户（绝不走 APP/全局兜底）
+  const userIdentity = resolveStrictCharacterBoundUserIdentity(character.id, "calendar");
+  const targetUserId = userIdentity?.id ? makeUserEntityId(userIdentity.id) : null;
 
-  for (const cid of characterIds) {
-    const slot = resolveBinding(bindings, cid, "calendar");
-    if (!chosenApi && slot.apiConfigId) {
-      chosenApi = apiConfigs.find(a => a.id === slot.apiConfigId) ?? null;
-    }
-    if (!chosenImageConfigId && slot.imageConfigId) {
-      chosenImageConfigId = slot.imageConfigId;
-    }
-    if (!chosenPreset && slot.presetId) {
-      chosenPreset = presets.find(p => p.id === slot.presetId) ?? null;
-    }
-    for (const wbId of slot.worldBookIds ?? []) wbIdSet.add(wbId);
-    for (const rxId of slot.regexIds ?? []) regexIdSet.add(rxId);
-  }
+  const memConfig = loadMemoryConfig();
+  const prepared = prepareShortTermContext(character.id, "calendar", {
+    history: [],
+    ...(targetUserId ? { targetUserId } : {}),
+  });
+  const combinedActivationContext = [
+    extraActivationContext,
+    prepared.wbActivationContext,
+  ].filter(Boolean).join("\n");
 
-  if (!chosenApi) {
-    const fallbackSlot = resolveBinding(bindings, undefined, "calendar");
-    chosenApi = (fallbackSlot.apiConfigId ? apiConfigs.find(a => a.id === fallbackSlot.apiConfigId) : null)
-      ?? apiConfigs[0]
-      ?? null;
-    if (!chosenPreset && fallbackSlot.presetId) {
-      chosenPreset = presets.find(p => p.id === fallbackSlot.presetId) ?? null;
-    }
-    for (const wbId of fallbackSlot.worldBookIds ?? []) wbIdSet.add(wbId);
-    for (const rxId of fallbackSlot.regexIds ?? []) regexIdSet.add(rxId);
-  }
-  if (!chosenApi) return null;
+  const [coreResults, longResults] = await Promise.all([
+    retrieveCoreMemoriesForPrompt(character.id, memConfig, { targetUserId }).catch(() => []),
+    retrieveMemoriesForPrompt(character.id, combinedActivationContext, memConfig, { targetUserId }).catch(() => []),
+    // 预热栖所布局缓存，确保 assemblePromptPayload 同步读取 dwellingContext Marker 时不会漏空
+    loadDwellingLayout(character.id).catch(() => null),
+  ]);
 
-  if (!chosenPreset) {
-    chosenPreset = presets.find(p => p.builtIn) ?? null;
-  }
+  const coreMemories = formatCoreMemories(coreResults);
+  const longTermMemories = formatLongTermMemories(longResults);
+  const weekStart = getWeekStartIso(now);
+  const scheduleSummary = buildCalendarScheduleMarker("character", character.id, weekStart);
+  const currentSchedule = buildEffectiveCurrentScheduleText(character.id, now, { ignoreLinkSwitch: true });
 
-  const worldBooks = wbIdSet.size > 0
-    ? allWorldBooks.filter(wb => wbIdSet.has(wb.id))
-    : [];
-  const regexes = regexIdSet.size > 0
-    ? allRegexes.filter(rx => regexIdSet.has(rx.id))
-    : [];
-
-  return {
-    apiConfig: chosenApi,
-    imageConfigId: chosenImageConfigId,
-    preset: chosenPreset,
+  const llmMessages = assemblePromptPayload({
+    character,
+    history: [],
+    preset,
     worldBooks,
     regexes,
+    userIdentity,
+    targetUserId,
+    appId: "calendar",
+    appTags,
+    scheduleSummary,
+    currentSchedule,
+    coreMemories,
+    longTermMemories,
+    worldBookActivationContext: combinedActivationContext || undefined,
+    recentBlocks: prepared.recentBlocks,
+    unifiedRecentItems: prepared.unifiedRecentItems,
+    customStickerNames: getCustomStickerNames(character.id),
+    customStickerExample: getCustomStickerExample(character.id),
+  } as AssemblerInput);
+
+  return {
+    apiConfig,
+    imageConfigId: activeSlot.imageConfigId,
+    preset,
+    regexes,
+    llmMessages,
+    userIdentity,
+    userName: userIdentity?.name?.trim() || "用户",
   };
-}
-
-/**
- * 按标准 matchesActiveTags 逻辑完整提取日历预设条目（不做硬字数截断）：
- * 同时完整保留无标签全通用条目（含基础人设、用户设定、记忆等）与命中对应 calendar 子标签的条目。
- */
-function extractScopedCalendarPresetPrompt(
-  preset: PresetConfig | null,
-  activeTags: string[],
-  macroEngine: MacroEngine,
-): string {
-  if (!preset || !Array.isArray(preset.prompts) || preset.prompts.length === 0) return "";
-  const promptById = new Map(preset.prompts.map(p => [p.identifier, p]));
-  const orderedEntries = Array.isArray(preset.prompt_order) && preset.prompt_order.length > 0
-    ? preset.prompt_order
-    : preset.prompts.map(p => ({ identifier: p.identifier, enabled: p.enabled !== false }));
-
-  const chunks: string[] = [];
-
-  for (const orderEntry of orderedEntries) {
-    if (orderEntry.enabled === false) continue;
-    const p = promptById.get(orderEntry.identifier);
-    if (!p || p.marker || p.enabled === false) continue;
-
-    const entryTags = getPromptTags(p);
-    // 标准 matchesActiveTags：无标签全通用条目 + 显式命中 activeTags 的条目均完整放行
-    if (!matchesActiveTags(entryTags, activeTags)) continue;
-
-    const expanded = postProcessTrim(macroEngine.expand(p.content || "")).trim();
-    if (!expanded) continue;
-    chunks.push(expanded);
-  }
-
-  return chunks.join("\n\n").trim();
-}
-
-/** 从绑定的日历/角色/全局世界书中按当前地点与角色关键词紧凑激活设定（严控 Token） */
-function extractCompactCalendarWorldBookContext(
-  worldBooks: WorldBookConfig[],
-  activationText: string,
-  macroEngine: MacroEngine,
-  maxChars = 700,
-): string {
-  if (!worldBooks.length) return "";
-  const lowerAct = activationText.toLowerCase();
-  const matched: Array<{ order: number; text: string }> = [];
-  const seen = new Set<string>();
-
-  for (const wb of worldBooks) {
-    for (const entry of wb.entries ?? []) {
-      if (entry.disable || !entry.content?.trim()) continue;
-      let hit = Boolean(entry.constant);
-      if (!hit && entry.key?.trim()) {
-        const keys = entry.key.split(/[,，]/).map(k => k.trim()).filter(Boolean);
-        for (const key of keys) {
-          if (entry.use_regex) {
-            try {
-              if (new RegExp(key, "i").test(activationText)) {
-                hit = true;
-                break;
-              }
-            } catch {
-              // ignore invalid regex
-            }
-          } else if (lowerAct.includes(key.toLowerCase())) {
-            hit = true;
-            break;
-          }
-        }
-      }
-      if (!hit) continue;
-      const expanded = postProcessTrim(macroEngine.expand(entry.content)).replace(/\s+/g, " ").trim();
-      if (!expanded || seen.has(expanded)) continue;
-      seen.add(expanded);
-      matched.push({ order: Number(entry.insertion_order) || 100, text: expanded.slice(0, 180) });
-    }
-  }
-
-  matched.sort((a, b) => a.order - b.order);
-  const lines: string[] = [];
-  let used = 0;
-  for (const item of matched) {
-    if (used + item.text.length > maxChars) {
-      const left = maxChars - used;
-      if (left > 40) lines.push(`- ${item.text.slice(0, left - 3)}…`);
-      break;
-    }
-    lines.push(`- ${item.text}`);
-    used += item.text.length + 3;
-  }
-  return lines.join("\n");
 }
 
 function applyCalendarDisplayRegexToBlocks(
@@ -1562,6 +1526,7 @@ function extractJsonObject(raw: string): unknown {
 }
 
 type BatchRollCandidate = {
+  character: Character;
   characterId: string;
   characterName: string;
   personaBrief: string;
@@ -1695,110 +1660,100 @@ function buildCompactBatchRollPrompt(
   };
 }
 
-async function runBatchAiRoll(
-  candidates: BatchRollCandidate[],
+function applyRollFallbackForCandidate(
+  c: BatchRollCandidate,
   now: Date,
   windowMaxMinutes: number,
   minEventMinutes: number,
-): Promise<{ rolledByAi: number; fallbackCount: number }> {
-  const apiBundle = resolveCalendarBindingBundle(candidates.map(c => c.characterId));
-  if (!apiBundle) {
-    for (const c of candidates) {
-      applyDeterministicExtension({
-        characterId: c.characterId,
-        characterName: c.characterName,
-        now,
-        horizonEnd: new Date(c.startFromMs),
-        startFromMs: c.startFromMs,
-        lastBlock: c.lastBlock,
-        extendMinutes: Math.max(minEventMinutes, Math.min(windowMaxMinutes, FALLBACK_DEFAULT_MINUTES)),
-        blockSource: "fallback",
-      });
-    }
-    return { rolledByAi: 0, fallbackCount: candidates.length };
-  }
+): void {
+  applyDeterministicExtension({
+    characterId: c.characterId,
+    characterName: c.characterName,
+    now,
+    horizonEnd: new Date(c.startFromMs),
+    startFromMs: c.startFromMs,
+    lastBlock: c.lastBlock,
+    extendMinutes: Math.max(minEventMinutes, Math.min(windowMaxMinutes, FALLBACK_DEFAULT_MINUTES)),
+    blockSource: "fallback",
+  });
+}
 
-  let remaining = [...candidates];
-  let rolledByAi = 0;
-  let fallbackCount = 0;
+/**
+ * 按单角色走标准 assemblePromptPayload 管线执行滚动生成：
+ * 每个角色独立展开其全部预设 Marker（用户人设、世界书前/后、角色描述、角色性格、角色关系、栖所、日程、财务状态、核心/长期/短期记忆），
+ * 绝不因多角色合并而把 Marker 丢空或发生多用户串户。
+ */
+async function runSingleCharacterAiRoll(
+  c: BatchRollCandidate,
+  now: Date,
+  windowMaxMinutes: number,
+  minEventMinutes: number,
+  options?: { allowGlobalEvent?: boolean },
+): Promise<{ rolledByAi: boolean; emittedGlobalEvent: boolean; quotaExceeded: boolean }> {
+  let emittedGlobalEvent = false;
 
-  let globalEventEmittedInBatch = false;
-  for (let attempt = 0; attempt < 2 && remaining.length > 0; attempt += 1) {
-    const retryHint = attempt === 1 ? "请返回合法 JSON，每个角色输出 1 个完整事件块（含 detail 叙述），且 locationNodeId 必须来自可选节点。" : undefined;
-    const allowGlobalEvent = attempt === 0 && !globalEventEmittedInBatch && canEmitGlobalWorldEventNow(now);
-    const built = buildCompactBatchRollPrompt(remaining, now, windowMaxMinutes, minEventMinutes, { retryHint, allowGlobalEvent });
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const retryHint = attempt === 1
+      ? "请返回合法 JSON，输出 1 个完整事件块（含 detail 叙述），且 locationNodeId 必须来自可选节点。"
+      : undefined;
+    const allowGlobalEvent = attempt === 0 && Boolean(options?.allowGlobalEvent) && !emittedGlobalEvent && canEmitGlobalWorldEventNow(now);
+    const built = buildCompactBatchRollPrompt([c], now, windowMaxMinutes, minEventMinutes, { retryHint, allowGlobalEvent });
 
-    const batchUserName = remaining.length === 1
-      ? (resolveCohabitingUserPresence(remaining[0].characterId, now).boundUserName || "用户")
-      : "系统";
-    const batchCharName = remaining.length === 1 ? remaining[0].characterName : "世界时间线";
     const activeTags = ["calendar", "rolling"];
     if (allowGlobalEvent || built.hasFinanceHints) activeTags.push("world_finance");
     if (built.hasSuddenActive) activeTags.push("sudden_event");
 
-    const macroEngine = new MacroEngine(batchCharName, batchUserName);
-    if (remaining.length === 1) {
-      const singleChar = loadCharacters().find(item => item.id === remaining[0].characterId);
-      const singleCohab = resolveCohabitingUserPresence(remaining[0].characterId, now);
-      if (singleChar) {
-        macroEngine.description = singleChar.persona ?? "";
-        macroEngine.personality = singleChar.personality ?? "";
-      }
-      if (singleCohab.boundUser?.bio) {
-        macroEngine.persona = singleCohab.boundUser.bio;
-      }
+    const assembled = await resolveWorldCalendarAssemblerPayload({
+      character: c.character,
+      now,
+      appTags: activeTags,
+      extraActivationContext: built.activationText,
+    });
+    if (!assembled) {
+      applyRollFallbackForCandidate(c, now, windowMaxMinutes, minEventMinutes);
+      return { rolledByAi: false, emittedGlobalEvent, quotaExceeded: false };
     }
-    const presetInstructions = extractScopedCalendarPresetPrompt(apiBundle.preset, activeTags, macroEngine);
-    const worldBookContext = extractCompactCalendarWorldBookContext(apiBundle.worldBooks, built.activationText, macroEngine, 700);
-    const systemPrompt = [
-      presetInstructions || "你是世界时间线事件调度器。请结合角色人设与世界快照，为每个角色生成自然连贯的下一件完整事件并严格输出 JSON。",
-      worldBookContext ? `【相关世界书设定】\n${worldBookContext}` : "",
-    ].filter(Boolean).join("\n\n");
+
+    const messages: LLMMessage[] = [
+      ...assembled.llmMessages,
+      {
+        role: "user",
+        content: built.prompt,
+        _debugMeta: { marker: "world_schedule_rolling_trigger" },
+      },
+    ];
 
     let rawText = "";
     try {
       rawText = await enqueueWorldLlmTask({
         priority: "schedule_roll",
         quotaKind: "rolling",
-        label: `roll:${remaining.length}`,
+        label: `roll:${c.characterId}`,
         run: () => sendLLMRequest(
-          apiBundle.apiConfig,
-          apiBundle.preset,
-          [
-            { role: "system", content: systemPrompt },
-            { role: "user", content: built.prompt },
-          ],
+          assembled.apiConfig,
+          assembled.preset,
+          messages,
           [],
-          { characterName: "世界时间线", userName: batchUserName },
+          { characterName: `世界时间线:${c.characterName}`, userName: assembled.userName },
           { appId: "calendar", appTags: activeTags, skipOutputRegex: true },
         ),
       });
     } catch (err) {
-      // 配额耗尽或限流/网络失败：直接降级延长，不重试、不抛出
-      if (!(err instanceof WorldQuotaExceededError)) {
-        console.warn("[WorldSchedule] batch roll LLM failed, falling back:", err);
+      const quotaExceeded = err instanceof WorldQuotaExceededError;
+      if (!quotaExceeded) {
+        console.warn(`[WorldSchedule] single roll LLM failed (${c.characterName}), falling back:`, err);
       }
-      for (const c of remaining) {
-        applyDeterministicExtension({
-          characterId: c.characterId,
-          characterName: c.characterName,
-          now,
-          horizonEnd: new Date(c.startFromMs),
-          startFromMs: c.startFromMs,
-          lastBlock: c.lastBlock,
-          extendMinutes: Math.max(minEventMinutes, Math.min(windowMaxMinutes, FALLBACK_DEFAULT_MINUTES)),
-          blockSource: "fallback",
-        });
-        fallbackCount += 1;
-      }
-      return { rolledByAi, fallbackCount };
+      applyRollFallbackForCandidate(c, now, windowMaxMinutes, minEventMinutes);
+      return { rolledByAi: false, emittedGlobalEvent, quotaExceeded };
     }
 
-    const parsed = extractJsonObject(rawText) as { plans?: RawAiCharacterPlan[]; globalEvent?: RawAiGlobalEvent | null } | null;
+    const parsed = extractJsonObject(rawText) as (
+      { plans?: RawAiCharacterPlan[]; globalEvent?: RawAiGlobalEvent | null } & Partial<RawAiCharacterPlan>
+    ) | null;
     const plans = Array.isArray(parsed?.plans) ? parsed!.plans : [];
 
     // 低频顺带全局事件（央行动向、行业新闻）：不增加调用，经严格校验与强度限幅后推入总线
-    if (allowGlobalEvent && parsed?.globalEvent && !globalEventEmittedInBatch) {
+    if (allowGlobalEvent && parsed?.globalEvent && !emittedGlobalEvent) {
       const sanitizedGlobal = sanitizeEventTag(parsed.globalEvent);
       if (sanitizedGlobal && sanitizedGlobal.summary) {
         const published = publishWorldEvent({
@@ -1817,180 +1772,168 @@ async function runBatchAiRoll(
         });
         if (published) {
           markGlobalWorldEventEmitted(now);
-          globalEventEmittedInBatch = true;
+          emittedGlobalEvent = true;
         }
       }
     }
-    const failedForRetry: BatchRollCandidate[] = [];
 
-    for (const c of remaining) {
-      const plan = plans.find(p => p.characterId === c.characterId) ?? (remaining.length === 1 ? plans[0] : undefined);
-      const cohabPresence = resolveCohabitingUserPresence(c.characterId, now);
-      const otherUserNames = listOtherUserIdentityNames(cohabPresence.boundUserId);
-      const checked = validateAndAdjustProposedBlocks({
-        cutoffMs: c.startFromMs,
-        startFromMs: c.startFromMs,
-        windowMaxMinutes,
+    const plan: RawAiCharacterPlan | undefined =
+      plans.find(p => p.characterId === c.characterId)
+      ?? plans[0]
+      ?? (Array.isArray(parsed?.blocks) ? parsed : undefined);
+
+    const cohabPresence = resolveCohabitingUserPresence(c.characterId, now);
+    const otherUserNames = listOtherUserIdentityNames(cohabPresence.boundUserId);
+    const checked = validateAndAdjustProposedBlocks({
+      cutoffMs: c.startFromMs,
+      startFromMs: c.startFromMs,
+      windowMaxMinutes,
+      minEventMinutes,
+      lifeState: c.lifeState,
+      cohabitingPresence: cohabPresence,
+      otherUserNames,
+      previousNode: c.previousNode,
+      nodes: c.nodes,
+      proposed: plan?.blocks ?? [],
+      blockSource: "rolling",
+    });
+
+    if (checked.valid) {
+      const finalItems = applyCalendarDisplayRegexToBlocks(
+        checked.items,
+        assembled.regexes,
+        activeTags,
+        c.characterName,
+        assembled.userName,
+      );
+      commitValidatedTimelineBlocks({
+        characterId: c.characterId,
+        characterName: c.characterName,
+        cutoff: new Date(c.startFromMs),
+        items: finalItems,
+        emittedEventTags: checked.emittedEventTags,
+        eventSource: "schedule",
+        clearPendingAnchors: true,
         minEventMinutes,
-        lifeState: c.lifeState,
-        cohabitingPresence: cohabPresence,
-        otherUserNames,
-        previousNode: c.previousNode,
-        nodes: c.nodes,
-        proposed: plan?.blocks ?? [],
-        blockSource: "rolling",
+        now,
       });
-      if (checked.valid) {
-        const finalItems = applyCalendarDisplayRegexToBlocks(
-          checked.items,
-          apiBundle.regexes,
-          activeTags,
-          c.characterName,
-          cohabPresence.boundUserName || "用户",
-        );
-        commitValidatedTimelineBlocks({
-          characterId: c.characterId,
-          characterName: c.characterName,
-          cutoff: new Date(c.startFromMs),
-          items: finalItems,
-          emittedEventTags: checked.emittedEventTags,
-          eventSource: "schedule",
-          clearPendingAnchors: true,
-          minEventMinutes,
-          now,
-        });
 
-        // 突发事件 v2 状态落地（全容错，任何字段缺失均安全跳过不崩溃）
-        if (c.suddenDirective) {
-          try {
-            const dir = c.suddenDirective;
-            const curLife = loadCharacterLifeState(c.characterId);
-            let nextOngoing = curLife.ongoingEvent;
-            const nextSuddenState = { ...dir.nextState };
-            const oeu = plan?.ongoingEventUpdate;
+      // 突发事件 v2 状态落地（全容错，任何字段缺失均安全跳过不崩溃）
+      if (c.suddenDirective) {
+        try {
+          const dir = c.suddenDirective;
+          const curLife = loadCharacterLifeState(c.characterId);
+          let nextOngoing = curLife.ongoingEvent;
+          const nextSuddenState = { ...dir.nextState };
+          const oeu = plan?.ongoingEventUpdate;
 
-            if (dir.action === "resolve_ongoing" || oeu?.action === "resolve") {
-              if (nextOngoing) {
-                nextSuddenState.lastCausalSeed = oeu?.causalSeed?.trim().slice(0, 60) || nextOngoing.title;
-                nextSuddenState.lastCausalAt = now.toISOString();
-              }
-              nextOngoing = null;
-              if (dir.requestLifeImprint && typeof plan?.lifeImprint === "string" && plan.lifeImprint.trim()) {
-                addOrUpdateLifeImprint(c.characterId, {
-                  text: plan.lifeImprint.trim(),
-                  sourceEventTitle: dir.ongoingEvent?.title || "人生经历",
-                }, now);
-              }
-            } else if (dir.action === "continue_ongoing" && nextOngoing) {
-              nextOngoing = {
-                ...nextOngoing,
-                summary: oeu?.summary?.trim().slice(0, 180) || nextOngoing.summary,
-                pendingThread: oeu?.pendingThread?.trim().slice(0, 140) || nextOngoing.pendingThread,
-                lastUpdatedAt: now.toISOString(),
-                progressStage: (nextOngoing.progressStage ?? 0) + 1,
-              };
-            } else if (dir.action === "trigger_new" && (dir.tier === "medium" || dir.tier === "major")) {
-              const evTitle = (oeu?.title || checked.items[0]?.title || "突发状况").trim().slice(0, 48);
-              const evSummary = (oeu?.summary || checked.items[0]?.detail || evTitle).trim().slice(0, 180);
-              const durDays = dir.tier === "major" ? 10 : 3;
-              nextOngoing = {
-                id: `sevt_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-                title: evTitle,
-                summary: evSummary,
-                startedAt: now.toISOString(),
-                lastUpdatedAt: now.toISOString(),
-                pendingThread: (oeu?.pendingThread || "等待后续处理").trim().slice(0, 140),
-                status: "active",
-                tier: dir.tier,
-                category: dir.category,
-                locationNodeId: checked.items[0]?.locationNodeId,
-                locationName: checked.items[0]?.location || undefined,
-                expectedEndAt: new Date(now.getTime() + durDays * 86_400_000).toISOString(),
-                progressStage: 1,
-                causalSeed: oeu?.causalSeed?.trim().slice(0, 60) || evTitle,
-                availability: oeu?.availability === "unreachable" || oeu?.availability === "busy" ? oeu.availability : undefined,
-              };
-              nextSuddenState.lastCausalSeed = nextOngoing.causalSeed;
+          if (dir.action === "resolve_ongoing" || oeu?.action === "resolve") {
+            if (nextOngoing) {
+              nextSuddenState.lastCausalSeed = oeu?.causalSeed?.trim().slice(0, 60) || nextOngoing.title;
               nextSuddenState.lastCausalAt = now.toISOString();
             }
-
-            const nextChatQueue = dir.action === "chat_declared"
-              ? (curLife.chatDeclaredSituations ?? []).slice(1)
-              : (curLife.chatDeclaredSituations ?? []);
-
-            saveCharacterLifeState({
-              ...loadCharacterLifeState(c.characterId),
-              ongoingEvent: nextOngoing,
-              suddenEventState: nextSuddenState,
-              chatDeclaredSituations: nextChatQueue,
-            });
-
-            // 突发事件 → 情报系统自动联动（调查类事件自动关联/派发真实情报委托，零额外 AI 调用）
-            if (nextOngoing && nextOngoing.status === "active") {
-              syncOngoingEventToIntelCommission(c.characterId, nextOngoing, now);
+            nextOngoing = null;
+            if (dir.requestLifeImprint && typeof plan?.lifeImprint === "string" && plan.lifeImprint.trim()) {
+              addOrUpdateLifeImprint(c.characterId, {
+                text: plan.lifeImprint.trim(),
+                sourceEventTitle: dir.ongoingEvent?.title || "人生经历",
+              }, now);
             }
+          } else if (dir.action === "continue_ongoing" && nextOngoing) {
+            nextOngoing = {
+              ...nextOngoing,
+              summary: oeu?.summary?.trim().slice(0, 180) || nextOngoing.summary,
+              pendingThread: oeu?.pendingThread?.trim().slice(0, 140) || nextOngoing.pendingThread,
+              lastUpdatedAt: now.toISOString(),
+              progressStage: (nextOngoing.progressStage ?? 0) + 1,
+            };
+          } else if (dir.action === "trigger_new" && (dir.tier === "medium" || dir.tier === "major")) {
+            const evTitle = (oeu?.title || checked.items[0]?.title || "突发状况").trim().slice(0, 48);
+            const evSummary = (oeu?.summary || checked.items[0]?.detail || evTitle).trim().slice(0, 180);
+            const durDays = dir.tier === "major" ? 10 : 3;
+            nextOngoing = {
+              id: `sevt_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+              title: evTitle,
+              summary: evSummary,
+              startedAt: now.toISOString(),
+              lastUpdatedAt: now.toISOString(),
+              pendingThread: (oeu?.pendingThread || "等待后续处理").trim().slice(0, 140),
+              status: "active",
+              tier: dir.tier,
+              category: dir.category,
+              locationNodeId: checked.items[0]?.locationNodeId,
+              locationName: checked.items[0]?.location || undefined,
+              expectedEndAt: new Date(now.getTime() + durDays * 86_400_000).toISOString(),
+              progressStage: 1,
+              causalSeed: oeu?.causalSeed?.trim().slice(0, 60) || evTitle,
+              availability: oeu?.availability === "unreachable" || oeu?.availability === "busy" ? oeu.availability : undefined,
+            };
+            nextSuddenState.lastCausalSeed = nextOngoing.causalSeed;
+            nextSuddenState.lastCausalAt = now.toISOString();
+          }
 
-            if (dir.action === "trigger_new" && dir.tier && dir.category) {
-              const firstItem = checked.items[0];
-              recordCrossSystemRecentIncident(
-                c.characterId,
-                {
-                  tier: dir.tier,
-                  category: dir.category,
-                  title: plan?.ongoingEventUpdate?.title || firstItem?.title || "突发事件",
-                  source: "sudden",
-                },
-                now,
-              );
-            }
-          } catch (err) {
-            console.warn("[WorldSchedule] sudden event post-process skipped:", err);
+          const nextChatQueue = dir.action === "chat_declared"
+            ? (curLife.chatDeclaredSituations ?? []).slice(1)
+            : (curLife.chatDeclaredSituations ?? []);
+
+          saveCharacterLifeState({
+            ...loadCharacterLifeState(c.characterId),
+            ongoingEvent: nextOngoing,
+            suddenEventState: nextSuddenState,
+            chatDeclaredSituations: nextChatQueue,
+          });
+
+          // 突发事件 → 情报系统自动联动（调查类事件自动关联/派发真实情报委托，零额外 AI 调用）
+          if (nextOngoing && nextOngoing.status === "active") {
+            syncOngoingEventToIntelCommission(c.characterId, nextOngoing, now);
           }
-        }
-        // 落地日程/突发事件附带的消费扣款提议（自动路由零钱→银行卡→可用副卡，严格按绑定用户隔离）
-        if (plan?.moneyProposal && typeof plan.moneyProposal.amount === "number" && plan.moneyProposal.amount > 0) {
-          try {
-            const boundUserAcctId = cohabPresence.boundUserEntityId
-              ? resolveEffectiveUserAccountId(cohabPresence.boundUserEntityId)
-              : undefined;
-            validateAndApplyAiProposal({
-              kind: "spend",
-              charAccountId: getCharAccountId(c.characterId),
-              ...(boundUserAcctId ? { targetUserAccountId: boundUserAcctId } : {}),
-              amount: Math.round(plan.moneyProposal.amount),
-              title: (plan.moneyProposal.title || checked.items[0]?.title || "日程花销").trim().slice(0, 28),
-              category: plan.moneyProposal.category?.trim() || "日程消费",
-              ...(plan.moneyProposal.paymentMethod ? { paymentMethod: plan.moneyProposal.paymentMethod } : {}),
-              ...(plan.moneyProposal.paymentHint ? { paymentHint: plan.moneyProposal.paymentHint } : {}),
-            });
-          } catch (err) {
-            console.warn("[WorldSchedule] moneyProposal skipped:", err);
+
+          if (dir.action === "trigger_new" && dir.tier && dir.category) {
+            const firstItem = checked.items[0];
+            recordCrossSystemRecentIncident(
+              c.characterId,
+              {
+                tier: dir.tier,
+                category: dir.category,
+                title: plan?.ongoingEventUpdate?.title || firstItem?.title || "突发事件",
+                source: "sudden",
+              },
+              now,
+            );
           }
+        } catch (err) {
+          console.warn("[WorldSchedule] sudden event post-process skipped:", err);
         }
-        rolledByAi += 1;
-      } else {
-        failedForRetry.push(c);
       }
+
+      // 落地日程/突发事件附带的消费扣款提议（自动路由零钱→银行卡→可用副卡，严格按绑定用户隔离）
+      if (plan?.moneyProposal && typeof plan.moneyProposal.amount === "number" && plan.moneyProposal.amount > 0) {
+        try {
+          const boundUserAcctId = cohabPresence.boundUserEntityId
+            ? resolveEffectiveUserAccountId(cohabPresence.boundUserEntityId)
+            : undefined;
+          validateAndApplyAiProposal({
+            kind: "spend",
+            charAccountId: getCharAccountId(c.characterId),
+            ...(boundUserAcctId ? { targetUserAccountId: boundUserAcctId } : {}),
+            amount: Math.round(plan.moneyProposal.amount),
+            title: (plan.moneyProposal.title || checked.items[0]?.title || "日程花销").trim().slice(0, 28),
+            category: plan.moneyProposal.category?.trim() || "日程消费",
+            ...(plan.moneyProposal.paymentMethod ? { paymentMethod: plan.moneyProposal.paymentMethod } : {}),
+            ...(plan.moneyProposal.paymentHint ? { paymentHint: plan.moneyProposal.paymentHint } : {}),
+          });
+        } catch (err) {
+          console.warn("[WorldSchedule] moneyProposal skipped:", err);
+        }
+      }
+
+      return { rolledByAi: true, emittedGlobalEvent, quotaExceeded: false };
     }
-    remaining = failedForRetry;
   }
 
   // 重试仍未通过的角色走平滑降级，绝不留空档
-  for (const c of remaining) {
-    applyDeterministicExtension({
-      characterId: c.characterId,
-      characterName: c.characterName,
-      now,
-      horizonEnd: new Date(c.startFromMs),
-      startFromMs: c.startFromMs,
-      lastBlock: c.lastBlock,
-      extendMinutes: Math.max(minEventMinutes, Math.min(windowMaxMinutes, FALLBACK_DEFAULT_MINUTES)),
-      blockSource: "fallback",
-    });
-    fallbackCount += 1;
-  }
-
-  return { rolledByAi, fallbackCount };
+  applyRollFallbackForCandidate(c, now, windowMaxMinutes, minEventMinutes);
+  return { rolledByAi: false, emittedGlobalEvent, quotaExceeded: false };
 }
 
 // ── 7. 前台事件驱动预取 Tick 入口（仅在当前事件快结束或存在覆盖缺口时触发） ───
@@ -2116,6 +2059,7 @@ export async function rollWorldSchedulesTick(options?: {
       });
 
       aiCandidates.push({
+        character: char,
         characterId: cid,
         characterName: char.name,
         personaBrief: (char.briefPersona || char.personality || lifeState.profile.roleSummary || "日常角色").slice(0, 60),
@@ -2130,23 +2074,30 @@ export async function rollWorldSchedulesTick(options?: {
 
     let rolledByAi = 0;
     let fallbackCount = 0;
-    const batchSize = Math.max(1, settings.maxBatchCharacters);
-    // 按 (apiConfigId, presetId) 分组批量合并：同绑定角色继续合并为 1 次调用省额度，不同专属绑定角色精准隔离不串配置
-    const bindingsSnapshot = loadBindingConfig();
-    const groupedCandidates = new Map<string, BatchRollCandidate[]>();
+    let globalEventEmittedInTick = false;
+    let quotaExhausted = false;
+    // 按单角色依次走标准 assemblePromptPayload 管线，确保每个角色的预设 Marker（人设/世界书/关系/栖所/日程/财务/记忆）完整精准展开
     for (const cand of aiCandidates) {
-      const slot = resolveBinding(bindingsSnapshot, cand.characterId, "calendar");
-      const groupKey = `${slot.apiConfigId || "__default__"}::${slot.presetId || "__default__"}`;
-      const list = groupedCandidates.get(groupKey) ?? [];
-      list.push(cand);
-      groupedCandidates.set(groupKey, list);
-    }
-    for (const group of groupedCandidates.values()) {
-      for (let i = 0; i < group.length; i += batchSize) {
-        const batch = group.slice(i, i + batchSize);
-        const res = await runBatchAiRoll(batch, now, settings.windowMaxMinutes, settings.minEventMinutes);
-        rolledByAi += res.rolledByAi;
-        fallbackCount += res.fallbackCount;
+      if (quotaExhausted) {
+        applyRollFallbackForCandidate(cand, now, settings.windowMaxMinutes, settings.minEventMinutes);
+        fallbackCount += 1;
+        continue;
+      }
+      const res = await runSingleCharacterAiRoll(
+        cand,
+        now,
+        settings.windowMaxMinutes,
+        settings.minEventMinutes,
+        { allowGlobalEvent: !globalEventEmittedInTick },
+      );
+      if (res.emittedGlobalEvent) globalEventEmittedInTick = true;
+      if (res.rolledByAi) {
+        rolledByAi += 1;
+      } else {
+        fallbackCount += 1;
+      }
+      if (res.quotaExceeded) {
+        quotaExhausted = true;
       }
     }
 
@@ -2266,34 +2217,22 @@ async function executeMergedScheduleChange(
   // 角色级冷却检查：冷却期内避免循环 AI 调用，直接本地校验落地立刻生效
   const lastAiMs = lastChatChangeAiAtByChar.get(characterId) ?? 0;
   const inCooldown = now.getTime() - lastAiMs < settings.chatScheduleChangeCooldownSec * 1000;
-  const apiBundle = inCooldown ? null : resolveCalendarBindingBundle([characterId]);
+  const changeAppTags = ["calendar", "rolling"];
+  const assembled = (!inCooldown && char)
+    ? await resolveWorldCalendarAssemblerPayload({
+      character: char,
+      now,
+      appTags: changeAppTags,
+      extraActivationContext: `${characterName} ${targetNode.name} ${previousNode.name} ${mergedNotes}`,
+    })
+    : null;
 
-  if (!apiBundle) {
+  if (!assembled) {
     return { applied: applyLocalDeterministicChange(), usedAi: false };
   }
 
   lastChatChangeAiAtByChar.set(characterId, now.getTime());
-  const changeAppTags = ["calendar", "rolling"];
-  const changeUserName = cohabPresence.boundUserName || "用户";
-  const changeMacro = new MacroEngine(characterName, changeUserName);
-  if (char) {
-    changeMacro.description = char.persona ?? "";
-    changeMacro.personality = char.personality ?? "";
-  }
-  if (cohabPresence.boundUser?.bio) {
-    changeMacro.persona = cohabPresence.boundUser.bio;
-  }
-  const presetInstructions = extractScopedCalendarPresetPrompt(apiBundle.preset, changeAppTags, changeMacro);
-  const worldBookContext = extractCompactCalendarWorldBookContext(
-    apiBundle.worldBooks,
-    `${characterName} ${targetNode.name} ${previousNode.name} ${mergedNotes}`,
-    changeMacro,
-    500,
-  );
-  const systemPrompt = [
-    presetInstructions || "你是世界时间线即时改日程调度器。请严格从此刻往后重排下一件完整事件并输出严格 JSON。",
-    worldBookContext ? `【相关世界书设定】\n${worldBookContext}` : "",
-  ].filter(Boolean).join("\n\n");
+  const changeUserName = assembled.userName;
 
   const nodeTable = nodes.slice(0, 14).map(n => `${n.id}=${n.name}(${n.category})`).join("; ");
   const associatedNpcsLine = formatAssociatedNpcsForSchedule(characterId, loadCharacters(), now);
@@ -2310,18 +2249,24 @@ async function executeMergedScheduleChange(
     `【硬性 JSON 输出协议】只输出严格合法 JSON（务必填写非空 detail 叙述与 moodNote）：{"blocks":[{"durationMinutes":60,"locationNodeId":"...","activity":"...","detail":"1~2句自然生活经过","moodNote":"简短情绪","activityState":"out","availability":"available","companions":[],"emoji":"✨","subSteps":[],"eventTag":null}]}`,
   ].filter(Boolean).join("\n");
 
+  const messages: LLMMessage[] = [
+    ...assembled.llmMessages,
+    {
+      role: "user",
+      content: prompt,
+      _debugMeta: { marker: "world_schedule_change_trigger" },
+    },
+  ];
+
   try {
     const rawText = await enqueueWorldLlmTask({
       priority: "schedule_change",
       quotaKind: "chat_change",
       label: `change:${characterId}`,
       run: () => sendLLMRequest(
-        apiBundle.apiConfig,
-        apiBundle.preset,
-        [
-          { role: "system", content: systemPrompt },
-          { role: "user", content: prompt },
-        ],
+        assembled.apiConfig,
+        assembled.preset,
+        messages,
         [],
         { characterName: `改日程:${characterName}`, userName: changeUserName },
         { appId: "calendar", appTags: changeAppTags, skipOutputRegex: true },
@@ -2345,7 +2290,7 @@ async function executeMergedScheduleChange(
     if (checked.valid) {
       const finalItems = applyCalendarDisplayRegexToBlocks(
         checked.items,
-        apiBundle.regexes,
+        assembled.regexes,
         changeAppTags,
         characterName,
         changeUserName,

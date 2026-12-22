@@ -10,15 +10,19 @@ import {
   getCharacterWorldUserNodeId,
 } from "./character-world-storage";
 import { sendLLMRequest } from "./chat-engine";
+import { buildCalendarScheduleMarker } from "./calendar-storage";
+import { getWeekStartIso } from "./calendar-utils";
 import {
   getActiveUserId,
   getActiveUserIdentity,
+  resolveStrictCharacterBoundUserIdentity,
 } from "./chat-scope-storage";
 import {
   resolveCharacterBoundUserIdentity,
   resolveCohabitingUserPresence,
 } from "./cohabitation-presence";
-import { getPromptTags, matchesActiveTags } from "./content-tag-utils";
+import { getCustomStickerExample, getCustomStickerNames } from "./custom-sticker-storage";
+import { loadDwellingLayout } from "./dwelling-storage";
 import { makeUserEntityId } from "./entity-id";
 import { resolveUserCurrentMapLocation } from "./facing-map-location";
 import {
@@ -28,12 +32,18 @@ import {
 } from "./facing-map-storage";
 import { kvGet, kvSet, registerKvMigration } from "./kv-db";
 import {
+  buildEffectiveCurrentScheduleText,
   clampMoodAxis,
   loadCharacterLifeState,
   saveCharacterLifeState,
 } from "./life-engine-storage";
-import { applyOutputRegex } from "./llm-prompt-assembler";
-import { MacroEngine, postProcessTrim } from "./macro-engine";
+import {
+  applyOutputRegex,
+  assemblePromptPayload,
+  type AssemblerInput,
+  type LLMMessage,
+} from "./llm-prompt-assembler";
+import { MacroEngine } from "./macro-engine";
 import { formatCoreMemories, formatLongTermMemories } from "./memory-injector";
 import { retrieveCoreMemoriesForPrompt, retrieveMemoriesForPrompt } from "./memory-service";
 import { loadMemoryConfig } from "./memory-storage";
@@ -645,31 +655,55 @@ function advanceRhythmAfterTrigger(
   return next;
 }
 
-// ── 4. 配置绑定解析 + 紧凑上下文裁剪 + AI 生成剧情与写回 ─────────────────────
+// ── 4. 标准预设装配管线（对齐 calendar-engine 的 assemblePromptPayload）与写回 ─
 
-type EncounterBindingBundle = {
+type EncounterAssemblerResolved = {
   apiConfig: ApiConfig;
   imageConfigId?: string;
   preset: PresetConfig | null;
-  worldBooks: WorldBookConfig[];
   regexes: RegexConfig[];
   userIdentity: UserIdentity | null;
+  userName: string;
+  primaryChar: Character;
+  llmMessages: LLMMessage[];
 };
 
+function buildSyntheticEncounterCharacter(candidate: WorldEncounterCandidate): Character {
+  const nowIso = new Date().toISOString();
+  const fallbackName = candidate.actorNames.find(Boolean) || candidate.placeName || "在场人物";
+  return {
+    id: "__world_encounter_actor__",
+    name: fallbackName,
+    avatar: null,
+    persona: candidate.contextSummary || `位于「${candidate.placeName}」的在场人物。`,
+    wechatID: "",
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  };
+}
+
 /**
- * 统一解析偶遇生成所需的配置绑定（严格收口至「面对面 (facing)」APP）：
- * 优先级：角色面对面覆盖 > 角色默认 > 面对面 APP 绑定 > 全局绑定；
- * 世界书由 resolveBinding 自动与全局叠加；
- * 用户身份严禁走 APP/全局兜底：含用户互动场景认当前操作用户，纯角色/NPC 后台场景只认角色显式绑定用户。
+ * 统一走 lib/llm-prompt-assembler.ts 的标准 assemblePromptPayload 管线（完全对齐 lib/calendar-engine.ts）：
+ * 1. 配置绑定收口至「面对面 (facing)」APP（角色面对面覆盖 > 角色默认 > 面对面 APP 绑定 > 全局绑定）；
+ * 2. 严格多用户隔离：含用户互动场景认当前操作用户，纯角色/NPC 后台场景只认主角显式绑定用户（绝不走 APP/全局兜底）；
+ * 3. 预热栖所布局缓存，拉取核心记忆、长期记忆、短期记忆与本周日程，由 assemblePromptPayload 按预设顺序完整展开全部 Marker。
  */
-function resolveEncounterBindingBundle(candidate: WorldEncounterCandidate): EncounterBindingBundle | null {
+async function resolveEncounterAssemblerPayload(params: {
+  candidate: WorldEncounterCandidate;
+  primaryChar: Character;
+  now: Date;
+  extraActivationContext?: string;
+}): Promise<EncounterAssemblerResolved | null> {
+  const { candidate, primaryChar, now, extraActivationContext } = params;
+  const isRealChar = !primaryChar.id.startsWith("__");
+
   const bindings = loadBindingConfig();
   const apiConfigs = loadApiConfigs();
   const presets = loadPresets();
   const allWorldBooks = loadWorldBooks();
   const allRegexes = loadRegexes();
 
-  const slot = resolveBinding(bindings, candidate.primaryCharacterId, "facing");
+  const slot = resolveBinding(bindings, isRealChar ? primaryChar.id : undefined, "facing");
   const apiConfig = (slot.apiConfigId
     ? apiConfigs.find(a => a.id === slot.apiConfigId) ?? null
     : null) ?? apiConfigs[0] ?? null;
@@ -679,171 +713,84 @@ function resolveEncounterBindingBundle(candidate: WorldEncounterCandidate): Enco
     ?? presets.find(p => p.builtIn)
     ?? null;
 
-  const wbIds = slot.worldBookIds ?? [];
-  const worldBooks = wbIds.length > 0
-    ? allWorldBooks.filter(wb => wbIds.includes(wb.id))
-    : [];
+  const worldBooks = (slot.worldBookIds ?? [])
+    .map(id => allWorldBooks.find(wb => wb.id === id))
+    .filter(Boolean) as WorldBookConfig[];
 
-  const regexIds = slot.regexIds ?? [];
-  const regexes = regexIds.length > 0
-    ? allRegexes.filter(r => regexIds.includes(r.id))
-    : [];
+  const regexes = (slot.regexIds ?? [])
+    .map(id => allRegexes.find(r => r.id === id))
+    .filter(Boolean) as RegexConfig[];
 
   // 严格多用户隔离：用户参与的偶遇认当前操作用户；纯角色/NPC 后台偶遇只认主角显式绑定用户（绝不走 APP/全局兜底）
   const userIdentity = candidate.includesUser
     ? getActiveUserIdentity()
-    : (candidate.primaryCharacterId ? resolveCharacterBoundUserIdentity(candidate.primaryCharacterId) : null);
+    : (isRealChar ? resolveStrictCharacterBoundUserIdentity(primaryChar.id, "facing") : null);
+  const userName = userIdentity?.name?.trim() || "你";
+  const targetUserId = userIdentity?.id ? makeUserEntityId(userIdentity.id) : null;
+
+  let coreMemories = "";
+  let longTermMemories = "";
+  let recentBlocks: import("./short-term-assembler").RecentBlock[] = [];
+  let unifiedRecentItems: import("./short-term-assembler").UnifiedRecentItem[] = [];
+  let combinedActivationContext = extraActivationContext || "";
+  let scheduleSummary = "";
+  let currentSchedule = "";
+
+  if (isRealChar) {
+    const memConfig = loadMemoryConfig();
+    const prepared = prepareShortTermContext(primaryChar.id, "facing", {
+      history: [],
+      ...(targetUserId ? { targetUserId } : {}),
+    });
+    recentBlocks = prepared.recentBlocks;
+    unifiedRecentItems = prepared.unifiedRecentItems;
+    combinedActivationContext = [extraActivationContext, prepared.wbActivationContext]
+      .filter(Boolean)
+      .join("\n");
+
+    const [coreResults, longResults] = await Promise.all([
+      retrieveCoreMemoriesForPrompt(primaryChar.id, memConfig, { targetUserId }).catch(() => []),
+      retrieveMemoriesForPrompt(primaryChar.id, combinedActivationContext, memConfig, { targetUserId }).catch(() => []),
+      // 预热栖所布局缓存，确保 assemblePromptPayload 同步展开 dwellingContext Marker 时不漏空
+      loadDwellingLayout(primaryChar.id).catch(() => null),
+    ]);
+    coreMemories = formatCoreMemories(coreResults);
+    longTermMemories = formatLongTermMemories(longResults);
+    scheduleSummary = buildCalendarScheduleMarker("character", primaryChar.id, getWeekStartIso(now));
+    currentSchedule = buildEffectiveCurrentScheduleText(primaryChar.id, now);
+  }
+
+  const llmMessages = assemblePromptPayload({
+    character: primaryChar,
+    history: [],
+    preset,
+    worldBooks,
+    regexes,
+    userIdentity,
+    targetUserId,
+    appId: "facing",
+    appTags: ENCOUNTER_APP_TAGS,
+    scheduleSummary,
+    currentSchedule,
+    coreMemories,
+    longTermMemories,
+    worldBookActivationContext: combinedActivationContext || undefined,
+    recentBlocks,
+    unifiedRecentItems,
+    customStickerNames: isRealChar ? getCustomStickerNames(primaryChar.id) : "",
+    customStickerExample: isRealChar ? getCustomStickerExample(primaryChar.id) : "",
+  } as AssemblerInput);
 
   return {
     apiConfig,
     imageConfigId: slot.imageConfigId,
     preset,
-    worldBooks,
     regexes,
     userIdentity,
+    userName,
+    primaryChar,
+    llmMessages,
   };
-}
-
-/**
- * 按标准 matchesActiveTags 逻辑完整提取面对面绑定预设提示词（不做黑名单拦截与硬字数截断）：
- * 1. scopedInstructions：完整保留命中 ["facing"] 与 ["facing", "world_encounter"] 的显式标签条目；
- * 2. universalGuidance：完整保留无标签全通用条目（含基础人设、用户设定、记忆与文风约束等）；
- * 最终 JSON 输出结构由 userPrompt 末尾的硬性 JSON 协议兜底保护。
- */
-function extractEncounterPresetSections(
-  preset: PresetConfig | null,
-  macroEngine: MacroEngine,
-): { scopedInstructions: string; universalGuidance: string } {
-  if (!preset || !Array.isArray(preset.prompts) || preset.prompts.length === 0) {
-    return { scopedInstructions: "", universalGuidance: "" };
-  }
-  const promptById = new Map(preset.prompts.map(p => [p.identifier, p]));
-  const orderedEntries = Array.isArray(preset.prompt_order) && preset.prompt_order.length > 0
-    ? preset.prompt_order
-    : preset.prompts.map(p => ({ identifier: p.identifier, enabled: p.enabled !== false }));
-
-  const scopedChunks: string[] = [];
-  const universalChunks: string[] = [];
-
-  for (const orderEntry of orderedEntries) {
-    if (orderEntry.enabled === false) continue;
-    const p = promptById.get(orderEntry.identifier);
-    if (!p || p.marker || p.enabled === false) continue;
-
-    const entryTags = getPromptTags(p);
-    // 标准 matchesActiveTags：无标签全通用条目 + 显式命中 ["facing"] / ["facing", "world_encounter"] 均完整放行
-    if (!matchesActiveTags(entryTags, ENCOUNTER_APP_TAGS)) continue;
-
-    const expanded = postProcessTrim(macroEngine.expand(p.content || "")).replace(/\n{3,}/g, "\n\n").trim();
-    if (!expanded) continue;
-
-    if (entryTags.length > 0) {
-      scopedChunks.push(expanded);
-    } else {
-      universalChunks.push(expanded);
-    }
-  }
-
-  return {
-    scopedInstructions: scopedChunks.join("\n\n").trim(),
-    universalGuidance: universalChunks.join("\n\n").trim(),
-  };
-}
-
-/** 按多用户隔离规则紧凑提取主角核心记忆、长期记忆与面对面近期记忆（严控 Token） */
-async function extractCompactEncounterMemoryContext(
-  characterId: string | undefined,
-  activationText: string,
-  targetUserId: string | null,
-  maxChars = 750,
-): Promise<string> {
-  if (!characterId) return "";
-  try {
-    const memConfig = loadMemoryConfig();
-    const prepared = prepareShortTermContext(characterId, "facing", {
-      history: [],
-      ...(targetUserId ? { targetUserId } : {}),
-    });
-    const [coreRes, longRes] = await Promise.all([
-      retrieveCoreMemoriesForPrompt(characterId, memConfig, { targetUserId }).catch(() => []),
-      retrieveMemoriesForPrompt(characterId, [activationText, prepared.wbActivationContext].filter(Boolean).join("\n"), memConfig, { targetUserId }).catch(() => []),
-    ]);
-    const coreText = formatCoreMemories(coreRes).trim();
-    const longText = formatLongTermMemories(longRes).trim();
-    const shortEvents = (prepared.unifiedRecentItems ?? [])
-      .filter((item): item is Extract<typeof item, { kind: "event" }> => item.kind === "event" && Boolean(item.text?.trim()))
-      .slice(-4)
-      .map(item => item.text.replace(/\s+/g, " ").trim().slice(0, 100));
-
-    const parts: string[] = [];
-    if (coreText) parts.push(`核心记忆：${coreText.replace(/\s+/g, " ").slice(0, 260)}`);
-    if (longText) parts.push(`相关长期记忆：${longText.replace(/\s+/g, " ").slice(0, 280)}`);
-    if (shortEvents.length > 0) parts.push(`近期动态：${shortEvents.join("；").slice(0, 220)}`);
-    const merged = parts.join("\n").trim();
-    return merged.length > maxChars ? `${merged.slice(0, maxChars - 1)}…` : merged;
-  } catch {
-    return "";
-  }
-}
-
-/** 按在场人物、地点与情境关键词，从绑定世界书中紧凑激活相关设定（严控 token） */
-function extractCompactWorldBookContext(
-  worldBooks: WorldBookConfig[],
-  activationText: string,
-  macroEngine: MacroEngine,
-  maxChars = 800,
-): string {
-  if (!worldBooks.length) return "";
-  const lowerAct = activationText.toLowerCase();
-  const matchedEntries: Array<{ order: number; text: string }> = [];
-  const seen = new Set<string>();
-
-  for (const wb of worldBooks) {
-    for (const entry of wb.entries ?? []) {
-      if (entry.disable || !entry.content?.trim()) continue;
-      let hit = Boolean(entry.constant);
-      if (!hit && entry.key?.trim()) {
-        const keys = entry.key.split(/[,，]/).map(k => k.trim()).filter(Boolean);
-        for (const key of keys) {
-          if (entry.use_regex) {
-            try {
-              if (new RegExp(key, "i").test(activationText)) {
-                hit = true;
-                break;
-              }
-            } catch {
-              // ignore invalid regex
-            }
-          } else if (lowerAct.includes(key.toLowerCase())) {
-            hit = true;
-            break;
-          }
-        }
-      }
-      if (!hit) continue;
-      const expanded = postProcessTrim(macroEngine.expand(entry.content)).replace(/\s+/g, " ").trim();
-      if (!expanded || seen.has(expanded)) continue;
-      seen.add(expanded);
-      matchedEntries.push({
-        order: Number(entry.insertion_order) || 100,
-        text: expanded.slice(0, 220),
-      });
-    }
-  }
-
-  matchedEntries.sort((a, b) => a.order - b.order);
-  const lines: string[] = [];
-  let used = 0;
-  for (const item of matchedEntries) {
-    if (used + item.text.length > maxChars) {
-      const left = maxChars - used;
-      if (left > 50) lines.push(`- ${item.text.slice(0, left - 3)}…`);
-      break;
-    }
-    lines.push(`- ${item.text}`);
-    used += item.text.length + 3;
-  }
-  return lines.join("\n");
 }
 
 /** 构造在场人物之间的真实关系说明（读取关系网 + 同居状态，彻底消除“恋人写成客气邻居”的 OOC） */
@@ -942,24 +889,45 @@ async function generateAndApplyEncounter(
   candidate: WorldEncounterCandidate,
   now: Date,
 ): Promise<WorldEncounterCard | null> {
-  const bundle = resolveEncounterBindingBundle(candidate);
-  if (!bundle) return null;
-
   const chars = loadCharacters();
   const charById = new Map(chars.map(c => [c.id, c]));
-  const primaryChar = candidate.primaryCharacterId ? charById.get(candidate.primaryCharacterId) : charById.get(candidate.actorIds[0]);
-  const userName = bundle.userIdentity?.name?.trim() || "你";
-  const targetUserId = bundle.userIdentity?.id ? makeUserEntityId(bundle.userIdentity.id) : null;
-  const macroEngine = new MacroEngine(primaryChar?.name || candidate.actorNames[0] || "角色", userName);
-  if (primaryChar) {
-    macroEngine.description = primaryChar.persona ?? "";
-    macroEngine.personality = primaryChar.personality ?? "";
-  }
-  if (bundle.userIdentity?.bio) {
-    macroEngine.persona = bundle.userIdentity.bio;
+  const primaryChar = (candidate.primaryCharacterId ? charById.get(candidate.primaryCharacterId) : undefined)
+    ?? charById.get(candidate.actorIds[0])
+    ?? buildSyntheticEncounterCharacter(candidate);
+  const isRealChar = !primaryChar.id.startsWith("__");
+
+  // 先按严格多用户隔离解析用户身份，供在场关系与世界书/记忆激活关键词复用
+  const previewUserIdentity = candidate.includesUser
+    ? getActiveUserIdentity()
+    : (isRealChar ? resolveStrictCharacterBoundUserIdentity(primaryChar.id, "facing") : null);
+  const relationshipContext = buildEncounterRelationshipContext(candidate, charById, previewUserIdentity, now);
+  const activationText = [
+    candidate.placeName,
+    candidate.actorNames.join(" "),
+    candidate.contextSummary,
+    relationshipContext,
+  ].filter(Boolean).join("\n");
+
+  const assembled = await resolveEncounterAssemblerPayload({
+    candidate,
+    primaryChar,
+    now,
+    extraActivationContext: activationText,
+  });
+  if (!assembled) return null;
+
+  const userName = assembled.userName;
+  const macroEngine = new MacroEngine(primaryChar.name, userName);
+  macroEngine.description = primaryChar.persona ?? "";
+  macroEngine.personality = primaryChar.personality ?? "";
+  if (assembled.userIdentity?.bio) {
+    macroEngine.persona = assembled.userIdentity.bio;
   }
 
-  const actorProfiles = candidate.actorIds
+  // 主角完整人设已由标准 Marker（charDescription / charPersonality / personaDescription）展开，
+  // 这里补充在场其余人物（同行角色/NPC）的精简人设与 ID，避免多人偶遇时配角缺失
+  const otherActorProfiles = candidate.actorIds
+    .filter(id => id !== primaryChar.id)
     .map(id => {
       const c = charById.get(id);
       if (!c) return "";
@@ -977,50 +945,33 @@ async function generateAndApplyEncounter(
     .filter(Boolean)
     .join("\n");
 
-  const userProfileLine = candidate.includesUser && bundle.userIdentity
-    ? [
-      bundle.userIdentity.name?.trim(),
-      bundle.userIdentity.gender,
-      bundle.userIdentity.occupation,
-      bundle.userIdentity.bio?.trim()?.slice(0, 80),
-    ].filter(Boolean).join(" / ").slice(0, 130)
-    : "";
-
-  const relationshipContext = buildEncounterRelationshipContext(candidate, charById, bundle.userIdentity, now);
-  const { scopedInstructions, universalGuidance } = extractEncounterPresetSections(bundle.preset, macroEngine);
-  const activationText = [
-    candidate.placeName,
-    candidate.actorNames.join(" "),
-    candidate.contextSummary,
-    relationshipContext,
-  ].filter(Boolean).join("\n");
-  const worldBookContext = extractCompactWorldBookContext(bundle.worldBooks, activationText, macroEngine, 800);
-  const memoryContext = await extractCompactEncounterMemoryContext(
-    candidate.primaryCharacterId,
-    activationText,
-    targetUserId,
-    750,
-  );
-
-  const systemSections = [
-    universalGuidance ? `【绑定预设通用配置与文风约束（输出格式仍严格服从下方 JSON 协议）】\n${universalGuidance}` : "",
-    scopedInstructions || `你是世界事件微剧情编剧，正在为「${candidate.placeName}」的一次自然相遇撰写偶遇事件卡（90~170字）。必须严格遵守在场人物的真实关系、人设与说话风格。`,
-    memoryContext ? `【角色相关记忆摘录】\n${memoryContext}` : "",
-    worldBookContext ? `【相关世界书设定】\n${worldBookContext}` : "",
-  ].filter(Boolean).join("\n\n");
+  const actorIdHints = candidate.actorIds
+    .map(id => {
+      const c = charById.get(id);
+      return c ? `${c.name}(id=${c.id}${candidate.npcIds.includes(id) ? ", NPC" : ""})` : id;
+    })
+    .join("、");
 
   const userPrompt = [
     `【时间】${now.toLocaleString("zh-CN")}`,
     `【地点】${candidate.placeName}`,
-    `【在场人物】${candidate.actorNames.join("、")}`,
+    `【在场人物】${candidate.actorNames.join("、")}${actorIdHints ? `（角色ID对照：${actorIdHints}）` : ""}`,
     `【当前情境】${candidate.contextSummary}`,
-    relationshipContext ? `【人物真实关系（严禁 OOC）】\n${relationshipContext}` : "",
-    userProfileLine ? `【用户身份】${userProfileLine}` : "",
-    actorProfiles ? `【在场人物人设与说话风格】\n${actorProfiles}` : "",
+    relationshipContext ? `【在场人物真实关系补充（严禁 OOC）】\n${relationshipContext}` : "",
+    otherActorProfiles ? `【其余在场人物人设与说话风格】\n${otherActorProfiles}` : "",
     // 最精简 JSON 结构防崩兜底：即使预设条目被关闭或改写，依然保证可解析的单层 JSON
     `【硬性 JSON 输出协议】严禁输出额外解释或标签，只输出严格合法 JSON（无触发的可选提议填 null；scheduleProposal.durationMinutes 限 10~30，worldEvent.intensity 限 1~3，moneyProposal.amount 限 1~500，moodProposal 增量限 -15~15）：`,
     `{"title":"4~14字标题","storyText":"90~170字偶遇片段","scheduleProposal":null,"worldEvent":null,"moneyProposal":null,"moodProposal":null}`,
   ].filter(Boolean).join("\n");
+
+  const messages: LLMMessage[] = [
+    ...assembled.llmMessages,
+    {
+      role: "user",
+      content: userPrompt,
+      _debugMeta: { marker: "world_encounter_trigger" },
+    },
+  ];
 
   let rawText = "";
   try {
@@ -1029,14 +980,11 @@ async function generateAndApplyEncounter(
       quotaKind: "other",
       label: `story_encounter:${candidate.placeName}`,
       run: () => sendLLMRequest(
-        bundle.apiConfig,
-        bundle.preset,
-        [
-          { role: "system", content: systemSections },
-          { role: "user", content: userPrompt },
-        ],
+        assembled.apiConfig,
+        assembled.preset,
+        messages,
         [],
-        { characterName: primaryChar?.name || "世界偶遇", userName },
+        { characterName: primaryChar.name || "世界偶遇", userName },
         { appId: "facing", appTags: ENCOUNTER_APP_TAGS, skipOutputRegex: true },
       ),
     });
@@ -1050,9 +998,9 @@ async function generateAndApplyEncounter(
   const parsed = extractJsonObject(rawText) as RawStoryEncounterAiOutput | null;
   const title = String(parsed?.title || "").trim().slice(0, 24);
   let storyText = String(parsed?.storyText || "").trim();
-  if (storyText && bundle.regexes.length > 0) {
+  if (storyText && assembled.regexes.length > 0) {
     try {
-      const processed = applyOutputRegex(storyText, bundle.regexes, {
+      const processed = applyOutputRegex(storyText, assembled.regexes, {
         macroEngine,
         activeTags: ENCOUNTER_APP_TAGS,
       }).trim();
