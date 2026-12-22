@@ -63,6 +63,25 @@ export type BankProfileCold = {
 
 export type BankCardTier = "standard" | "platinum" | "black";
 
+/** 单张银行卡紧凑流水（每卡最多保留 15 条，守住 fin:<id> 6KB 红线） */
+export type BankCardLedgerEntry = {
+  id: string;
+  /** ISO 时间戳 */
+  t: string;
+  /** 方向：in=入账，out=支出 */
+  d: "in" | "out";
+  /** 正整数金额（元） */
+  a: number;
+  /** 用途/商户备注 */
+  n: string;
+  /** 分类 */
+  c: string;
+  /** 变动后该卡活期余额（元） */
+  bal: number;
+  /** 可选副卡标记（如 "副卡·张三"） */
+  card?: string;
+};
+
 /** 银行卡（活期余额直接归属每张卡，银行活期总额恒为各卡之和；支持普通卡与私房卡可见级别） */
 export type BankCardItem = {
   id: string;
@@ -93,6 +112,8 @@ export type BankCardItem = {
   passwordHint?: string;
   isPrimary?: boolean;
   createdAt: string;
+  /** 该银行卡近期流水（最多保留 15 条，新在前） */
+  recentEntries?: BankCardLedgerEntry[];
 };
 
 export type ContractKind = "demand" | "term" | "loan" | "iou";

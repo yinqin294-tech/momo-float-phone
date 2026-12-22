@@ -109,11 +109,53 @@ export type BankCardTransferRefundFn = (params: {
   txId: string;
 }) => { ok: boolean; refundedToBankCard: boolean; cardLabel?: string };
 
+export type BankCardDirectSpendFn = (params: {
+  accountId: string;
+  cardId?: string;
+  amount: number;
+  title: string;
+  category?: string;
+  cardTag?: string;
+  txId?: string;
+}) => {
+  ok: boolean;
+  error?: string;
+  cardId?: string;
+  cardLabel?: string;
+  balanceAfter?: number;
+};
+
+export type AccountSpendableBankSummaryFn = (
+  accountId: string,
+) => {
+  spendableBankBalance: number;
+  cards: Array<{ id: string; label: string; tail: string; balance: number }>;
+};
+
+export type SubCardFallbackPayFn = (params: {
+  actorAccountId: string;
+  amount: number;
+  title: string;
+  category?: string;
+  giftName?: string;
+  subCardOwnerAccountId?: string;
+  subCardId?: string;
+  activeUserAccountId?: string;
+}) => {
+  ok: boolean;
+  error?: string;
+  entry?: AccountLedgerEntry;
+  cashAfter?: number;
+};
+
 let financeRefResolver: FinanceRefValueResolver | null = null;
 let financeExtraResolver: FinanceAccountExtraAssetsResolver | null = null;
 let financeDemandAutoCover: FinanceDemandAutoCoverFn | null = null;
 let financeLazySettler: FinanceLazySettlerFn | null = null;
 let bankCardTransferRefundHook: BankCardTransferRefundFn | null = null;
+let bankCardDirectSpendHook: BankCardDirectSpendFn | null = null;
+let spendableBankSummaryHook: AccountSpendableBankSummaryFn | null = null;
+let subCardFallbackPayHook: SubCardFallbackPayFn | null = null;
 const activeFinanceSettleIds = new Set<string>();
 
 export function registerFinanceValuators(
@@ -163,6 +205,80 @@ export function tryRefundBankCardTransfer(params: {
     return bankCardTransferRefundHook(params);
   } catch {
     return { ok: false, refundedToBankCard: false };
+  }
+}
+
+export function registerBankCardDirectSpendHook(fn: BankCardDirectSpendFn): void {
+  bankCardDirectSpendHook = fn;
+}
+
+export function tryDebitBankCardForSpend(params: {
+  accountId: string;
+  cardId?: string;
+  amount: number;
+  title: string;
+  category?: string;
+  cardTag?: string;
+  txId?: string;
+}): {
+  ok: boolean;
+  error?: string;
+  cardId?: string;
+  cardLabel?: string;
+  balanceAfter?: number;
+} {
+  if (!bankCardDirectSpendHook || params.amount <= 0) {
+    return { ok: false, error: "银行卡扣款服务暂不可用。" };
+  }
+  try {
+    return bankCardDirectSpendHook(params);
+  } catch {
+    return { ok: false, error: "银行卡扣款执行异常。" };
+  }
+}
+
+export function registerSpendableBankSummaryHook(fn: AccountSpendableBankSummaryFn): void {
+  spendableBankSummaryHook = fn;
+}
+
+export function getSpendableBankSummary(accountId: string): {
+  spendableBankBalance: number;
+  cards: Array<{ id: string; label: string; tail: string; balance: number }>;
+} {
+  if (!spendableBankSummaryHook) return { spendableBankBalance: 0, cards: [] };
+  try {
+    return spendableBankSummaryHook(accountId);
+  } catch {
+    return { spendableBankBalance: 0, cards: [] };
+  }
+}
+
+export function registerSubCardFallbackPayHook(fn: SubCardFallbackPayFn): void {
+  subCardFallbackPayHook = fn;
+}
+
+export function tryPayBySubCardFallback(params: {
+  actorAccountId: string;
+  amount: number;
+  title: string;
+  category?: string;
+  giftName?: string;
+  subCardOwnerAccountId?: string;
+  subCardId?: string;
+  activeUserAccountId?: string;
+}): {
+  ok: boolean;
+  error?: string;
+  entry?: AccountLedgerEntry;
+  cashAfter?: number;
+} {
+  if (!subCardFallbackPayHook || params.amount <= 0) {
+    return { ok: false, error: "无可用副卡。" };
+  }
+  try {
+    return subCardFallbackPayHook(params);
+  } catch {
+    return { ok: false, error: "副卡支付异常。" };
   }
 }
 
@@ -255,6 +371,9 @@ function compactLedgerEntry(entry: AccountLedgerEntry): AccountLedgerEntry {
     n: (entry.n || "流水").slice(0, 28),
     ...(entry.src ? { src: entry.src } : {}),
     ...(entry.card ? { card: entry.card.slice(0, 16) } : {}),
+    ...(entry.bankCardId ? { bankCardId: entry.bankCardId.slice(0, 32) } : {}),
+    ...(typeof entry.bal === "number" && Number.isFinite(entry.bal) ? { bal: Math.max(0, Math.round(entry.bal)) } : {}),
+    ...(entry.subCardDirection ? { subCardDirection: entry.subCardDirection } : {}),
     ...(entry.txId ? { txId: entry.txId.slice(0, 24) } : {}),
     ...(entry.gift ? { gift: entry.gift.slice(0, 20) } : {}),
     ...(entry.cp ? { cp: entry.cp.slice(0, 40) } : {}),

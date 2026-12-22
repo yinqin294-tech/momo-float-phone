@@ -919,9 +919,11 @@ export async function splitAndSaveAIMessages(
                 validateAndApplyAiProposal({
                     kind: "spend",
                     charAccountId: charAcctId,
+                    targetUserAccountId: targetUserAcctId,
                     amount: prop.amount,
                     title: prop.title,
                     category: prop.category,
+                    ...(prop.paymentHint ? { paymentHint: prop.paymentHint } : {}),
                 });
             } else if (prop.kind === "propose_subcard") {
                 const res = validateAndApplyAiProposal({
@@ -986,6 +988,8 @@ export async function splitAndSaveAIMessages(
                     characterId: ctx.contactId,
                     productName: prop.productName,
                     amount: prop.amount,
+                    targetUserAccountId: targetUserAcctId,
+                    ...(prop.paymentHint ? { paymentHint: prop.paymentHint } : {}),
                 });
                 if (buyRes.ok && buyRes.order) {
                     hooks?.onToast?.(`🛍️ ${charN}下单购买了「${prop.productName}」`);

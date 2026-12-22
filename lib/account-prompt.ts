@@ -8,15 +8,19 @@ import {
   resolveEffectiveUserAccountId,
 } from "./account-storage";
 import { getAccountLifeEffectSummary, settleAccountLazily } from "./account-settlement";
-import { doesSubCardBelongToHolder, isSubCardInactive } from "./account-transactions";
+import {
+  doesSubCardBelongToHolder,
+  getSpendableAssetsSnapshot,
+  isSubCardInactive,
+} from "./account-transactions";
 import { getCharAccountId, USER_ACCOUNT_ID, type AccountHotState } from "./account-types";
 import { getActiveUserEntityId } from "./chat-scope-storage";
 import { extractRawUserId, makeUserEntityId } from "./entity-id";
 import { settleFinanceLazily } from "./finance-bank-engine";
 import {
-  computeAccountDemandTotal,
   computeAccountLiabilities,
   computeAccountTermTotal,
+  computeSpendableBankDemandTotal,
   loadCompanyRegistry,
   loadStockMarket,
 } from "./finance-storage";
@@ -69,13 +73,14 @@ function sanitizePromptSecrets(text: string): string {
     .replace(/(?:密码|pin)[：:\s]*\d{4,6}/gi, "密码****");
 }
 
-function buildFinanceBriefParts(accountId: string, fin: AccountFinanceHot): string[] {
+function buildFinanceBriefParts(accountId: string, fin: AccountFinanceHot, options?: { skipDemand?: boolean }): string[] {
   const parts: string[] = [];
-  const demandTotal = computeAccountDemandTotal(fin);
+  // 严格保护私房卡：仅统计非私房活期，绝不把未公开私房卡余额混入提示词
+  const demandTotal = computeSpendableBankDemandTotal(fin);
   const termTotal = computeAccountTermTotal(fin);
-  const totalDeposit = demandTotal + termTotal;
+  const totalDeposit = (options?.skipDemand ? 0 : demandTotal) + termTotal;
   if (totalDeposit > 0) {
-    parts.push(`存款${formatFuzzyAmount(totalDeposit)}`);
+    parts.push(options?.skipDemand ? `定期${formatFuzzyAmount(termTotal)}` : `存款${formatFuzzyAmount(totalDeposit)}`);
   }
 
   const liabilities = computeAccountLiabilities(fin);
@@ -176,7 +181,7 @@ function buildRecentFinanceEventNote(
 function buildOneAccountLine(
   accountId: string,
   rolePrefix: string,
-  options?: { includeSecurityHint?: boolean },
+  options?: { includeSecurityHint?: boolean; includeSpendableCards?: boolean; activeUserAccountId?: string | null },
 ): { line: string; hot: AccountHotState; fin: AccountFinanceHot } {
   const hot = settleAccountLazily(accountId);
   const fin = settleFinanceLazily(accountId);
@@ -186,12 +191,32 @@ function buildOneAccountLine(
 
   const parts: string[] = [];
   parts.push(`${tierShort}`);
-  parts.push(`现金${formatFuzzyAmount(hot.cash)}`);
+  if (options?.includeSpendableCards) {
+    const snap = getSpendableAssetsSnapshot(accountId, options.activeUserAccountId ?? null);
+    parts.push(`零钱${formatFuzzyAmount(snap.walletCash)}`);
+    if (snap.bankTotal > 0 && snap.bankCards.length > 0) {
+      const cardBrief = snap.bankCards
+        .slice(0, 2)
+        .map(c => `${c.label.slice(0, 6)}${formatFuzzyAmount(c.balance)}`)
+        .join("/");
+      parts.push(`银行卡${formatFuzzyAmount(snap.bankTotal)}(${cardBrief})`);
+    }
+    if (snap.subCardTotal > 0 && snap.subCards.length > 0) {
+      const subBrief = snap.subCards
+        .slice(0, 2)
+        .map(s => `${s.ownerName.slice(0, 5)}余${formatFuzzyAmount(s.remainingMonthly)}`)
+        .join("/");
+      parts.push(`可用副卡${formatFuzzyAmount(snap.subCardTotal)}(${subBrief})`);
+    }
+    parts.push(`总可用${formatFuzzyAmount(snap.totalSpendable)}`);
+  } else {
+    parts.push(`现金${formatFuzzyAmount(hot.cash)}`);
+  }
   if (netInfo.netAssets > hot.cash * 1.35) {
     parts.push(`净资产${formatFuzzyAmount(netInfo.netAssets)}`);
   }
 
-  parts.push(...buildFinanceBriefParts(accountId, fin));
+  parts.push(...buildFinanceBriefParts(accountId, fin, { skipDemand: Boolean(options?.includeSpendableCards) }));
   parts.push(buildMealBrief(hot));
 
   if (life.hasWaterOrPowerCut) {
@@ -255,7 +280,11 @@ export function buildAccountPromptContext(
 
     const charAccountId = getCharAccountId(characterId);
     const charLabel = `${(characterName || "角色").slice(0, 4)}经济`;
-    const charRes = buildOneAccountLine(charAccountId, charLabel, { includeSecurityHint: true });
+    const charRes = buildOneAccountLine(charAccountId, charLabel, {
+      includeSecurityHint: true,
+      includeSpendableCards: true,
+      activeUserAccountId: effectiveUserAccountId,
+    });
 
     // 1. 优先构建事件段（事件段优先于一行状态）
     const shopEvent = buildShopEventPromptNote(characterId, effectiveUserAccountId);
@@ -274,9 +303,10 @@ export function buildAccountPromptContext(
     const intelLine = intelRaw ? truncateSmart(intelRaw, 110) : null;
 
     const hasShopContext = Boolean(shopEventLine) || /包裹|待评|大促|近购/.test(userRes.line) || /包裹|待评|大促|近购/.test(charRes.line);
+    const payGuideLine = "支付规则：零钱不足或大额消费可直接刷银行卡或可用副卡（勿因零钱为0就以为没钱），[账户花销:额:事由:分类:银行卡/副卡]可指定方式。";
     const ruleLine = hasShopContext
-      ? "规则：快递/礼物/大促为事实，保密惊喜禁剧透；指令[网购:名:额][网购送礼:名:额:语][帮我付:名:额:语][取消订单:名][申请退款:名:因][分享商品:名]由代码校验。"
-      : null;
+      ? `${payGuideLine}快递/礼物/大促为事实，保密惊喜禁剧透；指令[网购:名:额][网购送礼:名:额:语][帮我付:名:额:语][取消订单:名][申请退款:名:因][分享商品:名]由代码校验。`
+      : payGuideLine;
 
     const priorityBlocks: string[] = [];
     if (worldDynamicsLine) priorityBlocks.push(worldDynamicsLine);
@@ -286,13 +316,15 @@ export function buildAccountPromptContext(
     if (ruleLine) priorityBlocks.push(ruleLine);
 
     const priorityChars = priorityBlocks.reduce((s, b) => s + b.length + 1, 0);
-    const remainingForLines = Math.max(80, totalBudget - priorityChars);
-    const perLineBudget = Math.max(40, Math.floor((remainingForLines - 2) / 2));
+    const remainingForLines = Math.max(100, totalBudget - priorityChars);
+    // 角色行包含零钱+银行卡+副卡+总可用完整资产视野，优先分配 62% 行预算避免银行卡/副卡信息被截断
+    const charLineBudget = Math.max(70, Math.floor((remainingForLines - 2) * 0.62));
+    const userLineBudget = Math.max(36, remainingForLines - charLineBudget - 2);
 
     const finalLines = [
       ...priorityBlocks,
-      truncateSmart(charRes.line, perLineBudget),
-      truncateSmart(userRes.line, perLineBudget),
+      truncateSmart(charRes.line, charLineBudget),
+      truncateSmart(userRes.line, userLineBudget),
     ];
     return truncateSmart(sanitizePromptSecrets(finalLines.join("\n")), totalBudget);
   } catch {

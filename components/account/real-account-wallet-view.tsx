@@ -949,6 +949,9 @@ export function RealAccountWalletView({
             ) : (
               pageLedger.map((entry, idx) => {
                 const isOut = entry.d === "out";
+                const isHeldSubCard = entry.src === "subcard" && entry.subCardDirection === "held";
+                const isIssuedSubCard = entry.src === "subcard" && entry.subCardDirection === "issued";
+                const isBankCardSpend = Boolean(entry.bankCardId) && !isHeldSubCard;
                 return (
                   <div
                     key={entry.id}
@@ -959,30 +962,69 @@ export function RealAccountWalletView({
                     <div
                       className="w-8 h-8 rounded-2xl flex items-center justify-center shrink-0"
                       style={{
-                        background: isOut
-                          ? "color-mix(in srgb, var(--c-danger) 12%, var(--c-card))"
-                          : "color-mix(in srgb, var(--c-success) 12%, var(--c-card))",
-                        color: isOut ? "var(--c-danger)" : "var(--c-success)",
+                        background: isHeldSubCard
+                          ? "color-mix(in srgb, var(--c-icon-active) 14%, var(--c-card))"
+                          : isOut
+                            ? "color-mix(in srgb, var(--c-danger) 12%, var(--c-card))"
+                            : "color-mix(in srgb, var(--c-success) 12%, var(--c-card))",
+                        color: isHeldSubCard
+                          ? "var(--c-icon-active)"
+                          : isOut
+                            ? "var(--c-danger)"
+                            : "var(--c-success)",
                       }}
                     >
-                      {isOut ? <ArrowUpRight size={15} /> : <ArrowDownLeft size={15} />}
+                      {isHeldSubCard ? (
+                        <CreditCard size={15} />
+                      ) : isOut ? (
+                        <ArrowUpRight size={15} />
+                      ) : (
+                        <ArrowDownLeft size={15} />
+                      )}
                     </div>
                     <div className="flex-1 min-w-0">
-                      <div className="ts-13 font-semibold text-[var(--c-text-title)] truncate">{entry.n}</div>
+                      <div className="ts-13 font-semibold text-[var(--c-text-title)] truncate flex items-center gap-1.5">
+                        <span className="truncate">{entry.n}</span>
+                        {isHeldSubCard ? (
+                          <span className="ts-10 px-1.5 py-0.5 rounded-md bg-[var(--c-input)] text-[var(--c-icon-active)] font-semibold shrink-0">
+                            刷副卡·未扣零钱
+                          </span>
+                        ) : isIssuedSubCard ? (
+                          <span className="ts-10 px-1.5 py-0.5 rounded-md bg-[var(--c-input)] text-[var(--c-danger)] font-semibold shrink-0">
+                            副卡支出
+                          </span>
+                        ) : isBankCardSpend ? (
+                          <span className="ts-10 px-1.5 py-0.5 rounded-md bg-[var(--c-input)] text-[var(--c-text)] opacity-80 font-semibold shrink-0">
+                            银行卡
+                          </span>
+                        ) : null}
+                      </div>
                       <div className="ts-11 text-[var(--c-text)] opacity-60 truncate">
                         {formatShortTime(entry.t)} · {entry.c}
                         {entry.card ? ` · ${entry.card}` : ""}
+                        {typeof entry.bal === "number" ? ` · 卡余${formatCnyInt(entry.bal)}` : ""}
                         {entry.gift ? ` · 🎁${entry.gift}` : ""}
                       </div>
                     </div>
-                    <div
-                      className={`ts-14 font-bold shrink-0 ${
-                        isOut ? "text-[var(--c-danger)]" : "text-[var(--c-success)]"
-                      }`}
-                    >
-                      {entry.a === 0 && entry.gift
-                        ? "礼"
-                        : `${isOut ? "-" : "+"}${formatCnyInt(entry.a)}`}
+                    <div className="text-right shrink-0">
+                      <div
+                        className={`ts-14 font-bold ${
+                          isHeldSubCard
+                            ? "text-[var(--c-icon-active)]"
+                            : isOut
+                              ? "text-[var(--c-danger)]"
+                              : "text-[var(--c-success)]"
+                        }`}
+                      >
+                        {entry.a === 0 && entry.gift
+                          ? "礼"
+                          : isHeldSubCard
+                            ? formatCnyInt(entry.a)
+                            : `${isOut ? "-" : "+"}${formatCnyInt(entry.a)}`}
+                      </div>
+                      {isHeldSubCard ? (
+                        <div className="ts-10 opacity-60">主卡出账</div>
+                      ) : null}
                     </div>
                   </div>
                 );

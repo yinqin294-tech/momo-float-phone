@@ -15,7 +15,7 @@ import {
   seededRandom,
   toPositiveInt,
 } from "./account-storage";
-import { createUserPaymentRequest } from "./account-transactions";
+import { createUserPaymentRequest, getSpendableAssetsSnapshot } from "./account-transactions";
 import { getCharAccountId, USER_ACCOUNT_ID, type AccountHotState, type WealthTierTag } from "./account-types";
 import { loadCharacters } from "./character-storage";
 import { publishWorldEvent } from "./world-event-bus";
@@ -363,8 +363,8 @@ async function syncCharacterSchedulePurchases(characterId: string, hot: AccountH
     const productName = extractBoughtThingFromSchedule(item.title, item.detail);
     const ratio = 0.006 + seededRandom(`sched_price:${item.id}`) * 0.022;
     const estPrice = Math.max(15, Math.round(hot.estMonthlySpend * ratio));
-    const latestHot = loadAccountHot(charAcctId);
-    if (!latestHot || latestHot.cash < estPrice) continue;
+    const latestSnap = getSpendableAssetsSnapshot(charAcctId);
+    if (latestSnap.totalSpendable < estPrice) continue;
 
     // 2) 实体逛街 / 去商场 / 囤货 / 购买：均生成真实订单记录，实体逛街直接标为当场提货已签收，线上网购走物流时间线
     const isOfflineMallShop = SCHEDULE_OFFLINE_SHOP_RE.test(textAll) && !SCHEDULE_ONLINE_HINT_RE.test(textAll);
@@ -465,8 +465,9 @@ export async function settleCharShoppingLifeLazily(characterId: string, now: Dat
     const shouldShopToday = seededRandom(`char_habit_p:${characterId}:${todayIso}`) < 0.28;
 
     if (shouldShopToday) {
+      const spendableSnap = getSpendableAssetsSnapshot(charAcctId);
       const cache = loadShopCache();
-      const cachedProducts = Object.values(cache.products).filter(p => p.basePrice <= Math.floor(hot.cash * 0.18));
+      const cachedProducts = Object.values(cache.products).filter(p => p.basePrice <= Math.floor(spendableSnap.totalSpendable * 0.18));
       let orderItem: ShopOrderItem | null = null;
 
       // 优先从缓存池挑一件符合阶层价位的真实商品，否则从模板池按人设兴趣挑
@@ -488,7 +489,7 @@ export async function settleCharShoppingLifeLazily(characterId: string, now: Dat
         orderItem = buildOrderItemFromTemplate(tpl, price);
       }
 
-      if (orderItem && hot.cash >= orderItem.unitPrice + 20) {
+      if (orderItem && spendableSnap.totalSpendable >= orderItem.unitPrice + 20) {
         const proxyInfo = findProxyBuyerInfo(charAcctId);
         const isWealthyProxy = Boolean(proxyInfo.proxyName) && (hot.tierTag === "wealthy" || hot.tierTag === "affluent");
         const addr = resolveDefaultCharAddress(characterId, isWealthyProxy ? proxyInfo.proxyName : undefined);
@@ -717,17 +718,24 @@ export function ensureCharShoppingShelfLazily(characterId: string): void {
 
 // ── 4. 聊天 AI 提议校验执行：char 自购、char 送用户神秘礼物、char 请求代付 ─────────────────────────────
 
-function checkCharShopProposalQuota(hot: AccountHotState, amount: number, todayIso: string): { ok: boolean; reason?: string } {
+function checkCharShopProposalQuota(
+  hot: AccountHotState,
+  amount: number,
+  todayIso: string,
+  activeUserAccountId?: string | null,
+): { ok: boolean; reason?: string } {
   if (amount <= 0) return { ok: false, reason: "金额非正整数" };
-  if (hot.cash < amount) return { ok: false, reason: "角色当前余额不足" };
+  const snap = getSpendableAssetsSnapshot(hot.id, activeUserAccountId ?? null);
+  const available = snap.totalSpendable;
+  if (available < amount) return { ok: false, reason: "角色当前可用资金（零钱/银行卡/副卡）不足" };
   const singleRatio = Math.min(1, Math.max(0.05, hot.settings.aiMaxSingleRatio || 0.2));
   const dailyRatio = Math.min(1, Math.max(singleRatio, hot.settings.aiDailyCapRatio || 0.4));
-  const maxSingle = Math.max(200, Math.floor(hot.cash * singleRatio));
+  const maxSingle = Math.max(200, Math.floor(available * singleRatio));
   if (amount > maxSingle) {
     return { ok: false, reason: `超过角色单笔网购提议上限（¥${maxSingle}）` };
   }
   const usedToday = hot.aiDailyProposal.date === todayIso ? hot.aiDailyProposal.total : 0;
-  const dailyCap = Math.max(400, Math.floor((hot.cash + usedToday) * dailyRatio));
+  const dailyCap = Math.max(400, Math.floor((available + usedToday) * dailyRatio));
   if (usedToday + amount > dailyCap) {
     return { ok: false, reason: "超过角色今日提议额度上限" };
   }
@@ -746,13 +754,16 @@ export async function executeCharShopBuyProposal(params: {
   characterId: string;
   productName: string;
   amount: number;
+  targetUserAccountId?: string;
+  paymentHint?: string;
 }): Promise<{ ok: boolean; order?: ShopOrder; reason?: string }> {
   const charAcctId = getCharAccountId(params.characterId);
   const hot = settleAccountLazily(charAcctId);
   const amt = toPositiveInt(params.amount);
   const todayIso = formatIsoDate(new Date());
+  const effectiveUserAcctId = params.targetUserAccountId ? resolveEffectiveUserAccountId(params.targetUserAccountId) : undefined;
 
-  const quota = checkCharShopProposalQuota(hot, amt, todayIso);
+  const quota = checkCharShopProposalQuota(hot, amt, todayIso, effectiveUserAcctId);
   if (!quota.ok) return { ok: false, reason: quota.reason };
 
   // 优先在缓存中匹配同名商品并校验库存，否则构造标准商品项
@@ -783,12 +794,24 @@ export async function executeCharShopBuyProposal(params: {
     orderItem = buildAdHocOrderItem({ productName: params.productName, unitPrice: amt });
   }
 
+  const hint = (params.paymentHint || "").trim();
+  const paymentMethod: "auto" | "wallet" | "bank_card" | "subcard" = /副卡|亲情卡|家族卡/.test(hint)
+    ? "subcard"
+    : /银行卡|储蓄卡|日常卡|黑卡|白金卡|刷卡/.test(hint)
+      ? "bank_card"
+      : /零钱|钱包|现金/.test(hint)
+        ? "wallet"
+        : "auto";
   const addr = resolveDefaultCharAddress(params.characterId);
   const res = await placeShopOrder({
     buyerAccountId: charAcctId,
     items: [orderItem],
     address: addr,
-    paymentChoice: { kind: "self" },
+    paymentChoice: {
+      kind: "self",
+      paymentMethod,
+      ...(effectiveUserAcctId ? { activeUserAccountId: effectiveUserAcctId } : {}),
+    },
   });
   if (!res.ok || !res.order) return { ok: false, reason: res.error || "下单失败" };
 
@@ -827,17 +850,18 @@ export async function executeCharGiftToUserProposal(params: {
   const charName = ch?.name || hot.ownerName || "对方";
   const todayIso = formatIsoDate(new Date());
 
-  // 若聊天原生 [礼物:商品名] 未带价格，按角色阶层月均支出推算合理正整数心意价
+  // 若聊天原生 [礼物:商品名] 未带价格，按角色阶层月均支出与总可用资金推算合理正整数心意价
+  const giftSpendable = getSpendableAssetsSnapshot(charAcctId, targetUserAcctId).totalSpendable;
   const fallbackPrice = Math.max(
     39,
     Math.min(
-      Math.floor(hot.cash * 0.12),
+      Math.max(39, Math.floor(giftSpendable * 0.12)),
       Math.round(hot.estMonthlySpend * (0.015 + seededRandom(`gift_p:${params.characterId}:${params.productName}`) * 0.035)),
     ),
   );
   const amt = params.amount && params.amount > 0 ? toPositiveInt(params.amount) : Math.max(1, fallbackPrice);
 
-  const quota = checkCharShopProposalQuota(hot, amt, todayIso);
+  const quota = checkCharShopProposalQuota(hot, amt, todayIso, targetUserAcctId);
   if (!quota.ok) return { ok: false, reason: quota.reason };
 
   const userAddrs = ensureShopAddresses(targetUserAcctId);
@@ -857,7 +881,7 @@ export async function executeCharGiftToUserProposal(params: {
     buyerAccountId: charAcctId,
     items: [orderItem],
     address: userAddr,
-    paymentChoice: { kind: "self" },
+    paymentChoice: { kind: "self", paymentMethod: "auto", activeUserAccountId: targetUserAcctId },
     isGift: true,
     giftNote: params.giftNote?.trim().slice(0, 80) || `${charName}为你准备的小惊喜`,
   });

@@ -982,6 +982,58 @@ export function FinanceBankTab({
                 <span className="font-semibold truncate max-w-[190px]">{detailCard.passwordHint || "未设置线索"}</span>
               </div>
             </div>
+            <div className="rounded-2xl bg-[var(--c-input)] p-3 flex flex-col gap-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="ts-12 font-bold text-[var(--c-text-title)]">近期卡账流水</span>
+                <span className="ts-10 opacity-60">最近 {(detailCard.recentEntries || []).length} 笔</span>
+              </div>
+              {(!detailCard.recentEntries || detailCard.recentEntries.length === 0) ? (
+                <div className="ts-11 opacity-55 text-center py-2">暂无该银行卡交易流水</div>
+              ) : (
+                <div className="flex flex-col gap-1.5 max-h-[210px] overflow-y-auto pr-0.5">
+                  {detailCard.recentEntries.map(item => {
+                    const isOut = item.d === "out";
+                    const timeText = (() => {
+                      const d = new Date(item.t);
+                      if (Number.isNaN(d.getTime())) return item.t.slice(5, 16).replace("T", " ");
+                      return d.toLocaleString("zh-CN", {
+                        month: "2-digit",
+                        day: "2-digit",
+                        hour: "2-digit",
+                        minute: "2-digit",
+                      });
+                    })();
+                    return (
+                      <div
+                        key={item.id}
+                        className="rounded-xl bg-[var(--c-card)] px-2.5 py-2 flex items-center justify-between gap-2 border border-[var(--c-card-border)]"
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="ts-12 font-semibold text-[var(--c-text-title)] truncate flex items-center gap-1">
+                            <span className="truncate">{item.n}</span>
+                            {item.card ? (
+                              <span className="ts-10 px-1.5 py-0.5 rounded-md bg-[var(--c-input)] text-[var(--c-icon-active)] shrink-0">
+                                {item.card}
+                              </span>
+                            ) : null}
+                          </div>
+                          <div className="ts-10 opacity-60 truncate mt-0.5">
+                            {timeText} · {item.c} · 余额 {formatCnyInt(item.bal)}
+                          </div>
+                        </div>
+                        <div
+                          className={`ts-12 font-bold shrink-0 ${
+                            isOut ? "text-[var(--c-danger)]" : "text-[var(--c-success)]"
+                          }`}
+                        >
+                          {isOut ? "-" : "+"}{formatCnyInt(item.a)}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
           </div>
         </div>
       ) : null}

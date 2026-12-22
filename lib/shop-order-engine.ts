@@ -625,8 +625,13 @@ export type PlaceShopOrderInput = {
   items: ShopOrderItem[];
   address: ShopAddress;
   paymentChoice:
-    | { kind: "self" }
-    | { kind: "subcard"; ownerAccountId: string; cardId: string; cardLabel: string };
+    | {
+        kind: "self";
+        paymentMethod?: "auto" | "wallet" | "bank_card" | "subcard";
+        bankCardId?: string;
+        activeUserAccountId?: string;
+      }
+    | { kind: "subcard"; ownerAccountId: string; cardId: string; cardLabel: string; activeUserAccountId?: string };
   discountAmount?: number;
   couponId?: string | null;
   flashSaleItemId?: string;
@@ -703,6 +708,7 @@ export async function placeShopOrder(
           title: `购物·${itemSummaryTitle}`,
           category: "shop",
           source: "subcard",
+          ...(input.paymentChoice.activeUserAccountId ? { activeUserAccountId: input.paymentChoice.activeUserAccountId } : {}),
           ...(input.isGift ? { giftName: first.productName.slice(0, 16) } : {}),
         });
     if (!payRes.ok) {
@@ -719,6 +725,9 @@ export async function placeShopOrder(
       title: input.isGift ? `礼物·${itemSummaryTitle}` : `购物·${itemSummaryTitle}`,
       category: input.isGift ? "礼物" : "shop",
       source: input.isGift ? "gift" : "pay",
+      ...(input.paymentChoice.paymentMethod ? { paymentMethod: input.paymentChoice.paymentMethod } : {}),
+      ...(input.paymentChoice.bankCardId ? { bankCardId: input.paymentChoice.bankCardId } : {}),
+      ...(input.paymentChoice.activeUserAccountId ? { activeUserAccountId: input.paymentChoice.activeUserAccountId } : {}),
       ...(input.isGift ? { giftName: first.productName.slice(0, 16) } : {}),
     });
     if (!payRes.ok) {

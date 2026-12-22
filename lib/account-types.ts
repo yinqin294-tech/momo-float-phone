@@ -172,8 +172,14 @@ export type AccountLedgerEntry = {
   /** 标题/备注 */
   n: string;
   src?: LedgerSource;
-  /** 副卡标注（如 "副卡·保姆"） */
+  /** 副卡标注（如 "副卡·保姆"）或银行卡简称 */
   card?: string;
+  /** 关联银行卡 ID（走银行卡直接消费/转账时记录） */
+  bankCardId?: string;
+  /** 变动后该银行卡活期余额（可选，用于银行卡流水展示） */
+  bal?: number;
+  /** 副卡流水方向：issued=他人刷我签发的副卡（扣我账）；held=我刷他人/NPC签发的副卡（未扣本人零钱） */
+  subCardDirection?: "issued" | "held";
   /** 关联交易 ID */
   txId?: string;
   /** 礼物商品名 */
@@ -444,6 +450,16 @@ export type AccountPayInput = {
   txId?: string;
   /** 消费属于餐饮外卖时，可自动触发 fed() 标记已吃不重复扣三餐 */
   mealSlot?: MealSlot;
+  /** 指定支付方式：auto=零钱→非私房银行卡→可用副卡智能兜底；wallet=仅钱包零钱；bank_card=银行卡；subcard=副卡 */
+  paymentMethod?: "auto" | "wallet" | "bank_card" | "subcard";
+  /** 指定扣款银行卡 ID（paymentMethod=bank_card 时生效，严禁自动动用私房卡） */
+  bankCardId?: string;
+  /** 指定副卡主账户 ID（paymentMethod=subcard 时可选） */
+  subCardOwnerAccountId?: string;
+  /** 指定副卡 ID（paymentMethod=subcard 时可选） */
+  subCardId?: string;
+  /** 当前会话/操作所属用户账户 ID（多用户隔离校验，防止跨用户读取或扣错其他用户的副卡） */
+  activeUserAccountId?: string;
 };
 
 export type AccountEarnInput = {

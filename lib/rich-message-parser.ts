@@ -58,6 +58,7 @@ export type ParsedAccountProposal =
         amount: number;
         title: string;
         category?: string;
+        paymentHint?: string;
     }
     | {
         kind: "propose_subcard";
@@ -99,6 +100,7 @@ export type ParsedAccountProposal =
         kind: "shop_buy";
         productName: string;
         amount: number;
+        paymentHint?: string;
     }
     | {
         kind: "shop_gift";
@@ -910,9 +912,13 @@ function parseAccountProposalControls(rawText: string): ParsedAccountProposal[] 
         const segs = match[1].split(/[：:|｜]/).map(s => s.trim()).filter(Boolean);
         const amount = parseIntPositive(segs[0]);
         const title = segs[1] || "日常花销";
-        const category = segs[2];
+        const seg2 = segs[2];
+        const seg3 = segs[3];
+        const isPayHint = (s?: string) => Boolean(s && /银行卡|储蓄卡|日常卡|黑卡|白金卡|副卡|亲情卡|家族卡|零钱|钱包|现金/.test(s));
+        const category = !seg3 && isPayHint(seg2) ? undefined : seg2;
+        const paymentHint = seg3 || (isPayHint(seg2) ? seg2 : undefined);
         if (amount > 0) {
-            proposals.push({ kind: "spend", amount, title, category });
+            proposals.push({ kind: "spend", amount, title, category, ...(paymentHint ? { paymentHint } : {}) });
         }
     }
 
@@ -977,8 +983,9 @@ function parseAccountProposalControls(rawText: string): ParsedAccountProposal[] 
         const segs = match[1].split(/[：:|｜]/).map(s => s.trim()).filter(Boolean);
         const productName = segs[0] || "";
         const amount = parseIntPositive(segs[1]);
+        const paymentHint = segs[2] || undefined;
         if (productName && amount > 0) {
-            proposals.push({ kind: "shop_buy", productName, amount });
+            proposals.push({ kind: "shop_buy", productName, amount, ...(paymentHint ? { paymentHint } : {}) });
         }
     }
 

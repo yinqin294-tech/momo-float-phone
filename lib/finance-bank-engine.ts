@@ -23,9 +23,11 @@ import {
   generateAccountRecordId,
   loadAccountHot,
   loadAccountProfileCold,
+  registerBankCardDirectSpendHook,
   registerBankCardTransferRefundHook,
   registerDemandAutoCover,
   registerFinanceLazySettler,
+  registerSpendableBankSummaryHook,
   resolveNonCashAssetValue,
   saveAccountHot,
   saveAccountProfileCold,
@@ -46,6 +48,7 @@ import {
 import { registerCompanyEntry } from "./finance-company-engine";
 import { runCharacterDailyStockRebalance, settleStockMarketLazily } from "./finance-market-engine";
 import {
+  MAX_BANK_CARD_LEDGER,
   MAX_IOU_CONTRACTS,
   MAX_LOAN_CONTRACTS,
   MAX_TERM_CONTRACTS,
@@ -73,6 +76,7 @@ import {
 import type {
   AccountFinanceHot,
   BankCardItem,
+  BankCardLedgerEntry,
   BankCardPurpose,
   BankCardTier,
   BankCardVisibility,
@@ -108,6 +112,36 @@ function pushPromptEvent(
 ): FinancePromptEventNote[] {
   const filtered = events.filter(e => !(e.kind === note.kind && e.fact === note.fact));
   return [note, ...filtered].slice(0, 4);
+}
+
+/** 统一写入单张银行卡紧凑流水（最多保留 15 条，守住 fin:<id> 6KB 红线） */
+function appendBankCardLedger(
+  card: BankCardItem,
+  entry: {
+    direction: "in" | "out";
+    amount: number;
+    note: string;
+    category?: string;
+    balanceAfter: number;
+    cardTag?: string;
+    atIso?: string;
+  },
+): BankCardItem {
+  const record: BankCardLedgerEntry = {
+    id: generateAccountRecordId("bc"),
+    t: entry.atIso || new Date().toISOString(),
+    d: entry.direction,
+    a: Math.max(0, Math.round(entry.amount)),
+    n: (entry.note || "银行卡交易").trim().slice(0, 26),
+    c: (entry.category || "银行卡").trim().slice(0, 10),
+    bal: Math.max(0, Math.round(entry.balanceAfter)),
+    ...(entry.cardTag ? { card: entry.cardTag.slice(0, 16) } : {}),
+  };
+  return {
+    ...card,
+    demandBalance: Math.max(0, Math.round(entry.balanceAfter)),
+    recentEntries: [record, ...(card.recentEntries || [])].slice(0, MAX_BANK_CARD_LEDGER),
+  };
 }
 
 // ── 阶段 A.1：银行画像 AI 生成（全局一份，数值夹取，失败兜底） ─────────────────────────────
@@ -326,13 +360,18 @@ export function depositToDemand(params: {
     title: params.note || `转入${card.bankName}活期(${card.cardNumber.slice(-4)})`,
     category: "银行存取",
     source: "bank",
+    paymentMethod: "wallet",
   });
   if (!payRes.ok) return { ok: false, error: payRes.error };
 
-  cards[targetIdx] = {
-    ...card,
-    demandBalance: card.demandBalance + amount,
-  };
+  const nextBal = card.demandBalance + amount;
+  cards[targetIdx] = appendBankCardLedger(card, {
+    direction: "in",
+    amount,
+    note: params.note || "钱包转入活期",
+    category: "存款",
+    balanceAfter: nextBal,
+  });
   const savedFin = saveAccountFinanceHot({ ...fin, bankCards: cards }, { immediate: true });
   return {
     ok: true,
@@ -378,9 +417,15 @@ export function withdrawFromDemand(params: {
   const settledInterest = Math.floor(card.unsettledInterest || 0);
   const remainUnsettled = Math.max(0, (card.unsettledInterest || 0) - settledInterest);
 
+  const nextBal = card.demandBalance - amount;
   cards[idx] = {
-    ...card,
-    demandBalance: card.demandBalance - amount,
+    ...appendBankCardLedger(card, {
+      direction: "out",
+      amount,
+      note: params.note || "活期取出至钱包",
+      category: "取款",
+      balanceAfter: nextBal,
+    }),
     unsettledInterest: remainUnsettled,
   };
 
@@ -470,10 +515,13 @@ export function debitBankCardForTransfer(params: {
     };
   }
 
-  const updatedCard: BankCardItem = {
-    ...card,
-    demandBalance: card.demandBalance - amount,
-  };
+  const updatedCard: BankCardItem = appendBankCardLedger(card, {
+    direction: "out",
+    amount,
+    note: params.note || "银行卡转出",
+    category: "银行卡转账",
+    balanceAfter: card.demandBalance - amount,
+  });
   cards[targetIdx] = updatedCard;
   const savedFin = saveAccountFinanceHot({ ...fin, bankCards: cards }, { immediate: true });
 
@@ -523,10 +571,13 @@ export function creditBankCardForTransfer(params: {
   }
 
   const card = cards[targetIdx];
-  const updatedCard: BankCardItem = {
-    ...card,
-    demandBalance: card.demandBalance + amount,
-  };
+  const updatedCard: BankCardItem = appendBankCardLedger(card, {
+    direction: "in",
+    amount,
+    note: params.note || "银行卡入账",
+    category: "银行卡收款",
+    balanceAfter: card.demandBalance + amount,
+  });
   cards[targetIdx] = updatedCard;
   saveAccountFinanceHot({ ...fin, bankCards: cards }, { immediate: true });
 
@@ -590,6 +641,10 @@ registerDemandAutoCover((accountId, shortfall, reason) => {
   if (eligibleTotal < shortfall) return { covered: 0 };
 
   let remainingToCover = shortfall;
+  const nowIso = new Date().toISOString();
+  const isSubCardCover = reason.startsWith("副卡·");
+  const cardTag = isSubCardCover ? reason.slice(0, 16) : undefined;
+  let primaryCoveredCard: BankCardItem | undefined;
   const nextCards = fin.bankCards.map(c => ({ ...c }));
   for (const idx of eligibleIndices) {
     if (remainingToCover <= 0) break;
@@ -597,7 +652,17 @@ registerDemandAutoCover((accountId, shortfall, reason) => {
     if (card.demandBalance <= 0) continue;
     const deduct = Math.min(card.demandBalance, remainingToCover);
     remainingToCover -= deduct;
-    nextCards[idx] = { ...card, demandBalance: card.demandBalance - deduct };
+    const updated = appendBankCardLedger(card, {
+      direction: "out",
+      amount: deduct,
+      note: isSubCardCover ? `${reason}消费扣款` : `自动补扣（${reason.slice(0, 12)}）`,
+      category: isSubCardCover ? "副卡支出" : "活期补扣",
+      balanceAfter: card.demandBalance - deduct,
+      cardTag,
+      atIso: nowIso,
+    });
+    nextCards[idx] = updated;
+    if (!primaryCoveredCard) primaryCoveredCard = updated;
   }
 
   if (remainingToCover > 0) return { covered: 0 };
@@ -605,14 +670,124 @@ registerDemandAutoCover((accountId, shortfall, reason) => {
   saveAccountFinanceHot({ ...fin, bankCards: nextCards }, { immediate: true });
   const ledgerEntry: AccountLedgerEntry = {
     id: generateAccountRecordId("cov"),
-    t: new Date().toISOString(),
+    t: nowIso,
     d: "in",
     a: shortfall,
     c: "活期补扣",
     n: `日常活期卡自动补扣（${reason.slice(0, 10)}）`,
     src: "bank",
+    ...(primaryCoveredCard ? { bankCardId: primaryCoveredCard.id, bal: primaryCoveredCard.demandBalance } : {}),
   };
   return { covered: shortfall, ledgerEntry };
+});
+
+/** 从非私房银行卡直接消费扣款并写入该卡流水（严格保护私房卡，绝不参与默认或自动消费扣款） */
+export function debitBankCardForSpend(params: {
+  accountId: string;
+  cardId?: string;
+  amount: number;
+  title: string;
+  category?: string;
+  cardTag?: string;
+  txId?: string;
+}): {
+  ok: boolean;
+  error?: string;
+  cardId?: string;
+  cardLabel?: string;
+  balanceAfter?: number;
+} {
+  const amount = toPositiveInt(params.amount);
+  if (amount <= 0) return { ok: false, error: "扣款金额必须是正整数。" };
+
+  const fin = settleFinanceLazily(params.accountId);
+  const cards = [...fin.bankCards];
+  if (cards.length === 0) return { ok: false, error: "当前账户尚未开通银行卡。" };
+
+  let targetIdx = -1;
+  if (params.cardId) {
+    targetIdx = cards.findIndex(c => c.id === params.cardId);
+    if (targetIdx < 0) return { ok: false, error: "未找到所选银行卡。" };
+    if (isPrivateStashCard(cards[targetIdx])) {
+      return { ok: false, error: "私房卡受保护，不参与消费自动扣款。" };
+    }
+  } else {
+    const dailyIdx = findDailyBankCardIndex(cards);
+    if (dailyIdx >= 0 && !isPrivateStashCard(cards[dailyIdx]) && cards[dailyIdx].demandBalance >= amount) {
+      targetIdx = dailyIdx;
+    } else {
+      // 其余非私房卡按余额从高到低优先挑余额充足的卡
+      let bestIdx = -1;
+      let bestBal = -1;
+      cards.forEach((c, idx) => {
+        if (!isPrivateStashCard(c) && c.demandBalance >= amount && c.demandBalance > bestBal) {
+          bestIdx = idx;
+          bestBal = c.demandBalance;
+        }
+      });
+      targetIdx = bestIdx;
+    }
+  }
+
+  if (targetIdx < 0) {
+    return { ok: false, error: "可用银行卡余额不足。" };
+  }
+
+  const card = cards[targetIdx];
+  if (isPrivateStashCard(card)) {
+    return { ok: false, error: "私房卡受保护，不参与消费自动扣款。" };
+  }
+  if (card.demandBalance < amount) {
+    return {
+      ok: false,
+      error: `${getBankCardDisplayName(card)} 余额不足（当前 ${formatCnyInt(card.demandBalance)}）。`,
+    };
+  }
+
+  const nowIso = new Date().toISOString();
+  const nextBal = card.demandBalance - amount;
+  const updatedCard = appendBankCardLedger(card, {
+    direction: "out",
+    amount,
+    note: params.cardTag ? `${params.cardTag}·${params.title}` : params.title,
+    category: params.cardTag ? "副卡支出" : (params.category || "银行卡消费"),
+    balanceAfter: nextBal,
+    cardTag: params.cardTag,
+    atIso: nowIso,
+  });
+  cards[targetIdx] = updatedCard;
+  saveAccountFinanceHot({ ...fin, bankCards: cards }, { immediate: true });
+
+  const tail = card.cardNumber.slice(-4);
+  void appendFinanceSmsToCharacterPhone({
+    accountId: params.accountId,
+    eventDedupKey: `card_spend:${params.txId || updatedCard.recentEntries?.[0]?.id || Date.now()}`,
+    senderName: card.bankName,
+    text: `【${card.bankName}】您尾号${tail}的${card.cardLabel}${params.cardTag ? `(${params.cardTag})` : ""}消费支出${formatCnyInt(amount)}（${params.title.slice(0, 14)}），当前活期余额${formatCnyInt(nextBal)}。`,
+  });
+
+  return {
+    ok: true,
+    cardId: updatedCard.id,
+    cardLabel: getBankCardDisplayName(updatedCard),
+    balanceAfter: nextBal,
+  };
+}
+
+registerBankCardDirectSpendHook(debitBankCardForSpend);
+
+registerSpendableBankSummaryHook(accountId => {
+  const fin = loadAccountFinanceHot(accountId);
+  const spendableCards = fin.bankCards
+    .filter(c => !isPrivateStashCard(c))
+    .map(c => ({
+      id: c.id,
+      label: c.alias?.trim() || c.cardLabel,
+      tail: c.cardNumber.slice(-4),
+      balance: toNonNegativeInt(c.demandBalance),
+    }));
+  const spendableBankBalance = spendableCards.reduce((sum, c) => sum + c.balance, 0);
+  return { spendableBankBalance, cards: spendableCards };
 });
 
 // ── 阶段 A.4：定期存款（非现金类引用、提前取出只给活期利息、到期转活期或自动续存） ─────────────────────────────

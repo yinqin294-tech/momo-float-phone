@@ -10,6 +10,7 @@ import {
   emitAccountNotice,
   formatCnyInt,
   generateAccountRecordId,
+  getSpendableBankSummary,
   loadAccountHot,
   loadAccountProfileCold,
   resolveStorageAccountId,
@@ -19,6 +20,8 @@ import {
   toPositiveInt,
   triggerFinanceLazySettlement,
   tryAutoCoverCashFromDemand,
+  tryDebitBankCardForSpend,
+  tryPayBySubCardFallback,
   tryRefundBankCardTransfer,
 } from "./account-storage";
 import {
@@ -333,13 +336,147 @@ export function fed(accountId: string, slot?: MealSlot, now: Date = new Date()):
 
 // ── 预留标准接口 pay() 与 earn() ─────────────────────────────
 
-/** 预留标准扣款接口（供未来商城、日常消费等模块统一调用） */
+/** 预留标准扣款接口（供商城、聊天、日常消费等模块统一调用；支持指定支付方式与智能兜底路由） */
 export function pay(accountId: string, input: AccountPayInput): AccountMutationResult {
   const amount = toPositiveInt(input.amount);
   if (amount <= 0) {
     return { ok: false, code: "INVALID_AMOUNT", error: "金额必须是正整数。" };
   }
   let hot = ensureAccountInitialized(accountId);
+  const nowIso = new Date().toISOString();
+  const method = input.paymentMethod ?? (input.source === "bank" ? "wallet" : "auto");
+
+  const markMealFedIfNeeded = (state: AccountHotState): AccountHotState => {
+    if (!input.mealSlot) return state;
+    const meals = ensureTodayMealState(state, nowIso.slice(0, 10));
+    return {
+      ...state,
+      todayMeals: {
+        ...meals,
+        [input.mealSlot]: { status: "fed", at: nowIso },
+        missedStreak: 0,
+      },
+    };
+  };
+
+  // 1) 显式指定副卡支付
+  if (method === "subcard") {
+    const subRes = tryPayBySubCardFallback({
+      actorAccountId: hot.id,
+      amount,
+      title: input.title || "副卡消费",
+      category: input.category || "副卡消费",
+      giftName: input.giftName,
+      subCardOwnerAccountId: input.subCardOwnerAccountId,
+      subCardId: input.subCardId,
+      activeUserAccountId: input.activeUserAccountId,
+    });
+    if (!subRes.ok) {
+      return { ok: false, code: "INSUFFICIENT_CASH", error: subRes.error || "副卡支付失败。", cashAfter: hot.cash };
+    }
+    if (input.mealSlot) {
+      const latest = loadAccountHot(hot.id) ?? hot;
+      saveAccountHot(markMealFedIfNeeded(latest));
+    }
+    return { ok: true, entry: subRes.entry, cashAfter: subRes.cashAfter ?? hot.cash };
+  }
+
+  // 2) 显式指定银行卡支付（直接扣非私房银行卡并写银行卡流水）
+  if (method === "bank_card") {
+    const bankRes = tryDebitBankCardForSpend({
+      accountId: hot.id,
+      cardId: input.bankCardId,
+      amount,
+      title: input.title || "银行卡消费",
+      category: input.category || "消费",
+      txId: input.txId,
+    });
+    if (!bankRes.ok) {
+      return { ok: false, code: "INSUFFICIENT_CASH", error: bankRes.error || "银行卡余额不足。", cashAfter: hot.cash };
+    }
+    const entry: AccountLedgerEntry = {
+      id: generateAccountRecordId("py"),
+      t: nowIso,
+      d: "out",
+      a: amount,
+      c: input.category || "消费",
+      n: input.title || "银行卡消费",
+      src: input.source || "bank",
+      card: bankRes.cardLabel ? bankRes.cardLabel.slice(0, 16) : "银行卡",
+      ...(bankRes.cardId ? { bankCardId: bankRes.cardId } : {}),
+      ...(typeof bankRes.balanceAfter === "number" ? { bal: bankRes.balanceAfter } : {}),
+      ...(input.txId ? { txId: input.txId } : {}),
+      ...(input.giftName ? { gift: input.giftName } : {}),
+    };
+    hot = markMealFedIfNeeded({
+      ...hot,
+      ledger: [entry, ...hot.ledger],
+    });
+    const saved = saveAccountHot(hot);
+    return { ok: true, entry, cashAfter: saved.cash };
+  }
+
+  // 3) 钱包零钱支付（wallet 仅扣零钱；auto 零钱够用优先扣零钱，零钱不足时智能兜底：直接刷银行卡 → 活期补扣 → 持有的有效副卡）
+  if (hot.cash >= amount) {
+    const entry: AccountLedgerEntry = {
+      id: generateAccountRecordId("py"),
+      t: nowIso,
+      d: "out",
+      a: amount,
+      c: input.category || "消费",
+      n: input.title || "消费支出",
+      src: input.source || "pay",
+      ...(input.txId ? { txId: input.txId } : {}),
+      ...(input.giftName ? { gift: input.giftName } : {}),
+    };
+    hot = markMealFedIfNeeded({
+      ...hot,
+      cash: hot.cash - amount,
+      ledger: [entry, ...hot.ledger],
+    });
+    const saved = saveAccountHot(hot);
+    return { ok: true, entry, cashAfter: saved.cash };
+  }
+
+  if (method === "wallet") {
+    return { ok: false, code: "INSUFFICIENT_CASH", error: "现金余额不足。", cashAfter: hot.cash };
+  }
+
+  // auto 兜底 A：直接从非私房银行卡扣全额（零钱为 0 或不够时最干净，银行卡账单直接留规范消费流水）
+  if (input.source !== "bank") {
+    const bankDirect = tryDebitBankCardForSpend({
+      accountId: hot.id,
+      cardId: input.bankCardId,
+      amount,
+      title: input.title || "消费支出",
+      category: input.category || "消费",
+      txId: input.txId,
+    });
+    if (bankDirect.ok) {
+      const entry: AccountLedgerEntry = {
+        id: generateAccountRecordId("py"),
+        t: nowIso,
+        d: "out",
+        a: amount,
+        c: input.category || "消费",
+        n: input.title || "银行卡消费",
+        src: input.source || "bank",
+        card: bankDirect.cardLabel ? bankDirect.cardLabel.slice(0, 16) : "银行卡",
+        ...(bankDirect.cardId ? { bankCardId: bankDirect.cardId } : {}),
+        ...(typeof bankDirect.balanceAfter === "number" ? { bal: bankDirect.balanceAfter } : {}),
+        ...(input.txId ? { txId: input.txId } : {}),
+        ...(input.giftName ? { gift: input.giftName } : {}),
+      };
+      hot = markMealFedIfNeeded({
+        ...hot,
+        ledger: [entry, ...hot.ledger],
+      });
+      const saved = saveAccountHot(hot);
+      return { ok: true, entry, cashAfter: saved.cash };
+    }
+  }
+
+  // auto 兜底 B：零钱 + 多张非私房银行卡组合补扣（解决单卡不够但零钱+多卡合计足够的情况）
   const autoCoverEntries: AccountLedgerEntry[] = [];
   if (hot.cash < amount && input.source !== "bank") {
     const covered = tryAutoCoverCashFromDemand(accountId, amount - hot.cash, input.title || "消费补扣");
@@ -348,42 +485,52 @@ export function pay(accountId: string, input: AccountPayInput): AccountMutationR
       if (covered.ledgerEntry) autoCoverEntries.push(covered.ledgerEntry);
     }
   }
-  if (hot.cash < amount) {
-    if (autoCoverEntries.length > 0) {
-      hot = saveAccountHot({ ...hot, ledger: [...autoCoverEntries, ...hot.ledger] });
-    }
-    return { ok: false, code: "INSUFFICIENT_CASH", error: "现金余额不足。", cashAfter: hot.cash };
-  }
-  const nowIso = new Date().toISOString();
-  const entry: AccountLedgerEntry = {
-    id: generateAccountRecordId("py"),
-    t: nowIso,
-    d: "out",
-    a: amount,
-    c: input.category || "消费",
-    n: input.title || "消费支出",
-    src: input.source || "pay",
-    ...(input.txId ? { txId: input.txId } : {}),
-    ...(input.giftName ? { gift: input.giftName } : {}),
-  };
-  hot = {
-    ...hot,
-    cash: hot.cash - amount,
-    ledger: [entry, ...autoCoverEntries, ...hot.ledger],
-  };
-  if (input.mealSlot) {
-    const meals = ensureTodayMealState(hot, nowIso.slice(0, 10));
-    hot = {
-      ...hot,
-      todayMeals: {
-        ...meals,
-        [input.mealSlot]: { status: "fed", at: nowIso },
-        missedStreak: 0,
-      },
+  if (hot.cash >= amount) {
+    const entry: AccountLedgerEntry = {
+      id: generateAccountRecordId("py"),
+      t: nowIso,
+      d: "out",
+      a: amount,
+      c: input.category || "消费",
+      n: input.title || "消费支出",
+      src: input.source || "pay",
+      ...(input.txId ? { txId: input.txId } : {}),
+      ...(input.giftName ? { gift: input.giftName } : {}),
     };
+    hot = markMealFedIfNeeded({
+      ...hot,
+      cash: hot.cash - amount,
+      ledger: [entry, ...autoCoverEntries, ...hot.ledger],
+    });
+    const saved = saveAccountHot(hot);
+    return { ok: true, entry, cashAfter: saved.cash };
   }
-  const saved = saveAccountHot(hot);
-  return { ok: true, entry, cashAfter: saved.cash };
+
+  // auto 兜底 C：零钱与银行卡均不足时，尝试本人持有的有效副卡（严格多用户隔离）
+  if (input.source !== "bank") {
+    const subRes = tryPayBySubCardFallback({
+      actorAccountId: hot.id,
+      amount,
+      title: input.title || "消费支出",
+      category: input.category || "副卡消费",
+      giftName: input.giftName,
+      subCardOwnerAccountId: input.subCardOwnerAccountId,
+      subCardId: input.subCardId,
+      activeUserAccountId: input.activeUserAccountId,
+    });
+    if (subRes.ok) {
+      if (input.mealSlot) {
+        const latest = loadAccountHot(hot.id) ?? hot;
+        saveAccountHot(markMealFedIfNeeded(latest));
+      }
+      return { ok: true, entry: subRes.entry, cashAfter: subRes.cashAfter ?? hot.cash };
+    }
+  }
+
+  if (autoCoverEntries.length > 0) {
+    hot = saveAccountHot({ ...hot, ledger: [...autoCoverEntries, ...hot.ledger] });
+  }
+  return { ok: false, code: "INSUFFICIENT_CASH", error: "零钱、银行卡及可用副卡余额均不足。", cashAfter: hot.cash };
 }
 
 /** 预留标准入账接口（供未来工作模块发工资、兼职、退款等统一调用） */
@@ -472,6 +619,8 @@ function buildMonthlySummary(month: string, hot: AccountHotState): MonthlySummar
   const catTotals = new Map<string, number>();
 
   for (const e of monthEntries) {
+    // 刷他人/NPC 副卡的消费由主卡出账，不重复计入本人零钱支出统计
+    if (e.src === "subcard" && e.subCardDirection === "held") continue;
     if (e.d === "in") {
       totalIn += e.a;
     } else {
@@ -836,11 +985,18 @@ export function settleAccountLazily(accountId: string, now: Date = new Date()): 
       const dayIso = addDaysIso(backfillStartIso, offset);
       const dayYm = dayIso.slice(0, 7);
 
-      // 3a. 阶层日常零星消费（每日约 32% 概率发生 1 笔，金额严格按月均支出比例缩放）
+      // 3a. 阶层日常零星消费（每日约 32% 概率发生 1 笔，金额严格按月均支出比例缩放；零钱不足自动从日常活期卡补扣）
       if (eligibleLifestyle.length > 0 && seededRandom(`${accountId}:life_p:${dayIso}`) < 0.32) {
         const tpl = eligibleLifestyle[seededInt(`${accountId}:life_idx:${dayIso}`, 0, eligibleLifestyle.length - 1)];
         const ratio = tpl.minRatio + seededRandom(`${accountId}:life_r:${dayIso}`) * (tpl.maxRatio - tpl.minRatio);
         const amt = Math.max(5, Math.round(hot.estMonthlySpend * ratio));
+        if (cash < amt) {
+          const covered = tryAutoCoverCashFromDemand(accountId, amt - cash, tpl.name);
+          if (covered.covered > 0) {
+            cash += covered.covered;
+            if (covered.ledgerEntry) generatedEntries.push(covered.ledgerEntry);
+          }
+        }
         if (cash >= amt) {
           cash -= amt;
           generatedEntries.push({
@@ -918,6 +1074,13 @@ export function settleAccountLazily(accountId: string, now: Date = new Date()): 
           const amt = Math.max(50, Math.round(hot.estMonthlySpend * ratio));
           const isWealthy = hot.tierTag === "affluent" || hot.tierTag === "wealthy";
           const label = isWealthy ? tpl.wealthyName : tpl.name;
+          if (cash < amt) {
+            const covered = tryAutoCoverCashFromDemand(accountId, amt - cash, label);
+            if (covered.covered > 0) {
+              cash += covered.covered;
+              if (covered.ledgerEntry) generatedEntries.push(covered.ledgerEntry);
+            }
+          }
           if (cash >= amt) {
             cash -= amt;
             generatedEntries.push({
@@ -1086,7 +1249,9 @@ export function getAccountLifeEffectSummary(accountId: string): AccountLifeEffec
   }
 
   const missedMealsStreak = hot.todayMeals.missedStreak || 0;
-  const isCashTight = hot.cash < Math.max(120, Math.round(hot.estMonthlySpend * 0.1));
+  const bankSummary = getSpendableBankSummary(hot.id);
+  const liquidAvailable = hot.cash + bankSummary.spendableBankBalance;
+  const isCashTight = liquidAvailable < Math.max(120, Math.round(hot.estMonthlySpend * 0.1));
 
   const notes: string[] = [];
   if (missedMealsStreak >= 2) notes.push(`连续漏餐${missedMealsStreak}顿，体力与精力下降`);

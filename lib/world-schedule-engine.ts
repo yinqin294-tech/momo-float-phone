@@ -56,6 +56,9 @@ import {
   isWithinBusinessHours,
   listAssociatedNpcsForCharacter,
 } from "./world-map-presence";
+import { formatFuzzyAmount, resolveEffectiveUserAccountId } from "./account-storage";
+import { getSpendableAssetsSnapshot, validateAndApplyAiProposal } from "./account-transactions";
+import { getCharAccountId } from "./account-types";
 import {
   canEmitGlobalWorldEventNow,
   collectFinanceScheduleHintsForCharacter,
@@ -234,7 +237,14 @@ type RawAiCharacterPlan = {
     causalSeed?: string;
   } | null;
   lifeImprint?: string | null;
-  moneyProposal?: { kind?: "spend"; amount?: number; title?: string; category?: string } | null;
+  moneyProposal?: {
+    kind?: "spend";
+    amount?: number;
+    title?: string;
+    category?: string;
+    paymentMethod?: "auto" | "wallet" | "bank_card" | "subcard";
+    paymentHint?: string;
+  } | null;
   phoneNotice?: { sender?: string; text?: string } | null;
   moodDelta?: { pleasure?: number; energy?: number; stability?: number } | null;
 };
@@ -1624,6 +1634,19 @@ function buildCompactBatchRollPrompt(
     const intelHints = collectIntelScheduleHintsForCharacter(c.characterId, now);
     const associatedNpcsLine = formatAssociatedNpcsForSchedule(c.characterId, allCharacters, now);
     const cohab = resolveCohabitingUserPresence(c.characterId, now);
+    const boundUserAcctId = cohab.boundUserEntityId ? resolveEffectiveUserAccountId(cohab.boundUserEntityId) : null;
+    const spendSnap = getSpendableAssetsSnapshot(getCharAccountId(c.characterId), boundUserAcctId);
+    const bankBrief = spendSnap.bankTotal > 0 ? `银行卡${formatFuzzyAmount(spendSnap.bankTotal)}` : "";
+    const subBrief = spendSnap.subCardTotal > 0
+      ? `可用副卡${formatFuzzyAmount(spendSnap.subCardTotal)}(${spendSnap.subCards.slice(0, 2).map(s => s.ownerName.slice(0, 5)).join("/")})`
+      : "";
+    const assetBriefParts = [
+      `零钱${formatFuzzyAmount(spendSnap.walletCash)}`,
+      bankBrief,
+      subBrief,
+      `总可用${formatFuzzyAmount(spendSnap.totalSpendable)}`,
+    ].filter(Boolean);
+    const assetLine = `${assetBriefParts.join("，")}（零钱不足或大额消费可直接用银行卡/副卡，勿因零钱少就认为没钱）`;
     const cohabLine = cohab.cohabiting
       ? (cohab.isHomeWithCharacter
         ? `与绑定用户「${cohab.boundUserName}」同居，且${cohab.boundUserName}此刻在家未外出（居家时段请自然带上${cohab.boundUserName}并列入 companions；严禁出现其他用户）`
@@ -1640,6 +1663,7 @@ function buildCompactBatchRollPrompt(
       `  同居与在场状态=${cohabLine}`,
       associatedNpcsLine ? `  身边关联NPC（合情理时自然互动并填入 companions）：${associatedNpcsLine}` : "",
       c.suddenDirective ? `  突发事件裁定（必须严格服从）：${c.suddenDirective.promptDirective}` : "",
+      `  可用资金快照=${assetLine}`,
       intelHints.length > 0 ? `  真实情报动态（须据实衔接）：${intelHints.join("；")}` : "",
       financeHints.length > 0 ? `  近期财务与市场参考素材：${financeHints.join("；")}` : "",
       shoppingHints.length > 0 ? `  购物与快递参考素材：${shoppingHints.join("；")}` : "",
@@ -1915,6 +1939,26 @@ async function runBatchAiRoll(
             }
           } catch (err) {
             console.warn("[WorldSchedule] sudden event post-process skipped:", err);
+          }
+        }
+        // 落地日程/突发事件附带的消费扣款提议（自动路由零钱→银行卡→可用副卡，严格按绑定用户隔离）
+        if (plan?.moneyProposal && typeof plan.moneyProposal.amount === "number" && plan.moneyProposal.amount > 0) {
+          try {
+            const boundUserAcctId = cohabPresence.boundUserEntityId
+              ? resolveEffectiveUserAccountId(cohabPresence.boundUserEntityId)
+              : undefined;
+            validateAndApplyAiProposal({
+              kind: "spend",
+              charAccountId: getCharAccountId(c.characterId),
+              ...(boundUserAcctId ? { targetUserAccountId: boundUserAcctId } : {}),
+              amount: Math.round(plan.moneyProposal.amount),
+              title: (plan.moneyProposal.title || checked.items[0]?.title || "日程花销").trim().slice(0, 28),
+              category: plan.moneyProposal.category?.trim() || "日程消费",
+              ...(plan.moneyProposal.paymentMethod ? { paymentMethod: plan.moneyProposal.paymentMethod } : {}),
+              ...(plan.moneyProposal.paymentHint ? { paymentHint: plan.moneyProposal.paymentHint } : {}),
+            });
+          } catch (err) {
+            console.warn("[WorldSchedule] moneyProposal skipped:", err);
           }
         }
         rolledByAi += 1;

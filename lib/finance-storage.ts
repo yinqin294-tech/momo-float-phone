@@ -23,6 +23,7 @@ import type {
   AccountFinanceBackupSnapshot,
   AccountFinanceHot,
   BankCardItem,
+  BankCardLedgerEntry,
   BankCardPurpose,
   BankCardSeriesConfig,
   BankCardTier,
@@ -63,6 +64,7 @@ export const MAX_TERM_CONTRACTS = 5;
 export const MAX_LOAN_CONTRACTS = 3;
 export const MAX_IOU_CONTRACTS = 5;
 export const MAX_FINANCE_SMS_PER_CHAR = 50;
+export const MAX_BANK_CARD_LEDGER = 15;
 
 const WRITE_DEBOUNCE_MS = 600;
 
@@ -936,9 +938,26 @@ function trimFinanceHotToBudget(state: AccountFinanceHot): AccountFinanceHot {
   const loanList = activeFirst.filter(c => c.kind === "loan").slice(0, MAX_LOAN_CONTRACTS);
   const iouList = activeFirst.filter(c => c.kind === "iou").slice(0, MAX_IOU_CONTRACTS);
 
+  const normalizeCardEntries = (entries: BankCardLedgerEntry[] | undefined, limit: number): BankCardLedgerEntry[] | undefined => {
+    if (!entries || entries.length === 0) return undefined;
+    return entries.slice(0, limit).map(e => ({
+      id: e.id.slice(0, 22),
+      t: e.t,
+      d: e.d === "in" ? "in" : "out",
+      a: Math.max(0, Math.round(e.a)),
+      n: (e.n || "银行卡交易").slice(0, 26),
+      c: (e.c || "银行卡").slice(0, 10),
+      bal: Math.max(0, Math.round(e.bal)),
+      ...(e.card ? { card: e.card.slice(0, 16) } : {}),
+    }));
+  };
+
   let trimmed: AccountFinanceHot = {
     ...state,
-    bankCards: state.bankCards,
+    bankCards: state.bankCards.map(c => {
+      const normalized = normalizeCardEntries(c.recentEntries, MAX_BANK_CARD_LEDGER);
+      return normalized ? { ...c, recentEntries: normalized } : { ...c, recentEntries: undefined };
+    }),
     contracts: [...demandList, ...termList, ...loanList, ...iouList],
     iouProposals: state.iouProposals.filter(p => p.status === "pending").slice(0, 6),
     holdings: state.holdings.filter(h => h.shares > 0).slice(0, 12),
@@ -964,6 +983,18 @@ function trimFinanceHotToBudget(state: AccountFinanceHot): AccountFinanceHot {
       ...trimmed,
       managerAdviceCache: undefined,
       contracts: trimmed.contracts.filter(c => c.status === "active" || c.status === "overdue" || c.kind === "demand"),
+    };
+    serialized = JSON.stringify(trimmed);
+  }
+  // 若多卡流水仍导致超 6KB 红线，按档位温和压缩单卡保留条数（15 → 8 → 5）
+  for (const cap of [8, 5]) {
+    if (utf8Bytes(serialized) <= FIN_HOT_TARGET_BYTES) break;
+    trimmed = {
+      ...trimmed,
+      bankCards: trimmed.bankCards.map(c => ({
+        ...c,
+        recentEntries: normalizeCardEntries(c.recentEntries, cap),
+      })),
     };
     serialized = JSON.stringify(trimmed);
   }
@@ -1040,6 +1071,18 @@ export function saveAccountFinanceHot(
 
 export function computeAccountDemandTotal(fin: AccountFinanceHot): number {
   return fin.bankCards.reduce((sum, c) => sum + toNonNegativeInt(c.demandBalance), 0);
+}
+
+/** 仅计算非私房银行卡的可用活期总额（严格排除未公开私房卡） */
+export function computeSpendableBankDemandTotal(fin: AccountFinanceHot): number {
+  return fin.bankCards
+    .filter(c => !isPrivateStashCard(c))
+    .reduce((sum, c) => sum + toNonNegativeInt(c.demandBalance), 0);
+}
+
+/** 获取账户下可供日常消费与资产快照展示的非私房银行卡列表（严格排除私房卡） */
+export function listSpendableBankCards(fin: AccountFinanceHot): BankCardItem[] {
+  return fin.bankCards.filter(c => !isPrivateStashCard(c));
 }
 
 export function computeAccountTermTotal(fin: AccountFinanceHot): number {
