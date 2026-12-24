@@ -46,6 +46,7 @@ import {
   saveProductReviewsToCache,
   saveShopAccountData,
   resolveShopApiConfig,
+  recordShopStoreOrderForVip,
 } from "./shop-storage";
 import type {
   ShopAddress,
@@ -838,6 +839,15 @@ export async function placeShopOrder(
     },
     { immediate: true },
   );
+
+  // 累计消费自动晋升店铺 VIP 会员（纯代码零 Token，供邮箱 VIP 推送与查手机商家短信联动）
+  recordShopStoreOrderForVip({
+    accountId: buyerAccountId,
+    storeId: first.storeId,
+    storeName: first.storeName,
+    categoryId: first.categoryId,
+    paidAmount: preview.paidAmount,
+  });
 
   // 若寄给另一位用户（送礼/代买），镜像一份到收件用户账户，双方订单视角均可见
   if (input.address.recipientKind === "user" && recipientEntityId) {

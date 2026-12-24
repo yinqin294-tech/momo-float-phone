@@ -148,6 +148,11 @@ export interface AssemblerInput {
     cocreateChapterIndex?: string;
     cocreateArchivedChapterContext?: string;
     cocreateWriterNotebook?: string;
+    mailThreadContext?: string;
+    mailSceneHint?: string;
+    mailRecipientInfo?: string;
+    mailSenderAddress?: string;
+    mailRecipientAddress?: string;
 }
 
 type PromptBlock = {
@@ -774,6 +779,11 @@ export function assemblePromptPayload(input: AssemblerInput): LLMMessage[] {
         engine.cocreateChapterIndex = input.cocreateChapterIndex ?? "";
         engine.cocreateArchivedChapterContext = input.cocreateArchivedChapterContext ?? "";
         engine.cocreateWriterNotebook = input.cocreateWriterNotebook ?? "";
+        engine.mailThreadContext = input.mailThreadContext ?? "";
+        engine.mailSceneHint = input.mailSceneHint ?? "";
+        engine.mailRecipientInfo = input.mailRecipientInfo ?? "";
+        engine.mailSenderAddress = input.mailSenderAddress ?? "";
+        engine.mailRecipientAddress = input.mailRecipientAddress ?? "";
 
         const userPersonaText = buildUserPersonaText(userIdentity, resolvedUserName);
         const processingOrder = buildProcessingOrder(preset!);

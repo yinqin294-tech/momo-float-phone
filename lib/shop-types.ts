@@ -600,7 +600,25 @@ export type ShopAccountData = {
   claimedSaleIds?: string[];
   /** 阶段 D：记录当前已知的大促状态（用于派发 sale 开始/结束事件） */
   lastNotifiedSaleId?: string;
+  /** 店铺 VIP / 会员记录（上限 12 家，联动邮箱 VIP 活动推送与查手机商家活动短信） */
+  storeVips?: ShopStoreVipRecord[];
   updatedAt: string;
+};
+
+export type ShopStoreVipTier = "silver" | "gold" | "black";
+
+export type ShopStoreVipRecord = {
+  storeId: string;
+  storeName: string;
+  storeTier: ShopStoreTier;
+  categoryId: string;
+  vipTier: ShopStoreVipTier;
+  totalOrders: number;
+  totalSpent: number;
+  joinedAt: string;
+  /** 上次推送 VIP 活动邮件/短信的日期 YYYY-MM-DD（防高频骚扰） */
+  lastPushDate?: string;
+  source: "auto_spend" | "manual" | "persona_seed";
 };
 
 /** 5 档距离时效与运费配置 */

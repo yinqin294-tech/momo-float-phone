@@ -193,6 +193,10 @@ function patchMissingBuiltinAccountEntries(existing: PresetConfig): { preset: Pr
         { id: "calendar_world_finance_event", afterId: "calendar_rolling_schedule" },
         { id: "calendar_sudden_event", afterId: "calendar_world_finance_event" },
         { id: "facing_world_encounter", afterId: "calendar_sudden_event" },
+        { id: "mail_common_instruction", afterId: "checkphone_bilingual_text" },
+        { id: "mail_reply_format", afterId: "mail_common_instruction" },
+        { id: "mail_blacklist_reachout", afterId: "mail_reply_format" },
+        { id: "mail_proxy_reply", afterId: "mail_blacklist_reachout" },
     ];
     let nextPrompts = [...(existing.prompts ?? [])];
     let nextOrder = [...(existing.prompt_order ?? [])];

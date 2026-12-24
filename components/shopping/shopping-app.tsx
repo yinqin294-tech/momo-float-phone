@@ -50,8 +50,10 @@ import {
   SHOP_MAX_CART_ITEMS,
   SHOP_PAGE_SIZE,
   SHOP_UPDATED_EVENT,
+  SHOP_VIP_TIER_LABELS,
   STORE_TIER_LABELS,
   addItemToShopCart,
+  joinShopStoreVip,
   buildLocalHomeRecommendations,
   ensureProductInShopCacheFromSnapshot,
   formatSalesLabel,
@@ -1065,6 +1067,12 @@ export function ShoppingApp({
             store={selectedStore}
             products={selectedStoreProducts}
             favoriteIds={favoriteSet}
+            vipRecord={(accountData.storeVips ?? []).find(v => v.storeId === selectedStore.id) ?? null}
+            onJoinVip={isReverseMode ? undefined : (st) => {
+              const rec = joinShopStoreVip(st, activeShopAccountId);
+              setVersion(v => v + 1);
+              showToast(`已加入「${st.name}」${SHOP_VIP_TIER_LABELS[rec.vipTier]}，活动将推送至邮箱`);
+            }}
             onSelectProduct={handleOpenProduct}
             onToggleFavorite={handleToggleFavorite}
             onQuickAddCart={handleQuickAddCart}

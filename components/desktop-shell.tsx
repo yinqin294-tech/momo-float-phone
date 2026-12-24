@@ -46,6 +46,7 @@ import { getMixSession, MIX_SESSION_DELETED_EVENT } from "@/lib/mixology/storage
 import InterviewMagazineApp from "@/components/interview/interview-magazine-app";
 import { CoCreateApp } from "@/components/cocreate/cocreate-app";
 import { FinanceApp } from "@/components/finance/finance-app";
+import { MailApp } from "@/components/mail/mail-app";
 import { AppMarketApp } from "@/components/app-market/app-market-app";
 import { CustomAppRunner } from "@/components/app-market/custom-app-runner";
 import { CustomAppForegroundBoundary } from "@/components/app-market/custom-app-failure";
@@ -4441,6 +4442,10 @@ html,body{margin:0;padding:0;width:100%;height:100%;background:#121110;color:rgb
           initialTab={financeLaunchTarget?.tab}
         />
       );
+    }
+
+    if (activeApp === "mail") {
+      return <MailApp onClose={() => setActiveApp(null)} onNotice={setNotice} />;
     }
 
     return activeApp in ICONS

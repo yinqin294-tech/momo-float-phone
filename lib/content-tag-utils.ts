@@ -51,6 +51,9 @@ const EXTRA_TAG_LABELS: Record<string, string> = {
     sudden_event: "突发事件",
     facing: "面对面",
     world_encounter: "世界相遇",
+    mail: "邮箱",
+    blacklist_reachout: "拉黑挽回",
+    proxy_reply: "代回与NPC回信",
 };
 
 export type TagProfile = {
@@ -224,6 +227,17 @@ export const CONTENT_SCOPE_TAG_GROUPS: TagGroupProfile[] = [
             profile("cocreate", "write", "正文创作", ["cocreate", "write"]),
             profile("cocreate", "discuss", "讨论", ["cocreate", "discuss"]),
             profile("cocreate", "action", "可执行动作", ["cocreate", "action"]),
+        ],
+    },
+    {
+        id: "mail",
+        label: "邮箱",
+        tags: ["mail"],
+        minors: [
+            commonMinor("mail", ["mail"]),
+            profile("mail", "reply", "邮件回复", ["mail", "reply"]),
+            profile("mail", "blacklist_reachout", "拉黑挽回", ["mail", "blacklist_reachout"]),
+            profile("mail", "proxy_reply", "代回与NPC回信", ["mail", "proxy_reply"]),
         ],
     },
 ];

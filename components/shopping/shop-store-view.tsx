@@ -1,10 +1,11 @@
 "use client";
 
 import { useMemo, useState } from "react";
-import { ChevronLeft, ChevronRight, Headphones, Heart, MapPin, Megaphone, Plus, Star, Store } from "lucide-react";
+import { ChevronLeft, ChevronRight, Crown, Headphones, Heart, MapPin, Megaphone, Plus, Star, Store } from "lucide-react";
 
 import {
   SHOP_PAGE_SIZE,
+  SHOP_VIP_TIER_LABELS,
   STORE_TIER_LABELS,
   formatSalesLabel,
   getCityDeliveryEstimate,
@@ -13,12 +14,14 @@ import {
   getProductTotalStock,
   getSkuFinalPrice,
 } from "@/lib/shop-storage";
-import type { ShopProduct, ShopStore } from "@/lib/shop-types";
+import type { ShopProduct, ShopStore, ShopStoreVipRecord } from "@/lib/shop-types";
 
 type ShopStoreViewProps = {
   store: ShopStore;
   products: ShopProduct[];
   favoriteIds: Set<string>;
+  vipRecord?: ShopStoreVipRecord | null;
+  onJoinVip?: (store: ShopStore) => void;
   onSelectProduct: (product: ShopProduct) => void;
   onToggleFavorite: (productId: string) => void;
   onQuickAddCart: (product: ShopProduct) => void;
@@ -29,6 +32,8 @@ export function ShopStoreView({
   store,
   products,
   favoriteIds,
+  vipRecord,
+  onJoinVip,
   onSelectProduct,
   onToggleFavorite,
   onQuickAddCart,
@@ -92,6 +97,45 @@ export function ShopStoreView({
                 >
                   {STORE_TIER_LABELS[store.tier]}
                 </span>
+                {vipRecord ? (
+                  <span
+                    style={{
+                      fontSize: "calc(10px*var(--app-text-scale,1))",
+                      fontWeight: 700,
+                      padding: "2px 7px",
+                      borderRadius: "999px",
+                      background: vipRecord.vipTier === "black" ? "#18181b" : "#fef3c7",
+                      color: vipRecord.vipTier === "black" ? "#fde68a" : "#92400e",
+                      display: "inline-flex",
+                      alignItems: "center",
+                      gap: "3px",
+                    }}
+                  >
+                    <Crown size={10} />
+                    {SHOP_VIP_TIER_LABELS[vipRecord.vipTier]}
+                  </span>
+                ) : onJoinVip ? (
+                  <button
+                    type="button"
+                    onClick={() => onJoinVip(store)}
+                    style={{
+                      border: "1px solid #f59e0b",
+                      background: "#fffbeb",
+                      color: "#b45309",
+                      fontSize: "calc(10px*var(--app-text-scale,1))",
+                      fontWeight: 700,
+                      padding: "2px 8px",
+                      borderRadius: "999px",
+                      display: "inline-flex",
+                      alignItems: "center",
+                      gap: "3px",
+                      cursor: "pointer",
+                    }}
+                  >
+                    <Crown size={10} />
+                    加入VIP
+                  </button>
+                ) : null}
               </div>
               <div
                 style={{

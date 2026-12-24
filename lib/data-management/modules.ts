@@ -240,9 +240,12 @@ const PRIMARY_DATA_MODULES: DataModuleDefinition[] = [
           "ai_phone_world_graph_settings_v1",
           "ai_phone_xiaohongshu_state_v1",
           "ai_phone_friend_requests_v1",
+          "mail:profiles_v1",
+          "mail:dedup_v1",
         ],
         prefixes: ["checkphone:xiaohongshu:readThreads", "xiaohongshu_events_", "ai_phone_xiaohongshu_events_"],
       },
+      { type: "indexeddb", dbName: "AiPhoneMailDB", label: "邮箱邮件与线索" },
     ],
   },
   {

@@ -34,6 +34,8 @@ import type {
   ShopSku,
   ShopStore,
   ShopStoreTier,
+  ShopStoreVipRecord,
+  ShopStoreVipTier,
 } from "./shop-types";
 
 export const SHOP_CACHE_KEY = "shop:cache";
@@ -56,6 +58,7 @@ export const SHOP_MAX_CHAR_BROWSING = 30;
 export const SHOP_MAX_PAY_FOR_ME = 10;
 export const SHOP_MAX_SERVICE_MESSAGES_PER_STORE = 10;
 export const SHOP_MAX_SERVICE_THREADS = 8;
+export const SHOP_MAX_STORE_VIPS = 12;
 export const SHOP_PAGE_SIZE = 20;
 
 const WRITE_DEBOUNCE_MS = 600;
@@ -1448,6 +1451,7 @@ function createEmptyShopAccountData(accountId: string): ShopAccountData {
     payForMeRequests: [],
     syncedScheduleIds: [],
     coupons: [],
+    storeVips: [],
     updatedAt: new Date().toISOString(),
   };
 }
@@ -1509,6 +1513,7 @@ function compactShopAccountData(data: ShopAccountData): ShopAccountData {
       : [],
     claimedSaleIds: Array.isArray(data.claimedSaleIds) ? data.claimedSaleIds.slice(-12) : [],
     lastNotifiedSaleId: typeof data.lastNotifiedSaleId === "string" ? data.lastNotifiedSaleId : undefined,
+    storeVips: Array.isArray(data.storeVips) ? data.storeVips.slice(0, SHOP_MAX_STORE_VIPS) : [],
     updatedAt: new Date().toISOString(),
   };
 
@@ -1593,6 +1598,7 @@ export function loadShopAccountData(accountId: string = USER_ACCOUNT_ID): ShopAc
       coupons: Array.isArray(parsed.coupons) ? (parsed.coupons as ShopCoupon[]) : [],
       claimedSaleIds: Array.isArray(parsed.claimedSaleIds) ? parsed.claimedSaleIds : [],
       lastNotifiedSaleId: typeof parsed.lastNotifiedSaleId === "string" ? parsed.lastNotifiedSaleId : undefined,
+      storeVips: Array.isArray(parsed.storeVips) ? (parsed.storeVips as ShopStoreVipRecord[]) : [],
       updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : new Date().toISOString(),
     };
     const compacted = compactShopAccountData(hydrated);
@@ -1877,4 +1883,136 @@ export function getShopStorageStats(accountId: string = USER_ACCOUNT_ID): {
     slotCount: Object.keys(cache.slots).length,
     reviewCount: Object.keys(cache.reviews).length,
   };
+}
+
+// ── 6. 店铺 VIP / 会员机制（上限 12 家，零 AI 调用，联动邮箱推送与查手机短信） ─────────────
+
+export const SHOP_VIP_TIER_LABELS: Record<ShopStoreVipTier, string> = {
+  silver: "银卡 VIP",
+  gold: "金卡 VIP",
+  black: "黑卡 VIP",
+};
+
+function computeShopVipTier(totalSpent: number, totalOrders: number): ShopStoreVipTier {
+  if (totalSpent >= 3800 || totalOrders >= 8) return "black";
+  if (totalSpent >= 1200 || totalOrders >= 4) return "gold";
+  return "silver";
+}
+
+export function listShopStoreVips(accountId: string = USER_ACCOUNT_ID): ShopStoreVipRecord[] {
+  const data = loadShopAccountData(accountId);
+  return Array.isArray(data.storeVips) ? data.storeVips : [];
+}
+
+/** 用户手动在店铺页加入 VIP 会员 */
+export function joinShopStoreVip(
+  store: Pick<ShopStore, "id" | "name" | "tier" | "categoryId">,
+  accountId: string = USER_ACCOUNT_ID,
+): ShopStoreVipRecord {
+  const data = loadShopAccountData(accountId);
+  const current = Array.isArray(data.storeVips) ? data.storeVips : [];
+  const existing = current.find(v => v.storeId === store.id);
+  if (existing) return existing;
+
+  const matchingOrders = data.orders.filter(
+    o => o.storeId === store.id && !["canceled", "refunded"].includes(o.status),
+  );
+  const totalOrders = matchingOrders.length;
+  const totalSpent = matchingOrders.reduce((s, o) => s + (o.paidAmount || 0), 0);
+  const record: ShopStoreVipRecord = {
+    storeId: store.id,
+    storeName: store.name.slice(0, 28),
+    storeTier: store.tier,
+    categoryId: store.categoryId,
+    vipTier: computeShopVipTier(totalSpent, totalOrders),
+    totalOrders,
+    totalSpent,
+    joinedAt: new Date().toISOString(),
+    source: "manual",
+  };
+  saveShopAccountData(
+    {
+      ...data,
+      storeVips: [record, ...current].slice(0, SHOP_MAX_STORE_VIPS),
+    },
+    { immediate: true },
+  );
+  emitShopUpdated("vip");
+  emitShopDomainEvent("sale", {
+    accountId,
+    summary: `成为「${record.storeName}」${SHOP_VIP_TIER_LABELS[record.vipTier]}`,
+    extra: { kind: "vip_joined", storeId: record.storeId, storeName: record.storeName, vipTier: record.vipTier },
+  });
+  return record;
+}
+
+/** 下单后累计店铺消费，达到门槛（累计 ≥ 2 单或 ≥ ¥300，或高端/奢侈店首单）自动晋升店铺 VIP */
+export function recordShopStoreOrderForVip(params: {
+  accountId: string;
+  storeId: string;
+  storeName: string;
+  categoryId: string;
+  paidAmount: number;
+  storeTier?: ShopStoreTier;
+}): ShopStoreVipRecord | null {
+  const data = loadShopAccountData(params.accountId);
+  const cacheStore = loadShopCache().stores[params.storeId];
+  const storeTier: ShopStoreTier = params.storeTier ?? cacheStore?.tier ?? "mid";
+  const current = Array.isArray(data.storeVips) ? [...data.storeVips] : [];
+  const idx = current.findIndex(v => v.storeId === params.storeId);
+
+  if (idx >= 0) {
+    const prev = current[idx];
+    const totalOrders = prev.totalOrders + 1;
+    const totalSpent = prev.totalSpent + Math.max(0, Math.round(params.paidAmount || 0));
+    const nextRec: ShopStoreVipRecord = {
+      ...prev,
+      totalOrders,
+      totalSpent,
+      vipTier: computeShopVipTier(totalSpent, totalOrders),
+    };
+    current.splice(idx, 1);
+    current.unshift(nextRec);
+    saveShopAccountData({ ...data, storeVips: current.slice(0, SHOP_MAX_STORE_VIPS) });
+    return nextRec;
+  }
+
+  // 统计该账户在该店所有有效订单（含本次刚落盘的订单）
+  const matchingOrders = data.orders.filter(
+    o => o.storeId === params.storeId && !["canceled", "refunded"].includes(o.status),
+  );
+  const totalOrders = Math.max(1, matchingOrders.length);
+  const totalSpent = matchingOrders.reduce((s, o) => s + (o.paidAmount || 0), 0);
+  const qualifies =
+    totalOrders >= 2 ||
+    totalSpent >= 300 ||
+    storeTier === "luxury" ||
+    (storeTier === "premium" && totalSpent >= 180);
+  if (!qualifies) return null;
+
+  const created: ShopStoreVipRecord = {
+    storeId: params.storeId,
+    storeName: params.storeName.slice(0, 28),
+    storeTier,
+    categoryId: params.categoryId,
+    vipTier: computeShopVipTier(totalSpent, totalOrders),
+    totalOrders,
+    totalSpent,
+    joinedAt: new Date().toISOString(),
+    source: "auto_spend",
+  };
+  saveShopAccountData({
+    ...data,
+    storeVips: [created, ...current].slice(0, SHOP_MAX_STORE_VIPS),
+  });
+  emitShopUpdated("vip");
+  return created;
+}
+
+export function markShopStoreVipPushed(accountId: string, storeId: string, dateIso: string): void {
+  const data = loadShopAccountData(accountId);
+  const current = Array.isArray(data.storeVips) ? data.storeVips : [];
+  if (!current.some(v => v.storeId === storeId)) return;
+  const next = current.map(v => (v.storeId === storeId ? { ...v, lastPushDate: dateIso.slice(0, 10) } : v));
+  saveShopAccountData({ ...data, storeVips: next });
 }
