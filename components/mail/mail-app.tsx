@@ -25,7 +25,9 @@ import {
   Zap,
 } from "lucide-react";
 
-import { ACTIVE_USER_UPDATED_EVENT } from "@/lib/chat-scope-storage";
+import type { Character } from "@/lib/character-types";
+import { ACTIVE_USER_UPDATED_EVENT, getActiveChatActor } from "@/lib/chat-scope-storage";
+import { makeCharEntityId } from "@/lib/entity-id";
 import {
   canTriggerInstantMailReply,
   generateMailReplyForThread,
@@ -38,10 +40,14 @@ import {
   generateRealisticEmailAddress,
   getMailAvatarColor,
   getMailboxStats,
+  getVisibleCharacterMailboxStats,
+  listCharacterMailContacts,
   listMailContactDirectory,
   loadMailThreadById,
   loadMailThreadMessages,
+  loadVisibleMailThreadsForCharacter,
   loadVisibleMailThreadsForUser,
+  makeMailRecordId,
   markMailThreadRead,
   moveMailThreadToFolder,
   resolveActiveUserMailAccountId,
@@ -59,6 +65,7 @@ import {
   type MailFolder,
   type MailMessage,
   type MailParticipant,
+  type MailProxyMeta,
   type MailThread,
   type MailboxStats,
 } from "@/lib/mail-types";
@@ -67,13 +74,24 @@ import { syncAllSystemMailsForActiveUser } from "@/lib/world-mail-bridge";
 export type MailAppProps = {
   onClose: () => void;
   onNotice?: (message: string) => void;
+  /** "user" = 桌面个人邮箱（默认）；"checkphone" = 查手机角色邮箱 */
+  mode?: "user" | "checkphone";
+  /** mode="checkphone" 时传入被查看的角色 */
+  character?: Character;
+  /** mode="checkphone" 时可选：调用查手机邮件生成器刷新拟真新邮件并迁入真实邮箱 */
+  onCheckPhoneGenerateMore?: () => Promise<void>;
+  /** mode="checkphone" 生成中状态 */
+  checkPhoneGenerating?: boolean;
 };
 
 type DrawerFolder = MailFolder | "starred";
 
 type DirectoryContact = MailParticipant & {
-  characterId: string;
+  contactKey: string;
+  characterId?: string;
   avatarUrl?: string;
+  tagLabel?: string;
+  kind?: "user" | "character";
 };
 
 const CATEGORY_TINT: Record<MailCategory, { bg: string; text: string; dot: string }> = {
@@ -207,14 +225,52 @@ function MailAvatar({
   );
 }
 
-export function MailApp({ onClose, onNotice }: MailAppProps) {
+export function MailApp({
+  onClose,
+  onNotice,
+  mode = "user",
+  character,
+  onCheckPhoneGenerateMore,
+  checkPhoneGenerating = false,
+}: MailAppProps) {
+  const isCheckPhoneMode = mode === "checkphone" && Boolean(character);
+  const checkPhoneCharId = isCheckPhoneMode && character ? character.id : "";
+  const checkPhoneCharName = isCheckPhoneMode && character ? character.name : "";
+
   const [activeUserAccountId, setActiveUserAccountId] = useState<string>(() =>
     resolveActiveUserMailAccountId(),
   );
-  const [profile, setProfile] = useState<MailAccountProfile>(() =>
-    ensureMailAccountProfile(resolveActiveUserMailAccountId()),
+  const mailboxOwnerAccountId = useMemo(
+    () => (isCheckPhoneMode && checkPhoneCharId ? makeCharEntityId(checkPhoneCharId) : activeUserAccountId),
+    [isCheckPhoneMode, checkPhoneCharId, activeUserAccountId],
   );
-  const [contacts, setContacts] = useState<DirectoryContact[]>(() => listMailContactDirectory());
+
+  const loadDirectoryForMode = useCallback(
+    (userAccountId: string): DirectoryContact[] => {
+      if (isCheckPhoneMode && checkPhoneCharId) {
+        return listCharacterMailContacts(checkPhoneCharId, userAccountId).map(c => ({
+          ...c,
+          contactKey: c.entityId || c.address,
+        }));
+      }
+      return listMailContactDirectory().map(c => ({
+        ...c,
+        contactKey: c.characterId,
+        kind: "character",
+      }));
+    },
+    [isCheckPhoneMode, checkPhoneCharId],
+  );
+
+  const [profile, setProfile] = useState<MailAccountProfile>(() =>
+    ensureMailAccountProfile(
+      mode === "checkphone" && character ? makeCharEntityId(character.id) : resolveActiveUserMailAccountId(),
+      mode === "checkphone" && character ? character.name : undefined,
+    ),
+  );
+  const [contacts, setContacts] = useState<DirectoryContact[]>(() =>
+    loadDirectoryForMode(resolveActiveUserMailAccountId()),
+  );
   const [stats, setStats] = useState<MailboxStats>({
     totalThreads: 0,
     totalMessages: 0,
@@ -286,26 +342,45 @@ export function MailApp({ onClose, onNotice }: MailAppProps) {
     for (const c of contacts) {
       if (c.entityId && c.avatarUrl) map.set(c.entityId, c.avatarUrl);
     }
+    if (isCheckPhoneMode && character?.avatar) {
+      map.set(makeCharEntityId(character.id), character.avatar);
+    }
     return map;
-  }, [contacts]);
+  }, [contacts, isCheckPhoneMode, character]);
 
-  // 刷新列表与统计
+  // 刷新列表与统计（user 模式走用户隔离查询；checkphone 模式严格走 CharacterObserver 多用户隔离查询）
   const refreshMailbox = useCallback(
-    async (accountId = activeUserAccountId) => {
+    async (contextUserId = activeUserAccountId) => {
+      if (isCheckPhoneMode && checkPhoneCharId) {
+        const [visibleEntries, nextStats] = await Promise.all([
+          loadVisibleMailThreadsForCharacter(checkPhoneCharId, contextUserId, {
+            folder: activeFolder,
+            category: activeFolder === "inbox" ? activeCategory : "all",
+            search: searchQuery,
+          }),
+          getVisibleCharacterMailboxStats(checkPhoneCharId, contextUserId),
+        ]);
+        setThreads(visibleEntries.map(item => item.thread));
+        setStats(nextStats);
+        setProfile(ensureMailAccountProfile(makeCharEntityId(checkPhoneCharId), checkPhoneCharName));
+        setLoadingList(false);
+        return;
+      }
+
       const [list, nextStats] = await Promise.all([
-        loadVisibleMailThreadsForUser(accountId, {
+        loadVisibleMailThreadsForUser(contextUserId, {
           folder: activeFolder,
           category: activeFolder === "inbox" ? activeCategory : "all",
           search: searchQuery,
         }),
-        getMailboxStats(accountId),
+        getMailboxStats(contextUserId),
       ]);
       setThreads(list);
       setStats(nextStats);
-      setProfile(ensureMailAccountProfile(accountId));
+      setProfile(ensureMailAccountProfile(contextUserId));
       setLoadingList(false);
     },
-    [activeUserAccountId, activeFolder, activeCategory, searchQuery],
+    [isCheckPhoneMode, checkPhoneCharId, checkPhoneCharName, activeUserAccountId, activeFolder, activeCategory, searchQuery],
   );
 
   // 刷新当前打开的线索详情
@@ -346,8 +421,13 @@ export function MailApp({ onClose, onNotice }: MailAppProps) {
         }
         return nextId;
       });
-      setProfile(ensureMailAccountProfile(nextId));
-      setContacts(listMailContactDirectory());
+      setProfile(
+        ensureMailAccountProfile(
+          isCheckPhoneMode && checkPhoneCharId ? makeCharEntityId(checkPhoneCharId) : nextId,
+          isCheckPhoneMode ? checkPhoneCharName : undefined,
+        ),
+      );
+      setContacts(loadDirectoryForMode(nextId));
     };
     window.addEventListener(ACTIVE_USER_UPDATED_EVENT, onActiveUserChanged);
     window.addEventListener("user-identities-updated", onActiveUserChanged);
@@ -355,7 +435,18 @@ export function MailApp({ onClose, onNotice }: MailAppProps) {
       window.removeEventListener(ACTIVE_USER_UPDATED_EVENT, onActiveUserChanged);
       window.removeEventListener("user-identities-updated", onActiveUserChanged);
     };
-  }, []);
+  }, [isCheckPhoneMode, checkPhoneCharId, checkPhoneCharName, loadDirectoryForMode]);
+
+  // 查手机切换角色时重置详情与草稿状态
+  useEffect(() => {
+    if (!isCheckPhoneMode) return;
+    setSelectedThread(null);
+    setThreadMessages([]);
+    setReplyOpen(false);
+    setReplyBody("");
+    setComposeOpen(false);
+    setContacts(loadDirectoryForMode(activeUserAccountId));
+  }, [isCheckPhoneMode, checkPhoneCharId, activeUserAccountId, loadDirectoryForMode]);
 
   // 打开邮箱或切换用户时，执行一次零 Token 系统邮件惰性同步
   useEffect(() => {
@@ -389,6 +480,19 @@ export function MailApp({ onClose, onNotice }: MailAppProps) {
     return () => window.removeEventListener(MAIL_UPDATED_EVENT, onMailUpdated);
   }, [activeUserAccountId, refreshMailbox, refreshSelectedThread, selectedThread?.id]);
 
+  // 构造查手机模式下的代发埋点（user_as_char）
+  const buildCheckPhoneProxyMeta = useCallback((): MailProxyMeta | undefined => {
+    if (!isCheckPhoneMode) return undefined;
+    const actor = getActiveChatActor();
+    const actorName = actor.ownerIdentity?.name?.trim() || actor.identity?.name?.trim() || "我";
+    return {
+      mode: "user_as_char",
+      actualActorEntityId: activeUserAccountId,
+      actualActorName: actorName,
+      operationId: makeMailRecordId("cp_mail"),
+    };
+  }, [isCheckPhoneMode, activeUserAccountId]);
+
   // 手动同步系统邮件（金融/世界/购物 VIP，纯代码零 Token）
   const handleManualSync = useCallback(async () => {
     if (syncingSystem) return;
@@ -396,14 +500,14 @@ export function MailApp({ onClose, onNotice }: MailAppProps) {
     try {
       const added = await syncAllSystemMailsForActiveUser({ force: true });
       await refreshMailbox(activeUserAccountId);
-      setContacts(listMailContactDirectory());
+      setContacts(loadDirectoryForMode(activeUserAccountId));
       showToast(added > 0 ? `已同步 ${added} 封最新系统与会员邮件` : "邮箱已是最新状态");
     } catch {
       showToast("同步失败，请稍后重试");
     } finally {
       setSyncingSystem(false);
     }
-  }, [syncingSystem, activeUserAccountId, refreshMailbox, showToast]);
+  }, [syncingSystem, activeUserAccountId, refreshMailbox, loadDirectoryForMode, showToast]);
 
   // 打开某条线索
   const handleOpenThread = useCallback(async (thread: MailThread) => {
@@ -482,30 +586,38 @@ export function MailApp({ onClose, onNotice }: MailAppProps) {
       showToast("请先输入回复内容");
       return;
     }
-    const target = resolveThreadDisplayParticipant(selectedThread, activeUserAccountId);
+    const target = resolveThreadDisplayParticipant(selectedThread, mailboxOwnerAccountId);
     const fullBody = profile.signature?.trim()
       ? `${trimmed}\n\n--\n${profile.signature.trim()}`
       : trimmed;
     const replySubject = selectedThread.subject.startsWith("Re:")
       ? selectedThread.subject
       : `Re: ${selectedThread.subject}`;
+    const proxyMeta = buildCheckPhoneProxyMeta();
 
     setSendingReply(true);
     try {
       await sendMailBetweenAccounts({
-        senderAccountId: activeUserAccountId,
+        senderAccountId: mailboxOwnerAccountId,
         to: [target],
         subject: replySubject,
         body: fullBody,
         conversationKey: selectedThread.conversationKey,
         category: selectedThread.category,
         originKind: selectedThread.isBlacklistReachout ? "blacklist_reachout" : "normal",
-        ownerUserId: activeUserAccountId,
+        proxyMeta,
+        ownerUserId: selectedThread.ownerUserId ?? activeUserAccountId,
       });
       setReplyBody("");
       setReplyOpen(false);
       await refreshSelectedThread(selectedThread.id);
-      showToast("回复已发送");
+      if (isCheckPhoneMode && target.entityId === activeUserAccountId) {
+        showToast(`已以「${checkPhoneCharName}」身份发出，并同步投递到你的收件箱`);
+      } else if (isCheckPhoneMode) {
+        showToast(`已以「${checkPhoneCharName}」身份代发回复`);
+      } else {
+        showToast("回复已发送");
+      }
       window.setTimeout(() => {
         detailScrollRef.current?.scrollTo({
           top: detailScrollRef.current.scrollHeight,
@@ -521,8 +633,12 @@ export function MailApp({ onClose, onNotice }: MailAppProps) {
     selectedThread,
     sendingReply,
     replyBody,
+    mailboxOwnerAccountId,
     activeUserAccountId,
     profile.signature,
+    buildCheckPhoneProxyMeta,
+    isCheckPhoneMode,
+    checkPhoneCharName,
     refreshSelectedThread,
     showToast,
   ]);
@@ -535,30 +651,34 @@ export function MailApp({ onClose, onNotice }: MailAppProps) {
       showToast("草稿正文为空");
       return;
     }
-    const target = resolveThreadDisplayParticipant(selectedThread, activeUserAccountId);
+    const target = resolveThreadDisplayParticipant(selectedThread, mailboxOwnerAccountId);
     await saveMailDraft({
-      ownerAccountId: activeUserAccountId,
+      ownerAccountId: mailboxOwnerAccountId,
       conversationKey: selectedThread.conversationKey,
       to: [target],
       subject: selectedThread.subject.startsWith("Re:")
         ? selectedThread.subject
         : `Re: ${selectedThread.subject}`,
       body: trimmed,
-      ownerUserId: activeUserAccountId,
+      ownerUserId: selectedThread.ownerUserId ?? activeUserAccountId,
     });
     setReplyBody("");
     setReplyOpen(false);
     await refreshSelectedThread(selectedThread.id);
     showToast("回复已存入草稿箱");
-  }, [selectedThread, replyBody, activeUserAccountId, refreshSelectedThread, showToast]);
+  }, [selectedThread, replyBody, mailboxOwnerAccountId, activeUserAccountId, refreshSelectedThread, showToast]);
 
-  // ⚡ 手动触发「让对方立刻回复」（即时 LLM 请求，走标准 assemblePromptPayload）
+  // ⚡ 手动触发「让对方立刻回复」（即时 LLM 请求，走标准 assemblePromptPayload / NPC 世界书上下文）
   const handleTriggerInstantReply = useCallback(async () => {
     if (!selectedThread || generatingAiReply) return;
     setGeneratingAiReply(true);
     try {
       const res = await generateMailReplyForThread({
         threadId: selectedThread.id,
+        subTag: isCheckPhoneMode ? "proxy_reply" : "reply",
+        sceneHint: isCheckPhoneMode
+          ? `你收到了一封来自「${checkPhoneCharName}」邮箱的邮件（你并不知道可能是别人在替 TA 操作手机，请按你与「${checkPhoneCharName}」的真实关系与邮件内容自然回信）。`
+          : undefined,
         background: false,
       });
       if (!res.ok) {
@@ -576,11 +696,11 @@ export function MailApp({ onClose, onNotice }: MailAppProps) {
     } finally {
       setGeneratingAiReply(false);
     }
-  }, [selectedThread, generatingAiReply, refreshSelectedThread, showToast]);
+  }, [selectedThread, generatingAiReply, isCheckPhoneMode, checkPhoneCharName, refreshSelectedThread, showToast]);
 
   // 打开撰写新邮件 / 编辑草稿
   const openComposeNew = useCallback(() => {
-    setContacts(listMailContactDirectory());
+    setContacts(loadDirectoryForMode(activeUserAccountId));
     setComposeDraftId(undefined);
     setComposeConvKey(undefined);
     setComposeRecipients([]);
@@ -589,10 +709,10 @@ export function MailApp({ onClose, onNotice }: MailAppProps) {
     setComposeBody("");
     setComposeAutoTriggerReply(false);
     setComposeOpen(true);
-  }, []);
+  }, [loadDirectoryForMode, activeUserAccountId]);
 
   const openComposeFromDraft = useCallback((draft: MailMessage) => {
-    setContacts(listMailContactDirectory());
+    setContacts(loadDirectoryForMode(activeUserAccountId));
     setComposeDraftId(draft.id);
     setComposeConvKey(draft.conversationKey);
     setComposeRecipients(draft.to);
@@ -601,7 +721,7 @@ export function MailApp({ onClose, onNotice }: MailAppProps) {
     setComposeBody(draft.body);
     setComposeAutoTriggerReply(false);
     setComposeOpen(true);
-  }, []);
+  }, [loadDirectoryForMode, activeUserAccountId]);
 
   const addRecipient = useCallback((participant: MailParticipant) => {
     setComposeRecipients(prev => {
@@ -659,33 +779,50 @@ export function MailApp({ onClose, onNotice }: MailAppProps) {
       ? `${cleanBody}\n\n--\n${profile.signature.trim()}`
       : cleanBody;
 
+    const proxyMeta = buildCheckPhoneProxyMeta();
+    const sentToActiveUser = finalRecipients.some(r => r.entityId === activeUserAccountId);
+    const hasAiResponder = finalRecipients.some(
+      r => !r.entityId || (!r.entityId.startsWith("user:") && !r.entityId.startsWith("alt:") && !r.entityId.startsWith("sys:")),
+    );
+
     setComposeSending(true);
     try {
       const res = await sendMailBetweenAccounts({
-        senderAccountId: activeUserAccountId,
+        senderAccountId: mailboxOwnerAccountId,
         to: finalRecipients,
         subject: composeSubject.trim() || "（无主题）",
         body: fullBody,
         conversationKey: composeConvKey,
         draftMessageId: composeDraftId,
+        proxyMeta,
         ownerUserId: activeUserAccountId,
       });
       setComposeOpen(false);
-      showToast("邮件已发送");
+      if (isCheckPhoneMode && sentToActiveUser) {
+        showToast(`已以「${checkPhoneCharName}」身份发出，并同步投递到你的收件箱`);
+      } else if (isCheckPhoneMode) {
+        showToast(`已以「${checkPhoneCharName}」身份代发邮件`);
+      } else {
+        showToast("邮件已发送");
+      }
       await refreshMailbox(activeUserAccountId);
 
-      // 若用户勾选了“发送后立即让对方回复”，直接进入该线索并触发即时回复
-      if (composeAutoTriggerReply) {
+      // 若用户勾选了“发送后立即让对方回复”且存在非本人 AI 收件方，直接进入该线索并触发即时回复
+      if (composeAutoTriggerReply && hasAiResponder) {
         await handleOpenThread(res.senderThread);
         setGeneratingAiReply(true);
         try {
           const replyRes = await generateMailReplyForThread({
             threadId: res.senderThread.id,
+            subTag: isCheckPhoneMode ? "proxy_reply" : "reply",
+            sceneHint: isCheckPhoneMode
+              ? `你收到了一封来自「${checkPhoneCharName}」邮箱的邮件（你并不知道可能是别人在替 TA 操作手机，请按你与「${checkPhoneCharName}」的真实关系与邮件内容自然回信）。`
+              : undefined,
             background: false,
           });
           if (replyRes.ok) {
             await refreshSelectedThread(res.senderThread.id);
-            showToast("对方已回复你的邮件");
+            showToast("对方已回复邮件");
           } else {
             showToast(replyRes.error || "发送成功，但未能生成对方回信");
           }
@@ -711,7 +848,11 @@ export function MailApp({ onClose, onNotice }: MailAppProps) {
     composeDraftId,
     composeAutoTriggerReply,
     profile.signature,
+    mailboxOwnerAccountId,
     activeUserAccountId,
+    buildCheckPhoneProxyMeta,
+    isCheckPhoneMode,
+    checkPhoneCharName,
     refreshMailbox,
     handleOpenThread,
     refreshSelectedThread,
@@ -731,7 +872,7 @@ export function MailApp({ onClose, onNotice }: MailAppProps) {
       return;
     }
     await saveMailDraft({
-      ownerAccountId: activeUserAccountId,
+      ownerAccountId: mailboxOwnerAccountId,
       draftMessageId: composeDraftId,
       conversationKey: composeConvKey,
       to: finalRecipients,
@@ -749,20 +890,24 @@ export function MailApp({ onClose, onNotice }: MailAppProps) {
     composeBody,
     composeDraftId,
     composeConvKey,
+    mailboxOwnerAccountId,
     activeUserAccountId,
     refreshMailbox,
     showToast,
   ]);
 
-  // 打开个人邮箱资料设置
+  // 打开个人/角色邮箱资料设置
   const openProfileModal = useCallback(() => {
-    const fresh = ensureMailAccountProfile(activeUserAccountId);
+    const fresh = ensureMailAccountProfile(
+      mailboxOwnerAccountId,
+      isCheckPhoneMode ? checkPhoneCharName : undefined,
+    );
     setProfile(fresh);
     setEditDisplayName(fresh.displayName);
     setEditAddress(fresh.address);
     setEditSignature(fresh.signature || "");
     setProfileModalOpen(true);
-  }, [activeUserAccountId]);
+  }, [mailboxOwnerAccountId, isCheckPhoneMode, checkPhoneCharName]);
 
   const handleSaveProfile = useCallback(() => {
     const cleanAddr = editAddress.trim();
@@ -770,7 +915,7 @@ export function MailApp({ onClose, onNotice }: MailAppProps) {
       showToast("请输入合法的邮箱地址（需包含 @）");
       return;
     }
-    const updated = updateMailAccountProfile(activeUserAccountId, {
+    const updated = updateMailAccountProfile(mailboxOwnerAccountId, {
       displayName: editDisplayName.trim() || profile.displayName,
       address: cleanAddr,
       signature: editSignature,
@@ -778,7 +923,7 @@ export function MailApp({ onClose, onNotice }: MailAppProps) {
     setProfile(updated);
     setProfileModalOpen(false);
     showToast("邮箱资料已更新");
-  }, [activeUserAccountId, editAddress, editDisplayName, editSignature, profile.displayName, showToast]);
+  }, [mailboxOwnerAccountId, editAddress, editDisplayName, editSignature, profile.displayName, showToast]);
 
   const filteredDirectoryContacts = useMemo(() => {
     const q = composeRecipientInput.trim().toLowerCase();
@@ -802,8 +947,8 @@ export function MailApp({ onClose, onNotice }: MailAppProps) {
   }, [activeFolder, activeCategory]);
 
   const selfParticipant = useMemo(
-    () => toMailParticipantFromAccount(activeUserAccountId, profile.displayName),
-    [activeUserAccountId, profile.displayName],
+    () => toMailParticipantFromAccount(mailboxOwnerAccountId, profile.displayName),
+    [mailboxOwnerAccountId, profile.displayName],
   );
 
   const canInstantReply = useMemo(
@@ -815,7 +960,8 @@ export function MailApp({ onClose, onNotice }: MailAppProps) {
   const renderThreadDetail = () => {
     if (!selectedThread) return null;
     const catTint = CATEGORY_TINT[selectedThread.category];
-    const counterparty = resolveThreadDisplayParticipant(selectedThread, activeUserAccountId);
+    const counterparty = resolveThreadDisplayParticipant(selectedThread, mailboxOwnerAccountId);
+    const counterpartyIsCurrentUser = isCheckPhoneMode && counterparty.entityId === activeUserAccountId;
 
     return (
       <div className="flex-1 min-h-0 flex flex-col bg-[var(--c-page-body-bg)]">
@@ -930,8 +1076,10 @@ export function MailApp({ onClose, onNotice }: MailAppProps) {
             {threadMessages.map(msg => {
               const isExpanded = Boolean(expandedIds[msg.id]) || threadMessages.length === 1;
               const senderAvatar = msg.from.entityId ? avatarByEntityId.get(msg.from.entityId) : undefined;
-              const isSelf = msg.from.entityId === activeUserAccountId;
-              const toNames = msg.to.map(t => (t.entityId === activeUserAccountId ? "我" : t.name)).join("、");
+              const isSelf = msg.from.entityId === mailboxOwnerAccountId;
+              const toNames = msg.to
+                .map(t => (t.entityId === activeUserAccountId ? (isCheckPhoneMode ? `${t.name}（我）` : "我") : t.name))
+                .join("、");
 
               return (
                 <article
@@ -951,7 +1099,13 @@ export function MailApp({ onClose, onNotice }: MailAppProps) {
                       <div className="flex items-center justify-between gap-2">
                         <div className="min-w-0 flex items-center gap-1.5">
                           <span className="ts-14 font-semibold text-[var(--c-text-title)] truncate">
-                            {isSelf ? `${msg.from.name}（我）` : msg.from.name}
+                            {isSelf
+                              ? isCheckPhoneMode
+                                ? `${msg.from.name}（机主）`
+                                : `${msg.from.name}（我）`
+                              : msg.from.entityId === activeUserAccountId
+                                ? `${msg.from.name}（我）`
+                                : msg.from.name}
                           </span>
                           {msg.isDraft ? (
                             <span className="px-1.5 py-0.5 rounded ts-10 font-semibold bg-red-500/12 text-[#D93025] shrink-0">
@@ -1051,7 +1205,7 @@ export function MailApp({ onClose, onNotice }: MailAppProps) {
                 value={replyBody}
                 onChange={e => setReplyBody(e.target.value)}
                 rows={4}
-                placeholder="写下你的回复…"
+                placeholder={isCheckPhoneMode ? `以「${checkPhoneCharName}」的口吻代写回复…` : "写下你的回复…"}
                 className="w-full rounded-xl px-3 py-2.5 ts-14 bg-[var(--c-page-body-bg)] text-[var(--c-text-title)] border border-[var(--c-card-border)] focus:outline-none focus:border-[#EA4335] resize-none"
               />
               <div className="flex items-center justify-between gap-2">
@@ -1070,42 +1224,50 @@ export function MailApp({ onClose, onNotice }: MailAppProps) {
                   className="px-4 py-1.5 rounded-full ts-13 font-semibold bg-[#EA4335] text-white flex items-center gap-1.5 disabled:opacity-50"
                 >
                   {sendingReply ? <LoaderCircle size={14} className="animate-spin" /> : <Send size={14} />}
-                  发送回复
+                  {isCheckPhoneMode ? `代${checkPhoneCharName}发送` : "发送回复"}
                 </button>
               </div>
             </div>
           ) : (
-            <div className="pt-1 flex flex-wrap items-center gap-2">
-              {selectedThread.folder !== "trash" && !selectedThread.isSystemOnly ? (
-                <button
-                  type="button"
-                  onClick={() => setReplyOpen(true)}
-                  className="flex-1 min-w-[116px] py-2.5 px-4 rounded-full border border-[var(--c-card-border)] bg-[var(--c-card)] text-[var(--c-text-title)] ts-13 font-semibold flex items-center justify-center gap-1.5 active:scale-[0.99]"
-                >
-                  <Reply size={15} />
-                  回复
-                </button>
-              ) : null}
+            <div className="pt-1 space-y-2">
+              <div className="flex flex-wrap items-center gap-2">
+                {selectedThread.folder !== "trash" && !selectedThread.isSystemOnly ? (
+                  <button
+                    type="button"
+                    onClick={() => setReplyOpen(true)}
+                    className="flex-1 min-w-[116px] py-2.5 px-4 rounded-full border border-[var(--c-card-border)] bg-[var(--c-card)] text-[var(--c-text-title)] ts-13 font-semibold flex items-center justify-center gap-1.5 active:scale-[0.99]"
+                  >
+                    <Reply size={15} />
+                    {isCheckPhoneMode ? `代${checkPhoneCharName}回复` : "回复"}
+                  </button>
+                ) : null}
 
-              {canInstantReply ? (
-                <button
-                  type="button"
-                  disabled={generatingAiReply}
-                  onClick={() => void handleTriggerInstantReply()}
-                  className="flex-1 min-w-[164px] py-2.5 px-4 rounded-full bg-[#EA4335] text-white ts-13 font-semibold flex items-center justify-center gap-1.5 shadow-sm disabled:opacity-60 active:scale-[0.99]"
-                >
-                  {generatingAiReply ? (
-                    <>
-                      <LoaderCircle size={15} className="animate-spin" />
-                      对方正在回信…
-                    </>
-                  ) : (
-                    <>
-                      <Zap size={15} />
-                      让对方立刻回复
-                    </>
-                  )}
-                </button>
+                {canInstantReply ? (
+                  <button
+                    type="button"
+                    disabled={generatingAiReply}
+                    onClick={() => void handleTriggerInstantReply()}
+                    className="flex-1 min-w-[164px] py-2.5 px-4 rounded-full bg-[#EA4335] text-white ts-13 font-semibold flex items-center justify-center gap-1.5 shadow-sm disabled:opacity-60 active:scale-[0.99]"
+                  >
+                    {generatingAiReply ? (
+                      <>
+                        <LoaderCircle size={15} className="animate-spin" />
+                        对方正在回信…
+                      </>
+                    ) : (
+                      <>
+                        <Zap size={15} />
+                        {isCheckPhoneMode ? "立即生成对方回复" : "让对方立刻回复"}
+                      </>
+                    )}
+                  </button>
+                ) : null}
+              </div>
+
+              {counterpartyIsCurrentUser ? (
+                <p className="ts-11 text-[var(--c-text-muted)] text-center">
+                  发给你的邮件已自动双写投递至桌面「邮箱」收件箱，可切回你的邮箱查看或回复。
+                </p>
               ) : null}
             </div>
           )}
@@ -1184,10 +1346,38 @@ export function MailApp({ onClose, onNotice }: MailAppProps) {
               title={`${profile.displayName} (${profile.address})`}
               aria-label="邮箱账号与地址设置"
             >
-              <MailAvatar participant={selfParticipant} size={30} />
+              <MailAvatar
+                participant={selfParticipant}
+                avatarUrl={isCheckPhoneMode ? character?.avatar : undefined}
+                size={30}
+              />
             </button>
           </div>
         </header>
+
+        {/* 查手机代发模式提示条 + 可选 AI 生成拟真邮件入口 */}
+        {isCheckPhoneMode ? (
+          <div className="shrink-0 mx-3.5 mb-2 px-3 py-1.5 rounded-xl bg-amber-500/10 border border-amber-500/20 flex items-center justify-between gap-2">
+            <span className="ts-11 text-amber-800 truncate">
+              正在查看「{checkPhoneCharName}」的邮箱 · 可代 TA 发信/回信
+            </span>
+            {onCheckPhoneGenerateMore ? (
+              <button
+                type="button"
+                disabled={checkPhoneGenerating}
+                onClick={() => void onCheckPhoneGenerateMore()}
+                className="shrink-0 px-2.5 py-0.5 rounded-full bg-amber-600 text-white ts-11 font-semibold flex items-center gap-1 disabled:opacity-55"
+              >
+                {checkPhoneGenerating ? (
+                  <LoaderCircle size={11} className="animate-spin" />
+                ) : (
+                  <Sparkles size={11} />
+                )}
+                {checkPhoneGenerating ? "生成中" : "AI 刷新"}
+              </button>
+            ) : null}
+          </div>
+        ) : null}
 
         {/* 收件箱分类标签条 */}
         {activeFolder === "inbox" ? (
@@ -1251,32 +1441,45 @@ export function MailApp({ onClose, onNotice }: MailAppProps) {
                 <p className="ts-12 text-[var(--c-text-muted)] max-w-[260px]">
                   {searchQuery
                     ? "试试更换关键词，或清空搜索查看全部邮件。"
-                    : "点击右下角「写邮件」给角色或外部联系人发信，也可以点击顶部刷新同步金融与 VIP 活动邮件。"}
+                    : isCheckPhoneMode
+                      ? `点击「写邮件」可以以「${checkPhoneCharName}」的身份代发邮件，或点「AI 刷新」生成 TA 最近的收件箱记录。`
+                      : "点击右下角「写邮件」给角色或外部联系人发信，也可以点击顶部刷新同步金融与 VIP 活动邮件。"}
                 </p>
               </div>
               {!searchQuery ? (
-                <div className="flex items-center gap-2 pt-1">
+                <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
                   <button
                     type="button"
                     onClick={openComposeNew}
                     className="px-4 py-2 rounded-full ts-12 font-semibold bg-[#EA4335] text-white"
                   >
-                    写一封邮件
+                    {isCheckPhoneMode ? `代${checkPhoneCharName}写邮件` : "写一封邮件"}
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => void handleManualSync()}
-                    className="px-4 py-2 rounded-full ts-12 font-medium border border-[var(--c-card-border)] bg-[var(--c-card)] text-[var(--c-text-title)]"
-                  >
-                    同步系统邮件
-                  </button>
+                  {isCheckPhoneMode && onCheckPhoneGenerateMore ? (
+                    <button
+                      type="button"
+                      disabled={checkPhoneGenerating}
+                      onClick={() => void onCheckPhoneGenerateMore()}
+                      className="px-4 py-2 rounded-full ts-12 font-medium border border-[var(--c-card-border)] bg-[var(--c-card)] text-[var(--c-text-title)] disabled:opacity-55"
+                    >
+                      {checkPhoneGenerating ? "正在生成…" : "AI 刷新邮件"}
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => void handleManualSync()}
+                      className="px-4 py-2 rounded-full ts-12 font-medium border border-[var(--c-card-border)] bg-[var(--c-card)] text-[var(--c-text-title)]"
+                    >
+                      同步系统邮件
+                    </button>
+                  )}
                 </div>
               ) : null}
             </div>
           ) : (
             <div className="divide-y divide-[color-mix(in_srgb,var(--c-card-border)_45%,transparent)]">
               {threads.map(thread => {
-                const displayPerson = resolveThreadDisplayParticipant(thread, activeUserAccountId);
+                const displayPerson = resolveThreadDisplayParticipant(thread, mailboxOwnerAccountId);
                 const personAvatar = displayPerson.entityId
                   ? avatarByEntityId.get(displayPerson.entityId)
                   : undefined;
@@ -1438,7 +1641,7 @@ export function MailApp({ onClose, onNotice }: MailAppProps) {
           className="w-[78%] max-w-[300px] h-full bg-[var(--c-card)] shadow-2xl flex flex-col overflow-hidden"
           onClick={e => e.stopPropagation()}
         >
-          <div className="page-header-safe-area shrink-0" />
+          {!isCheckPhoneMode ? <div className="page-header-safe-area shrink-0" /> : null}
           {/* 品牌与账号 */}
           <div className="px-4 pt-3 pb-3 border-b border-[color-mix(in_srgb,var(--c-card-border)_65%,transparent)] flex items-center justify-between gap-2">
             <div className="min-w-0">
@@ -1548,7 +1751,7 @@ export function MailApp({ onClose, onNotice }: MailAppProps) {
               }}
               className="w-full mt-1 py-1.5 rounded-xl border border-[var(--c-card-border)] ts-12 font-medium text-[var(--c-text-title)]"
             >
-              管理我的邮箱地址与签名
+              {isCheckPhoneMode ? `管理${checkPhoneCharName}的邮箱地址与签名` : "管理我的邮箱地址与签名"}
             </button>
           </div>
         </aside>
@@ -1562,7 +1765,7 @@ export function MailApp({ onClose, onNotice }: MailAppProps) {
 
     return (
       <div className="absolute inset-0 z-50 bg-[var(--c-page-body-bg)] flex flex-col">
-        <div className="page-header-safe-area shrink-0" />
+        {!isCheckPhoneMode ? <div className="page-header-safe-area shrink-0" /> : null}
         {/* 顶栏 */}
         <header className="shrink-0 px-3 py-2 flex items-center justify-between border-b border-[color-mix(in_srgb,var(--c-card-border)_65%,transparent)] bg-[var(--c-card)]">
           <div className="flex items-center gap-1.5">
@@ -1673,12 +1876,12 @@ export function MailApp({ onClose, onNotice }: MailAppProps) {
               </div>
             </div>
 
-            {/* 快捷角色通讯录 */}
+            {/* 快捷通讯录（查手机模式下首位为当前操作用户，其余为同世界角色） */}
             {filteredDirectoryContacts.length > 0 ? (
               <div className="flex items-center gap-1.5 overflow-x-auto pt-0.5 pb-1">
                 {filteredDirectoryContacts.slice(0, 12).map(contact => (
                   <button
-                    key={contact.characterId}
+                    key={contact.contactKey}
                     type="button"
                     onClick={() => {
                       addRecipient(contact);
@@ -1687,7 +1890,7 @@ export function MailApp({ onClose, onNotice }: MailAppProps) {
                     className="shrink-0 pl-1.5 pr-2.5 py-1 rounded-full bg-[var(--c-card)] border border-[var(--c-card-border)] flex items-center gap-1.5 ts-12 text-[var(--c-text-title)] active:scale-95"
                   >
                     <MailAvatar participant={contact} avatarUrl={contact.avatarUrl} size={20} />
-                    <span>{contact.name}</span>
+                    <span>{contact.kind === "user" ? `${contact.name}（我自己）` : contact.name}</span>
                   </button>
                 ))}
               </div>
@@ -1752,7 +1955,9 @@ export function MailApp({ onClose, onNotice }: MailAppProps) {
           onClick={e => e.stopPropagation()}
         >
           <div className="flex items-center justify-between">
-            <h3 className="ts-15 font-bold text-[var(--c-text-title)]">我的邮箱资料</h3>
+            <h3 className="ts-15 font-bold text-[var(--c-text-title)]">
+              {isCheckPhoneMode ? `${checkPhoneCharName}的邮箱资料` : "我的邮箱资料"}
+            </h3>
             <button
               type="button"
               onClick={() => setProfileModalOpen(false)}
@@ -1783,7 +1988,7 @@ export function MailApp({ onClose, onNotice }: MailAppProps) {
                   onClick={() =>
                     setEditAddress(
                       generateRealisticEmailAddress({
-                        ownerAccountId: `${activeUserAccountId}:${Date.now()}`,
+                        ownerAccountId: `${mailboxOwnerAccountId}:${Date.now()}`,
                         displayName: editDisplayName || profile.displayName,
                       }),
                     )
@@ -1842,9 +2047,15 @@ export function MailApp({ onClose, onNotice }: MailAppProps) {
   };
 
   return (
-    <div className="absolute inset-0 z-[100] flex flex-col overflow-hidden bg-[var(--c-page-body-bg)] text-[var(--c-text-title)]">
-      {/* 顶部安全区（避开手机状态栏与灵动岛） */}
-      <div className="page-header-safe-area shrink-0" />
+    <div
+      className={
+        isCheckPhoneMode
+          ? "relative h-full w-full flex flex-col overflow-hidden bg-[var(--c-page-body-bg)] text-[var(--c-text-title)]"
+          : "absolute inset-0 z-[100] flex flex-col overflow-hidden bg-[var(--c-page-body-bg)] text-[var(--c-text-title)]"
+      }
+    >
+      {/* 顶部安全区（仅桌面独立 APP 模式避开手机状态栏与灵动岛） */}
+      {!isCheckPhoneMode ? <div className="page-header-safe-area shrink-0" /> : null}
 
       {/* 局部 Toast */}
       {localToast ? (

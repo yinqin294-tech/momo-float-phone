@@ -12,13 +12,14 @@ import { getChatImageFromIndexedDB } from "@/lib/chat-asset-storage";
    ================================================================ */
 
 /** 固定展示常用来源，其余来源归入其他 APP。 */
-export const MEMORY_SOURCE_TAG_ORDER: readonly string[] = ["私聊", "群聊", "查手机", "朋友圈", "剧情", "面对面", "其他APP"];
+export const MEMORY_SOURCE_TAG_ORDER: readonly string[] = ["私聊", "群聊", "查手机", "邮箱", "朋友圈", "剧情", "面对面", "其他APP"];
 
 /** 事件来源 → 筛选标签（其余来源一律归入「其他APP」收纳） */
 export function getMemoryEventSourceTag(evt: NativeTimelineEntry): string {
     const app = evt.sourceApp;
     if (app === "chat") return evt.sourceDetail === "group" ? "群聊" : "私聊";
     if (app === "checkphone") return "查手机";
+    if (app === "mail") return "邮箱";
     if (app === "moments") return "朋友圈";
     if (app === "story") return "剧情";
     if (app === "facing") return "面对面";
@@ -82,7 +83,7 @@ type ParsedProjection = {
     type: "projection";
     id: string;
     timestamp: string;
-    source: "story" | "vn" | "map" | "game" | "diary" | "xiaohongshu" | "interview_magazine" | "cocreate" | "checkphone" | "custom_app" | "chat_offline" | "facing";
+    source: "story" | "vn" | "map" | "game" | "diary" | "xiaohongshu" | "interview_magazine" | "cocreate" | "checkphone" | "mail" | "custom_app" | "chat_offline" | "facing";
     label: string;
     message: string;
 };
@@ -168,6 +169,17 @@ function parseEntry(evt: NativeTimelineEntry, userName: string): ParsedEntry | n
     if (evt.sourceApp === "facing") {
         return { type: "projection", id: evt.id, timestamp: evt.timestamp, source: "facing",
             label: "面对面", message: content.replace(/^\[[^\]]+\]\s*/, "") };
+    }
+
+    if (evt.sourceApp === "mail") {
+        return {
+            type: "projection",
+            id: evt.id,
+            timestamp: evt.timestamp,
+            source: "mail",
+            label: "邮箱",
+            message: content.replace(/^\[邮箱(?: [^\]]+)?\]\s*/, "") || content,
+        };
     }
 
     // Custom app timeline events.

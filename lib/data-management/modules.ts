@@ -243,7 +243,7 @@ const PRIMARY_DATA_MODULES: DataModuleDefinition[] = [
           "mail:profiles_v1",
           "mail:dedup_v1",
         ],
-        prefixes: ["checkphone:xiaohongshu:readThreads", "xiaohongshu_events_", "ai_phone_xiaohongshu_events_"],
+        prefixes: ["checkphone:xiaohongshu:readThreads", "xiaohongshu_events_", "ai_phone_xiaohongshu_events_", "mail:mem_v1:"],
       },
       { type: "indexeddb", dbName: "AiPhoneMailDB", label: "邮箱邮件与线索" },
     ],

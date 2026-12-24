@@ -5,7 +5,7 @@ import { loadStoryProjectionEntries } from "./story-storage";
 
 export const MEMORY_SCAN_SOURCES = [
   ["chat", "私聊"], ["group", "群聊"], ["moments", "朋友圈"], ["story", "剧情（主线与分线）"], ["vn", "漫卷"],
-  ["checkphone", "查手机"], ["xiaohongshu", "小红书"], ["game", "小游戏"], ["map", "地图冒险"],
+  ["checkphone", "查手机"], ["mail", "邮箱"], ["xiaohongshu", "小红书"], ["game", "小游戏"], ["map", "地图冒险"],
   ["interview_magazine", "在场访谈"], ["cocreate", "共创"], ["custom_app", "自定义 APP"],
 ] as const;
 export type MemoryScanSource = typeof MEMORY_SCAN_SOURCES[number][0];

@@ -58,6 +58,7 @@ export type MemoryConfig = {
         adventure?: boolean;
         custom_app?: boolean;
         facing?: boolean;
+        mail?: boolean;
     };
 };
 
@@ -149,5 +150,6 @@ export const DEFAULT_MEMORY_CONFIG: MemoryConfig = {
         adventure: true,
         custom_app: true,
         facing: true,
+        mail: true,
     },
 };

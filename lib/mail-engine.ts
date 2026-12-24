@@ -306,7 +306,8 @@ export async function generateMailReplyForThread(params: {
       const character = charId ? loadCharacters().find(c => c.id === charId) ?? null : null;
       if (!character) throw new Error("未找到对应的角色资料。");
 
-      const subTag: MailReplySubTag = params.subTag ?? "reply";
+      const ownerIsChar = parseEntityId(ownerAccountId).kind === "character";
+      const subTag: MailReplySubTag = params.subTag ?? (ownerIsChar ? "proxy_reply" : "reply");
       const assembled = await assembleMailPromptForCharacter({
         character,
         subTag,
@@ -333,17 +334,63 @@ export async function generateMailReplyForThread(params: {
       return parseMailLlmJson(raw, fallbackSubject);
     }
 
-    // 情况 2：对方是 NPC / 外部发件人 -> 使用邮箱绑定 API + 线索上下文（同样走绑定预设/世界书，无硬截断）
+    // 情况 2：对方是 NPC / 外部发件人 -> 结合邮箱绑定世界书与线索上下文生成自然回信（无额外字数硬截断）
     const bindings = loadBindingConfig();
+    const ownerParsed = parseEntityId(ownerAccountId);
+    const ownerCharId = ownerParsed.kind === "character" ? ownerParsed.rawId : undefined;
+    const ownerSlot = ownerCharId ? resolveBinding(bindings, ownerCharId, "mail") : null;
     const mailSlot = resolveBinding(bindings, undefined, "mail");
     const apiConfigs = loadApiConfigs();
     const apiConfig =
-      (mailSlot.apiConfigId ? apiConfigs.find(c => c.id === mailSlot.apiConfigId) : null) ?? apiConfigs[0];
+      (ownerSlot?.apiConfigId ? apiConfigs.find(c => c.id === ownerSlot.apiConfigId) : null) ??
+      (mailSlot.apiConfigId ? apiConfigs.find(c => c.id === mailSlot.apiConfigId) : null) ??
+      apiConfigs[0];
     if (!apiConfig) throw new Error("请先在「设置 → API 设置」中配置可用的文字 API。");
 
     const presets = loadPresets();
-    const preset = mailSlot.presetId ? presets.find(p => p.id === mailSlot.presetId) ?? null : null;
+    const preset =
+      (ownerSlot?.presetId ? presets.find(p => p.id === ownerSlot.presetId) ?? null : null) ??
+      (mailSlot.presetId ? presets.find(p => p.id === mailSlot.presetId) ?? null : null);
+
     const threadText = formatThreadForPrompt(nonDrafts);
+    const activationHaystack = `${responder.name} ${ownerParticipant.name} ${params.sceneHint || ""} ${threadText}`.toLowerCase();
+
+    // 收集绑定世界书（角色 mail 绑定 + 全局 mail 绑定），常驻条目 + 命中关键词条目全量注入
+    const worldBookIds = Array.from(
+      new Set([...(ownerSlot?.worldBookIds ?? []), ...(mailSlot.worldBookIds ?? [])]),
+    );
+    const allWorldBooks = loadWorldBooks();
+    const worldLoreBlocks: string[] = [];
+    for (const wbId of worldBookIds) {
+      const wb = allWorldBooks.find(book => book.id === wbId);
+      if (!wb) continue;
+      for (const entry of wb.entries) {
+        if (entry.disable || !entry.content?.trim()) continue;
+        if (entry.constant) {
+          worldLoreBlocks.push(entry.content.trim());
+          continue;
+        }
+        const keys = String(entry.key || "")
+          .split(/[,，\n]/)
+          .map(k => k.trim())
+          .filter(Boolean);
+        const matched = keys.some(k => {
+          if (entry.use_regex) {
+            try {
+              return new RegExp(k, "i").test(activationHaystack);
+            } catch {
+              return false;
+            }
+          }
+          return activationHaystack.includes(k.toLowerCase());
+        });
+        if (matched) {
+          worldLoreBlocks.push(entry.content.trim());
+        }
+      }
+    }
+
+    const ownerChar = ownerCharId ? loadCharacters().find(c => c.id === ownerCharId) ?? null : null;
     const raw = await sendLLMRequest(
       apiConfig,
       preset,
@@ -351,10 +398,14 @@ export async function generateMailReplyForThread(params: {
         {
           role: "system",
           content: [
-            `你现在扮演邮件往来中的外部联系人「${responder.name}」（邮箱：${responder.address}）。`,
+            `你现在扮演邮件往来中的外部联系人/NPC「${responder.name}」（邮箱：${responder.address}）。`,
             `你正在给「${ownerParticipant.name}」（${ownerParticipant.address}）回复电子邮件。`,
-            "请完全符合该联系人身份、语气与上下文事实，自然回复邮件，不要跳出角色或暴露 AI 身份。",
-          ].join("\n"),
+            ownerChar ? `收件人「${ownerChar.name}」的公开背景参考：${ownerChar.persona?.trim() || "（无）"}` : "",
+            worldLoreBlocks.length > 0 ? `相关世界设定：\n${worldLoreBlocks.join("\n\n")}` : "",
+            "请完全符合该联系人身份、语气、世界观与上下文事实，自然回复邮件，不要跳出角色或暴露 AI 身份。",
+          ]
+            .filter(Boolean)
+            .join("\n\n"),
         },
         {
           role: "user",
@@ -413,14 +464,19 @@ export async function generateMailReplyForThread(params: {
   }
 }
 
-/** 辅助判定某线索是否可以点击「⚡ 让对方立刻回复」（系统纯模板广播默认不可生成 AI 回信） */
+/** 辅助判定某线索是否可以点击「⚡ 让对方立刻回复」（系统纯模板广播或对方是真实用户本人时，不走 AI 代回） */
 export function canTriggerInstantMailReply(thread: MailThread | null, messages: MailMessage[]): boolean {
   if (!thread || messages.length === 0) return false;
   if (thread.isSystemOnly) return false;
   if (thread.folder === "trash" || thread.folder === "spam_blocked") return false;
+  const nonDrafts = messages.filter(m => !m.isDraft);
+  if (nonDrafts.length === 0) return false;
   return thread.participants.some(p => {
     if (!p.entityId) return true; // 自定义外部地址允许 NPC 回信
     if (p.entityId === thread.ownerAccountId) return false;
-    return !p.entityId.startsWith("sys:");
+    if (p.entityId.startsWith("sys:")) return false;
+    // 查手机模式下角色给真实用户发信已直接双写投递至用户收件箱，不替用户生成 AI 回信
+    if (p.entityId.startsWith("user:") || p.entityId.startsWith("alt:")) return false;
+    return true;
   });
 }

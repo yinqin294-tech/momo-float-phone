@@ -8,8 +8,11 @@
 import Dexie from "dexie";
 import { kvGet, kvSet, registerKvMigration } from "./kv-db";
 import { loadCharacters } from "./character-storage";
+import { getCharacterWorldGroup } from "./character-world-storage";
 import { loadUserIdentities } from "./settings-storage";
 import { getActiveChatActor } from "./chat-scope-storage";
+import type { CheckPhoneEmailPayload } from "./checkphone-config";
+import { recordMailMemoryProjection } from "./mail-memory";
 import {
   dedupeEntityIds,
   extractOwnerUserEntityIds,
@@ -586,6 +589,9 @@ export async function deliverMessageToMailbox(params: {
   }
 
   await enforceMailboxQuota(ownerAccountId);
+  if (!message.isDraft && !message.isSystemTemplate) {
+    recordMailMemoryProjection(message);
+  }
   emitMailUpdated({ ownerAccountId, threadId: baseThread.id });
   return { thread: baseThread, message };
 }
@@ -876,6 +882,183 @@ export async function getMailboxStats(ownerAccountId: string): Promise<MailboxSt
     maxMessages: MAX_MAIL_MESSAGES_PER_OWNER,
     maxThreads: MAX_MAIL_THREADS_PER_OWNER,
   };
+}
+
+/** 查手机角色视角统计（严格只统计 CharacterObserver 放行的可见线索，绝不泄露其他用户邮件/草稿数） */
+export async function getVisibleCharacterMailboxStats(
+  characterId: string,
+  contextUserId?: string | null,
+): Promise<MailboxStats> {
+  if (typeof window === "undefined") {
+    return {
+      totalThreads: 0,
+      totalMessages: 0,
+      unreadInbox: 0,
+      starredCount: 0,
+      draftCount: 0,
+      maxMessages: MAX_MAIL_MESSAGES_PER_OWNER,
+      maxThreads: MAX_MAIL_THREADS_PER_OWNER,
+    };
+  }
+  const visible = await loadVisibleMailThreadsForCharacter(characterId, contextUserId, { folder: "all" });
+  const threads = visible.map(item => item.thread);
+  const unreadInbox = threads
+    .filter(t => t.folder === "inbox")
+    .reduce((sum, t) => sum + (t.unreadCount > 0 ? 1 : 0), 0);
+  const starredCount = threads.filter(t => t.isStarred && t.folder !== "trash").length;
+  const draftCount = threads.filter(t => t.hasDraft && t.folder !== "trash").length;
+  const totalMessages = threads.reduce((sum, t) => sum + t.messageCount, 0);
+
+  return {
+    totalThreads: threads.length,
+    totalMessages,
+    unreadInbox,
+    starredCount,
+    draftCount,
+    maxMessages: MAX_MAIL_MESSAGES_PER_OWNER,
+    maxThreads: MAX_MAIL_THREADS_PER_OWNER,
+  };
+}
+
+/** 查手机代写邮件时的通讯录：当前操作用户排首位（双写投递至用户收件箱），其余为同世界角色 */
+export function listCharacterMailContacts(
+  characterId: string,
+  activeUserAccountId: string,
+): Array<MailParticipant & { kind: "user" | "character"; characterId?: string; avatarUrl?: string; tagLabel: string }> {
+  const result: Array<
+    MailParticipant & { kind: "user" | "character"; characterId?: string; avatarUrl?: string; tagLabel: string }
+  > = [];
+
+  const userPart = toMailParticipantFromAccount(activeUserAccountId);
+  result.push({
+    ...userPart,
+    kind: "user",
+    tagLabel: "投递到我的收件箱",
+  });
+
+  const allChars = loadCharacters();
+  const world = getCharacterWorldGroup(characterId);
+  const peers = allChars.filter(ch => {
+    if (ch.id === characterId) return false;
+    if (world?.memberIds?.length) return world.memberIds.includes(ch.id);
+    return true;
+  });
+
+  for (const peer of peers) {
+    const p = toMailParticipantFromAccount(makeCharEntityId(peer.id), peer.name);
+    result.push({
+      ...p,
+      kind: "character",
+      characterId: peer.id,
+      avatarUrl: peer.avatar,
+      tagLabel: world ? "同世界角色" : "角色",
+    });
+  }
+
+  return result;
+}
+
+function parseLegacyCheckPhoneEmailTime(label: string, fallbackIso: string): string {
+  const match = String(label || "").match(/(\d{1,2})月(\d{1,2})日\s+(\d{1,2}):(\d{2})/);
+  if (!match) return fallbackIso;
+  const now = new Date();
+  let year = now.getFullYear();
+  const month = Number(match[1]);
+  const day = Number(match[2]);
+  const hour = Number(match[3]);
+  const minute = Number(match[4]);
+  let candidate = new Date(year, month - 1, day, hour, minute, 0, 0);
+  if (Number.isNaN(candidate.getTime())) return fallbackIso;
+  if (candidate.getTime() - now.getTime() > 36 * 60 * 60 * 1000) {
+    year -= 1;
+    candidate = new Date(year, month - 1, day, hour, minute, 0, 0);
+  }
+  return Number.isNaN(candidate.getTime()) ? fallbackIso : candidate.toISOString();
+}
+
+/**
+ * 幂等无损迁移旧版查手机静态邮箱快照（CheckPhoneEmailPayload）到真实邮箱引擎 AiPhoneMailDB：
+ * - 逐封按 dedupKey 去重，绝不重复导入；
+ * - 标记 originKind="checkphone_migrated"，避免历史快照批量污染记忆库；
+ * - 保留原发件人、主题、正文、未读与星标状态，迁移后可直接以角色身份回复与触发 AI 回信。
+ */
+export async function migrateLegacyCheckPhoneEmailSnapshot(
+  characterId: string,
+  payload: CheckPhoneEmailPayload | null | undefined,
+  snapshotUpdatedAt?: string,
+): Promise<number> {
+  if (typeof window === "undefined" || !characterId || !payload?.emails?.length) return 0;
+  const charOwnerId = makeCharEntityId(extractRawCharId(characterId) || characterId);
+  const charParticipant = toMailParticipantFromAccount(charOwnerId);
+  const allChars = loadCharacters();
+  const fallbackIso = snapshotUpdatedAt || new Date().toISOString();
+  let migratedCount = 0;
+
+  for (let i = 0; i < payload.emails.length; i += 1) {
+    const item = payload.emails[i];
+    if (!item || (!item.subject?.trim() && !item.body?.trim())) continue;
+    const dedupKey = `cp_email_mig:${characterId}:${item.id || `${i}_${item.subject?.slice(0, 24)}`}`;
+    if (hasMailDedupKey(dedupKey)) continue;
+
+    const cleanSenderName = (item.senderName || "外部发件人").trim();
+    const matchedChar = allChars.find(
+      c => c.id !== characterId && c.name.trim().toLowerCase() === cleanSenderName.toLowerCase(),
+    );
+    const senderAddress =
+      item.senderAddress?.trim() && item.senderAddress.includes("@")
+        ? item.senderAddress.trim()
+        : matchedChar
+          ? ensureMailAccountProfile(makeCharEntityId(matchedChar.id), matchedChar.name).address
+          : generateRealisticEmailAddress({
+              ownerAccountId: `npc:${cleanSenderName}`,
+              displayName: cleanSenderName,
+            });
+
+    const senderParticipant: MailParticipant = matchedChar
+      ? toMailParticipantFromAccount(makeCharEntityId(matchedChar.id), matchedChar.name)
+      : {
+          entityId: `npc:${cleanSenderName}`,
+          name: cleanSenderName,
+          address: senderAddress,
+          avatarText: cleanSenderName.slice(0, 1) || "M",
+          avatarColor: getMailAvatarColor(`npc:${cleanSenderName}`),
+        };
+
+    const bodyParts = [item.body?.trim() || item.preview?.trim() || ""];
+    if (item.attachmentLabel?.trim()) {
+      bodyParts.push(`\n[附件：${item.attachmentLabel.trim()}]`);
+    }
+
+    const createdAt = parseLegacyCheckPhoneEmailTime(item.timeLabel, fallbackIso);
+    const res = await deliverMessageToMailbox({
+      ownerAccountId: charOwnerId,
+      conversationKey: `cp_mig_${characterId}_${item.id || i}`,
+      folder: "inbox",
+      category: /银行|账单|支付|证券|基金|财务/.test(`${cleanSenderName} ${item.subject}`)
+        ? "finance"
+        : /优惠|会员|促销|折扣|商城|店铺|品牌/.test(`${cleanSenderName} ${item.subject}`)
+          ? "promotions"
+          : /工作|会议|项目|合同|审批|hr|通知/i.test(`${cleanSenderName} ${item.subject}`)
+            ? "work"
+            : "primary",
+      from: senderParticipant,
+      to: [charParticipant],
+      subject: item.subject?.trim() || "（无主题）",
+      body: bodyParts.filter(Boolean).join("\n"),
+      createdAt,
+      isRead: item.unread !== true,
+      originKind: "checkphone_migrated",
+    });
+
+    if (item.starred && !res.thread.isStarred) {
+      await toggleMailThreadStar(res.thread.id);
+    }
+
+    markMailDedupKey(dedupKey);
+    migratedCount += 1;
+  }
+
+  return migratedCount;
 }
 
 // ── 6. 交互状态变更（已读/星标/移动文件夹/删除） ───────────────────────────────────

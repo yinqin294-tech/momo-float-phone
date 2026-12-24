@@ -93,6 +93,7 @@ const MEMORY_SOURCE_OPTIONS: Array<{ key: MemorySourceKey; label: string }> = [
     { key: "adventure", label: "地图冒险" },
     { key: "custom_app", label: "自定义应用" },
     { key: "facing", label: "面对面" },
+    { key: "mail", label: "邮箱" },
 ];
 
 type MemoryEditorState = {
