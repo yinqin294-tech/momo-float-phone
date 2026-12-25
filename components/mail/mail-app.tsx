@@ -27,10 +27,12 @@ import {
 
 import type { Character } from "@/lib/character-types";
 import { ACTIVE_USER_UPDATED_EVENT, getActiveChatActor } from "@/lib/chat-scope-storage";
-import { makeCharEntityId } from "@/lib/entity-id";
+import { extractRawCharId, makeCharEntityId } from "@/lib/entity-id";
 import {
   canTriggerInstantMailReply,
   generateMailReplyForThread,
+  isCharacterBlacklistedByUser,
+  resetBlacklistReachoutStreak,
 } from "@/lib/mail-engine";
 import {
   MAIL_UPDATED_EVENT,
@@ -96,6 +98,9 @@ export type MailAppProps = {
   checkPhoneGenerating?: boolean;
   /** mode="reverse" 时的反查手机控制与锁定配置 */
   reverseInspection?: MailReverseInspectionConfig;
+  /** 从桌面轻通知直达指定邮件线索 */
+  initialThreadId?: string | null;
+  onInitialThreadConsumed?: () => void;
 };
 
 type DrawerFolder = MailFolder | "starred";
@@ -247,6 +252,8 @@ export function MailApp({
   onCheckPhoneGenerateMore,
   checkPhoneGenerating = false,
   reverseInspection,
+  initialThreadId,
+  onInitialThreadConsumed,
 }: MailAppProps) {
   const isCheckPhoneMode = mode === "checkphone" && Boolean(character);
   const isReverseMode = mode === "reverse" && Boolean(reverseInspection);
@@ -640,6 +647,22 @@ export function MailApp({
     }
   }, [isReverseMode]);
 
+  // 从桌面轻通知直达对应邮件线索（严格校验归属当前活跃用户）
+  useEffect(() => {
+    if (isReverseMode || isCheckPhoneMode || !initialThreadId) return;
+    let cancelled = false;
+    void (async () => {
+      const targetThread = await loadMailThreadById(initialThreadId);
+      if (cancelled) return;
+      onInitialThreadConsumed?.();
+      if (!targetThread || targetThread.ownerAccountId !== activeUserAccountId) return;
+      await handleOpenThread(targetThread);
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [isReverseMode, isCheckPhoneMode, initialThreadId, activeUserAccountId, handleOpenThread, onInitialThreadConsumed]);
+
   // 星标切换（反查模式下只读，不修改用户星标状态）
   const handleToggleStar = useCallback(
     async (threadId: string, e?: React.MouseEvent) => {
@@ -722,10 +745,18 @@ export function MailApp({
       setReplyBody("");
       setReplyOpen(false);
       await refreshSelectedThread(selectedThread.id);
+      if (!isCheckPhoneMode && selectedThread.isBlacklistReachout) {
+        const rawTargetCharId = extractRawCharId(target.entityId);
+        if (rawTargetCharId) {
+          resetBlacklistReachoutStreak(rawTargetCharId, activeUserAccountId);
+        }
+      }
       if (isCheckPhoneMode && target.entityId === activeUserAccountId) {
         showToast(`已以「${checkPhoneCharName}」身份发出，并同步投递到你的收件箱`);
       } else if (isCheckPhoneMode) {
         showToast(`已以「${checkPhoneCharName}」身份代发回复`);
+      } else if (selectedThread.isBlacklistReachout) {
+        showToast("回复已发送，点「让对方立刻回复」可立即收到 TA 的回信");
       } else {
         showToast("回复已发送");
       }
@@ -784,12 +815,22 @@ export function MailApp({
     if (!selectedThread || generatingAiReply) return;
     setGeneratingAiReply(true);
     try {
+      let sceneHint: string | undefined;
+      if (isCheckPhoneMode) {
+        sceneHint = `你收到了一封来自「${checkPhoneCharName}」邮箱的邮件（你并不知道可能是别人在替 TA 操作手机，请按你与「${checkPhoneCharName}」的真实关系与邮件内容自然回信）。`;
+      } else if (selectedThread.isBlacklistReachout) {
+        const counterparty = resolveThreadDisplayParticipant(selectedThread, mailboxOwnerAccountId);
+        const rawCharId = extractRawCharId(counterparty.entityId);
+        const stillBlacklisted = rawCharId ? isCharacterBlacklistedByUser(rawCharId, activeUserAccountId) : false;
+        sceneHint = stillBlacklisted
+          ? "对方在把你拉黑后，终于通过邮件回复了你。目前私聊仍处于被拉黑状态，请结合你的人设、拉黑前后的情绪与这封回信内容，真诚自然地写下一封回信。"
+          : "对方通过邮件回复了你此前在被拉黑期间发出的信。请结合你们最新的关系状态与邮件内容，自然写出后续回信。";
+      }
       const res = await generateMailReplyForThread({
         threadId: selectedThread.id,
         subTag: isCheckPhoneMode ? "proxy_reply" : "reply",
-        sceneHint: isCheckPhoneMode
-          ? `你收到了一封来自「${checkPhoneCharName}」邮箱的邮件（你并不知道可能是别人在替 TA 操作手机，请按你与「${checkPhoneCharName}」的真实关系与邮件内容自然回信）。`
-          : undefined,
+        originKind: selectedThread.isBlacklistReachout ? "blacklist_reachout" : "normal",
+        sceneHint,
         background: false,
       });
       if (!res.ok) {
@@ -807,7 +848,16 @@ export function MailApp({
     } finally {
       setGeneratingAiReply(false);
     }
-  }, [selectedThread, generatingAiReply, isCheckPhoneMode, checkPhoneCharName, refreshSelectedThread, showToast]);
+  }, [
+    selectedThread,
+    generatingAiReply,
+    isCheckPhoneMode,
+    checkPhoneCharName,
+    mailboxOwnerAccountId,
+    activeUserAccountId,
+    refreshSelectedThread,
+    showToast,
+  ]);
 
   // 打开撰写新邮件 / 编辑草稿
   const openComposeNew = useCallback(() => {

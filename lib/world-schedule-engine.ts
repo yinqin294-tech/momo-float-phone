@@ -87,6 +87,10 @@ import {
   syncOngoingEventToIntelCommission,
 } from "./world-intel-bridge";
 import {
+  isCharacterBlacklistedByUser,
+  maybeScheduleBlacklistMailReachoutForCharacter,
+} from "./mail-engine";
+import {
   listOtherUserIdentityNames,
   resolveCohabitingUserPresence,
   type CohabitingUserPresence,
@@ -1615,12 +1619,18 @@ function buildCompactBatchRollPrompt(
         ? `未与绑定用户「${cohab.boundUserName}」同居（仅明确见面或锚点提及才同框，严禁串入其他用户）`
         : "无同居用户");
     const imprints = (c.lifeState.lifeImprints ?? []).map(i => i.text).join("；");
+    const isBlacklistedByBoundUser = Boolean(
+      cohab.boundUserEntityId && isCharacterBlacklistedByUser(c.characterId, cohab.boundUserEntityId),
+    );
     activationParts.push(c.characterName, c.previousNode.name, anchors, c.lastBlock?.title || "");
     return [
       `- id=${c.characterId}｜名=${c.characterName}｜人设=${c.personaBrief}`,
       `  上一事件=${c.lastBlock ? `${c.lastBlock.startTime}-${c.lastBlock.endTime} ${c.lastBlock.title}@${c.previousNode.name}(${c.previousNode.id})` : "无"}｜新事件起始=${formatHHMM(new Date(c.startFromMs))}`,
       `  心情=愉悦${mood.pleasure}/活力${mood.energy}｜待办锚点=${anchors || "无"}${imprints ? `｜人生烙印=${imprints}` : ""}`,
       `  同居与在场状态=${cohabLine}`,
+      isBlacklistedByBoundUser
+        ? `  拉黑状态=当前在私聊中被绑定用户「${cohab.boundUserName}」拉黑（常规私聊消息会被拒收，情绪与日常会受到影响）`
+        : "",
       associatedNpcsLine ? `  身边关联NPC（合情理时自然互动并填入 companions）：${associatedNpcsLine}` : "",
       c.suddenDirective ? `  突发事件裁定（必须严格服从）：${c.suddenDirective.promptDirective}` : "",
       `  可用资金快照=${assetLine}`,
@@ -1925,6 +1935,25 @@ async function runSingleCharacterAiRoll(
         } catch (err) {
           console.warn("[WorldSchedule] moneyProposal skipped:", err);
         }
+      }
+
+      // Phase 4：角色被特定用户拉黑时，滚动日程 / 突发事件按冷却与人设解锁「发邮件联系」分支（后台低优避让前台聊天）
+      const primaryItem = finalItems[0];
+      if (primaryItem && primaryItem.activityState !== "sleeping") {
+        const isSudden = c.suddenDirective?.action === "trigger_new" || Boolean(primaryItem.isSuddenEvent);
+        const triggerContext = [
+          primaryItem.title ? `刚刚的日程活动：${primaryItem.title}` : "",
+          primaryItem.location ? `地点：${primaryItem.location}` : "",
+          primaryItem.detail ? `经过：${primaryItem.detail.slice(0, 120)}` : "",
+        ]
+          .filter(Boolean)
+          .join("；");
+        maybeScheduleBlacklistMailReachoutForCharacter({
+          characterId: c.characterId,
+          triggerSource: isSudden ? "sudden_event" : "schedule_roll",
+          triggerContext: triggerContext || undefined,
+          now,
+        });
       }
 
       return { rolledByAi: true, emittedGlobalEvent, quotaExceeded: false };

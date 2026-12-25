@@ -54,9 +54,13 @@ function getMaxConcurrency(): number {
 }
 
 function shouldDeferForChat(priority: WorldLlmPriority): boolean {
+  if (priority === "other") {
+    // 最低优先级后台任务（如拉黑破冰邮件、离线补账等）严格避让全部活跃聊天请求与生成周期
+    return activeChatRequests > 0 || activeGenerationScopes > 0;
+  }
   if (activeChatRequests <= 0) return false;
-  // 聊天进行中时，低优先级（滚动生成、其他后台任务）自动让路，绝不阻塞或争抢聊天限流额度
-  return priority === "schedule_roll" || priority === "other";
+  // 聊天进行中时，低优先级滚动生成自动让路，绝不阻塞或争抢聊天限流额度
+  return priority === "schedule_roll";
 }
 
 function drainQueue(): void {
@@ -121,6 +125,9 @@ export function enterActiveChatGenerationWindow(): () => void {
     if (released) return;
     released = true;
     activeGenerationScopes = Math.max(0, activeGenerationScopes - 1);
+    if (activeGenerationScopes === 0 && activeChatRequests === 0) {
+      drainQueue();
+    }
     notifyIdleIfNeeded();
   };
 }

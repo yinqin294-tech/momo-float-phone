@@ -47,6 +47,23 @@ registerKvMigration(MAIL_PROFILES_KEY);
 registerKvMigration(MAIL_DEDUP_KEY);
 
 export const MAIL_UPDATED_EVENT = "mail-system-updated";
+export const MAIL_INCOMING_NOTICE_EVENT = "mail-incoming-notice";
+
+export type MailIncomingNoticeDetail = {
+  threadId: string;
+  ownerAccountId: string;
+  senderName: string;
+  subject: string;
+  snippet: string;
+  avatar?: string | null;
+  isBlacklistReachout?: boolean;
+};
+
+export function dispatchMailIncomingNotice(detail: MailIncomingNoticeDetail): void {
+  if (typeof window === "undefined") return;
+  if (!detail.threadId || !detail.ownerAccountId) return;
+  window.dispatchEvent(new CustomEvent(MAIL_INCOMING_NOTICE_EVENT, { detail }));
+}
 
 /** 单邮箱硬性容量上限：守住本地存储与内存红线 */
 export const MAX_MAIL_MESSAGES_PER_OWNER = 80;
@@ -396,6 +413,10 @@ export async function enforceMailboxQuota(ownerAccountId: string): Promise<void>
     if (currentThreadCount <= MAX_MAIL_THREADS_PER_OWNER && currentMsgCount <= MAX_MAIL_MESSAGES_PER_OWNER) {
       break;
     }
+    // 至少保留最后 1 条线索，避免单条超长往来因超出 80 封被整条清空
+    if (currentThreadCount <= 1) {
+      break;
+    }
     threadIdsToDelete.push(t.id);
     currentThreadCount -= 1;
     currentMsgCount -= msgCountByThread.get(t.id) ?? 0;
@@ -408,6 +429,28 @@ export async function enforceMailboxQuota(ownerAccountId: string): Promise<void>
         await mailDb.messages.where("threadId").equals(tid).delete();
       }
     });
+  }
+
+  // 单条线索本身消息数超过 80 封时，保留最新 80 封并重算线索元数据
+  if (currentMsgCount > MAX_MAIL_MESSAGES_PER_OWNER) {
+    const remainingMsgs = await mailDb.messages.where("ownerAccountId").equals(ownerAccountId).toArray();
+    if (remainingMsgs.length > MAX_MAIL_MESSAGES_PER_OWNER) {
+      const sortedMsgs = [...remainingMsgs].sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+      const excessCount = sortedMsgs.length - MAX_MAIL_MESSAGES_PER_OWNER;
+      const toDrop = sortedMsgs.slice(0, excessCount);
+      const affectedThreadIds = new Set(toDrop.map(m => m.threadId));
+      await mailDb.messages.bulkDelete(toDrop.map(m => m.id));
+      for (const tid of affectedThreadIds) {
+        const thread = await mailDb.threads.get(tid);
+        if (!thread) continue;
+        const left = await mailDb.messages.where("threadId").equals(tid).toArray();
+        if (left.length === 0) {
+          await mailDb.threads.delete(tid);
+        } else {
+          await recomputeThreadFromMessages(thread, left);
+        }
+      }
+    }
   }
 }
 
@@ -849,6 +892,28 @@ export async function loadMailThreadMessages(threadId: string): Promise<MailMess
 export async function loadMailThreadById(threadId: string): Promise<MailThread | null> {
   if (typeof window === "undefined" || !threadId) return null;
   return (await mailDb.threads.get(threadId)) ?? null;
+}
+
+/**
+ * 查询某角色邮箱中严格归属指定主用户的近期非垃圾线索（含草稿），
+ * 供拉黑破冰发邮件等后台流程读取真实往来上下文并严格守住多用户隔离。
+ */
+export async function findRecentMailThreadsBetweenPair(
+  charAccountId: string,
+  userAccountId: string,
+  limit = 6,
+): Promise<MailThread[]> {
+  if (typeof window === "undefined" || !charAccountId || !userAccountId) return [];
+  const all = await mailDb.threads.where("ownerAccountId").equals(charAccountId).toArray();
+  return all
+    .filter(t => {
+      if (t.folder === "trash" || t.folder === "spam_blocked") return false;
+      if (t.isSystemOnly) return false;
+      if (t.ownerUserId) return t.ownerUserId === userAccountId;
+      return t.participantIds.includes(userAccountId);
+    })
+    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+    .slice(0, Math.max(1, limit));
 }
 
 export async function getMailboxStats(ownerAccountId: string): Promise<MailboxStats> {

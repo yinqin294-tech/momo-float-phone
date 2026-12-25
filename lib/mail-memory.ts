@@ -160,6 +160,9 @@ function buildProjectionSentence(
   }
 
   if (message.originKind === "blacklist_reachout") {
+    if (fromParsed.kind === "user" || fromParsed.kind === "alt") {
+      return `{{user}}回复了${toNames}在被拉黑期间发来的邮件《${subject}》：${snippet}`;
+    }
     return `${fromLabel}在被拉黑状态下给${toNames}发送了挽回邮件《${subject}》：${snippet}`;
   }
 

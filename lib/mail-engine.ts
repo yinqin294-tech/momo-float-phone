@@ -8,12 +8,16 @@ import { jsonrepair } from "jsonrepair";
 import type { UserIdentity } from "@/components/settings/user-identity";
 import { loadCharacters } from "./character-storage";
 import type { Character } from "./character-types";
+import { sendBrowserNotification } from "./browser-notification";
 import { sendLLMRequest } from "./chat-engine";
 import { getActiveChatActor } from "./chat-scope-storage";
+import { loadChatMessages, loadChatSessions, type ChatSession } from "./chat-storage";
 import { buildCalendarScheduleMarker } from "./calendar-storage";
 import { getWeekStartIso } from "./calendar-utils";
+import { resolveSessionOwnership } from "./data-access";
 import { loadDwellingLayout } from "./dwelling-storage";
 import { extractRawCharId, extractRawUserId, makeCharEntityId, makeUserEntityId, parseEntityId } from "./entity-id";
+import { kvGet, kvSet, registerKvMigration } from "./kv-db";
 import { buildEffectiveCurrentScheduleText } from "./life-engine-storage";
 import { assemblePromptPayload, type AssemblerInput, type LLMMessage } from "./llm-prompt-assembler";
 import { formatCoreMemories, formatLongTermMemories } from "./memory-injector";
@@ -31,11 +35,21 @@ import {
 import type { ApiConfig, PresetConfig, RegexConfig, WorldBookConfig } from "./settings-types";
 import { prepareShortTermContext } from "./short-term-assembler";
 import { cleanStreamText } from "./stream-preview";
-import { enqueueWorldLlmTask } from "./world-llm-queue";
 import {
+  enqueueWorldLlmTask,
+  isChatGenerationOrLlmBusy,
+  WorldQuotaExceededError,
+} from "./world-llm-queue";
+import { loadWorldScheduleSettings } from "./world-schedule-settings";
+import { deriveCharacterLocationFromSchedule } from "./world-timeline-query";
+import {
+  dispatchMailIncomingNotice,
   ensureMailAccountProfile,
+  findRecentMailThreadsBetweenPair,
   loadMailThreadById,
   loadMailThreadMessages,
+  resolveActiveUserMailAccountId,
+  saveMailDraft,
   sendMailBetweenAccounts,
   toMailParticipantFromAccount,
 } from "./mail-storage";
@@ -479,4 +493,578 @@ export function canTriggerInstantMailReply(thread: MailThread | null, messages: 
     if (p.entityId.startsWith("user:") || p.entityId.startsWith("alt:")) return false;
     return true;
   });
+}
+
+// ── Phase 4：聊天拉黑破冰发邮件通道 + 后台避让调度 ──────────────────────────────────
+
+const MAIL_BLACKLIST_REACHOUT_STATE_KEY = "mail:blacklist_reachout_v1";
+registerKvMigration(MAIL_BLACKLIST_REACHOUT_STATE_KEY);
+
+const MAX_UNANSWERED_BLACKLIST_REACHOUTS = 5;
+const SCHEDULER_TICK_MIN_SCAN_GAP_MS = 10 * 60_000;
+
+export type BlacklistReachoutTriggerSource = "schedule_roll" | "sudden_event" | "scheduler_tick";
+
+type BlacklistReachoutRecord = {
+  lastAttemptAtMs: number;
+  lastSentAtMs: number;
+  lastDraftAtMs: number;
+  unansweredSentCount: number;
+  lastThreadId?: string;
+};
+
+export type BlacklistMailTarget = {
+  character: Character;
+  ownerUserId: string;
+  userIdentity: UserIdentity;
+  session: ChatSession;
+};
+
+export type BlacklistMailReachoutResult = {
+  triggered: boolean;
+  outcome: "sent" | "draft" | "skipped";
+  reason?: string;
+  threadId?: string;
+  messageId?: string;
+};
+
+let blacklistReachoutInFlight = false;
+let lastSchedulerScanAtMs = 0;
+
+function makeReachoutPairKey(characterId: string, ownerUserId: string): string {
+  const cleanChar = extractRawCharId(characterId) || characterId.trim();
+  const cleanUser = extractRawUserId(ownerUserId) || ownerUserId.trim();
+  return `${cleanChar}::user:${cleanUser}`;
+}
+
+function loadBlacklistReachoutStateMap(): Record<string, BlacklistReachoutRecord> {
+  if (typeof window === "undefined") return {};
+  try {
+    const raw = kvGet(MAIL_BLACKLIST_REACHOUT_STATE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    return parsed as Record<string, BlacklistReachoutRecord>;
+  } catch {
+    return {};
+  }
+}
+
+function saveBlacklistReachoutStateMap(map: Record<string, BlacklistReachoutRecord>): void {
+  if (typeof window === "undefined") return;
+  kvSet(MAIL_BLACKLIST_REACHOUT_STATE_KEY, JSON.stringify(map));
+}
+
+/** 当用户在邮箱回复了角色的拉黑挽回邮件时调用，清零连续未回复计数，形成完整破冰闭环 */
+export function resetBlacklistReachoutStreak(characterId: string, ownerUserId: string): void {
+  if (typeof window === "undefined" || !characterId || !ownerUserId) return;
+  const key = makeReachoutPairKey(characterId, ownerUserId);
+  const map = loadBlacklistReachoutStateMap();
+  const prev = map[key];
+  if (!prev) return;
+  map[key] = {
+    ...prev,
+    unansweredSentCount: 0,
+  };
+  saveBlacklistReachoutStateMap(map);
+}
+
+/**
+ * 查找所有「在针对某特定 ownerUserId 的私聊中被拉黑」的合法角色-用户对：
+ * - 严格多用户隔离：只认 resolveSessionOwnership 产出唯一主用户的私聊会话，绝不读全局当前用户兜底。
+ */
+export function findBlacklistedPrivateTargets(characterId?: string): BlacklistMailTarget[] {
+  if (typeof window === "undefined") return [];
+  const sessions = loadChatSessions();
+  const charMap = new Map(loadCharacters().map(c => [c.id, c]));
+  const userMap = new Map(loadUserIdentities().map(u => [u.id, u]));
+  const targets: BlacklistMailTarget[] = [];
+  const seen = new Set<string>();
+
+  for (const session of sessions) {
+    if (session.isGroup) continue;
+    if (session.peerKind === "user") continue;
+    if (session.chatAccountId) continue;
+    if (session.isBlacklisted !== true) continue;
+    if (characterId && session.contactId !== characterId) continue;
+
+    const character = charMap.get(session.contactId);
+    if (!character) continue;
+
+    const ownership = resolveSessionOwnership(session);
+    if (ownership.ownerUserIds.length !== 1) continue;
+    const ownerUserId = ownership.ownerUserIds[0];
+    const rawUserId = extractRawUserId(ownerUserId);
+    if (!rawUserId) continue;
+    const userIdentity = userMap.get(rawUserId);
+    if (!userIdentity) continue;
+
+    const dedupKey = makeReachoutPairKey(character.id, ownerUserId);
+    if (seen.has(dedupKey)) continue;
+    seen.add(dedupKey);
+
+    targets.push({
+      character,
+      ownerUserId: makeUserEntityId(rawUserId),
+      userIdentity,
+      session,
+    });
+  }
+
+  return targets;
+}
+
+/** 判断指定角色是否正被指定主用户拉黑（供日程提示与邮箱回信上下文复用） */
+export function isCharacterBlacklistedByUser(characterId: string, ownerUserId?: string | null): boolean {
+  if (!characterId || !ownerUserId) return false;
+  const rawUserId = extractRawUserId(ownerUserId);
+  if (!rawUserId) return false;
+  const canonicalUserId = makeUserEntityId(rawUserId);
+  return findBlacklistedPrivateTargets(characterId).some(t => t.ownerUserId === canonicalUserId);
+}
+
+function computePersonaReachoutProfile(character: Character): {
+  cooldownMultiplier: number;
+  triggerProbability: Record<BlacklistReachoutTriggerSource, number>;
+  nightOwl: boolean;
+  toneHint: string;
+} {
+  const text = `${character.persona || ""} ${character.personality || ""} ${character.briefPersona || ""}`;
+  const highInitiative = /黏人|偏执|病娇|深情|执着|冲动|敏感|焦虑|话痨|主动|爱撒娇|坦诚|直球|离不开|占有欲|害怕失去/.test(text);
+  const restrained = /高冷|傲娇|嘴硬|疏离|克制|面子薄|骄傲|冷淡|内敛|寡言|理性|冷静|隐忍/.test(text);
+  const nightOwl = /熬夜|夜猫子|失眠|通宵|夜间|深夜/.test(text);
+
+  if (highInitiative && !restrained) {
+    return {
+      cooldownMultiplier: 0.85,
+      triggerProbability: { sudden_event: 0.85, schedule_roll: 0.55, scheduler_tick: 0.38 },
+      nightOwl,
+      toneHint: "你在被拉黑后情绪起伏明显，很难忍住不去联系对方，可能会认真道歉、追问或写下压抑许久的长文；若实在犹豫也可能先存草稿。",
+    };
+  }
+  if (restrained && !highInitiative) {
+    return {
+      cooldownMultiplier: 1.2,
+      triggerProbability: { sudden_event: 0.6, schedule_roll: 0.35, scheduler_tick: 0.24 },
+      nightOwl,
+      toneHint: "你平时偏克制或拉不下脸，可能会借着公事/还东西/确认近况作由头试探联系，或者写了一半反复斟酌后先存进草稿箱（saveAsDraft: true）。",
+    };
+  }
+  return {
+    cooldownMultiplier: 1.0,
+    triggerProbability: { sudden_event: 0.72, schedule_roll: 0.45, scheduler_tick: 0.3 },
+    nightOwl,
+    toneHint: "请完全顺应你与对方当下的关系张力与情绪：既可以真正发出道歉信、解释长文或公事试探，也可以因为顾虑而先写一半存进草稿箱（saveAsDraft: true）。",
+  };
+}
+
+function getRequiredCooldownMs(
+  record: BlacklistReachoutRecord | undefined,
+  triggerSource: BlacklistReachoutTriggerSource,
+  cooldownMultiplier: number,
+): number {
+  const streak = record?.unansweredSentCount ?? 0;
+  let baseHours = 6;
+  if (triggerSource === "sudden_event") {
+    baseHours = streak === 0 ? 3 : streak === 1 ? 6 : 12;
+  } else if (triggerSource === "schedule_roll") {
+    baseHours = streak === 0 ? 6 : streak === 1 ? 12 : streak === 2 ? 24 : 36;
+  } else {
+    baseHours = streak === 0 ? 8 : streak === 1 ? 16 : streak === 2 ? 24 : 36;
+  }
+  // 如果上次只存了草稿还没发出去，允许稍快一步（至少间隔 4 小时）
+  if (record && record.lastDraftAtMs > record.lastSentAtMs && streak === 0) {
+    baseHours = Math.min(baseHours, 4);
+  }
+  return Math.round(baseHours * 3_600_000 * cooldownMultiplier);
+}
+
+function formatRecentBlacklistedChatSummary(sessionId: string, characterName: string, userName: string): string {
+  const rawMsgs = loadChatMessages(sessionId, 18);
+  const visible = rawMsgs
+    .filter(m => !m.isRetracted && m.mediaType !== "tool_call" && m.mediaType !== "tool_result")
+    .slice(-12);
+  if (visible.length === 0) return "（私聊记录较空，双方目前处于被拉黑状态）";
+  return visible
+    .map(m => {
+      const time = m.createdAt ? m.createdAt.replace("T", " ").slice(5, 16) : "";
+      const text = String(m.content || "").replace(/\s+/g, " ").trim().slice(0, 140);
+      if (m.role === "system") return `[${time} 系统] ${text}`;
+      const speaker = m.role === "user" ? userName : characterName;
+      const rejectedMark = m.status === "rejected" ? "（已发出但被对方拒收）" : "";
+      return `[${time} ${speaker}]${rejectedMark}：${text || "[富媒体消息]"}`;
+    })
+    .join("\n");
+}
+
+function isCharacterSleepingNow(characterId: string, now: Date, nightOwl: boolean): boolean {
+  try {
+    const derived = deriveCharacterLocationFromSchedule(characterId, now);
+    if (derived.activityState === "sleeping") return true;
+  } catch {
+    // ignore schedule query errors
+  }
+  const hour = now.getHours();
+  if (!nightOwl && hour >= 1 && hour < 6) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * 执行一次拉黑破冰发邮件（或存角色邮箱草稿箱）：
+ * - 严格走标准 assembleMailPromptForCharacter（tags: ["mail", "blacklist_reachout"]，无字数硬截断）；
+ * - 严格走 enqueueWorldLlmTask({ priority: "other", label: "mail:blacklist_reachout" }) 避让前台聊天；
+ * - 严格按目标私聊的 ownerUserId 隔离落盘；仅当收件人等于当前活跃用户时弹出桌面轻通知。
+ */
+export async function executeBlacklistMailReachout(params: {
+  target: BlacklistMailTarget;
+  triggerSource: BlacklistReachoutTriggerSource;
+  triggerContext?: string;
+  now?: Date;
+  bypassQueue?: boolean;
+}): Promise<BlacklistMailReachoutResult> {
+  if (typeof window === "undefined") {
+    return { triggered: false, outcome: "skipped", reason: "ssr" };
+  }
+
+  const now = params.now ?? new Date();
+  const { character, ownerUserId, userIdentity, session } = params.target;
+  const charAccountId = makeCharEntityId(character.id);
+  const pairKey = makeReachoutPairKey(character.id, ownerUserId);
+
+  // 触发前确认私聊仍处于拉黑状态
+  const latestSessionBefore = loadChatSessions().find(s => s.id === session.id);
+  if (!latestSessionBefore?.isBlacklisted) {
+    return { triggered: false, outcome: "skipped", reason: "not_blacklisted" };
+  }
+
+  const userParticipant = toMailParticipantFromAccount(ownerUserId, userIdentity.name);
+  const charParticipant = toMailParticipantFromAccount(charAccountId, character.name);
+  const personaProfile = computePersonaReachoutProfile(character);
+
+  // 读取该角色与该主用户之间已有的近期邮件线索（严格隔离）
+  const recentPairThreads = await findRecentMailThreadsBetweenPair(charAccountId, ownerUserId, 5);
+  const latestReachoutThread = recentPairThreads.find(t => t.isBlacklistReachout) ?? recentPairThreads[0] ?? null;
+  const existingThreadMessages = latestReachoutThread
+    ? await loadMailThreadMessages(latestReachoutThread.id)
+    : [];
+
+  // 若最新线索仅有未发出的破冰草稿，或用户已在该线索中回复过，沿用其 conversationKey
+  const latestExistingDraft = existingThreadMessages.find(m => m.isDraft && m.originKind === "blacklist_reachout");
+  const userHasRepliedInThread = existingThreadMessages.some(
+    m => !m.isDraft && (m.from.entityId === ownerUserId || m.from.entityId?.startsWith("user:")),
+  );
+  const reuseConversationKey =
+    latestReachoutThread && (latestExistingDraft || userHasRepliedInThread)
+      ? latestReachoutThread.conversationKey
+      : undefined;
+
+  const recentChatText = formatRecentBlacklistedChatSummary(
+    session.id,
+    character.name,
+    userIdentity.name || "对方",
+  );
+  const sceneHint = [
+    `当前情境：你在私聊里被「${userIdentity.name || "对方"}」拉黑了，发过去的消息一直被拒收。你想起还能通过电子邮件联系对方。`,
+    params.triggerContext ? `当下触发契机：${params.triggerContext}` : "",
+    `人设与心理参考：${personaProfile.toneHint}`,
+    `被拉黑前的最近私聊片段：\n${recentChatText}`,
+    "注意：如果此刻你拉不下脸、一时不知道该怎么发送、或写到一半犹豫退缩，请把 saveAsDraft 设为 true，这封信会静静留在你的邮箱草稿箱里（不会发出）；如果你决定真正发出，请将 saveAsDraft 设为 false。",
+  ]
+    .filter(Boolean)
+    .join("\n\n");
+
+  const assembled = await assembleMailPromptForCharacter({
+    character,
+    subTag: "blacklist_reachout",
+    recipient: userParticipant,
+    threadMessages: existingThreadMessages.filter(m => !m.isDraft),
+    sceneHint,
+    targetUserId: ownerUserId,
+  });
+
+  if (!assembled) {
+    return { triggered: false, outcome: "skipped", reason: "no_api_config" };
+  }
+
+  const runLlm = () =>
+    sendLLMRequest(
+      assembled.apiConfig,
+      assembled.preset,
+      assembled.llmMessages,
+      assembled.regexes,
+      { characterName: character.name, userName: assembled.userName },
+      {
+        appId: "mail",
+        appTags: ["mail", "blacklist_reachout"],
+        skipOutputRegex: true,
+      },
+    );
+
+  let rawResponse = "";
+  try {
+    rawResponse = params.bypassQueue
+      ? await runLlm()
+      : await enqueueWorldLlmTask({
+          priority: "other",
+          quotaKind: "other",
+          label: "mail:blacklist_reachout",
+          run: runLlm,
+        });
+  } catch (err) {
+    if (err instanceof WorldQuotaExceededError) {
+      return { triggered: false, outcome: "skipped", reason: "quota_exceeded" };
+    }
+    console.warn("[MailBlacklistReachout] LLM failed:", err);
+    return { triggered: false, outcome: "skipped", reason: "llm_failed" };
+  }
+
+  // 落盘前二次核验：若等待/生成期间用户已解除拉黑，则静默放弃
+  const latestSessionAfter = loadChatSessions().find(s => s.id === session.id);
+  if (!latestSessionAfter?.isBlacklisted) {
+    return { triggered: false, outcome: "skipped", reason: "unblacklisted_during_generation" };
+  }
+
+  const fallbackSubject = `想和你说几句话`;
+  const parsed = parseMailLlmJson(rawResponse, fallbackSubject);
+  if (!parsed.body.trim()) {
+    return { triggered: false, outcome: "skipped", reason: "empty_body" };
+  }
+
+  const stateMap = loadBlacklistReachoutStateMap();
+  const prevState = stateMap[pairKey] ?? {
+    lastAttemptAtMs: 0,
+    lastSentAtMs: 0,
+    lastDraftAtMs: 0,
+    unansweredSentCount: 0,
+  };
+  const nowMs = now.getTime();
+
+  // 分支 A：先存进角色自己的邮箱草稿箱（isDraft: true），留给查手机时偶然发现
+  if (parsed.saveAsDraft === true) {
+    const draftRes = await saveMailDraft({
+      ownerAccountId: charAccountId,
+      draftMessageId: latestExistingDraft?.id,
+      conversationKey: reuseConversationKey,
+      to: [userParticipant],
+      subject: parsed.subject,
+      body: parsed.body,
+      originKind: "blacklist_reachout",
+      ownerUserId,
+    });
+    stateMap[pairKey] = {
+      ...prevState,
+      lastAttemptAtMs: nowMs,
+      lastDraftAtMs: nowMs,
+      lastThreadId: draftRes.thread.id,
+    };
+    saveBlacklistReachoutStateMap(stateMap);
+    return {
+      triggered: true,
+      outcome: "draft",
+      threadId: draftRes.thread.id,
+      messageId: draftRes.message.id,
+    };
+  }
+
+  // 分支 B：真正发出拉黑挽回邮件（跨邮箱双写落盘 + 自动写入记忆 + 桌面轻通知）
+  const sentRes = await sendMailBetweenAccounts({
+    senderAccountId: charAccountId,
+    senderParticipant: charParticipant,
+    to: [userParticipant],
+    subject: parsed.subject,
+    body: parsed.body,
+    conversationKey: reuseConversationKey,
+    category: "primary",
+    originKind: "blacklist_reachout",
+    draftMessageId: latestExistingDraft?.id,
+    ownerUserId,
+  });
+
+  const deliveredToUser = sentRes.recipientDeliveries.find(d => d.ownerAccountId === ownerUserId);
+
+  stateMap[pairKey] = {
+    ...prevState,
+    lastAttemptAtMs: nowMs,
+    lastSentAtMs: nowMs,
+    unansweredSentCount: prevState.unansweredSentCount + 1,
+    lastThreadId: deliveredToUser?.thread.id ?? sentRes.senderThread.id,
+  };
+  saveBlacklistReachoutStateMap(stateMap);
+
+  // 严格多用户隔离：仅当收件人正是当前活跃操作用户时才弹出桌面轻通知，绝不跨用户弹窗泄密
+  if (deliveredToUser && ownerUserId === resolveActiveUserMailAccountId()) {
+    dispatchMailIncomingNotice({
+      threadId: deliveredToUser.thread.id,
+      ownerAccountId: ownerUserId,
+      senderName: character.name,
+      subject: parsed.subject,
+      snippet: deliveredToUser.message.snippet,
+      avatar: character.avatar ?? null,
+      isBlacklistReachout: true,
+    });
+    sendBrowserNotification(`新邮件 · ${character.name}`, {
+      body: `《${parsed.subject}》${deliveredToUser.message.snippet}`,
+      icon: character.avatar || undefined,
+    });
+  }
+
+  return {
+    triggered: true,
+    outcome: "sent",
+    threadId: deliveredToUser?.thread.id ?? sentRes.senderThread.id,
+    messageId: deliveredToUser?.message.id ?? sentRes.senderMessage.id,
+  };
+}
+
+/**
+ * 供世界滚动日程 / 突发事件完成时调用的拉黑破冰调度入口：
+ * - 严格按冷却、连续未回复上限与人设概率裁定；
+ * - 异步后台入队（priority="other"），绝不阻塞日程滚动或抢占前台聊天。
+ */
+export function maybeScheduleBlacklistMailReachoutForCharacter(params: {
+  characterId: string;
+  triggerSource: BlacklistReachoutTriggerSource;
+  triggerContext?: string;
+  now?: Date;
+}): boolean {
+  if (typeof window === "undefined") return false;
+  if (blacklistReachoutInFlight) return false;
+  if (isChatGenerationOrLlmBusy()) return false;
+
+  const now = params.now ?? new Date();
+  const targets = findBlacklistedPrivateTargets(params.characterId);
+  if (targets.length === 0) return false;
+
+  const stateMap = loadBlacklistReachoutStateMap();
+  const nowMs = now.getTime();
+
+  for (const target of targets) {
+    const pairKey = makeReachoutPairKey(target.character.id, target.ownerUserId);
+    const record = stateMap[pairKey];
+    if ((record?.unansweredSentCount ?? 0) >= MAX_UNANSWERED_BLACKLIST_REACHOUTS) continue;
+
+    const profile = computePersonaReachoutProfile(target.character);
+    if (isCharacterSleepingNow(target.character.id, now, profile.nightOwl)) continue;
+
+    const requiredCooldownMs = getRequiredCooldownMs(record, params.triggerSource, profile.cooldownMultiplier);
+    const lastActionMs = Math.max(record?.lastAttemptAtMs ?? 0, record?.lastSentAtMs ?? 0, record?.lastDraftAtMs ?? 0);
+    if (lastActionMs > 0 && nowMs - lastActionMs < requiredCooldownMs) continue;
+
+    const probability = profile.triggerProbability[params.triggerSource];
+    if (Math.random() > probability) {
+      // 未掷中时记录轻量退避（1 小时内不重复掷骰）
+      stateMap[pairKey] = {
+        lastAttemptAtMs: nowMs - requiredCooldownMs + 3_600_000,
+        lastSentAtMs: record?.lastSentAtMs ?? 0,
+        lastDraftAtMs: record?.lastDraftAtMs ?? 0,
+        unansweredSentCount: record?.unansweredSentCount ?? 0,
+        lastThreadId: record?.lastThreadId,
+      };
+      saveBlacklistReachoutStateMap(stateMap);
+      continue;
+    }
+
+    blacklistReachoutInFlight = true;
+    void executeBlacklistMailReachout({
+      target,
+      triggerSource: params.triggerSource,
+      triggerContext: params.triggerContext,
+      now,
+    })
+      .catch(err => {
+        console.warn("[MailBlacklistReachout] scheduled execution error:", err);
+      })
+      .finally(() => {
+        blacklistReachoutInFlight = false;
+      });
+    return true;
+  }
+
+  return false;
+}
+
+/**
+ * 供 WorldTimelineScheduler 每分钟低优兜底巡检：
+ * - 尊重世界日程后台总开关；
+ * - 严格避让活跃前台聊天与高优生成；
+ * - 每轮扫描间隔 ≥10 分钟且单轮最多触发 1 位被拉黑角色，防止后台并发争抢。
+ */
+export async function evaluateBlacklistMailReachoutTick(options?: {
+  now?: Date;
+  forceScan?: boolean;
+}): Promise<BlacklistMailReachoutResult> {
+  if (typeof window === "undefined") {
+    return { triggered: false, outcome: "skipped", reason: "ssr" };
+  }
+  const settings = loadWorldScheduleSettings();
+  if (!settings.enabled && !options?.forceScan) {
+    return { triggered: false, outcome: "skipped", reason: "scheduler_disabled" };
+  }
+  if (blacklistReachoutInFlight) {
+    return { triggered: false, outcome: "skipped", reason: "in_flight" };
+  }
+  if (isChatGenerationOrLlmBusy()) {
+    return { triggered: false, outcome: "skipped", reason: "chat_busy" };
+  }
+
+  const now = options?.now ?? new Date();
+  const nowMs = now.getTime();
+  if (!options?.forceScan && nowMs - lastSchedulerScanAtMs < SCHEDULER_TICK_MIN_SCAN_GAP_MS) {
+    return { triggered: false, outcome: "skipped", reason: "scan_throttled" };
+  }
+  lastSchedulerScanAtMs = nowMs;
+
+  const targets = findBlacklistedPrivateTargets();
+  if (targets.length === 0) {
+    return { triggered: false, outcome: "skipped", reason: "no_blacklisted_targets" };
+  }
+
+  const stateMap = loadBlacklistReachoutStateMap();
+  // 按上次联系时间最久远优先排序，避免总是同一角色占坑
+  const orderedTargets = [...targets].sort((a, b) => {
+    const recA = stateMap[makeReachoutPairKey(a.character.id, a.ownerUserId)];
+    const recB = stateMap[makeReachoutPairKey(b.character.id, b.ownerUserId)];
+    return (recA?.lastAttemptAtMs ?? 0) - (recB?.lastAttemptAtMs ?? 0);
+  });
+
+  for (const target of orderedTargets) {
+    const pairKey = makeReachoutPairKey(target.character.id, target.ownerUserId);
+    const record = stateMap[pairKey];
+    if ((record?.unansweredSentCount ?? 0) >= MAX_UNANSWERED_BLACKLIST_REACHOUTS) continue;
+
+    const profile = computePersonaReachoutProfile(target.character);
+    if (isCharacterSleepingNow(target.character.id, now, profile.nightOwl)) continue;
+
+    const requiredCooldownMs = getRequiredCooldownMs(record, "scheduler_tick", profile.cooldownMultiplier);
+    const lastActionMs = Math.max(record?.lastAttemptAtMs ?? 0, record?.lastSentAtMs ?? 0, record?.lastDraftAtMs ?? 0);
+    if (lastActionMs > 0 && nowMs - lastActionMs < requiredCooldownMs) continue;
+
+    if (!options?.forceScan && Math.random() > profile.triggerProbability.scheduler_tick) {
+      stateMap[pairKey] = {
+        lastAttemptAtMs: nowMs - requiredCooldownMs + 3_600_000,
+        lastSentAtMs: record?.lastSentAtMs ?? 0,
+        lastDraftAtMs: record?.lastDraftAtMs ?? 0,
+        unansweredSentCount: record?.unansweredSentCount ?? 0,
+        lastThreadId: record?.lastThreadId,
+      };
+      saveBlacklistReachoutStateMap(stateMap);
+      continue;
+    }
+
+    blacklistReachoutInFlight = true;
+    try {
+      return await executeBlacklistMailReachout({
+        target,
+        triggerSource: "scheduler_tick",
+        triggerContext: "独自闲下来时想起被拉黑这件事，决定打开邮箱写点什么。",
+        now,
+      });
+    } finally {
+      blacklistReachoutInFlight = false;
+    }
+  }
+
+  return { triggered: false, outcome: "skipped", reason: "cooldown_or_roll_skipped" };
 }

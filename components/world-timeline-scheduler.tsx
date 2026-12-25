@@ -11,6 +11,7 @@ import {
 import { settleIntelCommissionsLazily } from "@/lib/intel-engine";
 import { initWorldFinanceBridge } from "@/lib/world-finance-bridge";
 import { initWorldIntelBridge, syncAllActiveOngoingEventsToIntel } from "@/lib/world-intel-bridge";
+import { evaluateBlacklistMailReachoutTick } from "@/lib/mail-engine";
 import { initWorldMailBridge } from "@/lib/world-mail-bridge";
 import { initWorldShopBridge } from "@/lib/world-shop-bridge";
 import { evaluateWorldEncountersTick } from "@/lib/world-story-encounter";
@@ -70,6 +71,11 @@ export function WorldTimelineScheduler() {
           .then(() => {
             if (!disposed && document.visibilityState === "visible") {
               return evaluateWorldEncountersTick();
+            }
+          })
+          .then(() => {
+            if (!disposed && document.visibilityState === "visible") {
+              return evaluateBlacklistMailReachoutTick();
             }
           })
           .catch(err => {

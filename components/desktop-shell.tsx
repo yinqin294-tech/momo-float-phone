@@ -47,6 +47,11 @@ import InterviewMagazineApp from "@/components/interview/interview-magazine-app"
 import { CoCreateApp } from "@/components/cocreate/cocreate-app";
 import { FinanceApp } from "@/components/finance/finance-app";
 import { MailApp } from "@/components/mail/mail-app";
+import {
+  MAIL_INCOMING_NOTICE_EVENT,
+  resolveActiveUserMailAccountId,
+  type MailIncomingNoticeDetail,
+} from "@/lib/mail-storage";
 import { AppMarketApp } from "@/components/app-market/app-market-app";
 import { CustomAppRunner } from "@/components/app-market/custom-app-runner";
 import { CustomAppForegroundBoundary } from "@/components/app-market/custom-app-failure";
@@ -1111,8 +1116,14 @@ export function DesktopShell({ initialThemeProfile, initialThemeAssets }: Deskto
   }, [incomingCall]);
   // 全局聊天提示音（新消息/发送消息）：监听消息落库事件，按各会话配置播放（角色专属优先于全局）
   useEffect(() => installChatSoundListener(), []);
+  const [mailInitThreadId, setMailInitThreadId] = useState<string | null>(null);
+  const handleMailInitialThreadConsumed = useCallback(() => {
+    setMailInitThreadId(null);
+  }, []);
   const [chatMessageNotice, setChatMessageNotice] = useState<{
+    kind?: "chat" | "mail";
     sessionId: string;
+    mailThreadId?: string;
     title: string;
     body: string;
     avatar: string | null;
@@ -2472,6 +2483,7 @@ html,body{margin:0;padding:0;width:100%;height:100%;background:#121110;color:rgb
     if (builtinIconId === "resources") setResourcesInitialPage("main");
     if (builtinIconId === "chat") setChatInitSessionId(null);
     if (builtinIconId === "finance") setFinanceLaunchTarget(null);
+    if (builtinIconId === "mail") setMailInitThreadId(null);
     if (builtinIconId === "shopping") {
       setShoppingLaunchTarget(null);
       setShoppingReturnChatSessionId(null);
@@ -2700,6 +2712,17 @@ html,body{margin:0;padding:0;width:100%;height:100%;background:#121110;color:rgb
     }, 0);
   }, []);
 
+  const openMailThreadFromNotice = useCallback((threadId?: string) => {
+    if (chatMessageNoticeTimerRef.current !== null) {
+      window.clearTimeout(chatMessageNoticeTimerRef.current);
+      chatMessageNoticeTimerRef.current = null;
+    }
+    setChatMessageNotice(null);
+    setShowMiniChat(false);
+    setMailInitThreadId(threadId || null);
+    setActiveApp("mail" as IconId);
+  }, []);
+
   useEffect(() => {
     const handler = (e: Event) => {
       const detail = (e as CustomEvent<{
@@ -2776,8 +2799,13 @@ html,body{margin:0;padding:0;width:100%;height:100%;background:#121110;color:rgb
 
   const handleNoticeClick = useCallback(() => {
     if (noticeDragRef.current.far) { noticeDragRef.current.far = false; return; }
-    if (chatMessageNotice) openChatSessionFromNotice(chatMessageNotice.sessionId);
-  }, [chatMessageNotice, openChatSessionFromNotice]);
+    if (!chatMessageNotice) return;
+    if (chatMessageNotice.kind === "mail") {
+      openMailThreadFromNotice(chatMessageNotice.mailThreadId);
+      return;
+    }
+    openChatSessionFromNotice(chatMessageNotice.sessionId);
+  }, [chatMessageNotice, openChatSessionFromNotice, openMailThreadFromNotice]);
 
   useEffect(() => {
     const handler = (e: Event) => {
@@ -2822,6 +2850,39 @@ html,body{margin:0;padding:0;width:100%;height:100%;background:#121110;color:rgb
     window.addEventListener(CHAT_MESSAGE_NOTICE_EVENT, handler);
     return () => window.removeEventListener(CHAT_MESSAGE_NOTICE_EVENT, handler);
   }, [activeApp, activeChatSession?.id, showMiniChat]);
+
+  useEffect(() => {
+    const handler = (e: Event) => {
+      const detail = (e as CustomEvent<MailIncomingNoticeDetail>).detail;
+      if (!detail?.threadId || !detail.ownerAccountId) return;
+      // 正在查看邮箱 APP 时不弹顶部横幅；严格核对当前活跃用户，绝不跨用户弹出
+      if (activeApp === "mail") return;
+      if (detail.ownerAccountId !== resolveActiveUserMailAccountId()) return;
+
+      if (chatMessageNoticeTimerRef.current !== null) {
+        window.clearTimeout(chatMessageNoticeTimerRef.current);
+      }
+      noticeDragRef.current = { startY: 0, dy: 0, dragging: false, far: false };
+      setNoticeDragY(0);
+      const subjectPart = detail.subject?.trim() ? `《${detail.subject.trim()}》` : "";
+      const bodyText = `${subjectPart}${detail.snippet?.trim() || "发来一封新邮件"}`;
+      setChatMessageNotice({
+        kind: "mail",
+        sessionId: `mail:${detail.threadId}`,
+        mailThreadId: detail.threadId,
+        title: `新邮件 · ${detail.senderName || "联系人"}`,
+        body: bodyText,
+        avatar: detail.avatar ?? null,
+      });
+      chatMessageNoticeTimerRef.current = window.setTimeout(() => {
+        setChatMessageNotice(null);
+        chatMessageNoticeTimerRef.current = null;
+      }, 6500);
+    };
+
+    window.addEventListener(MAIL_INCOMING_NOTICE_EVENT, handler);
+    return () => window.removeEventListener(MAIL_INCOMING_NOTICE_EVENT, handler);
+  }, [activeApp]);
 
   useEffect(() => {
     return () => {
@@ -4445,7 +4506,17 @@ html,body{margin:0;padding:0;width:100%;height:100%;background:#121110;color:rgb
     }
 
     if (activeApp === "mail") {
-      return <MailApp onClose={() => setActiveApp(null)} onNotice={setNotice} />;
+      return (
+        <MailApp
+          onClose={() => {
+            setMailInitThreadId(null);
+            setActiveApp(null);
+          }}
+          onNotice={setNotice}
+          initialThreadId={mailInitThreadId}
+          onInitialThreadConsumed={handleMailInitialThreadConsumed}
+        />
+      );
     }
 
     return activeApp in ICONS
