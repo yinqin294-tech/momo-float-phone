@@ -1227,8 +1227,8 @@ export function CheckPhoneApp({ onClose }: CheckPhoneAppProps) {
           </div>
 
           <div className="cp-roster-grid">
-            <button aria-label="打开我的手机" className="cp-roster-card" style={{ textAlign: "left", padding: 18, display: "flex", gap: 14, alignItems: "center" }} onClick={() => setOwnPhone(true)}>
-              {reverseScope().userAvatar ? <img src={reverseScope().userAvatar} alt="我的头像" style={{ width: 48, height: 48, borderRadius: "50%", objectFit: "cover" }} /> : <span style={{ width: 48, height: 48, borderRadius: "50%", display: "grid", placeItems: "center", background: "#e4e8ed" }}>{reverseScope().userName.slice(0, 1)}</span>}
+            <button aria-label="打开我的手机" className="cp-roster-card cp-roster-card--own" style={{ textAlign: "left", padding: 18, display: "flex", gap: 14, alignItems: "center" }} onClick={() => setOwnPhone(true)}>
+              {reverseScope().userAvatar ? <img src={reverseScope().userAvatar} alt="我的头像" style={{ width: 48, height: 48, borderRadius: "50%", objectFit: "cover" }} /> : <span style={{ width: 48, height: 48, borderRadius: "50%", display: "grid", placeItems: "center", background: "var(--lg-accent-soft, #e4e8ed)", color: "var(--lg-ink, #111)" }}>{reverseScope().userName.slice(0, 1)}</span>}
               <span><strong>我的手机</strong><small style={{ display: "block", marginTop: 6, opacity: .6 }}>邀请角色反查岗 · 权限与查看记录</small></span>
             </button>
             {characters.length === 0 && (

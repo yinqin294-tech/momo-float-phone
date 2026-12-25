@@ -1126,10 +1126,10 @@ export function MailApp({
     const counterpartyIsCurrentUser = isCheckPhoneMode && counterparty.entityId === activeUserAccountId;
 
     return (
-      <div className="flex-1 min-h-0 flex flex-col bg-[var(--c-page-body-bg)]">
+      <div className="mail-detail-view flex-1 min-h-0 flex flex-col bg-[var(--c-page-body-bg)]">
         {/* 详情顶栏（适配 iOS 顶部安全区） */}
         <header
-          className="shrink-0 flex items-center justify-between px-2.5 pb-2 border-b border-[color-mix(in_srgb,var(--c-card-border)_65%,transparent)] bg-[var(--c-card)]"
+          className="mail-detail-header shrink-0 flex items-center justify-between px-2.5 pb-2 border-b border-[color-mix(in_srgb,var(--c-card-border)_65%,transparent)] bg-[var(--c-card)]"
           style={{ paddingTop: isReverseMode ? "8px" : `calc(${topSafeInset} + 8px)` }}
         >
           <button
@@ -1140,7 +1140,7 @@ export function MailApp({
               setThreadMessages([]);
               setReplyOpen(false);
             }}
-            className="w-9 h-9 rounded-full flex items-center justify-center text-[var(--c-text-title)] active:bg-black/5"
+            className="mail-back-btn w-9 h-9 rounded-full flex items-center justify-center text-[var(--c-text-title)] active:bg-black/5"
             aria-label="返回列表"
           >
             <ChevronLeft size={22} />
@@ -1200,7 +1200,7 @@ export function MailApp({
         {/* 线索正文滚动区（适配 iOS 底部安全区） */}
         <div
           ref={detailScrollRef}
-          className="flex-1 min-h-0 overflow-y-auto px-4 pt-3.5 space-y-3"
+          className="mail-scroll-body mail-detail-body flex-1 min-h-0 overflow-y-auto px-4 pt-3.5 space-y-3"
           style={{ paddingBottom: isReverseMode ? "28px" : `calc(${bottomSafeInset} + 28px)` }}
         >
           {/* 主题与标签 */}
@@ -1260,7 +1260,7 @@ export function MailApp({
               return (
                 <article
                   key={msg.id}
-                  className="rounded-2xl border border-[color-mix(in_srgb,var(--c-card-border)_70%,transparent)] bg-[var(--c-card)] overflow-hidden transition-colors"
+                  className="mail-message-card rounded-2xl border border-[color-mix(in_srgb,var(--c-card-border)_70%,transparent)] bg-[var(--c-card)] overflow-hidden transition-colors"
                 >
                   {/* 邮件头（点击切换折叠/展开） */}
                   <button
@@ -1389,7 +1389,7 @@ export function MailApp({
               </div>
             ) : null
           ) : replyOpen ? (
-            <div className="rounded-2xl border border-[var(--c-card-border)] bg-[var(--c-card)] p-3.5 space-y-2.5 shadow-sm">
+            <div className="mail-reply-box rounded-2xl border border-[var(--c-card-border)] bg-[var(--c-card)] p-3.5 space-y-2.5 shadow-sm">
               <div className="flex items-center justify-between gap-2">
                 <span className="ts-12 text-[var(--c-text-sub)] truncate">
                   回复给：<strong className="text-[var(--c-text-title)]">{counterparty.name}</strong>{" "}
@@ -1493,21 +1493,21 @@ export function MailApp({
       <div className="flex-1 min-h-0 flex flex-col relative">
         {/* Gmail 顶部胶囊搜索栏（严格适配 iOS 顶部安全区） */}
         <header
-          className="shrink-0 px-3 pb-2 flex items-center gap-2"
+          className="mail-top-bar shrink-0 px-3 pb-2 flex items-center gap-2"
           style={{ paddingTop: isReverseMode ? "8px" : `calc(${topSafeInset} + 8px)` }}
         >
           <button
             type="button"
             data-reverse-target="back"
             onClick={onClose}
-            className="w-9 h-9 rounded-full shrink-0 flex items-center justify-center bg-[var(--c-card)] border border-[color-mix(in_srgb,var(--c-card-border)_70%,transparent)] text-[var(--c-text-title)] active:scale-95"
+            className="mail-back-btn w-9 h-9 rounded-full shrink-0 flex items-center justify-center bg-[var(--c-card)] border border-[color-mix(in_srgb,var(--c-card-border)_70%,transparent)] text-[var(--c-text-title)] active:scale-95"
             aria-label="返回桌面"
             title="返回桌面"
           >
             <ChevronLeft size={20} />
           </button>
 
-          <div className="flex-1 min-w-0 h-11 rounded-full bg-[var(--c-card)] border border-[color-mix(in_srgb,var(--c-card-border)_80%,transparent)] shadow-sm flex items-center px-2 gap-1.5">
+          <div className="mail-search-pill flex-1 min-w-0 h-11 rounded-full bg-[var(--c-card)] border border-[color-mix(in_srgb,var(--c-card-border)_80%,transparent)] shadow-sm flex items-center px-2 gap-1.5">
             {!isReverseMode ? (
               <button
                 type="button"
@@ -1601,7 +1601,7 @@ export function MailApp({
 
         {/* 收件箱分类标签条 */}
         {!isReverseMode && activeFolder === "inbox" ? (
-          <div className="shrink-0 px-3.5 pb-2 flex items-center gap-1.5 overflow-x-auto no-scrollbar">
+          <div className="mail-category-strip shrink-0 px-3.5 pb-2 flex items-center gap-1.5 overflow-x-auto no-scrollbar">
             {categories.map(cat => {
               const active = activeCategory === cat.id;
               const tint = cat.id === "all" ? null : CATEGORY_TINT[cat.id];
@@ -1609,8 +1609,9 @@ export function MailApp({
                 <button
                   key={cat.id}
                   type="button"
+                  data-active={active ? "true" : "false"}
                   onClick={() => setActiveCategory(cat.id)}
-                  className="px-3 py-1 rounded-full ts-12 font-medium shrink-0 border transition-colors"
+                  className="mail-category-chip px-3 py-1 rounded-full ts-12 font-medium shrink-0 border transition-colors"
                   style={
                     active
                       ? {
@@ -1644,7 +1645,7 @@ export function MailApp({
 
         {/* 邮件线索列表（适配 iOS 底部安全区） */}
         <div
-          className="flex-1 min-h-0 overflow-y-auto"
+          className="mail-scroll-body flex-1 min-h-0 overflow-y-auto"
           style={{ paddingBottom: isReverseMode ? "24px" : `calc(${bottomSafeInset} + 88px)` }}
         >
           {loadingList ? (
@@ -1702,7 +1703,7 @@ export function MailApp({
               ) : null}
             </div>
           ) : (
-            <div className="divide-y divide-[color-mix(in_srgb,var(--c-card-border)_45%,transparent)]">
+            <div className="mail-thread-list divide-y divide-[color-mix(in_srgb,var(--c-card-border)_45%,transparent)]">
               {threads.map(thread => {
                 const displayPerson = resolveThreadDisplayParticipant(thread, mailboxOwnerAccountId);
                 const personAvatar = displayPerson.entityId
@@ -1715,6 +1716,7 @@ export function MailApp({
                   <div
                     key={thread.id}
                     data-rp-target={`mail:${thread.id}`}
+                    data-unread={isUnread ? "true" : "false"}
                     role="button"
                     tabIndex={0}
                     onClick={() => void handleOpenThread(thread)}
@@ -1724,7 +1726,7 @@ export function MailApp({
                         void handleOpenThread(thread);
                       }
                     }}
-                    className="w-full px-3.5 py-3 flex items-start gap-3 cursor-pointer transition-colors active:bg-black/[0.03]"
+                    className="mail-thread-item w-full px-3.5 py-3 flex items-start gap-3 cursor-pointer transition-colors active:bg-black/[0.03]"
                     style={{
                       background: isUnread
                         ? "color-mix(in srgb, var(--c-card) 85%, rgba(234, 67, 53, 0.04))"
@@ -1828,7 +1830,7 @@ export function MailApp({
           <button
             type="button"
             onClick={openComposeNew}
-            className="absolute right-4 z-20 h-12 px-4 rounded-2xl bg-[#EA4335] text-white shadow-lg flex items-center gap-2 font-semibold ts-14 active:scale-95 transition-transform"
+            className="mail-fab absolute right-4 z-20 h-12 px-4 rounded-2xl bg-[#EA4335] text-white shadow-lg flex items-center gap-2 font-semibold ts-14 active:scale-95 transition-transform"
             style={{ bottom: `calc(${bottomSafeInset} + 20px)` }}
             aria-label="写邮件"
           >
@@ -1872,7 +1874,7 @@ export function MailApp({
         onClick={() => setDrawerOpen(false)}
       >
         <aside
-          className="w-[78%] max-w-[300px] h-full bg-[var(--c-card)] shadow-2xl flex flex-col overflow-hidden"
+          className="mail-drawer-panel w-[78%] max-w-[300px] h-full bg-[var(--c-card)] shadow-2xl flex flex-col overflow-hidden"
           onClick={e => e.stopPropagation()}
         >
           {/* 品牌与账号（适配 iOS 顶部安全区） */}
@@ -2003,10 +2005,10 @@ export function MailApp({
     if (!composeOpen || isReverseMode) return null;
 
     return (
-      <div className="absolute inset-0 z-50 bg-[var(--c-page-body-bg)] flex flex-col">
+      <div className="mail-compose-modal absolute inset-0 z-50 bg-[var(--c-page-body-bg)] flex flex-col">
         {/* 顶栏（适配 iOS 顶部安全区） */}
         <header
-          className="shrink-0 px-3 pb-2 flex items-center justify-between border-b border-[color-mix(in_srgb,var(--c-card-border)_65%,transparent)] bg-[var(--c-card)]"
+          className="mail-compose-header shrink-0 px-3 pb-2 flex items-center justify-between border-b border-[color-mix(in_srgb,var(--c-card-border)_65%,transparent)] bg-[var(--c-card)]"
           style={{ paddingTop: `calc(${topSafeInset} + 8px)` }}
         >
           <div className="flex items-center gap-1.5">
@@ -2199,7 +2201,7 @@ export function MailApp({
         onClick={() => setProfileModalOpen(false)}
       >
         <div
-          className="w-full max-w-[340px] max-h-full overflow-y-auto rounded-2xl bg-[var(--c-card)] border border-[var(--c-card-border)] shadow-xl p-4 space-y-3.5"
+          className="mail-profile-modal w-full max-w-[340px] max-h-full overflow-y-auto rounded-2xl bg-[var(--c-card)] border border-[var(--c-card-border)] shadow-xl p-4 space-y-3.5"
           onClick={e => e.stopPropagation()}
         >
           <div className="flex items-center justify-between">
@@ -2296,10 +2298,11 @@ export function MailApp({
 
   return (
     <div
+      data-mail-mode={mode}
       className={
         isCheckPhoneMode || isReverseMode
-          ? "relative h-full w-full flex flex-col overflow-hidden bg-[var(--c-page-body-bg)] text-[var(--c-text-title)]"
-          : "absolute inset-0 z-[100] flex flex-col overflow-hidden bg-[var(--c-page-body-bg)] text-[var(--c-text-title)]"
+          ? "mail-app-root relative h-full w-full flex flex-col overflow-hidden bg-[var(--c-page-body-bg)] text-[var(--c-text-title)]"
+          : "mail-app-root absolute inset-0 z-[100] flex flex-col overflow-hidden bg-[var(--c-page-body-bg)] text-[var(--c-text-title)]"
       }
     >
       {/* 局部 Toast（避开状态栏与灵动岛） */}

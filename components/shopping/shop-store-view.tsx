@@ -53,8 +53,9 @@ export function ShopStoreView({
     <div style={{ display: "flex", flexDirection: "column", gap: "14px", paddingBottom: "28px" }}>
       {/* 店铺头部卡片 */}
       <div
+        className="shop-card"
         style={{
-          background: "#fff",
+          background: "var(--shop-surface, #fff)",
           borderRadius: "20px",
           padding: "16px",
           boxShadow: "0 6px 22px rgba(0,0,0,0.035)",
@@ -70,8 +71,8 @@ export function ShopStoreView({
                 width: "46px",
                 height: "46px",
                 borderRadius: "16px",
-                background: "#fff7ed",
-                color: "#ea580c",
+                background: "var(--shop-accent-soft, #fff7ed)",
+                color: "var(--shop-accent-strong, #ea580c)",
                 display: "flex",
                 alignItems: "center",
                 justifyContent: "center",
@@ -82,7 +83,7 @@ export function ShopStoreView({
             </div>
             <div style={{ minWidth: 0 }}>
               <div style={{ display: "flex", alignItems: "center", gap: "6px", flexWrap: "wrap" }}>
-                <strong style={{ fontSize: "calc(16px*var(--app-text-scale,1))", color: "#18181b" }}>
+                <strong style={{ fontSize: "calc(16px*var(--app-text-scale,1))", color: "var(--shop-ink, #18181b)" }}>
                   {store.name}
                 </strong>
                 <span

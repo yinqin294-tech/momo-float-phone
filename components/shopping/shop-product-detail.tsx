@@ -255,8 +255,9 @@ export function ShopProductDetail({
 
       {/* 价格与核心信息卡 */}
       <div
+        className="shop-card"
         style={{
-          background: "#fff",
+          background: "var(--shop-surface, #fff)",
           borderRadius: "20px",
           padding: "16px",
           boxShadow: "0 4px 18px rgba(0,0,0,0.03)",
@@ -267,16 +268,16 @@ export function ShopProductDetail({
       >
         <div style={{ display: "flex", alignItems: "baseline", justifyContent: "space-between", gap: "10px" }}>
           <div style={{ display: "flex", alignItems: "baseline", gap: "8px" }}>
-            <strong style={{ fontSize: "calc(24px*var(--app-text-scale,1))", color: "#ea580c", lineHeight: 1 }}>
+            <strong style={{ fontSize: "calc(24px*var(--app-text-scale,1))", color: "var(--shop-accent-strong, #ea580c)", lineHeight: 1 }}>
               ¥{unitPrice}
             </strong>
             {activeSku && activeSku.priceDelta !== 0 && (
-              <span style={{ fontSize: "calc(11px*var(--app-text-scale,1))", color: "#71717a" }}>
+              <span style={{ fontSize: "calc(11px*var(--app-text-scale,1))", color: "var(--shop-ink-muted, #71717a)" }}>
                 基准 ¥{product.basePrice} ({activeSku.priceDelta > 0 ? `+${activeSku.priceDelta}` : activeSku.priceDelta})
               </span>
             )}
           </div>
-          <div style={{ display: "flex", alignItems: "center", gap: "8px", fontSize: "calc(11.5px*var(--app-text-scale,1))", color: "#71717a" }}>
+          <div style={{ display: "flex", alignItems: "center", gap: "8px", fontSize: "calc(11.5px*var(--app-text-scale,1))", color: "var(--shop-ink-muted, #71717a)" }}>
             <span>{formatSalesLabel(sales)}</span>
             <span style={{ display: "inline-flex", alignItems: "center", gap: "2px", color: "#d97706", fontWeight: 700 }}>
               <Star size={12} fill="#f59e0b" color="#f59e0b" />
@@ -285,11 +286,11 @@ export function ShopProductDetail({
           </div>
         </div>
 
-        <h2 style={{ margin: 0, fontSize: "calc(16px*var(--app-text-scale,1))", color: "#18181b", lineHeight: 1.4 }}>
+        <h2 style={{ margin: 0, fontSize: "calc(16px*var(--app-text-scale,1))", color: "var(--shop-ink, #18181b)", lineHeight: 1.4 }}>
           {product.name}
         </h2>
 
-        <p style={{ margin: 0, fontSize: "calc(12.5px*var(--app-text-scale,1))", color: "#52525b", lineHeight: 1.55 }}>
+        <p style={{ margin: 0, fontSize: "calc(12.5px*var(--app-text-scale,1))", color: "var(--shop-ink-sub, #52525b)", lineHeight: 1.55 }}>
           {product.summary}
         </p>
 
@@ -297,24 +298,24 @@ export function ShopProductDetail({
         <div
           style={{
             marginTop: "2px",
-            background: "#fafafa",
+            background: "var(--shop-surface-soft, #fafafa)",
             borderRadius: "12px",
             padding: "10px 12px",
             display: "flex",
             flexDirection: "column",
             gap: "6px",
             fontSize: "calc(12px*var(--app-text-scale,1))",
-            color: "#3f3f46",
+            color: "var(--shop-ink-sub, #3f3f46)",
           }}
         >
           <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
-            <MapPin size={14} color="#ea580c" />
+            <MapPin size={14} color="var(--shop-accent-strong, #ea580c)" />
             <span>
               <strong>{product.shipFromCityName}</strong> 发货 → {deliveryEst.destCityName}（{deliveryEst.label}）
             </span>
           </div>
-          <div style={{ display: "flex", alignItems: "center", gap: "6px", color: "#52525b" }}>
-            <Truck size={14} color="#52525b" />
+          <div style={{ display: "flex", alignItems: "center", gap: "6px", color: "var(--shop-ink-sub, #52525b)" }}>
+            <Truck size={14} color="var(--shop-ink-sub, #52525b)" />
             <span>
               {deliveryEst.etaText} · {deliveryEst.shippingFee === 0 ? "免运费" : `运费 ¥${deliveryEst.shippingFee}（满¥${deliveryEst.freeThreshold}包邮）`}
             </span>
@@ -324,8 +325,9 @@ export function ShopProductDetail({
 
       {/* 规格与数量选择卡 */}
       <div
+        className="shop-card"
         style={{
-          background: "#fff",
+          background: "var(--shop-surface, #fff)",
           borderRadius: "20px",
           padding: "16px",
           boxShadow: "0 4px 18px rgba(0,0,0,0.03)",
@@ -335,8 +337,8 @@ export function ShopProductDetail({
         }}
       >
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-          <strong style={{ fontSize: "calc(13.5px*var(--app-text-scale,1))", color: "#18181b" }}>选择规格</strong>
-          <span style={{ fontSize: "calc(11.5px*var(--app-text-scale,1))", color: skuSoldOut ? "#dc2626" : "#71717a" }}>
+          <strong style={{ fontSize: "calc(13.5px*var(--app-text-scale,1))", color: "var(--shop-ink, #18181b)" }}>选择规格</strong>
+          <span style={{ fontSize: "calc(11.5px*var(--app-text-scale,1))", color: skuSoldOut ? "#dc2626" : "var(--shop-ink-muted, #71717a)" }}>
             {skuSoldOut ? "该规格已售罄缺货" : `剩余库存 ${activeSku.stock} 件`}
           </span>
         </div>
@@ -356,9 +358,9 @@ export function ShopProductDetail({
                   setCartNotice(null);
                 }}
                 style={{
-                  border: active ? "1.5px solid #ff6b00" : "1px solid #e4e4e7",
-                  background: active ? "#fff7ed" : out ? "#f4f4f5" : "#fff",
-                  color: out ? "#a1a1aa" : active ? "#c2410c" : "#27272a",
+                  border: active ? "1.5px solid var(--shop-accent, #ff6b00)" : "1px solid var(--shop-border, #e4e4e7)",
+                  background: active ? "var(--shop-accent-soft, #fff7ed)" : out ? "var(--shop-chip-bg, #f4f4f5)" : "var(--shop-surface, #fff)",
+                  color: out ? "var(--shop-ink-faint, #a1a1aa)" : active ? "var(--shop-accent-strong, #c2410c)" : "var(--shop-ink, #27272a)",
                   borderRadius: "12px",
                   padding: "7px 11px",
                   fontSize: "calc(12px*var(--app-text-scale,1))",

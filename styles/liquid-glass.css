@@ -22,13 +22,27 @@
 .settings-account-card,
 .binding-choice-card,
 .binding-aux-select,
-.binding-detail-card {
+.binding-detail-card,
+.mail-thread-item,
+.mail-message-card,
+.shop-product-card,
+.shop-card,
+.shop-category-tile,
+.novel-card,
+.cp-roster-card,
+.favorites-entity-card,
+.favorites-card {
   backdrop-filter: none;
   -webkit-backdrop-filter: none;
 }
 
 /* 核心滚动容器统一防橡皮筋穿透与轻量合成隔离 */
-.page-body {
+.page-body,
+.mail-scroll-body,
+.shop-scroll-body,
+.cp-roster-view,
+.favorites-main,
+.novel-scroll-body {
   overscroll-behavior-y: contain;
   contain: layout style;
 }
@@ -36,16 +50,12 @@
 .modal-body,
 .binding-picker-body,
 .quick-action-body,
-.favorites-main,
 .favorites-detail-body,
-.novel-scroll-body,
+.novel-reader-body,
+.novel-sheet-scroll,
+.cp-history-body,
 .freq-list {
   overscroll-behavior-y: contain;
-}
-
-.favorites-main,
-.novel-scroll-body {
-  contain: layout style;
 }
 
 /* ───────────────────────────────────────────────────────────────────────────
@@ -337,10 +347,30 @@
   --c-input-border: rgba(188, 210, 235, 0.58);
   --c-text-title: var(--lg-ink);
   --c-text: var(--lg-ink-sub);
+  --c-text-sub: var(--lg-ink-sub);
+  --c-text-muted: var(--lg-ink-muted);
   --c-icon: var(--lg-ink-muted);
   --c-icon-active: var(--lg-accent);
   --c-home-glass: rgba(240, 248, 255, 0.48);
   --c-home-border: rgba(255, 255, 255, 0.65);
+
+  /* 商城语义变量（ice 冰透银白） */
+  --shop-bg: var(--lg-page-bg);
+  --shop-surface: var(--lg-card-bg);
+  --shop-surface-soft: rgba(236, 245, 255, 0.72);
+  --shop-chip-bg: rgba(226, 239, 252, 0.72);
+  --shop-border: var(--lg-edge);
+  --shop-border-soft: var(--lg-edge-soft);
+  --shop-ink: var(--lg-ink);
+  --shop-ink-sub: var(--lg-ink-sub);
+  --shop-ink-muted: var(--lg-ink-muted);
+  --shop-ink-faint: #8fa1b8;
+  --shop-btn-dark: var(--lg-accent);
+  --shop-accent: #f97316;
+  --shop-accent-strong: #ea580c;
+  --shop-accent-soft: rgba(249, 115, 22, 0.11);
+  --shop-accent-border: rgba(249, 115, 22, 0.28);
+  --shop-rose-soft: rgba(225, 29, 72, 0.11);
 }
 
 /* ── 色调 2：pearl 柔光珍珠雾（温柔奶雾耐看） ── */
@@ -440,10 +470,30 @@
   --c-input-border: rgba(214, 200, 184, 0.58);
   --c-text-title: var(--lg-ink);
   --c-text: var(--lg-ink-sub);
+  --c-text-sub: var(--lg-ink-sub);
+  --c-text-muted: var(--lg-ink-muted);
   --c-icon: var(--lg-ink-muted);
   --c-icon-active: var(--lg-accent);
   --c-home-glass: rgba(252, 248, 241, 0.50);
   --c-home-border: rgba(255, 252, 246, 0.62);
+
+  /* 商城语义变量（pearl 柔光珍珠雾） */
+  --shop-bg: var(--lg-page-bg);
+  --shop-surface: var(--lg-card-bg);
+  --shop-surface-soft: rgba(245, 239, 230, 0.78);
+  --shop-chip-bg: rgba(238, 230, 219, 0.76);
+  --shop-border: var(--lg-edge);
+  --shop-border-soft: var(--lg-edge-soft);
+  --shop-ink: var(--lg-ink);
+  --shop-ink-sub: var(--lg-ink-sub);
+  --shop-ink-muted: var(--lg-ink-muted);
+  --shop-ink-faint: #a79c90;
+  --shop-btn-dark: var(--lg-accent);
+  --shop-accent: #d96b27;
+  --shop-accent-strong: #c2561a;
+  --shop-accent-soft: rgba(217, 107, 39, 0.11);
+  --shop-accent-border: rgba(217, 107, 39, 0.28);
+  --shop-rose-soft: rgba(225, 29, 72, 0.11);
 }
 
 /* ── 色调 3：obsidian 黑曜琉璃（深邃暗夜玻璃 + 极细银白高光边） ── */
@@ -545,6 +595,8 @@
   --c-input-border: rgba(255, 255, 255, 0.12);
   --c-text-title: var(--lg-ink);
   --c-text: var(--lg-ink-sub);
+  --c-text-sub: var(--lg-ink-sub);
+  --c-text-muted: var(--lg-ink-muted);
   --c-icon: var(--lg-ink-muted);
   --c-icon-active: var(--lg-accent);
   --c-home-glass: rgba(24, 30, 44, 0.56);
@@ -552,6 +604,24 @@
   --c-home-label: rgba(242, 246, 255, 0.92);
   --c-home-text: rgba(240, 245, 255, 0.88);
   --c-home-sub: rgba(180, 194, 218, 0.66);
+
+  /* 商城语义变量（obsidian 黑曜琉璃） */
+  --shop-bg: var(--lg-page-bg);
+  --shop-surface: var(--lg-card-bg);
+  --shop-surface-soft: rgba(38, 46, 64, 0.72);
+  --shop-chip-bg: rgba(255, 255, 255, 0.08);
+  --shop-border: var(--lg-edge);
+  --shop-border-soft: rgba(255, 255, 255, 0.09);
+  --shop-ink: var(--lg-ink);
+  --shop-ink-sub: var(--lg-ink-sub);
+  --shop-ink-muted: var(--lg-ink-muted);
+  --shop-ink-faint: #6c7a93;
+  --shop-btn-dark: var(--lg-accent);
+  --shop-accent: #fb923c;
+  --shop-accent-strong: #fdba74;
+  --shop-accent-soft: rgba(251, 146, 60, 0.16);
+  --shop-accent-border: rgba(251, 146, 60, 0.32);
+  --shop-rose-soft: rgba(244, 63, 94, 0.18);
 }
 
 /* ───────────────────────────────────────────────────────────────────────────
@@ -1101,10 +1171,990 @@
   color: #9dc8ff !important;
 }
 
-/* ── 黑曜琉璃下：阅读 APP 自动优雅衔接暗夜玻璃感 ── */
-.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .novel-app-root .novel-header {
-  background: rgba(15, 20, 31, 0.76);
+/* ───────────────────────────────────────────────────────────────────────────
+   Part 6 · 邮箱 APP（悬浮 36px 水光搜索胶囊 + 玻璃分类胶囊 + 零模糊邮件卡）
+   ─────────────────────────────────────────────────────────────────────────── */
+
+.phone-shell[data-ui-style="liquid-glass"] .mail-app-root,
+.phone-shell[data-ui-style="liquid-glass"] .mail-detail-view,
+.phone-shell[data-ui-style="liquid-glass"] .mail-compose-modal {
+  background: var(--lg-page-bg);
+  color: var(--lg-ink);
+}
+
+/* 邮箱顶部安全区悬浮栏与 36px 水光返回钮 */
+.phone-shell[data-ui-style="liquid-glass"] .mail-top-bar {
+  background: var(--lg-header-grad);
   backdrop-filter: blur(var(--lg-blur-float)) saturate(var(--lg-sat-float));
   -webkit-backdrop-filter: blur(var(--lg-blur-float)) saturate(var(--lg-sat-float));
-  border-bottom-color: rgba(255, 255, 255, 0.10);
+  gap: 8px;
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .mail-detail-header,
+.phone-shell[data-ui-style="liquid-glass"] .mail-compose-header {
+  background: var(--lg-header-grad) !important;
+  backdrop-filter: blur(var(--lg-blur-float)) saturate(var(--lg-sat-float));
+  -webkit-backdrop-filter: blur(var(--lg-blur-float)) saturate(var(--lg-sat-float));
+  border-bottom: 0.5px solid var(--lg-divider) !important;
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .mail-back-btn {
+  width: var(--lg-ctrl-size);
+  height: var(--lg-ctrl-size);
+  border-radius: 999px;
+  border: 0.5px solid var(--lg-edge) !important;
+  background: var(--lg-ctrl-bg) !important;
+  color: var(--lg-ink) !important;
+  box-shadow:
+    inset 0 1px 0 var(--lg-hi-top),
+    inset 1px 0 0 var(--lg-hi-left),
+    inset 0 -1px 0 var(--lg-hi-bottom),
+    var(--lg-shadow-ctrl);
+}
+
+/* 顶部搜索胶囊从 44px 收紧为精致 36px 悬浮水光胶囊 */
+.phone-shell[data-ui-style="liquid-glass"] .mail-search-pill {
+  height: var(--lg-ctrl-size);
+  border-radius: 999px;
+  border: 0.5px solid var(--lg-edge) !important;
+  background: var(--lg-ctrl-bg) !important;
+  backdrop-filter: blur(12px) saturate(var(--lg-sat-float));
+  -webkit-backdrop-filter: blur(12px) saturate(var(--lg-sat-float));
+  box-shadow:
+    inset 0 1px 0 var(--lg-hi-top),
+    inset 1px 0 0 var(--lg-hi-left),
+    inset 0 -1px 0 var(--lg-hi-bottom),
+    var(--lg-shadow-ctrl) !important;
+  padding-left: 6px;
+  padding-right: 4px;
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .mail-search-pill:focus-within {
+  border-color: color-mix(in srgb, var(--lg-accent) 46%, var(--lg-edge)) !important;
+}
+
+/* 收件箱分类筛选胶囊：轻盈 28px 玻璃胶囊 */
+.phone-shell[data-ui-style="liquid-glass"] .mail-category-strip {
+  padding-top: 2px;
+  padding-bottom: 8px;
+  gap: 6px;
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .mail-category-chip {
+  height: 28px;
+  padding: 0 12px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 999px;
+  font-size: calc(11.5px * var(--app-text-scale, 1));
+  transition: transform 120ms ease, box-shadow 160ms ease, border-color 160ms ease;
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .mail-category-chip:active {
+  transform: scale(0.96);
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .mail-category-chip[data-active="false"] {
+  background: var(--lg-card-bg) !important;
+  border: 0.5px solid var(--lg-edge) !important;
+  color: var(--lg-ink-sub) !important;
+  box-shadow:
+    inset 0 1px 0 var(--lg-hi-top),
+    0 2px 6px rgba(15, 28, 52, 0.04);
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .mail-category-chip[data-active="true"] {
+  border: 0.5px solid rgba(255, 255, 255, 0.34) !important;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.42),
+    0 4px 12px rgba(234, 67, 53, 0.24);
+}
+
+/* 邮件线索列表：圆角微浮水光卡（高速滚动严格零 backdrop-filter） */
+.phone-shell[data-ui-style="liquid-glass"] .mail-thread-list {
+  padding: 4px 12px 0;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  border-top: none;
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .mail-thread-list > :not([hidden]) ~ :not([hidden]) {
+  border-top-width: 0;
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .mail-thread-item {
+  border-radius: 17px;
+  padding: 11px 12px;
+  border: 0.5px solid var(--lg-edge);
+  background: var(--lg-card-bg) !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  box-shadow:
+    inset 0 1px 0 var(--lg-hi-top),
+    inset 1px 0 0 var(--lg-hi-left),
+    inset 0 -1px 0 var(--lg-hi-bottom),
+    var(--lg-shadow-card);
+  transition: transform 130ms ease, border-color 160ms ease;
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .mail-thread-item:active {
+  transform: scale(0.985);
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .mail-thread-item[data-unread="true"] {
+  border-color: color-mix(in srgb, var(--lg-accent) 36%, var(--lg-edge));
+  background: linear-gradient(
+    148deg,
+    color-mix(in srgb, var(--lg-accent) 6%, rgba(255, 255, 255, 0.94)) 0%,
+    var(--lg-card-bg) 100%
+  ) !important;
+}
+
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .mail-thread-item[data-unread="true"] {
+  background: linear-gradient(
+    148deg,
+    rgba(64, 108, 178, 0.22) 0%,
+    rgba(24, 30, 44, 0.90) 100%
+  ) !important;
+}
+
+/* 详情消息卡与回复框（零模糊水光卡片） */
+.phone-shell[data-ui-style="liquid-glass"] .mail-message-card,
+.phone-shell[data-ui-style="liquid-glass"] .mail-reply-box {
+  background: var(--lg-card-bg) !important;
+  border: 0.5px solid var(--lg-edge) !important;
+  border-radius: 18px;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  box-shadow:
+    inset 0 1px 0 var(--lg-hi-top),
+    inset 1px 0 0 var(--lg-hi-left),
+    inset 0 -1px 0 var(--lg-hi-bottom),
+    var(--lg-shadow-card) !important;
+}
+
+/* 邮箱悬浮写邮件胶囊 FAB */
+.phone-shell[data-ui-style="liquid-glass"] .mail-fab {
+  height: 44px;
+  padding: 0 16px;
+  border-radius: 999px;
+  border: 0.5px solid rgba(255, 255, 255, 0.36);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.44),
+    0 10px 24px rgba(234, 67, 53, 0.30);
+}
+
+/* 邮箱抽屉与个人资料弹窗（固定悬浮层：开启轻量 16px 毛玻璃） */
+.phone-shell[data-ui-style="liquid-glass"] .mail-drawer-panel,
+.phone-shell[data-ui-style="liquid-glass"] .mail-profile-modal {
+  background: var(--lg-sheet-bg) !important;
+  border: 0.5px solid var(--lg-edge) !important;
+  backdrop-filter: blur(var(--lg-blur-sheet)) saturate(var(--lg-sat-float));
+  -webkit-backdrop-filter: blur(var(--lg-blur-sheet)) saturate(var(--lg-sat-float));
+  box-shadow:
+    inset 0 1px 0 var(--lg-hi-top),
+    inset 1px 0 0 var(--lg-hi-left),
+    inset 0 -1px 0 var(--lg-hi-bottom),
+    var(--lg-shadow-float) !important;
+}
+
+/* 邮箱黑曜琉璃暗色模式对比度守护 */
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .mail-app-root .text-amber-800,
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .mail-app-root .text-amber-700,
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .mail-app-root .text-amber-900 {
+  color: #fcd34d !important;
+}
+
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .mail-app-root .text-amber-950 {
+  color: #fef3c7 !important;
+}
+
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .mail-app-root .bg-amber-50\/90 {
+  background: rgba(120, 53, 15, 0.34) !important;
+}
+
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .mail-app-root .text-rose-600 {
+  color: #fda4af !important;
+}
+
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .mail-app-root .bg-black\/10,
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .mail-app-root .bg-black\/5 {
+  background: rgba(255, 255, 255, 0.10) !important;
+}
+
+/* ───────────────────────────────────────────────────────────────────────────
+   Part 7 · 商城 APP（36px 悬浮玻璃顶栏 + 零模糊水光商品卡 + 52px 悬空胶囊底栏）
+   ─────────────────────────────────────────────────────────────────────────── */
+
+.phone-shell[data-ui-style="liquid-glass"] .shop-app-root {
+  background: var(--lg-page-bg) !important;
+  color: var(--lg-ink);
+}
+
+/* 商城悬浮顶栏：严格沿用 iOS 顶部安全区公式（反查嵌入态保持紧凑不重复叠加） */
+.phone-shell[data-ui-style="liquid-glass"] .shop-app-root:not([data-shop-reverse="true"]) .shop-header {
+  margin-top: 0 !important;
+  height: auto !important;
+  padding: calc(var(--lg-safe-top) + 4px) 14px 8px !important;
+  background: var(--lg-header-grad);
+  backdrop-filter: blur(var(--lg-blur-float)) saturate(var(--lg-sat-float));
+  -webkit-backdrop-filter: blur(var(--lg-blur-float)) saturate(var(--lg-sat-float));
+  border-bottom: 0.5px solid var(--lg-divider);
+  z-index: 20;
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .shop-app-root[data-shop-reverse="true"] .shop-header {
+  background: var(--lg-header-grad);
+  backdrop-filter: blur(var(--lg-blur-float)) saturate(var(--lg-sat-float));
+  -webkit-backdrop-filter: blur(var(--lg-blur-float)) saturate(var(--lg-sat-float));
+  border-bottom: 0.5px solid var(--lg-divider);
+}
+
+/* 36px 精致水光玻璃顶栏控件 */
+.phone-shell[data-ui-style="liquid-glass"] .shop-header-btn {
+  width: var(--lg-ctrl-size) !important;
+  height: var(--lg-ctrl-size) !important;
+  border-radius: 999px !important;
+  border: 0.5px solid var(--lg-edge) !important;
+  background: var(--lg-ctrl-bg) !important;
+  color: var(--lg-ink) !important;
+  box-shadow:
+    inset 0 1px 0 var(--lg-hi-top),
+    inset 1px 0 0 var(--lg-hi-left),
+    inset 0 -1px 0 var(--lg-hi-bottom),
+    var(--lg-shadow-ctrl);
+  transition: transform 130ms ease;
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .shop-header-btn:active {
+  transform: scale(0.94);
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .shop-header-pill {
+  width: auto !important;
+  height: var(--lg-ctrl-size) !important;
+  padding: 0 11px !important;
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .shop-header-btn[data-has-badge="true"] {
+  color: var(--shop-accent-strong) !important;
+  border-color: var(--shop-accent-border) !important;
+}
+
+/* 商城主滚动区：为 52px 悬空底栏 + iOS 底部安全区预留精准留白 */
+.phone-shell[data-ui-style="liquid-glass"] .shop-app-root .shop-scroll-body {
+  padding-left: 14px !important;
+  padding-right: 14px !important;
+  padding-bottom: calc(var(--lg-nav-height) + var(--lg-safe-bottom) + var(--lg-nav-gap-bottom) + 22px) !important;
+}
+
+/* 水光搜索胶囊 */
+.phone-shell[data-ui-style="liquid-glass"] .shop-search-pill {
+  height: 38px !important;
+  border-radius: 999px !important;
+  border: 0.5px solid var(--lg-edge);
+  background: var(--lg-ctrl-bg) !important;
+  backdrop-filter: blur(12px) saturate(var(--lg-sat-float));
+  -webkit-backdrop-filter: blur(12px) saturate(var(--lg-sat-float));
+  box-shadow:
+    inset 0 1px 0 var(--lg-hi-top),
+    inset 1px 0 0 var(--lg-hi-left),
+    inset 0 -1px 0 var(--lg-hi-bottom),
+    var(--lg-shadow-ctrl) !important;
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .shop-search-submit {
+  height: 38px;
+  border-radius: 999px !important;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.32);
+}
+
+/* 商城滚动卡片 / 商品卡 / 类目瓷砖 / 店铺横滑卡：零模糊水光质感 */
+.phone-shell[data-ui-style="liquid-glass"] :is(
+  .shop-product-card,
+  .shop-category-tile,
+  .shop-store-chip,
+  .shop-card
+) {
+  background: var(--lg-card-bg) !important;
+  border: 0.5px solid var(--lg-edge) !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  box-shadow:
+    inset 0 1px 0 var(--lg-hi-top),
+    inset 1px 0 0 var(--lg-hi-left),
+    inset 0 -1px 0 var(--lg-hi-bottom),
+    var(--lg-shadow-card) !important;
+  transition: transform 130ms ease;
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .shop-product-card:active,
+.phone-shell[data-ui-style="liquid-glass"] .shop-category-tile:active {
+  transform: scale(0.985);
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .shop-chip-btn {
+  border-radius: 999px !important;
+  border: 0.5px solid var(--lg-edge) !important;
+  box-shadow:
+    inset 0 1px 0 var(--lg-hi-top),
+    0 2px 6px rgba(15, 28, 52, 0.04);
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .shop-chip-btn[data-active="true"] {
+  border-color: color-mix(in srgb, var(--lg-accent) 52%, var(--lg-edge)) !important;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.38),
+    0 4px 12px color-mix(in srgb, var(--lg-accent) 26%, transparent);
+}
+
+/* 商城 52px 悬空水光胶囊底栏（与聊天底栏完全同源） */
+.phone-shell[data-ui-style="liquid-glass"] .shop-app-root > .shop-tab-bar {
+  left: var(--lg-nav-inset-x) !important;
+  right: var(--lg-nav-inset-x) !important;
+  bottom: calc(var(--lg-safe-bottom) + var(--lg-nav-gap-bottom)) !important;
+  height: var(--lg-nav-height) !important;
+  padding: 4px !important;
+  gap: 3px;
+  border-radius: var(--lg-nav-radius) !important;
+  border: 0.5px solid var(--lg-edge) !important;
+  background: var(--lg-float-bg) !important;
+  backdrop-filter: blur(var(--lg-blur-float)) saturate(var(--lg-sat-float));
+  -webkit-backdrop-filter: blur(var(--lg-blur-float)) saturate(var(--lg-sat-float));
+  box-shadow:
+    inset 0 1px 0 var(--lg-hi-top),
+    inset 1px 0 0 var(--lg-hi-left),
+    inset 0 -1px 0 var(--lg-hi-bottom),
+    var(--lg-shadow-float);
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .shop-app-root > .shop-tab-bar .shop-tab-btn {
+  height: 44px;
+  border-radius: 22px;
+  gap: 2px !important;
+  color: var(--lg-ink-sub) !important;
+  transition: background-color 180ms ease, color 160ms ease, box-shadow 180ms ease, transform 140ms ease;
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .shop-app-root > .shop-tab-bar .shop-tab-btn svg {
+  width: 18px;
+  height: 18px;
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .shop-app-root > .shop-tab-bar .shop-tab-btn > span {
+  font-size: calc(9.5px * var(--app-text-scale, 1)) !important;
+  line-height: 1.1;
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .shop-app-root > .shop-tab-bar .shop-tab-btn[data-active="true"] {
+  background: var(--lg-pill-active-bg) !important;
+  color: var(--shop-accent) !important;
+  box-shadow:
+    inset 0 1px 0 var(--lg-pill-active-edge),
+    inset 0 -1px 0 var(--lg-hi-bottom),
+    0 2px 8px rgba(15, 28, 52, 0.08);
+}
+
+/* 商城优惠券包悬浮玻璃抽屉 */
+.phone-shell[data-ui-style="liquid-glass"] .shop-sheet-panel {
+  background: var(--lg-sheet-bg) !important;
+  border: 0.5px solid var(--lg-edge);
+  border-bottom: none;
+  backdrop-filter: blur(var(--lg-blur-sheet)) saturate(var(--lg-sat-float));
+  -webkit-backdrop-filter: blur(var(--lg-blur-sheet)) saturate(var(--lg-sat-float));
+  box-shadow:
+    inset 0 1px 0 var(--lg-hi-top),
+    inset 1px 0 0 var(--lg-hi-left),
+    0 -12px 34px rgba(10, 20, 40, 0.22);
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .shop-sheet-header {
+  background: transparent !important;
+  border-bottom: 0.5px solid var(--lg-divider) !important;
+}
+
+/* ───────────────────────────────────────────────────────────────────────────
+   Part 8 · 阅读 APP（统一悬浮顶栏按钮与分段胶囊 + 零模糊书架 + 黑曜联动）
+   红线保护：绝不覆写 .novel-reader-root[data-reader-bg] 正文纸张与本地电子书阅读器
+   ─────────────────────────────────────────────────────────────────────────── */
+
+/* 清爽站主题在 ice / pearl 模式下自动融入全局冰透银白 / 柔光珍珠雾 */
+.phone-shell[data-ui-style="liquid-glass"] .novel-app-root[data-novel-theme="clean-site"] {
+  --nv-bg: var(--lg-page-bg-solid);
+  --nv-bg-elevated: var(--lg-page-bg-solid);
+  --nv-bg-card: var(--lg-card-bg);
+  --nv-bg-soft: var(--lg-input-bg);
+  --nv-border: var(--lg-edge-soft);
+  --nv-text: var(--lg-ink);
+  --nv-text-secondary: var(--lg-ink-sub);
+  --nv-text-muted: var(--lg-ink-muted);
+  --nv-header-bg: var(--lg-header-grad);
+  background: var(--lg-page-bg);
+  color: var(--lg-ink);
+}
+
+/* 黑曜琉璃模式下：阅读站外层自动柔和衔接暗夜玻璃风（不刺眼、不干扰正文阅读器） */
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .novel-app-root {
+  --nv-bg: #0f141f;
+  --nv-bg-elevated: #161d2c;
+  --nv-bg-card: var(--lg-card-bg);
+  --nv-bg-soft: rgba(255, 255, 255, 0.06);
+  --nv-border: rgba(255, 255, 255, 0.11);
+  --nv-border-strong: rgba(124, 183, 255, 0.42);
+  --nv-text: #edf2fb;
+  --nv-text-secondary: #a0adc2;
+  --nv-text-muted: #78869e;
+  --nv-accent: #7cb7ff;
+  --nv-accent-soft: rgba(124, 183, 255, 0.16);
+  --nv-accent-ink: #0c1322;
+  --nv-header-bg: rgba(13, 18, 28, 0.78);
+  background:
+    radial-gradient(circle at 14% 0%, rgba(78, 126, 206, 0.18), transparent 46%),
+    radial-gradient(circle at 86% 14%, rgba(122, 92, 168, 0.14), transparent 48%),
+    var(--lg-page-bg);
+  color: #edf2fb;
+}
+
+/* 顶栏沿用既有 --novel-safe-top，统一为轻量 14px/16px 悬浮毛玻璃 */
+.phone-shell[data-ui-style="liquid-glass"] .novel-app-root .novel-header {
+  backdrop-filter: blur(var(--lg-blur-float)) saturate(var(--lg-sat-float));
+  -webkit-backdrop-filter: blur(var(--lg-blur-float)) saturate(var(--lg-sat-float));
+  border-bottom: 0.5px solid var(--lg-divider);
+}
+
+/* 36px 水光圆钮与分段胶囊 */
+.phone-shell[data-ui-style="liquid-glass"] .novel-app-root .novel-icon-btn {
+  width: var(--lg-ctrl-size);
+  height: var(--lg-ctrl-size);
+  border: 0.5px solid var(--lg-edge);
+  background: var(--lg-ctrl-bg);
+  color: var(--nv-text);
+  box-shadow:
+    inset 0 1px 0 var(--lg-hi-top),
+    inset 1px 0 0 var(--lg-hi-left),
+    inset 0 -1px 0 var(--lg-hi-bottom),
+    var(--lg-shadow-ctrl);
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .novel-app-root[data-novel-theme="dark-atelier"] .novel-icon-btn {
+  border-color: rgba(255, 255, 255, 0.18);
+  background: linear-gradient(152deg, rgba(42, 48, 66, 0.78) 0%, rgba(24, 28, 40, 0.68) 100%);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.28),
+    inset 0 -1px 0 rgba(217, 155, 120, 0.14),
+    0 4px 12px rgba(0, 0, 0, 0.30);
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .novel-app-root .novel-tabs {
+  padding: 3px;
+  border: 0.5px solid var(--lg-edge);
+  background: var(--lg-ctrl-bg);
+  box-shadow:
+    inset 0 1px 0 var(--lg-hi-top),
+    inset 0 -1px 0 var(--lg-hi-bottom),
+    var(--lg-shadow-ctrl);
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .novel-app-root[data-novel-theme="dark-atelier"] .novel-tabs {
+  border-color: rgba(255, 255, 255, 0.16);
+  background: rgba(28, 32, 46, 0.76);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.22),
+    0 4px 12px rgba(0, 0, 0, 0.28);
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .novel-app-root .novel-tab-btn[data-active="true"] {
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.36),
+    0 2px 10px rgba(0, 0, 0, 0.18);
+}
+
+/* 阅读站卡片：零 backdrop-filter + 立体白边高光 */
+.phone-shell[data-ui-style="liquid-glass"] .novel-app-root .novel-card {
+  border-radius: 18px;
+  border: 0.5px solid var(--lg-edge);
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  box-shadow:
+    inset 0 1px 0 var(--lg-hi-top),
+    inset 1px 0 0 var(--lg-hi-left),
+    inset 0 -1px 0 var(--lg-hi-bottom),
+    var(--lg-shadow-card);
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .novel-app-root[data-novel-theme="dark-atelier"] .novel-card {
+  border-color: rgba(255, 255, 255, 0.14);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.20),
+    inset 0 -1px 0 rgba(217, 155, 120, 0.10),
+    0 8px 22px rgba(0, 0, 0, 0.34);
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .novel-app-root .novel-pill {
+  border-width: 0.5px;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.24);
+}
+
+/* 阅读站底部抽屉（大纲/目录/评论）：轻量 16px 毛玻璃 */
+:root[data-ui-style="liquid-glass"] .novel-sheet-panel {
+  border-top-left-radius: 24px;
+  border-top-right-radius: 24px;
+  border: 0.5px solid var(--lg-edge);
+  border-bottom: none;
+  backdrop-filter: blur(var(--lg-blur-sheet)) saturate(var(--lg-sat-float));
+  -webkit-backdrop-filter: blur(var(--lg-blur-sheet)) saturate(var(--lg-sat-float));
+  box-shadow:
+    inset 0 1px 0 var(--lg-hi-top),
+    0 -12px 34px rgba(0, 0, 0, 0.28);
+}
+
+/* ───────────────────────────────────────────────────────────────────────────
+   Part 9 · 查手机 APP 外壳（目标档案列表页 + 历史弹窗 + 模拟机悬浮控件）
+   红线保护：严格不向下渗透到查手机内部各拟真子 App，保护其原生配色与可读性
+   ─────────────────────────────────────────────────────────────────────────── */
+
+/* 解除查手机目标档案页硬编码纯黑底，随 3 套色调呈现清透水光质感 */
+.phone-shell[data-ui-style="liquid-glass"] .cp-roster-page {
+  background: var(--lg-page-bg) !important;
+  color: var(--lg-ink) !important;
+  --cp-ink-primary: var(--lg-ink);
+  --cp-ink-secondary: var(--lg-ink-sub);
+  --cp-ink-tertiary: var(--lg-ink-muted);
+  --cp-border-light: var(--lg-divider);
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .cp-roster-page::before {
+  display: none !important;
+}
+
+/* 查手机档案页顶栏与按钮接入水光悬浮风格 */
+.phone-shell[data-ui-style="liquid-glass"] .cp-roster-page > .page-header {
+  background: var(--lg-header-grad) !important;
+  backdrop-filter: blur(var(--lg-blur-float)) saturate(var(--lg-sat-float)) !important;
+  -webkit-backdrop-filter: blur(var(--lg-blur-float)) saturate(var(--lg-sat-float)) !important;
+  border-bottom: 0.5px solid var(--lg-divider) !important;
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .cp-roster-page > .page-header .page-back-btn,
+.phone-shell[data-ui-style="liquid-glass"] .cp-roster-page > .page-header .page-title,
+.phone-shell[data-ui-style="liquid-glass"] .cp-roster-page > .page-header .page-header-right {
+  color: var(--lg-ink) !important;
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .cp-roster-page .cp-history-btn {
+  width: var(--lg-ctrl-size);
+  height: var(--lg-ctrl-size);
+  border-radius: 999px;
+  border: 0.5px solid var(--lg-edge);
+  background: var(--lg-ctrl-bg);
+  color: var(--lg-ink);
+  box-shadow:
+    inset 0 1px 0 var(--lg-hi-top),
+    inset 1px 0 0 var(--lg-hi-left),
+    inset 0 -1px 0 var(--lg-hi-bottom),
+    var(--lg-shadow-ctrl);
+}
+
+/* 档案页顶部终端状态栏与角色卡片（零 backdrop-filter，立体白边水光卡） */
+.phone-shell[data-ui-style="liquid-glass"] .cp-roster-page .cp-terminal-header {
+  background: var(--lg-card-bg);
+  border: 0.5px solid var(--lg-edge);
+  border-radius: 16px;
+  box-shadow:
+    inset 0 1px 0 var(--lg-hi-top),
+    inset 1px 0 0 var(--lg-hi-left),
+    inset 0 -1px 0 var(--lg-hi-bottom),
+    var(--lg-shadow-card);
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .cp-roster-page .cp-terminal-title-bar {
+  color: var(--lg-ink-muted);
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .cp-roster-page .cp-terminal-pulse-dot {
+  background: var(--lg-accent);
+  box-shadow: 0 0 8px color-mix(in srgb, var(--lg-accent) 55%, transparent);
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .cp-roster-page .cp-terminal-subtitle {
+  color: var(--lg-ink);
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .cp-roster-page .cp-roster-card {
+  border-radius: 18px !important;
+  background: var(--lg-card-bg) !important;
+  border: 0.5px solid var(--lg-edge) !important;
+  color: var(--lg-ink) !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  box-shadow:
+    inset 0 1px 0 var(--lg-hi-top),
+    inset 1px 0 0 var(--lg-hi-left),
+    inset 0 -1px 0 var(--lg-hi-bottom),
+    var(--lg-shadow-card) !important;
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .cp-roster-page .cp-roster-card:active {
+  transform: scale(0.98) !important;
+  border-color: color-mix(in srgb, var(--lg-accent) 44%, var(--lg-edge)) !important;
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .cp-roster-page .cp-roster-avatar-hud::before,
+.phone-shell[data-ui-style="liquid-glass"] .cp-roster-page .cp-roster-avatar-hud::after {
+  border-color: color-mix(in srgb, var(--lg-accent) 42%, var(--lg-divider));
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .cp-roster-page .cp-roster-avatar {
+  background: var(--lg-input-bg) !important;
+  border-color: var(--lg-edge) !important;
+  box-shadow: inset 0 1px 0 var(--lg-hi-top) !important;
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .cp-roster-page .cp-name-badge {
+  color: var(--lg-ink) !important;
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .cp-roster-page .cp-card-metadata {
+  color: var(--lg-ink-muted);
+  border-top-color: var(--lg-divider);
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .cp-roster-page .cp-card-meta-val {
+  color: var(--lg-ink-sub);
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .cp-roster-page .cp-card-app-icon-mini {
+  background: var(--lg-accent-soft);
+  color: var(--lg-ink-sub);
+  border-radius: 5px;
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .cp-roster-page .cp-status-indicator--decrypted {
+  color: var(--lg-accent);
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .cp-roster-page .cp-status-indicator--decrypted .cp-status-dot {
+  background: var(--lg-accent);
+  box-shadow: 0 0 6px color-mix(in srgb, var(--lg-accent) 45%, transparent);
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .cp-roster-page .cp-status-indicator--encrypted {
+  color: var(--lg-ink-muted);
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .cp-roster-page .cp-status-indicator--encrypted .cp-status-dot {
+  background: var(--lg-ink-muted);
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .cp-roster-page .cp-roster-empty {
+  color: var(--lg-ink-muted);
+}
+
+/* 查手机「访问日志」弹窗（轻量 16px 悬浮毛玻璃，完整适配 3 套色调） */
+:root[data-ui-style="liquid-glass"] .cp-history-modal {
+  background: var(--lg-sheet-bg);
+  border: 0.5px solid var(--lg-edge);
+  border-radius: 22px;
+  color: var(--lg-ink);
+  backdrop-filter: blur(var(--lg-blur-sheet)) saturate(var(--lg-sat-float));
+  -webkit-backdrop-filter: blur(var(--lg-blur-sheet)) saturate(var(--lg-sat-float));
+  box-shadow:
+    inset 0 1px 0 var(--lg-hi-top),
+    inset 1px 0 0 var(--lg-hi-left),
+    inset 0 -1px 0 var(--lg-hi-bottom),
+    var(--lg-shadow-float);
+}
+
+:root[data-ui-style="liquid-glass"] .cp-history-head {
+  border-bottom-color: var(--lg-divider);
+}
+
+:root[data-ui-style="liquid-glass"] .cp-history-title-bar,
+:root[data-ui-style="liquid-glass"] .cp-history-group-name {
+  color: var(--lg-ink);
+}
+
+:root[data-ui-style="liquid-glass"] .cp-history-subtitle,
+:root[data-ui-style="liquid-glass"] .cp-history-group-count,
+:root[data-ui-style="liquid-glass"] .cp-history-empty {
+  color: var(--lg-ink-muted);
+}
+
+:root[data-ui-style="liquid-glass"] .cp-history-close {
+  border-radius: 999px;
+  background: var(--lg-ctrl-bg);
+  border: 0.5px solid var(--lg-edge);
+  color: var(--lg-ink-sub);
+}
+
+:root[data-ui-style="liquid-glass"] .cp-history-group-head {
+  border-bottom-color: var(--lg-divider);
+}
+
+:root[data-ui-style="liquid-glass"] .cp-history-entry {
+  background: var(--lg-card-bg);
+  border: 0.5px solid var(--lg-edge-soft);
+  border-radius: 12px;
+}
+
+:root[data-ui-style="liquid-glass"] .cp-history-entry-text {
+  color: var(--lg-ink);
+}
+
+:root[data-ui-style="liquid-glass"] .cp-history-entry-delete {
+  border-color: var(--lg-divider);
+  color: var(--lg-ink-muted);
+}
+
+/* 查手机模拟桌面悬浮按钮、设置浮层与双语提示词弹窗（不侵入内部拟真子 App） */
+.phone-shell[data-ui-style="liquid-glass"] .cp-fullscreen-inner:not(.is-empty) > .cp-floating-controls :is(
+  .cp-float-back,
+  .cp-float-refresh,
+  .cp-float-clear,
+  .cp-float-settings
+) {
+  width: var(--lg-ctrl-size);
+  height: var(--lg-ctrl-size);
+  border: 0.5px solid rgba(255, 255, 255, 0.85);
+  background: linear-gradient(152deg, rgba(255, 255, 255, 0.80) 0%, rgba(238, 245, 255, 0.58) 100%);
+  backdrop-filter: blur(12px) saturate(150%);
+  -webkit-backdrop-filter: blur(12px) saturate(150%);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.96),
+    inset 0 -1px 0 rgba(168, 196, 232, 0.28),
+    0 4px 12px rgba(15, 28, 52, 0.10);
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .cp-fullscreen-inner > .cp-floating-controls .cp-desktop-settings-popover,
+.phone-shell[data-ui-style="liquid-glass"] .cp-prompt-modal {
+  background: var(--lg-sheet-bg);
+  border: 0.5px solid var(--lg-edge);
+  color: var(--lg-ink);
+  backdrop-filter: blur(var(--lg-blur-sheet)) saturate(var(--lg-sat-float));
+  -webkit-backdrop-filter: blur(var(--lg-blur-sheet)) saturate(var(--lg-sat-float));
+  box-shadow:
+    inset 0 1px 0 var(--lg-hi-top),
+    inset 1px 0 0 var(--lg-hi-left),
+    inset 0 -1px 0 var(--lg-hi-bottom),
+    var(--lg-shadow-float);
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .cp-desktop-settings-head,
+.phone-shell[data-ui-style="liquid-glass"] .cp-desktop-settings-row + .cp-desktop-settings-row,
+.phone-shell[data-ui-style="liquid-glass"] .cp-desktop-settings-action {
+  border-color: var(--lg-divider);
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .cp-desktop-settings-head span,
+.phone-shell[data-ui-style="liquid-glass"] .cp-desktop-settings-row strong,
+.phone-shell[data-ui-style="liquid-glass"] .cp-prompt-modal-head h3 {
+  color: var(--lg-ink);
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .cp-desktop-settings-head b,
+.phone-shell[data-ui-style="liquid-glass"] .cp-desktop-settings-row span,
+.phone-shell[data-ui-style="liquid-glass"] .cp-prompt-modal-head p {
+  color: var(--lg-ink-sub);
+}
+
+/* ───────────────────────────────────────────────────────────────────────────
+   Part 10 · 收藏 APP（52px 悬空 5 列水光底栏）与设置 / 通用 PageShell 细节统一
+   ─────────────────────────────────────────────────────────────────────────── */
+
+.phone-shell[data-ui-style="liquid-glass"] .favorites-app {
+  background: var(--lg-page-bg);
+  color: var(--lg-ink);
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .favorites-app .page-header-btn {
+  width: var(--lg-ctrl-size);
+  height: var(--lg-ctrl-size);
+  border-radius: 999px;
+  border: 0.5px solid var(--lg-edge);
+  background: var(--lg-ctrl-bg);
+  color: var(--lg-ink);
+  box-shadow:
+    inset 0 1px 0 var(--lg-hi-top),
+    inset 1px 0 0 var(--lg-hi-left),
+    inset 0 -1px 0 var(--lg-hi-bottom),
+    var(--lg-shadow-ctrl);
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .favorites-search {
+  min-height: var(--lg-ctrl-size);
+  height: var(--lg-ctrl-size);
+  border-radius: 999px;
+  border: 0.5px solid var(--lg-edge);
+  background: var(--lg-ctrl-bg);
+  color: var(--lg-ink-muted);
+  box-shadow:
+    inset 0 1px 0 var(--lg-hi-top),
+    inset 1px 0 0 var(--lg-hi-left),
+    inset 0 -1px 0 var(--lg-hi-bottom),
+    var(--lg-shadow-ctrl);
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .favorites-scope-select {
+  border-radius: 12px;
+  border: 0.5px solid var(--lg-edge-soft);
+  background: var(--lg-input-bg);
+  color: var(--lg-ink);
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .favorites-filter-panel {
+  border-radius: 18px;
+  border: 0.5px solid var(--lg-edge);
+  background: var(--lg-sheet-bg);
+  backdrop-filter: blur(var(--lg-blur-float)) saturate(var(--lg-sat-float));
+  -webkit-backdrop-filter: blur(var(--lg-blur-float)) saturate(var(--lg-sat-float));
+  box-shadow:
+    inset 0 1px 0 var(--lg-hi-top),
+    inset 0 -1px 0 var(--lg-hi-bottom),
+    var(--lg-shadow-float);
+}
+
+/* 收藏卡片与角色条目：严格零 backdrop-filter + 立体白边高光 */
+.phone-shell[data-ui-style="liquid-glass"] .favorites-entity-card,
+.phone-shell[data-ui-style="liquid-glass"] .favorites-card {
+  border-radius: 18px;
+  border: 0.5px solid var(--lg-edge);
+  background: var(--lg-card-bg);
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  box-shadow:
+    inset 0 1px 0 var(--lg-hi-top),
+    inset 1px 0 0 var(--lg-hi-left),
+    inset 0 -1px 0 var(--lg-hi-bottom),
+    var(--lg-shadow-card);
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .favorites-entry {
+  background: var(--lg-input-bg);
+  border: 0.5px solid var(--lg-divider);
+}
+
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .favorites-entity-icon {
+  background: rgba(217, 164, 65, 0.22);
+  color: #f4cf7a;
+}
+
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .favorites-filter-tags button[data-active="1"] {
+  background: var(--lg-accent);
+  color: #0b1220;
+}
+
+/* 收藏主滚动区：适配 52px 悬空底栏 + iOS 底部安全区 */
+.phone-shell[data-ui-style="liquid-glass"] .favorites-main {
+  padding-bottom: calc(var(--lg-nav-height) + var(--lg-safe-bottom) + var(--lg-nav-gap-bottom) + 22px);
+}
+
+/* 收藏 52px 悬空 5 列水光胶囊底栏 */
+.phone-shell[data-ui-style="liquid-glass"] .favorites-tabs {
+  left: var(--lg-nav-inset-x);
+  right: var(--lg-nav-inset-x);
+  bottom: calc(var(--lg-safe-bottom) + var(--lg-nav-gap-bottom));
+  height: var(--lg-nav-height);
+  min-height: var(--lg-nav-height);
+  padding: 4px;
+  gap: 2px;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  align-items: center;
+  border-radius: var(--lg-nav-radius);
+  border: 0.5px solid var(--lg-edge);
+  background: var(--lg-float-bg);
+  backdrop-filter: blur(var(--lg-blur-float)) saturate(var(--lg-sat-float));
+  -webkit-backdrop-filter: blur(var(--lg-blur-float)) saturate(var(--lg-sat-float));
+  box-shadow:
+    inset 0 1px 0 var(--lg-hi-top),
+    inset 1px 0 0 var(--lg-hi-left),
+    inset 0 -1px 0 var(--lg-hi-bottom),
+    var(--lg-shadow-float);
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .favorites-tabs button {
+  height: 44px;
+  border-radius: 22px;
+  gap: 2px;
+  padding: 2px;
+  color: var(--lg-ink-sub);
+  font-size: calc(9.2px * var(--app-text-scale, 1));
+  transition: background-color 180ms ease, color 160ms ease, box-shadow 180ms ease;
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .favorites-tabs button svg {
+  width: 17px;
+  height: 17px;
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .favorites-tabs button[data-active="1"] {
+  background: var(--lg-pill-active-bg);
+  color: var(--lg-accent);
+  font-weight: 650;
+  box-shadow:
+    inset 0 1px 0 var(--lg-pill-active-edge),
+    inset 0 -1px 0 var(--lg-hi-bottom),
+    0 2px 8px rgba(15, 28, 52, 0.08);
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .favorites-detail {
+  background: var(--lg-sheet-bg);
+  border: 0.5px solid var(--lg-edge);
+  backdrop-filter: blur(var(--lg-blur-sheet)) saturate(var(--lg-sat-float));
+  -webkit-backdrop-filter: blur(var(--lg-blur-sheet)) saturate(var(--lg-sat-float));
+  box-shadow:
+    inset 0 1px 0 var(--lg-hi-top),
+    inset 1px 0 0 var(--lg-hi-left),
+    0 18px 46px rgba(10, 20, 40, 0.28);
+}
+
+/* 设置 APP 与通用 PageShell 次级元素精修（重点强化 obsidian 暗色可读性） */
+.phone-shell[data-ui-style="liquid-glass"] .settings-menu-section-title {
+  color: var(--lg-ink-muted);
+  letter-spacing: 0.06em;
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .settings-account-name,
+.phone-shell[data-ui-style="liquid-glass"] .card-featured-label,
+.phone-shell[data-ui-style="liquid-glass"] .card-label,
+.phone-shell[data-ui-style="liquid-glass"] .menu-label {
+  color: var(--lg-ink);
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .settings-account-sub,
+.phone-shell[data-ui-style="liquid-glass"] .card-featured-desc,
+.phone-shell[data-ui-style="liquid-glass"] .card-desc,
+.phone-shell[data-ui-style="liquid-glass"] .menu-desc {
+  color: var(--lg-ink-sub);
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .settings-account-chevron {
+  color: var(--lg-ink-muted);
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .settings-tools-info-circle {
+  background: var(--lg-ctrl-bg);
+  border: 0.5px solid var(--lg-edge);
+  color: var(--lg-ink-sub);
+  box-shadow: inset 0 1px 0 var(--lg-hi-top);
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .worldbook-folder-section {
+  background: var(--lg-card-bg);
+  border: 0.5px solid var(--lg-edge);
+  box-shadow:
+    inset 0 1px 0 var(--lg-hi-top),
+    var(--lg-shadow-card);
+}
+
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .ui-btn-ghost:not(:where(.chat-room-layer, .chat-room-layer *, .chat-room-wrapper, .chat-room-wrapper *)) {
+  background: rgba(255, 255, 255, 0.08);
+  border-color: rgba(255, 255, 255, 0.14);
+  color: var(--lg-ink);
+}
+
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .ui-btn-primary:not(:where(.chat-room-layer, .chat-room-layer *, .chat-room-wrapper, .chat-room-wrapper *)) {
+  background: var(--lg-accent);
+  color: #0b1322;
 }

@@ -160,8 +160,9 @@ class ShopViewErrorBoundary extends Component<
     if (this.state.hasError) {
       return (
         <div
+          className="shop-card"
           style={{
-            background: "#fff",
+            background: "var(--shop-surface, #fff)",
             borderRadius: "18px",
             padding: "24px 16px",
             textAlign: "center",
@@ -169,12 +170,12 @@ class ShopViewErrorBoundary extends Component<
             flexDirection: "column",
             alignItems: "center",
             gap: "10px",
-            color: "#52525b",
+            color: "var(--shop-ink-sub, #52525b)",
             fontSize: "12.5px",
           }}
         >
-          <strong style={{ color: "#18181b", fontSize: "14px" }}>商品页面加载异常</strong>
-          <span style={{ color: "#71717a", wordBreak: "break-word" }}>
+          <strong style={{ color: "var(--shop-ink, #18181b)", fontSize: "14px" }}>商品页面加载异常</strong>
+          <span style={{ color: "var(--shop-ink-muted, #71717a)", wordBreak: "break-word" }}>
             {this.state.message || "该商品数据不完整，无法展示详情。"}
           </span>
           {this.props.onRecover && (
@@ -653,9 +654,10 @@ export function ShoppingApp({
             handleOpenProduct(product);
           }
         }}
+        className="shop-product-card"
         style={{
           minWidth: 0,
-          background: "#fff",
+          background: "var(--shop-surface, #fff)",
           borderRadius: "16px",
           padding: "11px",
           boxShadow: "0 4px 18px rgba(0,0,0,0.03)",
@@ -674,6 +676,7 @@ export function ShoppingApp({
             e.stopPropagation();
             handleToggleFavorite(product.id);
           }}
+          className="shop-fav-btn"
           style={{
             position: "absolute",
             top: "10px",
@@ -681,9 +684,9 @@ export function ShoppingApp({
             width: "28px",
             height: "28px",
             borderRadius: "50%",
-            border: "1px solid #eee",
-            background: isFav ? "#ff6b00" : "#fff",
-            color: isFav ? "#fff" : "#71717a",
+            border: "1px solid var(--shop-border, #eee)",
+            background: isFav ? "var(--shop-accent, #ff6b00)" : "var(--shop-surface, #fff)",
+            color: isFav ? "#fff" : "var(--shop-ink-muted, #71717a)",
             display: "flex",
             alignItems: "center",
             justifyContent: "center",
@@ -731,7 +734,7 @@ export function ShoppingApp({
         <strong
           style={{
             fontSize: "calc(13px*var(--app-text-scale,1))",
-            color: "#18181b",
+            color: "var(--shop-ink, #18181b)",
             lineHeight: 1.35,
             display: "-webkit-box",
             WebkitLineClamp: 2,
@@ -745,7 +748,7 @@ export function ShoppingApp({
         <div
           style={{
             fontSize: "calc(10.5px*var(--app-text-scale,1))",
-            color: "#71717a",
+            color: "var(--shop-ink-muted, #71717a)",
             display: "flex",
             alignItems: "center",
             gap: "4px",
@@ -756,13 +759,13 @@ export function ShoppingApp({
         >
           <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>{product.storeName}</span>
           {store && (
-            <span style={{ fontSize: "9.5px", padding: "0 5px", borderRadius: "999px", background: "#f4f4f5", color: "#52525b", flexShrink: 0 }}>
+            <span style={{ fontSize: "9.5px", padding: "0 5px", borderRadius: "999px", background: "var(--shop-chip-bg, #f4f4f5)", color: "var(--shop-ink-sub, #52525b)", flexShrink: 0 }}>
               {STORE_TIER_LABELS[store.tier].slice(0, 2)}
             </span>
           )}
         </div>
 
-        <div style={{ fontSize: "calc(10.5px*var(--app-text-scale,1))", color: "#a1a1aa", display: "flex", alignItems: "center", gap: "6px" }}>
+        <div style={{ fontSize: "calc(10.5px*var(--app-text-scale,1))", color: "var(--shop-ink-faint, #a1a1aa)", display: "flex", alignItems: "center", gap: "6px" }}>
           <span>{formatSalesLabel(sales)}</span>
           <span style={{ color: "#d97706" }}>★{(Number.isFinite(Number(product.rating)) ? Number(product.rating) : 4.8).toFixed(1)}</span>
           <span>{product.shipFromCityName}</span>
@@ -770,11 +773,11 @@ export function ShoppingApp({
 
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginTop: "auto", paddingTop: "2px" }}>
           <div style={{ display: "flex", alignItems: "baseline", gap: "4px", flexWrap: "wrap" }}>
-            <span style={{ fontSize: "calc(14.5px*var(--app-text-scale,1))", fontWeight: 800, color: "#ea580c" }}>
+            <span style={{ fontSize: "calc(14.5px*var(--app-text-scale,1))", fontWeight: 800, color: "var(--shop-accent-strong, #ea580c)" }}>
               ¥{minPrice}
             </span>
             {hasSaleCut && (
-              <span style={{ fontSize: "10.5px", color: "#a1a1aa", textDecoration: "line-through" }}>
+              <span style={{ fontSize: "10.5px", color: "var(--shop-ink-faint, #a1a1aa)", textDecoration: "line-through" }}>
                 ¥{minBasePrice}
               </span>
             )}
@@ -792,8 +795,8 @@ export function ShoppingApp({
               height: "26px",
               borderRadius: "50%",
               border: "none",
-              background: soldOut ? "#e4e4e7" : "#ff6b00",
-              color: soldOut ? "#a1a1aa" : "#fff",
+              background: soldOut ? "var(--shop-chip-bg, #e4e4e7)" : "var(--shop-accent, #ff6b00)",
+              color: soldOut ? "var(--shop-ink-faint, #a1a1aa)" : "#fff",
               display: "flex",
               alignItems: "center",
               justifyContent: "center",
@@ -827,9 +830,10 @@ export function ShoppingApp({
 
   return (
     <div
-      className="cp-shopping-module"
+      className="cp-shopping-module shop-app-root"
+      data-shop-reverse={isReverseMode ? "true" : undefined}
       style={{
-        background: "#f8f9fa",
+        background: "var(--shop-bg, #f8f9fa)",
         fontFamily: "sans-serif",
         display: "flex",
         flexDirection: "column",
@@ -839,6 +843,7 @@ export function ShoppingApp({
     >
       {/* 顶部栏 */}
       <header
+        className="shop-header"
         style={{
           display: "flex",
           alignItems: "center",
@@ -856,16 +861,17 @@ export function ShoppingApp({
             data-reverse-target="back"
             aria-label="返回"
             onClick={handleBack}
+            className="shop-header-btn"
             style={{
               width: "38px",
               height: "38px",
               borderRadius: "50%",
-              border: "1px solid #eaeaea",
-              background: "#fff",
+              border: "1px solid var(--shop-border, #eaeaea)",
+              background: "var(--shop-surface, #fff)",
               display: "flex",
               alignItems: "center",
               justifyContent: "center",
-              color: "#333",
+              color: "var(--shop-ink, #333)",
               flexShrink: 0,
               cursor: "pointer",
             }}
@@ -876,7 +882,7 @@ export function ShoppingApp({
             <strong
               style={{
                 fontSize: "calc(16.5px*var(--app-text-scale,1))",
-                color: "#18181b",
+                color: "var(--shop-ink, #18181b)",
                 lineHeight: 1.2,
                 overflow: "hidden",
                 textOverflow: "ellipsis",
@@ -886,7 +892,7 @@ export function ShoppingApp({
               {headerTitle}
             </strong>
             {!selectedProduct && !selectedStore && !browseState && selectedTab === "home" && (
-              <span style={{ fontSize: "calc(11px*var(--app-text-scale,1))", color: "#71717a" }}>
+              <span style={{ fontSize: "calc(11px*var(--app-text-scale,1))", color: "var(--shop-ink-muted, #71717a)" }}>
                 按需逛店 · 3 日本地缓存
               </span>
             )}
@@ -898,13 +904,14 @@ export function ShoppingApp({
             <button
               type="button"
               onClick={() => onReturnToChat(returnChatSessionId)}
+              className="shop-header-pill"
               style={{
                 height: "34px",
                 padding: "0 11px",
                 borderRadius: "999px",
-                border: "1px solid #fed7aa",
-                background: "#fff7ed",
-                color: "#ea580c",
+                border: "1px solid var(--shop-accent-border, #fed7aa)",
+                background: "var(--shop-accent-soft, #fff7ed)",
+                color: "var(--shop-accent-strong, #ea580c)",
                 fontSize: "11.5px",
                 fontWeight: 700,
                 display: "inline-flex",
@@ -920,17 +927,19 @@ export function ShoppingApp({
             type="button"
             aria-label="优惠券包"
             onClick={() => setCouponsModalOpen(true)}
+            className="shop-header-btn shop-header-pill"
+            data-has-badge={availableCouponCount > 0 ? "true" : undefined}
             style={{
               height: "38px",
               padding: "0 10px",
               borderRadius: "999px",
-              border: "1px solid #eaeaea",
-              background: availableCouponCount > 0 ? "#fff7ed" : "#fff",
+              border: "1px solid var(--shop-border, #eaeaea)",
+              background: availableCouponCount > 0 ? "var(--shop-accent-soft, #fff7ed)" : "var(--shop-surface, #fff)",
               display: "flex",
               alignItems: "center",
               justifyContent: "center",
               gap: "4px",
-              color: availableCouponCount > 0 ? "#ea580c" : "#52525b",
+              color: availableCouponCount > 0 ? "var(--shop-accent-strong, #ea580c)" : "var(--shop-ink-sub, #52525b)",
               fontSize: "11.5px",
               fontWeight: 700,
               cursor: "pointer",
@@ -943,16 +952,17 @@ export function ShoppingApp({
             type="button"
             aria-label="收货地址簿"
             onClick={() => setCheckoutPayload({ mode: "address_only", items: [] })}
+            className="shop-header-btn"
             style={{
               width: "38px",
               height: "38px",
               borderRadius: "50%",
-              border: "1px solid #eaeaea",
-              background: "#fff",
+              border: "1px solid var(--shop-border, #eaeaea)",
+              background: "var(--shop-surface, #fff)",
               display: "flex",
               alignItems: "center",
               justifyContent: "center",
-              color: "#333",
+              color: "var(--shop-ink, #333)",
               cursor: "pointer",
             }}
           >
@@ -963,16 +973,17 @@ export function ShoppingApp({
               type="button"
               aria-label="商城设置"
               onClick={() => setSettingsOpen(true)}
+              className="shop-header-btn"
               style={{
                 width: "38px",
                 height: "38px",
                 borderRadius: "50%",
-                border: "1px solid #eaeaea",
-                background: "#fff",
+                border: "1px solid var(--shop-border, #eaeaea)",
+                background: "var(--shop-surface, #fff)",
                 display: "flex",
                 alignItems: "center",
                 justifyContent: "center",
-                color: "#333",
+                color: "var(--shop-ink, #333)",
                 cursor: "pointer",
               }}
             >
@@ -1006,6 +1017,7 @@ export function ShoppingApp({
       {/* 主滚动区 */}
       <div
         ref={scrollRef}
+        className="shop-scroll-body"
         style={{
           flex: 1,
           minHeight: 0,
@@ -1085,35 +1097,37 @@ export function ShoppingApp({
           <div style={{ display: "flex", flexDirection: "column", gap: "12px" }}>
             <form onSubmit={handleSearchSubmit} style={{ display: "flex", gap: "8px" }}>
               <div
+                className="shop-search-pill"
                 style={{
                   flex: 1,
                   display: "flex",
                   alignItems: "center",
                   gap: "8px",
-                  background: "#fff",
+                  background: "var(--shop-surface, #fff)",
                   borderRadius: "16px",
                   padding: "0 12px",
                   height: "40px",
                   boxShadow: "0 2px 10px rgba(0,0,0,0.03)",
                 }}
               >
-                <Search size={16} color="#9ca3af" />
+                <Search size={16} color="var(--shop-ink-faint, #9ca3af)" />
                 <input
                   type="text"
                   value={searchInput}
                   onChange={e => setSearchInput(e.target.value)}
                   placeholder="搜商品关键词..."
-                  style={{ flex: 1, border: "none", outline: "none", background: "transparent", fontSize: "calc(13px*var(--app-text-scale,1))", color: "#18181b" }}
+                  style={{ flex: 1, border: "none", outline: "none", background: "transparent", fontSize: "calc(13px*var(--app-text-scale,1))", color: "var(--shop-ink, #18181b)" }}
                 />
               </div>
               <button
                 type="submit"
                 disabled={loading || !searchInput.trim()}
+                className="shop-search-submit"
                 style={{
                   border: "none",
                   borderRadius: "16px",
                   padding: "0 14px",
-                  background: "#18181b",
+                  background: "var(--shop-btn-dark, #18181b)",
                   color: "#fff",
                   fontSize: "calc(12.5px*var(--app-text-scale,1))",
                   fontWeight: 700,
@@ -1153,10 +1167,11 @@ export function ShoppingApp({
                     void runSearch(browseState.keyword, true);
                   }
                 }}
+                className="shop-chip-btn"
                 style={{
-                  border: "1px solid #e4e4e7",
-                  background: "#fff",
-                  color: "#3f3f46",
+                  border: "1px solid var(--shop-border, #e4e4e7)",
+                  background: "var(--shop-surface, #fff)",
+                  color: "var(--shop-ink-sub, #3f3f46)",
                   borderRadius: "10px",
                   padding: "4px 9px",
                   fontSize: "11.5px",
@@ -1192,10 +1207,11 @@ export function ShoppingApp({
                         key={st.id}
                         type="button"
                         onClick={() => handleOpenStore(st.id)}
+                        className="shop-store-chip"
                         style={{
                           minWidth: "152px",
-                          background: "#fff",
-                          border: "1px solid #f0f0f2",
+                          background: "var(--shop-surface, #fff)",
+                          border: "1px solid var(--shop-border-soft, #f0f0f2)",
                           borderRadius: "14px",
                           padding: "10px 11px",
                           textAlign: "left",
@@ -1207,12 +1223,12 @@ export function ShoppingApp({
                         }}
                       >
                         <div style={{ display: "flex", alignItems: "center", gap: "5px" }}>
-                          <Store size={13} color="#ea580c" />
-                          <strong style={{ fontSize: "12px", color: "#18181b", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                          <Store size={13} color="var(--shop-accent-strong, #ea580c)" />
+                          <strong style={{ fontSize: "12px", color: "var(--shop-ink, #18181b)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                             {st.name}
                           </strong>
                         </div>
-                        <span style={{ fontSize: "10.5px", color: "#71717a" }}>
+                        <span style={{ fontSize: "10.5px", color: "var(--shop-ink-muted, #71717a)" }}>
                           {STORE_TIER_LABELS[st.tier]} · ★{st.rating.toFixed(1)} · {st.shipFromCityName}
                         </span>
                       </button>
@@ -1222,7 +1238,7 @@ export function ShoppingApp({
 
                 {/* 商品网格（分页，每页 ≤ 20 条） */}
                 {pagedBrowseProducts.length === 0 ? (
-                  <div style={{ background: "#fff", borderRadius: "18px", padding: "32px 16px", textAlign: "center", color: "#71717a", fontSize: "calc(12.5px*var(--app-text-scale,1))" }}>
+                  <div className="shop-card" style={{ background: "var(--shop-surface, #fff)", borderRadius: "18px", padding: "32px 16px", textAlign: "center", color: "var(--shop-ink-muted, #71717a)", fontSize: "calc(12.5px*var(--app-text-scale,1))" }}>
                     暂无可展示商品，可换个关键词或稍后重试。
                   </div>
                 ) : (
@@ -1237,16 +1253,18 @@ export function ShoppingApp({
                       type="button"
                       disabled={safeBrowsePage <= 1}
                       onClick={() => { setBrowsePage(p => Math.max(1, p - 1)); resetScroll(); }}
-                      style={{ border: "1px solid #e4e4e7", background: "#fff", borderRadius: "10px", padding: "5px 11px", fontSize: "12px", display: "inline-flex", alignItems: "center", gap: "3px" }}
+                      className="shop-chip-btn"
+                      style={{ border: "1px solid var(--shop-border, #e4e4e7)", background: "var(--shop-surface, #fff)", color: "var(--shop-ink, #18181b)", borderRadius: "10px", padding: "5px 11px", fontSize: "12px", display: "inline-flex", alignItems: "center", gap: "3px" }}
                     >
                       <ChevronLeft size={14} /> 上一页
                     </button>
-                    <span style={{ fontSize: "12px", color: "#52525b" }}>{safeBrowsePage} / {browseTotalPages}</span>
+                    <span style={{ fontSize: "12px", color: "var(--shop-ink-sub, #52525b)" }}>{safeBrowsePage} / {browseTotalPages}</span>
                     <button
                       type="button"
                       disabled={safeBrowsePage >= browseTotalPages}
                       onClick={() => { setBrowsePage(p => Math.min(browseTotalPages, p + 1)); resetScroll(); }}
-                      style={{ border: "1px solid #e4e4e7", background: "#fff", borderRadius: "10px", padding: "5px 11px", fontSize: "12px", display: "inline-flex", alignItems: "center", gap: "3px" }}
+                      className="shop-chip-btn"
+                      style={{ border: "1px solid var(--shop-border, #e4e4e7)", background: "var(--shop-surface, #fff)", color: "var(--shop-ink, #18181b)", borderRadius: "10px", padding: "5px 11px", fontSize: "12px", display: "inline-flex", alignItems: "center", gap: "3px" }}
                     >
                       下一页 <ChevronRight size={14} />
                     </button>
@@ -1283,36 +1301,38 @@ export function ShoppingApp({
             )}
             <form onSubmit={handleSearchSubmit} style={{ display: "flex", gap: "8px" }}>
               <div
+                className="shop-search-pill"
                 style={{
                   flex: 1,
                   display: "flex",
                   alignItems: "center",
                   gap: "8px",
-                  background: "#fff",
+                  background: "var(--shop-surface, #fff)",
                   borderRadius: "18px",
                   padding: "0 14px",
                   height: "42px",
                   boxShadow: "0 3px 14px rgba(0,0,0,0.035)",
                 }}
               >
-                <Search size={17} color="#9ca3af" />
+                <Search size={17} color="var(--shop-ink-faint, #9ca3af)" />
                 <input
                   type="text"
                   value={searchInput}
                   onChange={e => setSearchInput(e.target.value)}
                   placeholder="搜索商品或关键词..."
-                  style={{ flex: 1, border: "none", outline: "none", background: "transparent", fontSize: "calc(13px*var(--app-text-scale,1))", color: "#18181b" }}
+                  style={{ flex: 1, border: "none", outline: "none", background: "transparent", fontSize: "calc(13px*var(--app-text-scale,1))", color: "var(--shop-ink, #18181b)" }}
                 />
               </div>
               <button
                 type="submit"
                 disabled={loading || !searchInput.trim()}
+                className="shop-search-submit"
                 style={{
                   border: "none",
                   borderRadius: "18px",
                   padding: "0 16px",
-                  background: searchInput.trim() ? "#ff6b00" : "#e4e4e7",
-                  color: searchInput.trim() ? "#fff" : "#a1a1aa",
+                  background: searchInput.trim() ? "var(--shop-accent, #ff6b00)" : "var(--shop-chip-bg, #e4e4e7)",
+                  color: searchInput.trim() ? "#fff" : "var(--shop-ink-faint, #a1a1aa)",
                   fontSize: "calc(13px*var(--app-text-scale,1))",
                   fontWeight: 700,
                   cursor: searchInput.trim() ? "pointer" : "not-allowed",
@@ -1369,16 +1389,16 @@ export function ShoppingApp({
 
                 {/* 限时秒杀（每日三场，限量抢完即止） */}
                 {flashSaleInfo.items.length > 0 && (
-                  <div style={{ background: "#fff", borderRadius: "18px", padding: "12px", boxShadow: "0 3px 14px rgba(0,0,0,0.03)", display: "flex", flexDirection: "column", gap: "9px" }}>
+                  <div className="shop-card" style={{ background: "var(--shop-surface, #fff)", borderRadius: "18px", padding: "12px", boxShadow: "0 3px 14px rgba(0,0,0,0.03)", display: "flex", flexDirection: "column", gap: "9px" }}>
                     <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
                       <div style={{ display: "flex", alignItems: "center", gap: "5px" }}>
                         <Zap size={15} color="#e11d48" fill="#e11d48" />
-                        <strong style={{ fontSize: "13.5px", color: "#18181b" }}>限时秒杀</strong>
-                        <span style={{ fontSize: "10.5px", padding: "1px 6px", borderRadius: "999px", background: "#fff1f2", color: "#be123c", fontWeight: 700 }}>
+                        <strong style={{ fontSize: "13.5px", color: "var(--shop-ink, #18181b)" }}>限时秒杀</strong>
+                        <span style={{ fontSize: "10.5px", padding: "1px 6px", borderRadius: "999px", background: "var(--shop-rose-soft, #fff1f2)", color: "#e11d48", fontWeight: 700 }}>
                           {flashSaleInfo.slotLabel}
                         </span>
                       </div>
-                      <span style={{ fontSize: "10.5px", color: "#71717a" }}>{flashSaleInfo.nextSlotLabel}</span>
+                      <span style={{ fontSize: "10.5px", color: "var(--shop-ink-muted, #71717a)" }}>{flashSaleInfo.nextSlotLabel}</span>
                     </div>
 
                     <div style={{ display: "flex", gap: "9px", overflowX: "auto", paddingBottom: "2px" }}>
@@ -1392,8 +1412,8 @@ export function ShoppingApp({
                               minWidth: "136px",
                               maxWidth: "136px",
                               borderRadius: "14px",
-                              background: "#fafafa",
-                              border: "1px solid #f0f0f2",
+                              background: "var(--shop-surface-soft, #fafafa)",
+                              border: "1px solid var(--shop-border-soft, #f0f0f2)",
                               padding: "9px",
                               display: "flex",
                               flexDirection: "column",
@@ -1405,7 +1425,7 @@ export function ShoppingApp({
                             <div style={{ height: "54px", borderRadius: "10px", background: sw.bg, color: sw.fg, display: "flex", alignItems: "center", justifyContent: "center", fontSize: "24px" }}>
                               {fi.icon}
                             </div>
-                            <strong style={{ fontSize: "11.5px", color: "#18181b", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                            <strong style={{ fontSize: "11.5px", color: "var(--shop-ink, #18181b)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                               {fi.productName}
                             </strong>
                             <div style={{ display: "flex", alignItems: "baseline", gap: "4px" }}>
@@ -1464,8 +1484,8 @@ export function ShoppingApp({
             {/* 固定类目入口网格 */}
             <div>
               <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: "10px" }}>
-                <strong style={{ fontSize: "calc(14px*var(--app-text-scale,1))", color: "#18181b" }}>全部分类</strong>
-                <span style={{ fontSize: "11px", color: "#71717a" }}>点开类目按需逛店</span>
+                <strong style={{ fontSize: "calc(14px*var(--app-text-scale,1))", color: "var(--shop-ink, #18181b)" }}>全部分类</strong>
+                <span style={{ fontSize: "11px", color: "var(--shop-ink-muted, #71717a)" }}>点开类目按需逛店</span>
               </div>
               <div style={{ display: "grid", gridTemplateColumns: "repeat(4, minmax(0, 1fr))", gap: "10px" }}>
                 {categories.map(cat => (
@@ -1473,8 +1493,9 @@ export function ShoppingApp({
                     key={cat.id}
                     type="button"
                     onClick={() => void openCategory(cat)}
+                    className="shop-category-tile"
                     style={{
-                      background: "#fff",
+                      background: "var(--shop-surface, #fff)",
                       border: "none",
                       borderRadius: "16px",
                       padding: "11px 6px",
@@ -1501,7 +1522,7 @@ export function ShoppingApp({
                     >
                       {cat.icon}
                     </span>
-                    <span style={{ fontSize: "calc(11.5px*var(--app-text-scale,1))", fontWeight: 600, color: "#27272a", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis", maxWidth: "100%" }}>
+                    <span style={{ fontSize: "calc(11.5px*var(--app-text-scale,1))", fontWeight: 600, color: "var(--shop-ink, #27272a)", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis", maxWidth: "100%" }}>
                       {cat.name}
                     </span>
                   </button>
@@ -1513,20 +1534,21 @@ export function ShoppingApp({
             <div style={{ display: "flex", flexDirection: "column", gap: "10px" }}>
               <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px" }}>
                 <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
-                  <Sparkles size={15} color="#ea580c" />
-                  <strong style={{ fontSize: "calc(14px*var(--app-text-scale,1))", color: "#18181b" }}>为你推荐</strong>
+                  <Sparkles size={15} color="var(--shop-accent-strong, #ea580c)" />
+                  <strong style={{ fontSize: "calc(14px*var(--app-text-scale,1))", color: "var(--shop-ink, #18181b)" }}>为你推荐</strong>
                 </div>
-                <span style={{ fontSize: "11px", color: "#71717a" }}>{localRecommendation.reasonTag}</span>
+                <span style={{ fontSize: "11px", color: "var(--shop-ink-muted, #71717a)" }}>{localRecommendation.reasonTag}</span>
               </div>
 
               {localRecommendation.products.length === 0 ? (
                 <div
+                  className="shop-card"
                   style={{
-                    background: "#fff",
+                    background: "var(--shop-surface, #fff)",
                     borderRadius: "18px",
                     padding: "24px 16px",
                     textAlign: "center",
-                    color: "#71717a",
+                    color: "var(--shop-ink-muted, #71717a)",
                     fontSize: "calc(12.5px*var(--app-text-scale,1))",
                     lineHeight: 1.6,
                   }}
@@ -1546,11 +1568,11 @@ export function ShoppingApp({
           /* 5. 购物车（上限 30 条 + 规格/数量 + 价格变动提示） */
           <div style={{ display: "flex", flexDirection: "column", gap: "12px" }}>
             {reverseInspection && !reverseInspection.permissions.cart ? (
-              <div style={{ background: "#fff", borderRadius: "18px", padding: "36px 16px", textAlign: "center", color: "#71717a", fontSize: "calc(13px*var(--app-text-scale,1))" }}>
+              <div className="shop-card" style={{ background: "var(--shop-surface, #fff)", borderRadius: "18px", padding: "36px 16px", textAlign: "center", color: "var(--shop-ink-muted, #71717a)", fontSize: "calc(13px*var(--app-text-scale,1))" }}>
                 用户未开放购物车查看权限。
               </div>
             ) : accountData.cart.length === 0 ? (
-              <div style={{ background: "#fff", borderRadius: "18px", padding: "36px 16px", textAlign: "center", color: "#71717a", fontSize: "calc(13px*var(--app-text-scale,1))" }}>
+              <div className="shop-card" style={{ background: "var(--shop-surface, #fff)", borderRadius: "18px", padding: "36px 16px", textAlign: "center", color: "var(--shop-ink-muted, #71717a)", fontSize: "calc(13px*var(--app-text-scale,1))" }}>
                 购物车还是空的{isReverseMode ? "。" : "，去首页挑几件喜欢的吧。"}
               </div>
             ) : (
@@ -1566,8 +1588,9 @@ export function ShoppingApp({
                     <div
                       key={item.key}
                       data-rp-target={`cart:${item.key}`}
+                      className="shop-card"
                       style={{
-                        background: "#fff",
+                        background: "var(--shop-surface, #fff)",
                         borderRadius: "18px",
                         padding: "13px",
                         boxShadow: "0 3px 14px rgba(0,0,0,0.03)",
@@ -1599,7 +1622,7 @@ export function ShoppingApp({
 
                       <div style={{ flex: 1, minWidth: 0, display: "flex", flexDirection: "column", gap: "4px" }}>
                         <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: "6px" }}>
-                          <strong style={{ fontSize: "calc(13px*var(--app-text-scale,1))", color: "#18181b", lineHeight: 1.35 }}>
+                          <strong style={{ fontSize: "calc(13px*var(--app-text-scale,1))", color: "var(--shop-ink, #18181b)", lineHeight: 1.35 }}>
                             {item.productName}
                           </strong>
                           {!isReverseMode && (
@@ -1607,15 +1630,15 @@ export function ShoppingApp({
                               type="button"
                               aria-label="删除"
                               onClick={() => setConfirmRemoveCartKey(item.key)}
-                              style={{ border: "none", background: "transparent", color: "#a1a1aa", padding: "2px", cursor: "pointer" }}
+                              style={{ border: "none", background: "transparent", color: "var(--shop-ink-faint, #a1a1aa)", padding: "2px", cursor: "pointer" }}
                             >
                               <Trash2 size={14} />
                             </button>
                           )}
                         </div>
 
-                        <div style={{ fontSize: "11px", color: "#71717a", display: "flex", alignItems: "center", gap: "6px", flexWrap: "wrap" }}>
-                          <span style={{ background: "#f4f4f5", padding: "1px 6px", borderRadius: "6px", color: "#3f3f46" }}>
+                        <div style={{ fontSize: "11px", color: "var(--shop-ink-muted, #71717a)", display: "flex", alignItems: "center", gap: "6px", flexWrap: "wrap" }}>
+                          <span style={{ background: "var(--shop-chip-bg, #f4f4f5)", padding: "1px 6px", borderRadius: "6px", color: "var(--shop-ink-sub, #3f3f46)" }}>
                             {item.skuName}
                           </span>
                           <span>{item.storeName}</span>
@@ -1649,19 +1672,19 @@ export function ShoppingApp({
                         )}
 
                         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginTop: "4px" }}>
-                          <strong style={{ fontSize: "calc(14.5px*var(--app-text-scale,1))", color: "#ea580c" }}>
+                          <strong style={{ fontSize: "calc(14.5px*var(--app-text-scale,1))", color: "var(--shop-accent-strong, #ea580c)" }}>
                             ¥{item.currentUnitPrice}
                           </strong>
                           {isReverseMode ? (
-                            <span style={{ fontSize: "12px", fontWeight: 700, color: "#52525b", background: "#f4f4f5", borderRadius: "8px", padding: "3px 8px" }}>
+                            <span style={{ fontSize: "12px", fontWeight: 700, color: "var(--shop-ink-sub, #52525b)", background: "var(--shop-chip-bg, #f4f4f5)", borderRadius: "8px", padding: "3px 8px" }}>
                               x {item.quantity}
                             </span>
                           ) : (
-                            <div style={{ display: "inline-flex", alignItems: "center", gap: "8px", background: "#f4f4f5", borderRadius: "10px", padding: "3px 5px" }}>
+                            <div style={{ display: "inline-flex", alignItems: "center", gap: "8px", background: "var(--shop-chip-bg, #f4f4f5)", borderRadius: "10px", padding: "3px 5px", color: "var(--shop-ink, #18181b)" }}>
                               <button
                                 type="button"
                                 onClick={() => handleCartQtyChange(item.key, -1)}
-                                style={{ width: "22px", height: "22px", borderRadius: "7px", border: "none", background: "#fff", display: "flex", alignItems: "center", justifyContent: "center", cursor: "pointer" }}
+                                style={{ width: "22px", height: "22px", borderRadius: "7px", border: "none", background: "var(--shop-surface, #fff)", color: "var(--shop-ink, #18181b)", display: "flex", alignItems: "center", justifyContent: "center", cursor: "pointer" }}
                               >
                                 <Minus size={12} />
                               </button>
@@ -1670,7 +1693,7 @@ export function ShoppingApp({
                                 type="button"
                                 disabled={soldOut}
                                 onClick={() => handleCartQtyChange(item.key, 1)}
-                                style={{ width: "22px", height: "22px", borderRadius: "7px", border: "none", background: "#fff", display: "flex", alignItems: "center", justifyContent: "center", cursor: soldOut ? "not-allowed" : "pointer" }}
+                                style={{ width: "22px", height: "22px", borderRadius: "7px", border: "none", background: "var(--shop-surface, #fff)", color: "var(--shop-ink, #18181b)", display: "flex", alignItems: "center", justifyContent: "center", cursor: soldOut ? "not-allowed" : "pointer" }}
                               >
                                 <Plus size={12} />
                               </button>
@@ -1684,8 +1707,9 @@ export function ShoppingApp({
 
                 {/* 底部合计与结算 / 反查代付清空购物车 */}
                 <div
+                  className="shop-card"
                   style={{
-                    background: "#fff",
+                    background: "var(--shop-surface, #fff)",
                     borderRadius: "18px",
                     padding: "14px 16px",
                     boxShadow: "0 4px 18px rgba(0,0,0,0.035)",
@@ -1696,10 +1720,10 @@ export function ShoppingApp({
                 >
                   <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "10px" }}>
                     <div>
-                      <div style={{ fontSize: "11px", color: "#71717a" }}>
+                      <div style={{ fontSize: "11px", color: "var(--shop-ink-muted, #71717a)" }}>
                         {isReverseMode ? `由${reverseInspection?.characterName}账户扣款代付` : "商品合计（不含运费）"}
                       </div>
-                      <strong style={{ fontSize: "calc(20px*var(--app-text-scale,1))", color: "#18181b" }}>
+                      <strong style={{ fontSize: "calc(20px*var(--app-text-scale,1))", color: "var(--shop-ink, #18181b)" }}>
                         ¥{cartTotalAmount}
                       </strong>
                     </div>
@@ -1783,7 +1807,7 @@ export function ShoppingApp({
           /* 6. 收藏 Tab（分页 ≤20 条/页） */
           <div style={{ display: "flex", flexDirection: "column", gap: "12px" }}>
             {pagedFavorites.length === 0 ? (
-              <div style={{ background: "#fff", borderRadius: "18px", padding: "36px 16px", textAlign: "center", color: "#71717a", fontSize: "calc(13px*var(--app-text-scale,1))" }}>
+              <div className="shop-card" style={{ background: "var(--shop-surface, #fff)", borderRadius: "18px", padding: "36px 16px", textAlign: "center", color: "var(--shop-ink-muted, #71717a)", fontSize: "calc(13px*var(--app-text-scale,1))" }}>
                 暂无收藏商品，点商品右上角爱心即可收藏。
               </div>
             ) : (
@@ -1797,16 +1821,18 @@ export function ShoppingApp({
                       type="button"
                       disabled={safeFavPage <= 1}
                       onClick={() => setFavPage(p => Math.max(1, p - 1))}
-                      style={{ border: "1px solid #e4e4e7", background: "#fff", borderRadius: "10px", padding: "5px 11px", fontSize: "12px" }}
+                      className="shop-chip-btn"
+                      style={{ border: "1px solid var(--shop-border, #e4e4e7)", background: "var(--shop-surface, #fff)", color: "var(--shop-ink, #18181b)", borderRadius: "10px", padding: "5px 11px", fontSize: "12px" }}
                     >
                       上一页
                     </button>
-                    <span style={{ fontSize: "12px", color: "#52525b" }}>{safeFavPage} / {favTotalPages}</span>
+                    <span style={{ fontSize: "12px", color: "var(--shop-ink-sub, #52525b)" }}>{safeFavPage} / {favTotalPages}</span>
                     <button
                       type="button"
                       disabled={safeFavPage >= favTotalPages}
                       onClick={() => setFavPage(p => Math.min(favTotalPages, p + 1))}
-                      style={{ border: "1px solid #e4e4e7", background: "#fff", borderRadius: "10px", padding: "5px 11px", fontSize: "12px" }}
+                      className="shop-chip-btn"
+                      style={{ border: "1px solid var(--shop-border, #e4e4e7)", background: "var(--shop-surface, #fff)", color: "var(--shop-ink, #18181b)", borderRadius: "10px", padding: "5px 11px", fontSize: "12px" }}
                     >
                       下一页
                     </button>
@@ -1819,7 +1845,7 @@ export function ShoppingApp({
           /* 7. 订单 Tab（阶段 B 完整状态机、SVG 物流、售后与评价，零轮询；下方折叠保留旧历史只读记录） */
           <div style={{ display: "flex", flexDirection: "column", gap: "12px" }}>
             {reverseInspection && !reverseInspection.permissions.orders ? (
-              <div style={{ background: "#fff", borderRadius: "18px", padding: "36px 16px", textAlign: "center", color: "#71717a", fontSize: "calc(13px*var(--app-text-scale,1))" }}>
+              <div className="shop-card" style={{ background: "var(--shop-surface, #fff)", borderRadius: "18px", padding: "36px 16px", textAlign: "center", color: "var(--shop-ink-muted, #71717a)", fontSize: "calc(13px*var(--app-text-scale,1))" }}>
                 用户未开放订单查看权限。
               </div>
             ) : (
@@ -1832,11 +1858,11 @@ export function ShoppingApp({
               />
             )}
             {legacyOrders.length > 0 && !focusedOrderId && (
-              <div style={{ background: "#fff", borderRadius: "16px", padding: "11px 13px", border: "1px solid #ececef" }}>
+              <div className="shop-card" style={{ background: "var(--shop-surface, #fff)", borderRadius: "16px", padding: "11px 13px", border: "1px solid var(--shop-border-soft, #ececef)" }}>
                 <button
                   type="button"
                   onClick={() => setShowLegacyOrders(v => !v)}
-                  style={{ width: "100%", border: "none", background: "transparent", display: "flex", alignItems: "center", justifyContent: "space-between", fontSize: "12px", fontWeight: 600, color: "#71717a", cursor: "pointer" }}
+                  style={{ width: "100%", border: "none", background: "transparent", display: "flex", alignItems: "center", justifyContent: "space-between", fontSize: "12px", fontWeight: 600, color: "var(--shop-ink-muted, #71717a)", cursor: "pointer" }}
                 >
                   <span>历史旧版订单归档（{legacyOrders.length} 单，只读）</span>
                   <span>{showLegacyOrders ? "收起" : "展开"}</span>
@@ -1844,9 +1870,9 @@ export function ShoppingApp({
                 {showLegacyOrders && (
                   <div style={{ display: "flex", flexDirection: "column", gap: "8px", marginTop: "10px" }}>
                     {legacyOrders.slice(0, SHOP_PAGE_SIZE).map(order => (
-                      <div key={order.id} style={{ padding: "9px 10px", borderRadius: "12px", background: "#fafafa", fontSize: "11.5px", color: "#52525b" }}>
+                      <div key={order.id} style={{ padding: "9px 10px", borderRadius: "12px", background: "var(--shop-surface-soft, #fafafa)", fontSize: "11.5px", color: "var(--shop-ink-sub, #52525b)" }}>
                         <div style={{ display: "flex", justifyContent: "space-between" }}>
-                          <strong style={{ color: "#27272a" }}>{order.merchantLabel}</strong>
+                          <strong style={{ color: "var(--shop-ink, #27272a)" }}>{order.merchantLabel}</strong>
                           <span>{order.statusLabel} · {order.totalLabel}</span>
                         </div>
                         <div style={{ marginTop: "2px" }}>{order.summary}</div>
@@ -1890,14 +1916,15 @@ export function ShoppingApp({
 
       {/* 底部 Tab 导航 */}
       <nav
+        className="shop-tab-bar"
         style={{
           position: "absolute",
           left: 0,
           right: 0,
           bottom: 0,
           height: "62px",
-          background: "#fff",
-          borderTop: "1px solid #f0f0f2",
+          background: "var(--shop-surface, #fff)",
+          borderTop: "1px solid var(--shop-border-soft, #f0f0f2)",
           display: "grid",
           gridTemplateColumns: "repeat(4, 1fr)",
           alignItems: "center",
@@ -1913,6 +1940,8 @@ export function ShoppingApp({
               key={tab.id}
               type="button"
               data-rp-target={tab.id}
+              data-active={active ? "true" : "false"}
+              className="shop-tab-btn"
               onClick={() => {
                 setSelectedTab(tab.id);
                 setSelectedProductId(null);
@@ -1924,7 +1953,7 @@ export function ShoppingApp({
               style={{
                 border: "none",
                 background: "transparent",
-                color: active ? "#ff6b00" : "#71717a",
+                color: active ? "var(--shop-accent, #ff6b00)" : "var(--shop-ink-muted, #71717a)",
                 display: "flex",
                 flexDirection: "column",
                 alignItems: "center",
@@ -1995,30 +2024,30 @@ export function ShoppingApp({
       {/* 优惠券包弹窗（上限 30 张，过期自动清理） */}
       {couponsModalOpen && (
         <div style={{ position: "fixed", inset: 0, zIndex: 285, background: "rgba(0,0,0,0.48)", display: "flex", alignItems: "flex-end", justifyContent: "center" }} onClick={() => setCouponsModalOpen(false)}>
-          <div onClick={e => e.stopPropagation()} style={{ width: "100%", maxWidth: "460px", maxHeight: "75vh", background: "#f8f9fa", borderTopLeftRadius: "24px", borderTopRightRadius: "24px", display: "flex", flexDirection: "column", overflow: "hidden" }}>
-            <div style={{ background: "#fff", padding: "14px 18px", borderBottom: "1px solid #f0f0f2", display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-              <strong style={{ fontSize: "15px", color: "#18181b" }}>🎟️ 我的优惠券（{validCoupons.length}/30）</strong>
-              <button type="button" onClick={() => setCouponsModalOpen(false)} style={{ width: "30px", height: "30px", borderRadius: "50%", border: "none", background: "#f4f4f5", display: "flex", alignItems: "center", justifyContent: "center", cursor: "pointer" }}>
+          <div className="shop-sheet-panel" onClick={e => e.stopPropagation()} style={{ width: "100%", maxWidth: "460px", maxHeight: "75vh", background: "var(--shop-bg, #f8f9fa)", borderTopLeftRadius: "24px", borderTopRightRadius: "24px", display: "flex", flexDirection: "column", overflow: "hidden" }}>
+            <div className="shop-sheet-header" style={{ background: "var(--shop-surface, #fff)", padding: "14px 18px", borderBottom: "1px solid var(--shop-border-soft, #f0f0f2)", display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+              <strong style={{ fontSize: "15px", color: "var(--shop-ink, #18181b)" }}>🎟️ 我的优惠券（{validCoupons.length}/30）</strong>
+              <button type="button" onClick={() => setCouponsModalOpen(false)} style={{ width: "30px", height: "30px", borderRadius: "50%", border: "none", background: "var(--shop-chip-bg, #f4f4f5)", color: "var(--shop-ink, #18181b)", display: "flex", alignItems: "center", justifyContent: "center", cursor: "pointer" }}>
                 <X size={16} />
               </button>
             </div>
             <div style={{ flex: 1, overflowY: "auto", padding: "14px 16px 24px", display: "flex", flexDirection: "column", gap: "9px" }}>
               {validCoupons.length === 0 ? (
-                <div style={{ background: "#fff", borderRadius: "16px", padding: "32px 16px", textAlign: "center", color: "#71717a", fontSize: "12.5px" }}>
+                <div className="shop-card" style={{ background: "var(--shop-surface, #fff)", borderRadius: "16px", padding: "32px 16px", textAlign: "center", color: "var(--shop-ink-muted, #71717a)", fontSize: "12.5px" }}>
                   当前暂无有效优惠券（大促期间自动发放，过期券会自动清理；可在商城设置中测试开启大促体验）。
                 </div>
               ) : (
                 validCoupons.map(c => {
                   const used = c.status === "used";
                   return (
-                    <div key={c.id} style={{ background: "#fff", borderRadius: "16px", padding: "12px 14px", border: used ? "1px solid #ececef" : "1px solid #fed7aa", opacity: used ? 0.6 : 1, display: "flex", alignItems: "center", justifyContent: "space-between", gap: "10px" }}>
+                    <div key={c.id} className="shop-card" style={{ background: "var(--shop-surface, #fff)", borderRadius: "16px", padding: "12px 14px", border: used ? "1px solid var(--shop-border-soft, #ececef)" : "1px solid var(--shop-accent-border, #fed7aa)", opacity: used ? 0.6 : 1, display: "flex", alignItems: "center", justifyContent: "space-between", gap: "10px" }}>
                       <div>
-                        <strong style={{ fontSize: "13px", color: used ? "#71717a" : "#9a3412", display: "block" }}>{c.title}</strong>
-                        <div style={{ fontSize: "11px", color: "#71717a", marginTop: "2px" }}>
+                        <strong style={{ fontSize: "13px", color: used ? "var(--shop-ink-muted, #71717a)" : "var(--shop-accent-strong, #9a3412)", display: "block" }}>{c.title}</strong>
+                        <div style={{ fontSize: "11px", color: "var(--shop-ink-muted, #71717a)", marginTop: "2px" }}>
                           {c.scopeLabel} · {c.threshold > 0 ? `满¥${c.threshold}可用` : "无门槛"} · 有效期至 {c.expiresDate}
                         </div>
                       </div>
-                      <span style={{ fontSize: "11px", fontWeight: 700, padding: "3px 8px", borderRadius: "999px", background: used ? "#f4f4f5" : "#fff7ed", color: used ? "#71717a" : "#ea580c", flexShrink: 0 }}>
+                      <span style={{ fontSize: "11px", fontWeight: 700, padding: "3px 8px", borderRadius: "999px", background: used ? "var(--shop-chip-bg, #f4f4f5)" : "var(--shop-accent-soft, #fff7ed)", color: used ? "var(--shop-ink-muted, #71717a)" : "var(--shop-accent-strong, #ea580c)", flexShrink: 0 }}>
                         {used ? "已使用" : "可用"}
                       </span>
                     </div>

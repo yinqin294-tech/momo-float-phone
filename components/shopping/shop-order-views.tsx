@@ -924,6 +924,8 @@ export function ShopOrderViews({
             <button
               key={tab.id}
               type="button"
+              data-active={filterTab === tab.id ? "true" : "false"}
+              className="shop-chip-btn"
               onClick={() => { setFilterTab(tab.id); setPage(1); }}
               style={{
                 flexShrink: 0,
@@ -932,8 +934,8 @@ export function ShopOrderViews({
                 padding: "5px 11px",
                 fontSize: "11.5px",
                 fontWeight: filterTab === tab.id ? 700 : 500,
-                background: filterTab === tab.id ? "#18181b" : "#fff",
-                color: filterTab === tab.id ? "#fff" : "#52525b",
+                background: filterTab === tab.id ? "var(--shop-btn-dark, #18181b)" : "var(--shop-surface, #fff)",
+                color: filterTab === tab.id ? "#fff" : "var(--shop-ink-sub, #52525b)",
                 cursor: "pointer",
               }}
             >
@@ -945,14 +947,15 @@ export function ShopOrderViews({
           type="button"
           onClick={refreshNow}
           aria-label="刷新物流进度"
-          style={{ border: "1px solid #e4e4e7", background: "#fff", color: "#52525b", borderRadius: "10px", padding: "5px 8px", fontSize: "11px", display: "inline-flex", alignItems: "center", gap: "3px", flexShrink: 0, cursor: "pointer" }}
+          className="shop-chip-btn"
+          style={{ border: "1px solid var(--shop-border, #e4e4e7)", background: "var(--shop-surface, #fff)", color: "var(--shop-ink-sub, #52525b)", borderRadius: "10px", padding: "5px 8px", fontSize: "11px", display: "inline-flex", alignItems: "center", gap: "3px", flexShrink: 0, cursor: "pointer" }}
         >
           <RefreshCw size={12} /> 同步
         </button>
       </div>
 
       {pagedOrders.length === 0 ? (
-        <div style={{ background: "#fff", borderRadius: "18px", padding: "32px 16px", textAlign: "center", color: "#71717a", fontSize: "12.5px" }}>
+        <div className="shop-card" style={{ background: "var(--shop-surface, #fff)", borderRadius: "18px", padding: "32px 16px", textAlign: "center", color: "var(--shop-ink-muted, #71717a)", fontSize: "12.5px" }}>
           <Package size={24} style={{ margin: "0 auto 8px", opacity: 0.5 }} />
           <div>当前筛选下暂无订单记录</div>
         </div>
@@ -970,6 +973,7 @@ export function ShopOrderViews({
                 key={order.id}
                 role="button"
                 tabIndex={0}
+                className="shop-card"
                 onClick={() => { setSelectedOrderId(order.id); setSubView("detail"); setFeedback(null); }}
                 onKeyDown={e => {
                   if (e.key === "Enter" || e.key === " ") {
@@ -979,7 +983,7 @@ export function ShopOrderViews({
                   }
                 }}
                 style={{
-                  background: "#fff",
+                  background: "var(--shop-surface, #fff)",
                   borderRadius: "18px",
                   padding: "13px 14px",
                   boxShadow: "0 3px 14px rgba(0,0,0,0.03)",
@@ -991,7 +995,7 @@ export function ShopOrderViews({
               >
                 <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px" }}>
                   <div style={{ display: "flex", alignItems: "center", gap: "5px", minWidth: 0 }}>
-                    <strong style={{ fontSize: "13px", color: "#18181b", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                    <strong style={{ fontSize: "13px", color: "var(--shop-ink, #18181b)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                       {hideMystery ? `${order.giftFromName || "TA"}的神秘礼物` : order.storeName}
                     </strong>
                     {order.isGift && (
@@ -1020,23 +1024,23 @@ export function ShopOrderViews({
                     {hideMystery ? "🎁" : (first?.icon || "📦")}
                   </div>
                   <div style={{ flex: 1, minWidth: 0 }}>
-                    <strong style={{ fontSize: "12.5px", color: hideMystery ? "#831843" : "#18181b", display: "block", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                    <strong style={{ fontSize: "12.5px", color: hideMystery ? "#831843" : "var(--shop-ink, #18181b)", display: "block", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                       {hideMystery
                         ? "神秘惊喜包裹（确认收货后揭晓）"
                         : `${first?.productName}${order.items.length > 1 ? ` 等 ${order.items.length} 件` : ""}`}
                     </strong>
-                    <div style={{ fontSize: "11px", color: "#71717a", marginTop: "2px" }}>
+                    <div style={{ fontSize: "11px", color: "var(--shop-ink-muted, #71717a)", marginTop: "2px" }}>
                       寄往 {order.address.cityName} · {order.address.recipientName}
                       {order.payment.kind === "subcard" ? " · 副卡" : ""}
                     </div>
                   </div>
-                  <strong style={{ fontSize: "14px", color: hideMystery ? "#be185d" : "#18181b" }}>
+                  <strong style={{ fontSize: "14px", color: hideMystery ? "#be185d" : "var(--shop-ink, #18181b)" }}>
                     {hideMystery ? "保密" : `¥${order.paidAmount}`}
                   </strong>
                 </div>
 
                 {latestNode && (
-                  <div style={{ display: "flex", alignItems: "center", gap: "6px", fontSize: "11px", color: latestNode.isAnomaly ? "#dc2626" : "#52525b", background: latestNode.isAnomaly ? "#fef2f2" : "#fafafa", padding: "6px 9px", borderRadius: "10px" }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: "6px", fontSize: "11px", color: latestNode.isAnomaly ? "#dc2626" : "var(--shop-ink-sub, #52525b)", background: latestNode.isAnomaly ? "rgba(239,68,68,0.12)" : "var(--shop-surface-soft, #fafafa)", padding: "6px 9px", borderRadius: "10px" }}>
                     <Truck size={12} />
                     <span style={{ flex: 1, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                       {latestNode.title}：{latestNode.detail}
@@ -1063,8 +1067,8 @@ export function ShopOrderViews({
 
       {/* 超 50 单自动归并的月度购物汇总 */}
       {accountData.monthlySummaries.length > 0 && (
-        <div style={{ background: "#fff", borderRadius: "16px", padding: "12px 14px", fontSize: "11.5px", color: "#52525b", display: "flex", flexDirection: "column", gap: "4px" }}>
-          <strong style={{ color: "#18181b" }}>历史月度归档汇总</strong>
+        <div className="shop-card" style={{ background: "var(--shop-surface, #fff)", borderRadius: "16px", padding: "12px 14px", fontSize: "11.5px", color: "var(--shop-ink-sub, #52525b)", display: "flex", flexDirection: "column", gap: "4px" }}>
+          <strong style={{ color: "var(--shop-ink, #18181b)" }}>历史月度归档汇总</strong>
           {accountData.monthlySummaries.slice(0, 4).map(m => (
             <div key={m.month} style={{ display: "flex", justifyContent: "space-between" }}>
               <span>{m.month}（{m.orderCount} 单）</span>
