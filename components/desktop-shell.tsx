@@ -1470,6 +1470,18 @@ export function DesktopShell({ initialThemeProfile, initialThemeAssets }: Deskto
   const phoneThemeStyle = useMemo<CSSProperties>(() => {
     return {} as CSSProperties;
   }, []);
+  const uiStyle = draftTheme.uiStyle === "liquid-glass" ? "liquid-glass" : "classic";
+  const glassTone =
+    draftTheme.glassTone === "pearl" || draftTheme.glassTone === "obsidian"
+      ? draftTheme.glassTone
+      : "ice";
+
+  useEffect(() => {
+    if (typeof document === "undefined") return;
+    const root = document.documentElement;
+    root.dataset.uiStyle = uiStyle;
+    root.dataset.glassTone = glassTone;
+  }, [uiStyle, glassTone]);
   const wallpaperStyle = useMemo<CSSProperties>(() => {
     if (!wallpaperDataUrl) {
       return { backgroundColor: "#ffffff" };
@@ -4565,6 +4577,8 @@ html,body{margin:0;padding:0;width:100%;height:100%;background:#121110;color:rgb
               ref={shellRef}
               className={activeApp ? "phone-shell app-open-shell" : "phone-shell"}
               data-ui="phone-screen"
+              data-ui-style={uiStyle}
+              data-glass-tone={glassTone}
               data-active-app={activeApp || ""}
               data-app={activeApp || ""}
               data-shadows={Number(draftTheme.cssOverrides["--desktop-global-shadow"] ?? (draftTheme.enableGlobalShadows ? "0.5" : "0")) > 0 ? "on" : "off"}

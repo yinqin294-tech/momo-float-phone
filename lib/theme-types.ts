@@ -26,11 +26,20 @@ export type IconSkinScheme = {
 };
 
 /* ═══════════════════════════════════════════
+   UI Style & Liquid Glass Lite Tone
+   ═══════════════════════════════════════════ */
+export type ThemeUiStyle = "classic" | "liquid-glass";
+export type ThemeGlassTone = "ice" | "pearl" | "obsidian";
+
+/* ═══════════════════════════════════════════
    ThemeProfile v2
    ═══════════════════════════════════════════ */
 export type ThemeProfile = {
   version: 2;
   name: string;
+  // 界面美学模式（经典默认 / 轻液态玻璃）与零开销 3 色调
+  uiStyle?: ThemeUiStyle;
+  glassTone?: ThemeGlassTone;
   // 壁纸
   wallpaperAssetId: string | null;
   wallpaperBlur: number;
@@ -166,6 +175,8 @@ export function createDefaultIconScheme(): IconSkinScheme {
 export const DEFAULT_THEME_PROFILE: ThemeProfile = {
   version: 2,
   name: "默认主题",
+  uiStyle: "classic",
+  glassTone: "ice",
   wallpaperAssetId: null,
   wallpaperBlur: 0,
   wallpaperOpacity: 0.9,
@@ -278,6 +289,13 @@ export function normalizeThemeProfile(raw: unknown): ThemeProfile {
   base.name = typeof source.name === "string" && (source.name as string).trim()
     ? decodeEscapedUnicode((source.name as string).trim())
     : base.name;
+
+  // ── UI Style & Glass Tone ──
+  base.uiStyle = source.uiStyle === "liquid-glass" ? "liquid-glass" : "classic";
+  base.glassTone =
+    source.glassTone === "pearl" || source.glassTone === "obsidian"
+      ? source.glassTone
+      : "ice";
 
   // ── Wallpaper ──
   base.wallpaperAssetId = typeof source.wallpaperAssetId === "string" ? source.wallpaperAssetId : null;

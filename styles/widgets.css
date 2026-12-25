@@ -93,8 +93,6 @@
     0 8px 32px rgb(0 0 0 / calc(0.14 * var(--desktop-shadow-strength, 0))),
     0 0 22px color-mix(in srgb, var(--c-home-pink, #f8bbd0) 8%, transparent);
   isolation: isolate;
-  transform: translateZ(0);
-  will-change: transform;
 }
 
 .phone-shell[data-widget-effect="glass"] .widget-glass:not(.widget-freestyle) > div:not(.wg-ios-menu):not(.wg-large-time):not(.wg-mood-pill)::before {

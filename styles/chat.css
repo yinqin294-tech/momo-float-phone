@@ -1068,10 +1068,8 @@
   display: flex;
   flex-direction: column;
   border-radius: 12px;
-  background: color-mix(in srgb, var(--c-card) 56%, transparent);
-  border: 1px solid color-mix(in srgb, var(--c-card-border) 30%, transparent);
-  backdrop-filter: blur(6px);
-  -webkit-backdrop-filter: blur(6px);
+  background: color-mix(in srgb, var(--c-card) 82%, transparent);
+  border: 1px solid color-mix(in srgb, var(--c-card-border) 36%, transparent);
   overflow: hidden;
 }
 
@@ -2424,7 +2422,6 @@
   overflow: hidden;
   background: var(--c-music-surface, rgba(255,255,255,0.06));
   border: 1px solid var(--c-music-surface-solid, rgba(255,255,255,0.12));
-  backdrop-filter: blur(16px);
   box-shadow: none;
 }
 
@@ -2488,7 +2485,6 @@
   overflow: hidden;
   background: var(--c-music-surface, rgba(255,255,255,0.06));
   border: 1px solid var(--c-music-surface-solid, rgba(255,255,255,0.12));
-  backdrop-filter: blur(16px);
 }
 
 .chat-media-file-audio {
@@ -6515,9 +6511,7 @@
 }
 .gcall-subtitle-bubble[data-role="assistant"] {
   align-self: flex-start;
-  background: color-mix(in srgb, var(--c-bubble-other) 15%, transparent);
-  backdrop-filter: blur(var(--ui-blur-light));
-  -webkit-backdrop-filter: blur(var(--ui-blur-light));
+  background: color-mix(in srgb, var(--c-bubble-other) 22%, transparent);
 }
 .gcall-subtitle-bubble[data-interim] {
   align-self: flex-end;

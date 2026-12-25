@@ -14,6 +14,7 @@ import {
   RotateCcw,
   Save,
   Smartphone,
+  Sparkles,
   Trash2,
   Type,
   Upload,
@@ -21,7 +22,14 @@ import {
 } from "lucide-react";
 import CSSSchemeBar from "@/components/ui/css-scheme-picker";
 import { GlassIcon } from "@/components/ui/glass-icon";
-import { normalizeThemeProfile, resolveActiveIconSkins, DEFAULT_THEME_PROFILE, type ThemeProfile } from "@/lib/theme-types";
+import {
+  normalizeThemeProfile,
+  resolveActiveIconSkins,
+  DEFAULT_THEME_PROFILE,
+  type ThemeGlassTone,
+  type ThemeProfile,
+  type ThemeUiStyle,
+} from "@/lib/theme-types";
 import type { DesktopIconId, IconId } from "@/lib/desktop-config";
 import { DOCK_DEFAULT, PAGE_1_DEFAULT, PAGE_2_DEFAULT, PAGE_3_DEFAULT, ICONS } from "@/lib/desktop-config";
 import type { DesktopFolderMap, DesktopIconLayout } from "@/lib/desktop-layout-storage";
@@ -187,6 +195,38 @@ const SECTION_TITLES: Record<Exclude<ThemeSection, "menu">, string> = {
 };
 
 const THEME_SECTIONS = new Set<string>(["menu", "palette", "wallpaper", "icons", "widgets", "case", "text", "css"]);
+
+const LIQUID_GLASS_TONES: Array<{
+  id: ThemeGlassTone;
+  label: string;
+  desc: string;
+  badge?: string;
+  swatch: string;
+  ring: string;
+}> = [
+  {
+    id: "ice",
+    label: "冰透银白",
+    desc: "清透天青水光",
+    badge: "主推",
+    swatch: "linear-gradient(135deg, #ffffff 0%, #e4f2ff 58%, #cde6ff 100%)",
+    ring: "rgba(96, 165, 250, 0.45)",
+  },
+  {
+    id: "pearl",
+    label: "柔光珍珠雾",
+    desc: "温柔奶雾耐看",
+    swatch: "linear-gradient(135deg, #fffdf9 0%, #f5efe6 58%, #eadfd2 100%)",
+    ring: "rgba(180, 148, 120, 0.42)",
+  },
+  {
+    id: "obsidian",
+    label: "黑曜琉璃",
+    desc: "深邃暗夜高光",
+    swatch: "linear-gradient(135deg, #273044 0%, #151a26 58%, #0c0f17 100%)",
+    ring: "rgba(148, 184, 240, 0.42)",
+  },
+];
 
 function isThemeSection(value: string): value is ThemeSection {
   return THEME_SECTIONS.has(value);
@@ -357,11 +397,116 @@ export function PhoneThemeApp({
   }
 
   const title = section === "menu" ? "\u5916\u89C2" : SECTION_TITLES[section];
+  const currentUiStyle: ThemeUiStyle = draft.uiStyle === "liquid-glass" ? "liquid-glass" : "classic";
+  const currentGlassTone: ThemeGlassTone =
+    draft.glassTone === "pearl" || draft.glassTone === "obsidian"
+      ? draft.glassTone
+      : "ice";
+
+  const handleUiStyleChange = useCallback((nextStyle: ThemeUiStyle) => {
+    if (nextStyle === currentUiStyle) return;
+    const next = normalizeThemeProfile({
+      ...draft,
+      uiStyle: nextStyle,
+      glassTone: currentGlassTone,
+      updatedAt: new Date().toISOString(),
+    });
+    onDraftChange(next);
+    void onApply(next);
+    onNotice(nextStyle === "liquid-glass" ? "已开启轻液态玻璃" : "已切回经典默认");
+  }, [currentGlassTone, currentUiStyle, draft, onApply, onDraftChange, onNotice]);
+
+  const handleGlassToneChange = useCallback((nextTone: ThemeGlassTone) => {
+    if (currentUiStyle === "liquid-glass" && nextTone === currentGlassTone) return;
+    const next = normalizeThemeProfile({
+      ...draft,
+      uiStyle: "liquid-glass",
+      glassTone: nextTone,
+      updatedAt: new Date().toISOString(),
+    });
+    onDraftChange(next);
+    void onApply(next);
+    const toneMeta = LIQUID_GLASS_TONES.find((item) => item.id === nextTone);
+    onNotice(`已切换至「${toneMeta?.label ?? nextTone}」`);
+  }, [currentGlassTone, currentUiStyle, draft, onApply, onDraftChange, onNotice]);
 
   return (
     <PageShell title={title} onBack={handleBack}>
         {section === "menu" ? (
           <div className="page-menu appearance-main-menu">
+            {/* Section 0: 轻液态玻璃全局质感开关 + 3 套零开销色调 */}
+            <div>
+              <h3 className="appearance-menu-section-title">Liquid Glass Lite</h3>
+              <div className="lg-appearance-card mt-2.5">
+                <div className="lg-appearance-head">
+                  <span className="lg-appearance-badge-icon" aria-hidden="true">
+                    <Sparkles size={16} strokeWidth={1.9} />
+                  </span>
+                  <div className="lg-appearance-copy">
+                    <div className="lg-appearance-title">轻液态玻璃</div>
+                    <div className="lg-appearance-sub">
+                      水光立体白边 · 悬浮胶囊布局 · 不干扰单聊自定义 CSS
+                    </div>
+                  </div>
+                </div>
+                <div className="lg-mode-segment" role="tablist" aria-label="界面风格">
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={currentUiStyle === "classic"}
+                    data-active={currentUiStyle === "classic" ? "true" : undefined}
+                    className="lg-mode-segment-btn"
+                    onClick={() => handleUiStyleChange("classic")}
+                  >
+                    经典默认
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={currentUiStyle === "liquid-glass"}
+                    data-active={currentUiStyle === "liquid-glass" ? "true" : undefined}
+                    className="lg-mode-segment-btn"
+                    onClick={() => handleUiStyleChange("liquid-glass")}
+                  >
+                    轻液态玻璃
+                  </button>
+                </div>
+                {currentUiStyle === "liquid-glass" && (
+                  <div className="lg-tone-grid" role="radiogroup" aria-label="轻液态玻璃色调">
+                    {LIQUID_GLASS_TONES.map((tone) => {
+                      const active = currentGlassTone === tone.id;
+                      return (
+                        <button
+                          key={tone.id}
+                          type="button"
+                          role="radio"
+                          aria-checked={active}
+                          data-active={active ? "true" : undefined}
+                          className="lg-tone-chip"
+                          onClick={() => handleGlassToneChange(tone.id)}
+                        >
+                          <span
+                            className="lg-tone-swatch"
+                            style={{
+                              background: tone.swatch,
+                              boxShadow: active
+                                ? `0 0 0 2px ${tone.ring}, inset 0 1px 1px rgba(255,255,255,0.92)`
+                                : "inset 0 1px 1px rgba(255,255,255,0.85)",
+                            }}
+                          />
+                          <span className="lg-tone-label">
+                            {tone.label}
+                            {tone.badge ? <em className="lg-tone-tag">{tone.badge}</em> : null}
+                          </span>
+                          <span className="lg-tone-desc">{tone.desc}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            </div>
+
             {/* Section 1: 外观定制 — 2x2 card grid */}
             <div>
               <h3 className="appearance-menu-section-title">Appearance</h3>
