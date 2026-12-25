@@ -1,0 +1,519 @@
+/* styles/reading-novel.css */
+/* 同人文与小说生成阅读 APP（暗夜同人氛围风 / 清爽同人站卡片风 + iOS 安全区严格适配） */
+
+.novel-app-root {
+  --novel-safe-top: max(var(--page-header-safe-top, 48px), var(--status-bar-drop, 0px), env(safe-area-inset-top, 0px));
+  --novel-safe-bottom: max(var(--safe-area-bottom, 0px), env(safe-area-inset-bottom, 0px));
+  position: absolute;
+  inset: 0;
+  z-index: 100;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  font-family: var(--app-font-family, -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif);
+}
+
+/* ── 主题 1：暗夜同人氛围风（默认） ── */
+.novel-app-root[data-novel-theme="dark-atelier"] {
+  --nv-bg: #101116;
+  --nv-bg-elevated: #171923;
+  --nv-bg-card: rgba(25, 28, 39, 0.92);
+  --nv-bg-soft: rgba(255, 255, 255, 0.05);
+  --nv-border: rgba(255, 255, 255, 0.09);
+  --nv-border-strong: rgba(235, 190, 145, 0.34);
+  --nv-text: #f3f1ed;
+  --nv-text-secondary: #a5a8b8;
+  --nv-text-muted: #707486;
+  --nv-accent: #d99b78;
+  --nv-accent-soft: rgba(217, 155, 120, 0.16);
+  --nv-accent-ink: #1a120d;
+  --nv-rose: #e06c86;
+  --nv-rose-soft: rgba(224, 108, 134, 0.16);
+  --nv-shadow: 0 12px 32px rgba(0, 0, 0, 0.42);
+  --nv-header-bg: rgba(16, 17, 22, 0.88);
+  background: radial-gradient(circle at 12% 0%, rgba(168, 92, 114, 0.16), transparent 45%),
+              radial-gradient(circle at 88% 12%, rgba(92, 116, 176, 0.14), transparent 48%),
+              #101116;
+  color: var(--nv-text);
+}
+
+/* ── 主题 2：清爽同人站卡片风 ── */
+.novel-app-root[data-novel-theme="clean-site"] {
+  --nv-bg: #f6f5f2;
+  --nv-bg-elevated: #ffffff;
+  --nv-bg-card: #ffffff;
+  --nv-bg-soft: #f0eee9;
+  --nv-border: rgba(31, 35, 45, 0.09);
+  --nv-border-strong: rgba(186, 82, 98, 0.34);
+  --nv-text: #1c1e24;
+  --nv-text-secondary: #5c616e;
+  --nv-text-muted: #8c919e;
+  --nv-accent: #b84a5e;
+  --nv-accent-soft: rgba(184, 74, 94, 0.1);
+  --nv-accent-ink: #ffffff;
+  --nv-rose: #c94b66;
+  --nv-rose-soft: rgba(201, 75, 102, 0.11);
+  --nv-shadow: 0 6px 20px rgba(24, 28, 38, 0.06);
+  --nv-header-bg: rgba(246, 245, 242, 0.92);
+  background: #f6f5f2;
+  color: var(--nv-text);
+}
+
+/* ── 通用顶栏与安全区 ── */
+.novel-header {
+  flex: none;
+  padding-top: calc(var(--novel-safe-top) + 6px);
+  padding-left: 14px;
+  padding-right: 14px;
+  padding-bottom: 10px;
+  background: var(--nv-header-bg);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+  border-bottom: 1px solid var(--nv-border);
+  z-index: 15;
+}
+
+.novel-header-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 36px;
+}
+
+.novel-icon-btn {
+  width: 34px;
+  height: 34px;
+  border-radius: 999px;
+  border: 1px solid var(--nv-border);
+  background: var(--nv-bg-soft);
+  color: var(--nv-text);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex: none;
+  transition: transform 0.14s ease, background 0.14s ease;
+}
+
+.novel-icon-btn:active {
+  transform: scale(0.94);
+}
+
+.novel-icon-btn[data-active="true"] {
+  border-color: var(--nv-border-strong);
+  background: var(--nv-accent-soft);
+  color: var(--nv-accent);
+}
+
+.novel-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 3px;
+  border-radius: 999px;
+  background: var(--nv-bg-soft);
+  border: 1px solid var(--nv-border);
+}
+
+.novel-tab-btn {
+  border: 0;
+  background: transparent;
+  color: var(--nv-text-secondary);
+  font-size: 12px;
+  font-weight: 600;
+  padding: 5px 11px;
+  border-radius: 999px;
+  cursor: pointer;
+  transition: all 0.16s ease;
+  white-space: nowrap;
+}
+
+.novel-tab-btn[data-active="true"] {
+  background: var(--nv-accent);
+  color: var(--nv-accent-ink);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.18);
+}
+
+/* ── 主滚动区 ── */
+.novel-scroll-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  padding: 14px 14px calc(var(--novel-safe-bottom) + 28px);
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+/* ── 卡片与表单 ── */
+.novel-card {
+  background: var(--nv-bg-card);
+  border: 1px solid var(--nv-border);
+  border-radius: 18px;
+  padding: 14px;
+  box-shadow: var(--nv-shadow);
+}
+
+.novel-section-label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--nv-text-muted);
+  margin-bottom: 10px;
+}
+
+.novel-textarea,
+.novel-input {
+  width: 100%;
+  border-radius: 13px;
+  border: 1px solid var(--nv-border);
+  background: var(--nv-bg-soft);
+  color: var(--nv-text);
+  padding: 10px 12px;
+  font-size: 13.5px;
+  line-height: 1.55;
+  outline: none;
+  resize: none;
+}
+
+.novel-textarea:focus,
+.novel-input:focus {
+  border-color: var(--nv-border-strong);
+}
+
+.novel-textarea::placeholder,
+.novel-input::placeholder {
+  color: var(--nv-text-muted);
+}
+
+/* ── 胶囊标签池 ── */
+.novel-pill-wrap {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+}
+
+.novel-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 11px;
+  border-radius: 999px;
+  border: 1px solid var(--nv-border);
+  background: var(--nv-bg-soft);
+  color: var(--nv-text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: all 0.14s ease;
+}
+
+.novel-pill[data-selected="true"] {
+  border-color: var(--nv-border-strong);
+  background: var(--nv-accent-soft);
+  color: var(--nv-accent);
+  font-weight: 600;
+}
+
+.novel-pill-remove {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 15px;
+  height: 15px;
+  border-radius: 999px;
+  background: rgba(128, 128, 128, 0.22);
+  color: inherit;
+  border: 0;
+  cursor: pointer;
+  padding: 0;
+}
+
+/* ── 按钮 ── */
+.novel-btn-primary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  border: 0;
+  border-radius: 13px;
+  padding: 10px 14px;
+  font-size: 13px;
+  font-weight: 700;
+  background: var(--nv-accent);
+  color: var(--nv-accent-ink);
+  cursor: pointer;
+  transition: opacity 0.14s ease, transform 0.14s ease;
+}
+
+.novel-btn-primary:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.novel-btn-primary:active:not(:disabled) {
+  transform: scale(0.98);
+}
+
+.novel-btn-secondary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  border: 1px solid var(--nv-border);
+  border-radius: 13px;
+  padding: 10px 14px;
+  font-size: 13px;
+  font-weight: 600;
+  background: var(--nv-bg-soft);
+  color: var(--nv-text);
+  cursor: pointer;
+  transition: border-color 0.14s ease, transform 0.14s ease;
+}
+
+.novel-btn-secondary:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.novel-btn-secondary:active:not(:disabled) {
+  transform: scale(0.98);
+}
+
+/* ── 纯 CSS 排版渐变封面（零生图成本） ── */
+.novel-cover {
+  position: relative;
+  border-radius: 12px;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  padding: 10px 9px;
+  color: #f7f3ee;
+  box-shadow: inset 3px 0 0 rgba(255, 255, 255, 0.18), 0 8px 18px rgba(0, 0, 0, 0.25);
+  flex: none;
+  user-select: none;
+}
+
+.novel-cover::before {
+  content: "";
+  position: absolute;
+  inset: 5px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  border-radius: 8px;
+  pointer-events: none;
+}
+
+.novel-cover--sm {
+  width: 68px;
+  height: 96px;
+  padding: 8px 7px;
+}
+
+.novel-cover--md {
+  width: 84px;
+  height: 118px;
+  padding: 10px 8px;
+}
+
+.novel-cover--lg {
+  width: 104px;
+  height: 146px;
+  padding: 12px 10px;
+}
+
+.novel-cover--midnight-rose {
+  background: linear-gradient(155deg, #2d1828 0%, #5c263e 52%, #1d1522 100%);
+}
+.novel-cover--ink-indigo {
+  background: linear-gradient(155deg, #162238 0%, #2b446c 52%, #101726 100%);
+}
+.novel-cover--amber-paper {
+  background: linear-gradient(155deg, #4f3422 0%, #8f603a 52%, #2c1e15 100%);
+}
+.novel-cover--crimson-velvet {
+  background: linear-gradient(155deg, #4b141d 0%, #842333 52%, #240d13 100%);
+}
+.novel-cover--jade-mist {
+  background: linear-gradient(155deg, #17332e 0%, #2c5e56 52%, #10201e 100%);
+}
+.novel-cover--slate-noir {
+  background: linear-gradient(155deg, #222630 0%, #434b5c 52%, #14171d 100%);
+}
+.novel-cover--plum-dusk {
+  background: linear-gradient(155deg, #2c1d3d 0%, #583a78 52%, #181226 100%);
+}
+
+.novel-cover-badge {
+  align-self: flex-start;
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  padding: 2px 5px;
+  border-radius: 5px;
+  background: rgba(0, 0, 0, 0.34);
+  color: rgba(255, 255, 255, 0.92);
+  position: relative;
+  z-index: 1;
+}
+
+.novel-cover-title {
+  font-family: "Songti SC", "Noto Serif SC", Georgia, serif;
+  font-weight: 700;
+  line-height: 1.25;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  text-shadow: 0 2px 8px rgba(0, 0, 0, 0.36);
+  position: relative;
+  z-index: 1;
+}
+
+.novel-cover-author {
+  font-size: 9.5px;
+  opacity: 0.78;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  position: relative;
+  z-index: 1;
+}
+
+/* ── 沉浸阅读页主题 ── */
+.novel-reader-root {
+  --novel-safe-top: max(var(--page-header-safe-top, 48px), var(--status-bar-drop, 0px), env(safe-area-inset-top, 0px));
+  --novel-safe-bottom: max(var(--safe-area-bottom, 0px), env(safe-area-inset-bottom, 0px));
+  position: absolute;
+  inset: 0;
+  z-index: 105;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.novel-reader-root[data-reader-bg="day"] {
+  --nr-bg: #fafaf8;
+  --nr-surface: #ffffff;
+  --nr-soft: #f1f0ec;
+  --nr-border: rgba(24, 28, 36, 0.09);
+  --nr-ink: #1e2026;
+  --nr-sub: #666a75;
+  --nr-accent: #b84a5e;
+  --nr-accent-soft: rgba(184, 74, 94, 0.1);
+  background: var(--nr-bg);
+  color: var(--nr-ink);
+}
+
+.novel-reader-root[data-reader-bg="parchment"] {
+  --nr-bg: #f4ecd8;
+  --nr-surface: #fbf5e6;
+  --nr-soft: #eadfc5;
+  --nr-border: rgba(94, 71, 42, 0.14);
+  --nr-ink: #2f2419;
+  --nr-sub: #745f47;
+  --nr-accent: #9d4e31;
+  --nr-accent-soft: rgba(157, 78, 49, 0.13);
+  background: var(--nr-bg);
+  color: var(--nr-ink);
+}
+
+.novel-reader-root[data-reader-bg="night"] {
+  --nr-bg: #121318;
+  --nr-surface: #1a1c24;
+  --nr-soft: rgba(255, 255, 255, 0.06);
+  --nr-border: rgba(255, 255, 255, 0.09);
+  --nr-ink: #e4e1db;
+  --nr-sub: #9599a8;
+  --nr-accent: #d99b78;
+  --nr-accent-soft: rgba(217, 155, 120, 0.16);
+  background: var(--nr-bg);
+  color: var(--nr-ink);
+}
+
+.novel-reader-header {
+  flex: none;
+  padding-top: calc(var(--novel-safe-top) + 6px);
+  padding-left: 12px;
+  padding-right: 12px;
+  padding-bottom: 9px;
+  background: var(--nr-bg);
+  border-bottom: 1px solid var(--nr-border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.novel-reader-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  padding: 20px 18px calc(var(--novel-safe-bottom) + 34px);
+}
+
+.novel-reader-prose p {
+  margin: 0 0 1em;
+  text-indent: 2em;
+  letter-spacing: 0.02em;
+  word-break: break-word;
+}
+
+/* ── 底部抽屉与弹层（大纲 / 摘要 / 评论 / 目录） ── */
+.novel-sheet-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 260;
+  background: rgba(0, 0, 0, 0.56);
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+}
+
+.novel-sheet-panel {
+  width: 100%;
+  max-width: 500px;
+  max-height: 86%;
+  border-top-left-radius: 22px;
+  border-top-right-radius: 22px;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  padding-bottom: calc(max(var(--safe-area-bottom, 0px), env(safe-area-inset-bottom, 0px)) + 10px);
+  box-shadow: 0 -10px 36px rgba(0, 0, 0, 0.32);
+}
+
+.novel-sheet-header {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 14px 16px 12px;
+  border-bottom: 1px solid var(--nv-border, rgba(128, 128, 128, 0.16));
+}
+
+.novel-sheet-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  padding: 14px 16px;
+}
+
+.novel-footer-bar {
+  flex: none;
+  padding: 10px 14px calc(var(--novel-safe-bottom) + 10px);
+  border-top: 1px solid var(--nv-border, rgba(128, 128, 128, 0.15));
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
