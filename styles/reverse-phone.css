@@ -109,8 +109,56 @@
   min-height: 0;
   height: 100%;
 }
+.rp-icon-mail > span { background: #fdecea; color: #d93025; }
 .rp-icon-wallet > span { background: #e6f2ed; color: #3c7c66; }
 .rp-icon-finance > span { background: #ece8f5; color: #5b558a; }
+
+/* 反查安全区与邮箱代回埋点回放卡片 */
+.rp-scroll {
+  padding-bottom: calc(110px + env(safe-area-inset-bottom, 0px));
+}
+.rp-replay-events {
+  max-height: 180px;
+  overflow-y: auto;
+  padding-top: 6px;
+  padding-bottom: max(6px, env(safe-area-inset-bottom, 0px));
+}
+.rp-mail-proxy-card {
+  margin: 8px 0;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: #fffbeb;
+  border: 1px solid #fde68a;
+  color: #92400e;
+  font-size: 12px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+.rp-mail-proxy-card p {
+  margin: 6px 0 0;
+  color: #78350f;
+  white-space: pre-wrap;
+}
+.rp-mail-proxy-summary {
+  margin: 0 0 10px;
+}
+.rp-mail-proxy-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: #fef3c7;
+  border: 1px solid #fcd34d;
+  color: #b45309;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1.4;
+}
+.rp-mail-proxy-badge-inline {
+  margin-left: 8px;
+  vertical-align: middle;
+}
 
 /* 查岗记录卡片底部操作区样式优化 */
 .rp-history-actions {

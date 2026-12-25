@@ -62,8 +62,9 @@ export function assertReverseScope(scope: ReverseScope, options?: { background?:
 }
 export function defaultReversePermissions(): ReversePermissions {
   return {
-    modes: { chat: "open", shopping: "open", wallet: "open", finance: "open", browser: "open", reading: "open", favorites: "open" },
+    modes: { chat: "open", mail: "open", shopping: "open", wallet: "open", finance: "open", browser: "open", reading: "open", favorites: "open" },
     chat: { targets: null, reply: true, remark: true, assets: true, balance: true },
+    mail: { reply: true },
     shopping: { cart: true, orders: true },
     wallet: { transfer: true },
     finance: { transfer: true },
@@ -74,7 +75,7 @@ function settingsKey(scope: ReverseScope) { return REVERSE_PREFIX + "settings:" 
 const recordObject = (value: unknown): Record<string, unknown> => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 function normalizeOverride(input: unknown): ReverseOverride {
   const value = recordObject(input), result: ReverseOverride = {};
-  for (const section of ["chat", "shopping", "wallet", "finance", "browser", "modes", "automation"] as const) {
+  for (const section of ["chat", "mail", "shopping", "wallet", "finance", "browser", "modes", "automation"] as const) {
     const source = recordObject(value[section]), target: Record<string, unknown> = {};
     for (const [key, entry] of Object.entries(source)) {
       if (section === "modes") { if (key in REVERSE_APPS && ["open", "locked", "hidden"].includes(String(entry))) target[key] = entry; }
@@ -87,11 +88,13 @@ function normalizeOverride(input: unknown): ReverseOverride {
       } else {
         const keys = section === "chat"
           ? ["reply", "remark", "assets", "balance"]
-          : section === "shopping"
-            ? ["cart", "orders"]
-            : section === "wallet" || section === "finance"
-              ? ["transfer"]
-              : ["history", "bookmarks"];
+          : section === "mail"
+            ? ["reply"]
+            : section === "shopping"
+              ? ["cart", "orders"]
+              : section === "wallet" || section === "finance"
+                ? ["transfer"]
+                : ["history", "bookmarks"];
         if (keys.includes(key) && typeof entry === "boolean") target[key] = entry;
       }
     }
@@ -109,6 +112,7 @@ function normalizeSettings(raw: string | null): ReverseSettings {
     unified: {
       modes: { ...defaults.modes, ...unified.modes },
       chat: { ...defaults.chat, ...unified.chat },
+      mail: { ...defaults.mail, ...unified.mail },
       shopping: { ...defaults.shopping, ...unified.shopping },
       wallet: { ...defaults.wallet, ...unified.wallet },
       finance: { ...defaults.finance, ...unified.finance },
@@ -124,6 +128,7 @@ export function resolveReversePermissions(characterId: string, scope = reverseSc
   return {
     modes: { ...settings.unified.modes, ...override.modes },
     chat: { ...settings.unified.chat, ...override.chat },
+    mail: { ...settings.unified.mail, ...override.mail },
     shopping: { ...settings.unified.shopping, ...override.shopping },
     wallet: { ...settings.unified.wallet, ...override.wallet },
     finance: { ...settings.unified.finance, ...override.finance },

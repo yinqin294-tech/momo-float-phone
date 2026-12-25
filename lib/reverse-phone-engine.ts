@@ -9,7 +9,7 @@ import { loadMemoryEntriesByType } from "./memory-storage";
 import { recordBlackbox } from "./crash-blackbox";
 import type { LLMMessage } from "./llm-prompt-assembler";
 import { REVERSE_APPS } from "./reverse-phone-types";
-import type { BrowserEntry, ChatDecision, ReverseResult, ReverseScope, ReverseSession } from "./reverse-phone-types";
+import type { BrowserEntry, ChatDecision, ReverseMailReplyProposal, ReverseResult, ReverseScope, ReverseSession } from "./reverse-phone-types";
 
 export function reverseParseJson(raw: string): Record<string, unknown> {
   const clean = raw.trim().replace(/^```(?:json)?\s*|\s*```$/gi, "");
@@ -68,6 +68,7 @@ export async function requestReverseSection(character: Character, scope: Reverse
     invite: '决定是否同意用户邀请共享屏幕。返回JSON {"accepted":true或false,"reaction":"你的答复"}。',
     desktop: '对桌面给一句反应，为给出的应用安排查看顺序。隐私锁定应用可以选择点击。只返回JSON {"reaction":"说的话","order":["给出的应用ID"],"farewell":"结束时的话"}，order只用给出的应用ID，各出现一次。',
     chat: '只根据当前屏幕可见的会话规划查看全部或其中几个的先后顺序。不猜测或补充未显示会话。只返回JSON {"reaction":"列表反应","sessions":["会话ID","会话ID"]}。',
+    mail: '你已打开用户的邮箱，只能看到当前提供的近期有真实往来价值的邮件（系统账单与广告推广已过滤）。按人设给出进入邮箱后的反应，并用steps依次点开你感兴趣的邮件线索（target写"mail:线索ID"，只用给出的线索ID）。若权限允许（允许代替回复邮件=true）且符合你的人设与当前情境，可决定代替用户直接回复其中1封可回复的邮件（mailReply），回复会真实以用户身份发出并在邮箱留下「由你代回」痕迹；不允许回复或不打算代回时，mailReply设为null。不编造未给出的邮件。返回JSON {"reaction":"进入邮箱后的反应","steps":[{"target":"mail:线索ID","speech":"看完这封邮件后的反应"}],"mailReply":null或{"threadId":"给出的可回复线索ID","body":"代替用户写的邮件回复正文"},"farewell":"结束语"}。',
     shopping: '查看允许的购物车、订单与收藏商品。可自行决定替用户买下购物车中的部分商品，钱从你的真实可用资产扣除，绝不花用户的钱。返回JSON {"reaction":"进入后的反应","steps":[{"target":"cart或orders或favorites或cart:商品ID或order:订单ID","speech":"该处反应"}],"payCartIds":["决定买单的购物车ID"],"farewell":"结束语"}。金额不能超出可用资产。不买单时payCartIds为空。',
     wallet: '你已打开用户的钱包，只能看到用户现金与近期流水，不能动用或转走用户的钱。可根据人设与双方财务决定是否用自己的钱给用户转一笔：走钱包零钱（channel:"wallet"，不可超过大额阈值且不超过你的钱包现金）或走你的普通银行卡（channel:"bank_card"，不可超过所选卡余额，入账到用户日常卡）。不允许转账或不打算转账时，transfer设为null。返回JSON {"reaction":"查看钱包后的自然反应（若决定转账请按成功转账来回应）","transfer":null或{"channel":"wallet或bank_card","amount":正整数金额,"fromCardId":"可选，bank_card时填你名下普通卡ID","note":"简短备注"},"farewell":"结束语"}。',
     finance: '你已打开用户的金融中心（银行），只能看到用户的普通银行卡与定期存单，看不到未解锁私房卡、看不到密码，也绝不能动用用户的钱。可根据人设决定是否用你自己的钱包零钱或普通银行卡给用户转一笔钱（超过大额阈值必须用channel:"bank_card"）。不允许转账或不打算转账时，transfer设为null。返回JSON {"reaction":"查看金融中心后的自然反应（若决定转账请按成功转账来回应）","transfer":null或{"channel":"wallet或bank_card","amount":正整数金额,"fromCardId":"可选，bank_card时填你名下普通卡ID","note":"简短备注"},"farewell":"结束语"}。',
@@ -94,6 +95,24 @@ export async function requestReverseSection(character: Character, scope: Reverse
         ...(typeof rawTransfer.note === "string" && rawTransfer.note.trim() ? { note: rawTransfer.note.trim().slice(0, 40) } : {}),
       }
     : undefined;
+  const parsedMailReplies: ReverseMailReplyProposal[] = [];
+  const pushMailReply = (candidate: unknown) => {
+    if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) return;
+    const obj = candidate as Record<string, unknown>;
+    const threadId = text(obj.threadId ?? obj.id).replace(/^mail:/, "");
+    const body = text(obj.body ?? obj.reply ?? obj.content).slice(0, 4000);
+    const subject = text(obj.subject).slice(0, 120);
+    if (threadId && body) {
+      parsedMailReplies.push({ threadId, body, ...(subject ? { subject } : {}) });
+    }
+  };
+  if (Array.isArray(value.mailReplies)) {
+    for (const item of value.mailReplies.slice(0, 2)) pushMailReply(item);
+  }
+  if (parsedMailReplies.length === 0 && value.mailReply) {
+    pushMailReply(value.mailReply);
+  }
+  const parsedMailReply = parsedMailReplies[0];
   return {
     reaction: text(value.reaction).slice(0, 2000),
     farewell: text(value.farewell).slice(0, 1000),
@@ -103,6 +122,8 @@ export async function requestReverseSection(character: Character, scope: Reverse
     steps: Array.isArray(value.steps) ? value.steps.slice(0, 80).map(item => ({ target: text(item?.target), speech: text(item?.speech).slice(0, 1500) })) : [],
     amount: typeof value.amount === "number" && Number.isFinite(value.amount) && value.amount > 0 ? Math.round(value.amount * 100) / 100 : (parsedTransfer?.amount ?? 0),
     ...(parsedTransfer ? { transfer: parsedTransfer } : {}),
+    ...(parsedMailReply ? { mailReply: parsedMailReply } : {}),
+    ...(parsedMailReplies.length ? { mailReplies: parsedMailReplies } : {}),
     payCartIds: Array.isArray(value.payCartIds) ? [...new Set(value.payCartIds.filter((id): id is string => typeof id === "string"))] : [],
   };
 }

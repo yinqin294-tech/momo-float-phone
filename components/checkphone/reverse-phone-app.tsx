@@ -5,9 +5,9 @@ import { isAbortError } from "@/lib/abort-utils";
 import { bgSetTimeout } from "@/lib/bg-timer";
 import { useEffect, useMemo, useRef, useState } from "react";
 import dynamic from "next/dynamic";
-import { BookOpen, Globe, Landmark, LockKeyhole, MessageCircle, ShoppingBag, Settings, History, ChevronLeft, Wallet } from "lucide-react";
+import { BookOpen, Globe, Landmark, LockKeyhole, Mail, MessageCircle, ShoppingBag, Settings, History, ChevronLeft, Wallet } from "lucide-react";
 import { loadCharacters } from "@/lib/character-storage";
-import { payReverseCart, resolveReverseUserAccountId } from "@/lib/reverse-phone-actions";
+import { payReverseCart, resolveReverseUserAccountId, resolveReverseUserMailAccountId } from "@/lib/reverse-phone-actions";
 import { loadBooks } from "@/lib/reading-storage";
 import { getThemeAssetMap, readThemeProfile } from "@/lib/theme-storage";
 import { appendReverseReplay, loadReverseSession, loadReverseSettings, loadUserBrowser, resolveReversePermissions, reverseId, reverseScope, isReverseRecordUnread } from "@/lib/reverse-phone-storage";
@@ -23,10 +23,11 @@ import { useReversePhone, type ReverseScreen } from "./use-reverse-phone";
 import "@/styles/reverse-phone.css";
 
 const PhoneChatApp = dynamic(() => import("@/components/chat/phone-chat-app").then(module => module.PhoneChatApp), { ssr: false });
+const MailApp = dynamic(() => import("@/components/mail/mail-app").then(module => module.MailApp), { ssr: false });
 const ShoppingApp = dynamic(() => import("@/components/shopping/shopping-app").then(module => module.ShoppingApp), { ssr: false });
 const WalletPanel = dynamic(() => import("@/components/chat/wallet-panel").then(module => module.WalletPanel), { ssr: false });
 const FinanceApp = dynamic(() => import("@/components/finance/finance-app").then(module => module.FinanceApp), { ssr: false });
-const ICONS = { chat: MessageCircle, shopping: ShoppingBag, wallet: Wallet, finance: Landmark, browser: Globe, reading: BookOpen };
+const ICONS = { chat: MessageCircle, mail: Mail, shopping: ShoppingBag, wallet: Wallet, finance: Landmark, browser: Globe, reading: BookOpen };
 
 function Avatar({ src, name }: { src?: string | null; name: string }) {
   return <span className="rp-avatar">{src ? <img src={src} alt={name} onError={event => { event.currentTarget.style.display = "none"; }} /> : name.slice(0, 1)}</span>;
@@ -41,6 +42,30 @@ function InspectionPage({ screen, scope, characterId, onBack, onScreen, onToast,
   const inspectedAccountId = resolveReverseUserAccountId(scope);
   const character = loadCharacters().find(item => item.id === characterId);
   if (screen.app === "chat") return <div className="rp-chat-host"><PhoneChatApp key={`${scope.key}:${characterId}`} onClose={onBack} inspectionControl={screen.chat ?? { page: "messages" }} inspectionViewer={{characterId,scope}} /></div>;
+  if (screen.app === "mail") {
+    const inspectedMailAccountId = resolveReverseUserMailAccountId(scope);
+    const focusedThreadId = screen.itemId?.startsWith("mail:") ? screen.itemId.slice(5) : null;
+    return (
+      <div className="rp-embedded-host">
+        <MailApp
+          key={`rp-mail:${inspectedMailAccountId}:${characterId}`}
+          mode="reverse"
+          onClose={onBack}
+          onNotice={onToast}
+          reverseInspection={{
+            characterId,
+            characterName: character?.name ?? "Ta",
+            userName: scope.userName,
+            lockedMailAccountId: inspectedMailAccountId,
+            allowReply: p.mail.reply,
+            focusedThreadId,
+            draftReply: screen.mailDraft?.body,
+            typingReply: screen.mailDraft?.typing,
+          }}
+        />
+      </div>
+    );
+  }
   if (screen.app === "shopping") {
     const controlledTab = screen.section === "cart" || screen.section === "orders" || screen.section === "favorites" || screen.section === "home"
       ? screen.section
@@ -206,10 +231,10 @@ export function ReversePhoneApp({ initialCharacterId, resumeSessionId, autoConti
                         <button className={`rp-app-icon rp-icon-${app}`} data-rp-target={`app:${app}`} key={app}
                           onClick={() => {
                             if (app === "browser") setPanel("browser");
-                            else if (app === "favorites" || app === "shopping" || app === "wallet" || app === "finance") {
+                            else if (app === "favorites" || app === "mail" || app === "shopping" || app === "wallet" || app === "finance") {
                               run.setScreen({ app });
                             } else {
-                              run.setToast("选择角色后，点击下方开始查岗。购物、钱包、金融中心与浏览器可直接进入。");
+                              run.setToast("选择角色后，点击下方开始查岗。邮箱、购物、钱包、金融中心与浏览器可直接进入。");
                             }
                           }}>
                           {Icon ? (

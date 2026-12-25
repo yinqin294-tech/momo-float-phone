@@ -2,6 +2,7 @@ import type { ChatScopeState } from "./chat-scope-storage";
 
 export const REVERSE_APPS = {
   chat: "聊天",
+  mail: "邮箱",
   shopping: "购物",
   wallet: "钱包",
   finance: "金融中心",
@@ -14,6 +15,7 @@ export type AccessMode = "open" | "locked" | "hidden";
 export type ReversePermissions = {
   modes: Record<ReverseApp, AccessMode>;
   chat: { targets: string[] | null; reply: boolean; remark: boolean; assets: boolean; balance: boolean };
+  mail: { reply: boolean };
   shopping: { cart: boolean; orders: boolean };
   wallet: { transfer: boolean };
   finance: { transfer: boolean };
@@ -28,6 +30,7 @@ export type ReverseOverride = {
   automation?: Partial<ReverseAutomation>;
   modes?: Partial<ReversePermissions["modes"]>;
   chat?: Partial<ReversePermissions["chat"]>;
+  mail?: Partial<ReversePermissions["mail"]>;
   shopping?: Partial<ReversePermissions["shopping"]>;
   wallet?: Partial<ReversePermissions["wallet"]>;
   finance?: Partial<ReversePermissions["finance"]>;
@@ -56,6 +59,11 @@ export type ReverseTransferProposal = {
   fromCardId?: string;
   note?: string;
 };
+export type ReverseMailReplyProposal = {
+  threadId: string;
+  body: string;
+  subject?: string;
+};
 export type ReverseResult = {
   navigation?: ReverseResult;
   expanded?: ReverseResult;
@@ -65,6 +73,8 @@ export type ReverseResult = {
   steps?: ReverseStep[];
   amount?: number;
   transfer?: ReverseTransferProposal;
+  mailReply?: ReverseMailReplyProposal;
+  mailReplies?: ReverseMailReplyProposal[];
   payCartIds?: string[];
   payOrderIds?: string[];
   farewell?: string;

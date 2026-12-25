@@ -14,12 +14,19 @@ import { CHAT_SCOPE_UPDATED_EVENT, resolveStrictCharacterBoundUserId } from "@/l
 import { chatDb } from "@/lib/chat-db";
 import { hydrateReadingStorage, loadBooks } from "@/lib/reading-storage";
 import { formatCnyInt } from "@/lib/account-storage";
-import { loadReverseCharacterFundsSummary, loadReverseShoppingViewForScope, loadReverseUserFinanceSummaryForScope, recoverReversePayments, reverseAllowedSessions, reverseCharacterFunds, sendReverseMessage, renameReverseContact, transferReverseCharacterToUser, payReverseCart } from "@/lib/reverse-phone-actions";
+import { executeReverseMailProxyReply, loadReverseCharacterFundsSummary, loadReverseShoppingViewForScope, loadReverseUserFinanceSummaryForScope, loadReverseUserMailSummaryForScope, recoverReversePayments, reverseAllowedSessions, reverseCharacterFunds, sendReverseMessage, renameReverseContact, transferReverseCharacterToUser, payReverseCart } from "@/lib/reverse-phone-actions";
 import { requestReverseSection, requestReverseChat } from "@/lib/reverse-phone-engine";
 import { allowedReverseApps, appendReverseEvent, assertReverseScope, createReverseSession, loadReverseSession, loadReverseSessionSummaries, loadReverseSettings, loadUserBrowser, rememberReverseSession, resolveReversePermissions, reverseId, saveReverseSession } from "@/lib/reverse-phone-storage";
 import { REVERSE_APPS, type ChatDecision, type ReverseApp, type ReverseChatControl, type ReverseResult, type ReverseScope, type ReverseSession, type ReverseTask } from "@/lib/reverse-phone-types";
 
-export type ReverseScreen = { app: "desktop" | ReverseApp; locked?: boolean; section?: string; itemId?: string; chat?: ReverseChatControl };
+export type ReverseScreen = {
+  app: "desktop" | ReverseApp;
+  locked?: boolean;
+  section?: string;
+  itemId?: string;
+  chat?: ReverseChatControl;
+  mailDraft?: { body: string; typing?: boolean };
+};
 type ReverseRunOptions = { background?: boolean; invitationOnly?: boolean; autoContinue?: boolean; onAccepted?: (sessionId: string) => void };
 export function useReversePhone(scope: ReverseScope, host: RefObject<HTMLDivElement | null>, initialCharacterId?: string, inviteSessionId?: string, resumeSessionId?: string, options: ReverseRunOptions = {}) {
   const delay = options.background ? bgDelay : abortableDelay;
@@ -411,6 +418,107 @@ export function useReversePhone(scope: ReverseScope, host: RefObject<HTMLDivElem
       }
       throwIfAborted(signal);
       await showSpeech(result.reaction, signal, `${task.id}:speech`);
+    } else if (task.app === "mail") {
+      await tap("app:mail", signal);
+      setScreen({ app: "mail" }); await settle(signal);
+      const inspectedScope = latest.current?.scope ?? scope;
+      const mailSummary = await loadReverseUserMailSummaryForScope(inspectedScope);
+      const allowedTargets = new Set(mailSummary.threads.map(t => `mail:${t.id}`));
+      const threadMap = new Map(mailSummary.threads.map(t => [t.id, t]));
+      await event(
+        "view",
+        mailSummary.threads.length > 0
+          ? `我打开了${inspectedScope.userName}的邮箱（${mailSummary.address}），看到近期 ${mailSummary.threads.length} 封往来邮件：${mailSummary.threads.slice(0, 6).map(t => `《${t.subject}》（与${t.counterpartyName}）`).join("、")}。`
+          : `我打开了${inspectedScope.userName}的邮箱（${mailSummary.address}），近期没有重要往来邮件。`,
+        `${task.id}:view`,
+      );
+      const data = {
+        被查用户: inspectedScope.userName,
+        用户邮箱地址: mailSummary.address,
+        允许代替回复邮件: p.mail.reply,
+        近期关键邮件线索: mailSummary.threads.map(t => ({
+          id: t.id,
+          文件夹: t.folder,
+          主题: t.subject,
+          往来对象: `${t.counterpartyName} <${t.counterpartyAddress}>`,
+          是否拉黑联系: t.isBlacklistReachout,
+          可回复: t.canReply,
+          最近邮件: t.recentMessages.map(m => ({
+            发件人: m.fromName,
+            时间: m.createdAt.slice(0, 16).replace("T", " "),
+            内容: m.body,
+            ...(m.isDraft ? { 状态: "草稿" } : {}),
+            ...(m.proxyActorName ? { 代发标记: `由${m.proxyActorName}代发` } : {}),
+          })),
+        })),
+      };
+      const result = await section(character, task, "mail", data, signal);
+      await showSpeech(result.reaction, signal, `${task.id}:speech`);
+      for (const [index, step] of (result.steps ?? []).entries()) {
+        const normalizedTarget = step.target.startsWith("mail:") ? step.target : `mail:${step.target}`;
+        if (!allowedTargets.has(normalizedTarget)) continue;
+        throwIfAborted(signal);
+        setScreen({ app: "mail" }); await settle(signal);
+        await tap(normalizedTarget, signal);
+        setScreen({ app: "mail", itemId: normalizedTarget });
+        await delay(1400, signal);
+        await showSpeech(step.speech, signal, `${task.id}:step:${index}`);
+      }
+      const mailReplies = (
+        result.mailReplies?.length
+          ? result.mailReplies
+          : result.mailReply
+            ? [result.mailReply]
+            : []
+      ).slice(0, 1);
+      for (const [replyIdx, proposal] of mailReplies.entries()) {
+        throwIfAborted(signal);
+        const targetThread = threadMap.get(proposal.threadId);
+        if (!targetThread || !targetThread.canReply) continue;
+        if (!permissions().mail.reply) {
+          await event(
+            "control",
+            `我想代替${inspectedScope.userName}回复邮件《${targetThread.subject}》，但代回复邮件权限已关闭。`,
+            `${latest.current!.id}:${task.id}:mail_reply_denied:${replyIdx}`,
+          );
+          continue;
+        }
+        setScreen({
+          app: "mail",
+          itemId: `mail:${targetThread.id}`,
+          mailDraft: { body: proposal.body, typing: true },
+        });
+        await delay(1100, signal);
+        const opId = `${latest.current!.id}:${task.id}:mail_reply:${replyIdx}`;
+        const replyRes = await executeReverseMailProxyReply({
+          character,
+          scope: inspectedScope,
+          threadId: targetThread.id,
+          body: proposal.body,
+          subject: proposal.subject,
+          operationId: opId,
+          enforcePermission: true,
+          background: isBackground,
+        });
+        if (replyRes.ok) {
+          setScreen({ app: "mail", itemId: `mail:${targetThread.id}` });
+          await delay(900, signal);
+          await event(
+            "action",
+            `[邮箱代回] 我代替${inspectedScope.userName}给${replyRes.recipientName}回复了邮件《${replyRes.subject}》：“${replyRes.body.slice(0, 260)}”（由${character.name}代回，已留存埋点）`,
+            opId,
+          );
+          setToast(`${character.name}代替你回复了「${replyRes.recipientName}」的邮件`);
+        } else {
+          setScreen({ app: "mail", itemId: `mail:${targetThread.id}` });
+          await event(
+            "control",
+            `我想代替${inspectedScope.userName}回复邮件《${targetThread.subject}》，但未能发出：${replyRes.error || "操作被拒"}。`,
+            `${opId}:fail`,
+          );
+        }
+      }
+      setScreen({ app: "mail" }); await settle(signal);
     } else if (task.app) {
       const app = task.app; await tap(`app:${app}`, signal);
       const sectionName = app === "shopping" ? (p.shopping.cart ? "cart" : p.shopping.orders ? "orders" : "favorites") : app === "browser" ? (p.browser.history ? "history" : "bookmarks") : "shelf";

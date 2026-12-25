@@ -10,11 +10,27 @@ import { loadShopAccountData, loadShopCache, saveShopAccountData } from "./shop-
 import { ensureShopAddresses, ORDER_STATUS_LABELS } from "./shop-order-engine";
 import { ensureAccountInitialized } from "./account-profile-engine";
 import { pay, settleAccountLazily } from "./account-settlement";
-import { emitAccountNotice, formatCnyInt, resolveEffectiveUserAccountId, toPositiveInt } from "./account-storage";
+import { emitAccountNotice, formatCnyInt, getDefaultBoundUserIdForAccountAlias, resolveEffectiveUserAccountId, toPositiveInt } from "./account-storage";
 import { sendTransfer } from "./account-transactions";
 import { getCharAccountId, USER_ACCOUNT_ID } from "./account-types";
 import { settleFinanceLazily } from "./finance-bank-engine";
 import { getBankCardDisplayName, isPrivateStashCard, loadFinanceGlobalSettings } from "./finance-storage";
+import {
+  ensureMailAccountProfile,
+  loadMailThreadById,
+  loadMailThreadMessages,
+  loadVisibleMailThreadsForUser,
+  sendMailBetweenAccounts,
+} from "./mail-storage";
+import type {
+  MailCategory,
+  MailFolder,
+  MailMessage,
+  MailOriginKind,
+  MailParticipant,
+  MailProxyMeta,
+  MailThread,
+} from "./mail-types";
 import { resolveSessionOwnership } from "./data-access";
 import { dedupeEntityIds, makeCharEntityId, makeUserEntityId } from "./entity-id";
 import type { ShopOrder, ShopOrderItem } from "./shop-types";
@@ -107,6 +123,297 @@ export type ReverseCharacterFundsSummary = {
 /** 将反查手机的被查用户作用域解析为真实账本/购物/金融账户 ID（严格隔离多用户）。 */
 export function resolveReverseUserAccountId(scope: ReverseScope): string {
   return resolveEffectiveUserAccountId(scope.identityId) || USER_ACCOUNT_ID;
+}
+
+/** 将反查手机的被查用户作用域解析为邮箱规范账户 ID（`user:<id>`，与 resolveReverseUserAccountId 保持严格一致的多用户隔离）。 */
+export function resolveReverseUserMailAccountId(scope: ReverseScope): string {
+  const cleanIdentity = scope.identityId?.trim();
+  if (cleanIdentity) return makeUserEntityId(cleanIdentity);
+  const effective = resolveReverseUserAccountId(scope);
+  if (effective.startsWith("user:")) return effective;
+  const locked = getDefaultBoundUserIdForAccountAlias();
+  if (locked) return makeUserEntityId(locked);
+  return "user:default";
+}
+
+export type ReverseMailMessageView = {
+  id: string;
+  fromName: string;
+  fromAddress: string;
+  fromEntityId?: string;
+  toNames: string[];
+  body: string;
+  createdAt: string;
+  isDraft?: boolean;
+  proxyActorName?: string;
+  proxyMode?: "user_as_char" | "char_as_user";
+};
+
+export type ReverseMailThreadSummary = {
+  id: string;
+  conversationKey: string;
+  folder: MailFolder;
+  category: MailCategory;
+  subject: string;
+  counterpartyName: string;
+  counterpartyAddress: string;
+  counterpartyEntityId?: string;
+  snippet: string;
+  updatedAt: string;
+  unreadCount: number;
+  messageCount: number;
+  hasProxyMessage: boolean;
+  isBlacklistReachout: boolean;
+  canReply: boolean;
+  recentMessages: ReverseMailMessageView[];
+};
+
+export type ReverseUserMailSummary = {
+  userAccountId: string;
+  mailAccountId: string;
+  address: string;
+  displayName: string;
+  threads: ReverseMailThreadSummary[];
+};
+
+export type ReverseMailProxyReplyResult = {
+  ok: boolean;
+  alreadyExecuted?: boolean;
+  error?: string;
+  threadId: string;
+  subject: string;
+  recipientName: string;
+  recipientAddress: string;
+  body: string;
+  deliveredToCharacter: boolean;
+  summaryText: string;
+};
+
+const REVERSE_MAIL_EXCLUDED_ORIGINS = new Set<MailOriginKind>([
+  "finance_stock",
+  "finance_bill",
+  "finance_iou",
+  "world_finance",
+  "shop_vip",
+]);
+
+function isSystemNoiseMailMessage(msg: MailMessage): boolean {
+  if (msg.proxyMeta) return false;
+  if (msg.isSystemTemplate) return true;
+  if (msg.from.entityId?.startsWith("sys:")) return true;
+  if (msg.originKind && REVERSE_MAIL_EXCLUDED_ORIGINS.has(msg.originKind)) return true;
+  return false;
+}
+
+function resolveMailCounterparty(
+  thread: MailThread,
+  messages: MailMessage[],
+  ownerAccountId: string,
+): MailParticipant | null {
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const m = messages[i];
+    if (m.from.entityId && m.from.entityId !== ownerAccountId && !m.from.entityId.startsWith("sys:")) {
+      return m.from;
+    }
+    const target = m.to.find(t => t.entityId !== ownerAccountId && !t.entityId?.startsWith("sys:"));
+    if (target) return target;
+  }
+  const fallback = thread.participants.find(
+    p => p.entityId !== ownerAccountId && !p.entityId?.startsWith("sys:"),
+  );
+  return fallback ?? null;
+}
+
+/**
+ * 读取被查用户在反查视角下允许查看的近期关键邮件摘要：
+ * - 严格按 resolveReverseUserAccountId / resolveReverseUserMailAccountId 多用户隔离；
+ * - 仅保留具备剧情价值的真实往来邮件（自动过滤垃圾箱、拦截箱、纯系统账单、股票提醒与 VIP 推广）。
+ */
+export async function loadReverseUserMailSummaryForScope(
+  scope: ReverseScope,
+): Promise<ReverseUserMailSummary> {
+  const userAccountId = resolveReverseUserAccountId(scope);
+  const mailAccountId = resolveReverseUserMailAccountId(scope);
+  const profile = ensureMailAccountProfile(mailAccountId, scope.userName);
+  const rawThreads = await loadVisibleMailThreadsForUser(mailAccountId, { folder: "all" });
+
+  const candidateThreads = rawThreads
+    .filter(
+      thread =>
+        thread.ownerAccountId === mailAccountId &&
+        (!thread.ownerUserId || thread.ownerUserId === mailAccountId) &&
+        thread.folder !== "trash" &&
+        thread.folder !== "spam_blocked" &&
+        !thread.isSystemOnly,
+    )
+    .slice(0, 24);
+
+  const threads: ReverseMailThreadSummary[] = [];
+  for (const thread of candidateThreads) {
+    if (threads.length >= 12) break;
+    const msgs = await loadMailThreadMessages(thread.id);
+    if (msgs.length === 0) continue;
+    const meaningful = msgs.filter(m => !isSystemNoiseMailMessage(m));
+    if (meaningful.length === 0) continue;
+    if (thread.category === "promotions" && !thread.hasProxyMessage && !thread.isBlacklistReachout) {
+      continue;
+    }
+    const counterparty = resolveMailCounterparty(thread, meaningful, mailAccountId);
+    if (!counterparty) continue;
+
+    const recentMessages: ReverseMailMessageView[] = meaningful.slice(-4).map(m => ({
+      id: m.id,
+      fromName: m.from.name,
+      fromAddress: m.from.address,
+      ...(m.from.entityId ? { fromEntityId: m.from.entityId } : {}),
+      toNames: m.to.map(t => t.name),
+      body: m.body.slice(0, 600),
+      createdAt: m.createdAt,
+      ...(m.isDraft ? { isDraft: true } : {}),
+      ...(m.proxyMeta
+        ? {
+            proxyActorName: m.proxyMeta.actualActorName,
+            proxyMode: m.proxyMeta.mode,
+          }
+        : {}),
+    }));
+
+    const hasNonDraft = meaningful.some(m => !m.isDraft);
+    threads.push({
+      id: thread.id,
+      conversationKey: thread.conversationKey,
+      folder: thread.folder,
+      category: thread.category,
+      subject: thread.subject,
+      counterpartyName: counterparty.name,
+      counterpartyAddress: counterparty.address,
+      ...(counterparty.entityId ? { counterpartyEntityId: counterparty.entityId } : {}),
+      snippet: thread.snippet,
+      updatedAt: thread.updatedAt,
+      unreadCount: thread.unreadCount,
+      messageCount: meaningful.length,
+      hasProxyMessage: thread.hasProxyMessage,
+      isBlacklistReachout: Boolean(thread.isBlacklistReachout),
+      canReply: hasNonDraft && thread.folder !== "drafts",
+      recentMessages,
+    });
+  }
+
+  return {
+    userAccountId,
+    mailAccountId,
+    address: profile.address,
+    displayName: profile.displayName,
+    threads,
+  };
+}
+
+/**
+ * 反查手机执行角色代替用户回复邮件：
+ * - 严格校验作用域、权限、线索归属与幂等 operationId；
+ * - 真实写入被查用户邮箱的对应 Thread（同步体现在「已发送」与线索中），携带 proxyMeta: { mode: "char_as_user", actualActorEntityId: "char:<id>" }；
+ * - 若收件人为同世界真实角色，自动双写投递至对方收件箱，并自动触发邮箱记忆投影（recordMailMemoryProjection）。
+ */
+export async function executeReverseMailProxyReply(params: {
+  character: Character;
+  scope: ReverseScope;
+  threadId: string;
+  body: string;
+  subject?: string;
+  operationId: string;
+  enforcePermission?: boolean;
+  background?: boolean;
+}): Promise<ReverseMailProxyReplyResult> {
+  assertReverseScope(params.scope, { background: params.background, characterId: params.character.id });
+  const fail = (error: string): ReverseMailProxyReplyResult => ({
+    ok: false,
+    error,
+    threadId: params.threadId,
+    subject: params.subject || "",
+    recipientName: "",
+    recipientAddress: "",
+    body: "",
+    deliveredToCharacter: false,
+    summaryText: error,
+  });
+
+  if (params.enforcePermission !== false) {
+    const perms = resolveReversePermissions(params.character.id, params.scope);
+    if (perms.modes.mail !== "open") return fail("邮箱当前未开放查看权限。");
+    if (!perms.mail.reply) return fail("代回复邮件权限已关闭。");
+  }
+
+  const mailAccountId = resolveReverseUserMailAccountId(params.scope);
+  const thread = await loadMailThreadById(params.threadId);
+  if (
+    !thread ||
+    thread.ownerAccountId !== mailAccountId ||
+    (thread.ownerUserId && thread.ownerUserId !== mailAccountId) ||
+    thread.folder === "trash" ||
+    thread.folder === "spam_blocked" ||
+    thread.isSystemOnly
+  ) {
+    return fail("目标邮件线索不存在或不可回复。");
+  }
+
+  const messages = await loadMailThreadMessages(thread.id);
+  const existing = messages.find(m => m.proxyMeta?.operationId === params.operationId);
+  if (existing) {
+    const rec = existing.to[0];
+    return {
+      ok: true,
+      alreadyExecuted: true,
+      threadId: thread.id,
+      subject: existing.subject,
+      recipientName: rec?.name || "对方",
+      recipientAddress: rec?.address || "",
+      body: existing.body,
+      deliveredToCharacter: Boolean(rec?.entityId?.startsWith("char:")),
+      summaryText: `我代替${params.scope.userName}给${rec?.name || "对方"}回复了邮件《${existing.subject}》`,
+    };
+  }
+
+  const cleanBody = String(params.body || "").trim().slice(0, 4000);
+  if (!cleanBody) return fail("代回邮件正文不能为空。");
+
+  const counterparty = resolveMailCounterparty(thread, messages, mailAccountId);
+  if (!counterparty) return fail("无法识别可回复的收件对象。");
+
+  const replySubject = (
+    params.subject?.trim() ||
+    (thread.subject.startsWith("Re:") ? thread.subject : `Re: ${thread.subject}`)
+  ).slice(0, 120);
+
+  const proxyMeta: MailProxyMeta = {
+    mode: "char_as_user",
+    actualActorEntityId: makeCharEntityId(params.character.id),
+    actualActorName: params.character.name,
+    operationId: params.operationId,
+  };
+
+  const res = await sendMailBetweenAccounts({
+    senderAccountId: mailAccountId,
+    to: [counterparty],
+    subject: replySubject,
+    body: cleanBody,
+    conversationKey: thread.conversationKey,
+    category: thread.category,
+    originKind: thread.isBlacklistReachout ? "blacklist_reachout" : "normal",
+    proxyMeta,
+    ownerUserId: mailAccountId,
+  });
+
+  const deliveredToCharacter = res.recipientDeliveries.some(d => d.ownerAccountId.startsWith("char:"));
+  return {
+    ok: true,
+    threadId: res.senderThread.id,
+    subject: replySubject,
+    recipientName: counterparty.name,
+    recipientAddress: counterparty.address,
+    body: cleanBody,
+    deliveredToCharacter,
+    summaryText: `我代替${params.scope.userName}给${counterparty.name}回复了邮件《${replySubject}》`,
+  };
 }
 
 /** 读取被查用户在反查视角下允许暴露的财务摘要：严格隐藏未解锁私房卡，绝不暴露密码或完整卡号。 */

@@ -71,17 +71,31 @@ import {
 } from "@/lib/mail-types";
 import { syncAllSystemMailsForActiveUser } from "@/lib/world-mail-bridge";
 
+export type MailReverseInspectionConfig = {
+  characterId: string;
+  characterName: string;
+  userName?: string;
+  /** 严格锁定被查用户邮箱规范账户 ID（`user:<id>`） */
+  lockedMailAccountId: string;
+  allowReply: boolean;
+  focusedThreadId?: string | null;
+  draftReply?: string;
+  typingReply?: boolean;
+};
+
 export type MailAppProps = {
   onClose: () => void;
   onNotice?: (message: string) => void;
-  /** "user" = 桌面个人邮箱（默认）；"checkphone" = 查手机角色邮箱 */
-  mode?: "user" | "checkphone";
+  /** "user" = 桌面个人邮箱（默认）；"checkphone" = 查手机角色邮箱；"reverse" = 反查手机只读/代回联动视图 */
+  mode?: "user" | "checkphone" | "reverse";
   /** mode="checkphone" 时传入被查看的角色 */
   character?: Character;
   /** mode="checkphone" 时可选：调用查手机邮件生成器刷新拟真新邮件并迁入真实邮箱 */
   onCheckPhoneGenerateMore?: () => Promise<void>;
   /** mode="checkphone" 生成中状态 */
   checkPhoneGenerating?: boolean;
+  /** mode="reverse" 时的反查手机控制与锁定配置 */
+  reverseInspection?: MailReverseInspectionConfig;
 };
 
 type DrawerFolder = MailFolder | "starred";
@@ -232,17 +246,32 @@ export function MailApp({
   character,
   onCheckPhoneGenerateMore,
   checkPhoneGenerating = false,
+  reverseInspection,
 }: MailAppProps) {
   const isCheckPhoneMode = mode === "checkphone" && Boolean(character);
+  const isReverseMode = mode === "reverse" && Boolean(reverseInspection);
   const checkPhoneCharId = isCheckPhoneMode && character ? character.id : "";
   const checkPhoneCharName = isCheckPhoneMode && character ? character.name : "";
 
+  // 统一 iOS 安全区表达式：反查嵌入模式由外层 .rp-app 持有安全区，独立/查手机全屏模式严格避开状态栏与底部横条
+  const topSafeInset = isReverseMode
+    ? "0px"
+    : "max(var(--page-header-safe-top, 48px), var(--status-bar-drop, 0px), env(safe-area-inset-top, 0px))";
+  const bottomSafeInset = isReverseMode
+    ? "0px"
+    : "max(var(--safe-area-bottom, 0px), env(safe-area-inset-bottom, 0px))";
+
   const [activeUserAccountId, setActiveUserAccountId] = useState<string>(() =>
-    resolveActiveUserMailAccountId(),
+    reverseInspection?.lockedMailAccountId || resolveActiveUserMailAccountId(),
   );
   const mailboxOwnerAccountId = useMemo(
-    () => (isCheckPhoneMode && checkPhoneCharId ? makeCharEntityId(checkPhoneCharId) : activeUserAccountId),
-    [isCheckPhoneMode, checkPhoneCharId, activeUserAccountId],
+    () =>
+      isReverseMode && reverseInspection
+        ? reverseInspection.lockedMailAccountId
+        : isCheckPhoneMode && checkPhoneCharId
+          ? makeCharEntityId(checkPhoneCharId)
+          : activeUserAccountId,
+    [isReverseMode, reverseInspection, isCheckPhoneMode, checkPhoneCharId, activeUserAccountId],
   );
 
   const loadDirectoryForMode = useCallback(
@@ -264,8 +293,16 @@ export function MailApp({
 
   const [profile, setProfile] = useState<MailAccountProfile>(() =>
     ensureMailAccountProfile(
-      mode === "checkphone" && character ? makeCharEntityId(character.id) : resolveActiveUserMailAccountId(),
-      mode === "checkphone" && character ? character.name : undefined,
+      mode === "reverse" && reverseInspection
+        ? reverseInspection.lockedMailAccountId
+        : mode === "checkphone" && character
+          ? makeCharEntityId(character.id)
+          : resolveActiveUserMailAccountId(),
+      mode === "reverse" && reverseInspection
+        ? reverseInspection.userName
+        : mode === "checkphone" && character
+          ? character.name
+          : undefined,
     ),
   );
   const [contacts, setContacts] = useState<DirectoryContact[]>(() =>
@@ -348,9 +385,32 @@ export function MailApp({
     return map;
   }, [contacts, isCheckPhoneMode, character]);
 
-  // 刷新列表与统计（user 模式走用户隔离查询；checkphone 模式严格走 CharacterObserver 多用户隔离查询）
+  // 刷新列表与统计（user / reverse 模式走用户隔离查询；checkphone 模式严格走 CharacterObserver 多用户隔离查询）
   const refreshMailbox = useCallback(
     async (contextUserId = activeUserAccountId) => {
+      if (isReverseMode && reverseInspection) {
+        const lockedId = reverseInspection.lockedMailAccountId;
+        const [rawList, nextStats] = await Promise.all([
+          loadVisibleMailThreadsForUser(lockedId, {
+            folder: "all",
+            search: searchQuery,
+          }),
+          getMailboxStats(lockedId),
+        ]);
+        const relevant = rawList.filter(
+          t =>
+            t.folder !== "trash" &&
+            t.folder !== "spam_blocked" &&
+            !t.isSystemOnly &&
+            (t.category !== "promotions" || t.hasProxyMessage || t.isBlacklistReachout),
+        );
+        setThreads(relevant);
+        setStats(nextStats);
+        setProfile(ensureMailAccountProfile(lockedId, reverseInspection.userName));
+        setLoadingList(false);
+        return;
+      }
+
       if (isCheckPhoneMode && checkPhoneCharId) {
         const [visibleEntries, nextStats] = await Promise.all([
           loadVisibleMailThreadsForCharacter(checkPhoneCharId, contextUserId, {
@@ -380,7 +440,17 @@ export function MailApp({
       setProfile(ensureMailAccountProfile(contextUserId));
       setLoadingList(false);
     },
-    [isCheckPhoneMode, checkPhoneCharId, checkPhoneCharName, activeUserAccountId, activeFolder, activeCategory, searchQuery],
+    [
+      isReverseMode,
+      reverseInspection,
+      isCheckPhoneMode,
+      checkPhoneCharId,
+      checkPhoneCharName,
+      activeUserAccountId,
+      activeFolder,
+      activeCategory,
+      searchQuery,
+    ],
   );
 
   // 刷新当前打开的线索详情
@@ -407,8 +477,9 @@ export function MailApp({
     });
   }, []);
 
-  // 监听活跃用户切换（严格多用户隔离：切人时重置一切当前视图）
+  // 监听活跃用户切换（严格多用户隔离：切人时重置一切当前视图；反查锁定模式不受全局切号影响）
   useEffect(() => {
+    if (isReverseMode) return;
     const onActiveUserChanged = () => {
       const nextId = resolveActiveUserMailAccountId();
       setActiveUserAccountId(prev => {
@@ -435,7 +506,45 @@ export function MailApp({
       window.removeEventListener(ACTIVE_USER_UPDATED_EVENT, onActiveUserChanged);
       window.removeEventListener("user-identities-updated", onActiveUserChanged);
     };
-  }, [isCheckPhoneMode, checkPhoneCharId, checkPhoneCharName, loadDirectoryForMode]);
+  }, [isReverseMode, isCheckPhoneMode, checkPhoneCharId, checkPhoneCharName, loadDirectoryForMode]);
+
+  // 反查手机模式下响应引擎聚焦的邮件线索（只读展开，便于回放快照捕捉完整邮件与代回过程）
+  useEffect(() => {
+    if (!isReverseMode || !reverseInspection) return;
+    const targetId = reverseInspection.focusedThreadId;
+    if (!targetId) {
+      setSelectedThread(null);
+      setThreadMessages([]);
+      return;
+    }
+    let cancelled = false;
+    void (async () => {
+      const [freshThread, freshMsgs] = await Promise.all([
+        loadMailThreadById(targetId),
+        loadMailThreadMessages(targetId),
+      ]);
+      if (cancelled) return;
+      if (!freshThread || freshThread.ownerAccountId !== reverseInspection.lockedMailAccountId) {
+        return;
+      }
+      setSelectedThread(freshThread);
+      setThreadMessages(freshMsgs);
+      const nextExpanded: Record<string, boolean> = {};
+      freshMsgs.forEach(m => {
+        nextExpanded[m.id] = true;
+      });
+      setExpandedIds(nextExpanded);
+      window.setTimeout(() => {
+        detailScrollRef.current?.scrollTo({
+          top: detailScrollRef.current.scrollHeight,
+          behavior: "smooth",
+        });
+      }, 60);
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [isReverseMode, reverseInspection?.focusedThreadId, reverseInspection?.lockedMailAccountId, reverseInspection?.typingReply]);
 
   // 查手机切换角色时重置详情与草稿状态
   useEffect(() => {
@@ -448,12 +557,13 @@ export function MailApp({
     setContacts(loadDirectoryForMode(activeUserAccountId));
   }, [isCheckPhoneMode, checkPhoneCharId, activeUserAccountId, loadDirectoryForMode]);
 
-  // 打开邮箱或切换用户时，执行一次零 Token 系统邮件惰性同步
+  // 打开邮箱或切换用户时，执行一次零 Token 系统邮件惰性同步（反查模式跳过以免产生副作用）
   useEffect(() => {
     let cancelled = false;
     setLoadingList(true);
     void (async () => {
       await refreshMailbox(activeUserAccountId);
+      if (isReverseMode) return;
       try {
         const added = await syncAllSystemMailsForActiveUser();
         if (!cancelled && added > 0) {
@@ -466,7 +576,7 @@ export function MailApp({
     return () => {
       cancelled = true;
     };
-  }, [activeUserAccountId, refreshMailbox]);
+  }, [isReverseMode, activeUserAccountId, refreshMailbox]);
 
   // 监听邮箱存储变更事件
   useEffect(() => {
@@ -524,22 +634,23 @@ export function MailApp({
     });
     setExpandedIds(nextExpanded);
 
-    if (thread.unreadCount > 0) {
+    if (!isReverseMode && thread.unreadCount > 0) {
       const updated = await markMailThreadRead(thread.id, true);
       if (updated) setSelectedThread(updated);
     }
-  }, []);
+  }, [isReverseMode]);
 
-  // 星标切换
+  // 星标切换（反查模式下只读，不修改用户星标状态）
   const handleToggleStar = useCallback(
     async (threadId: string, e?: React.MouseEvent) => {
       e?.stopPropagation();
+      if (isReverseMode) return;
       const updated = await toggleMailThreadStar(threadId);
       if (updated && selectedThread?.id === threadId) {
         setSelectedThread(updated);
       }
     },
-    [selectedThread?.id],
+    [isReverseMode, selectedThread?.id],
   );
 
   // 标记未读并返回列表
@@ -938,13 +1049,14 @@ export function MailApp({
   }, [contacts, composeRecipients, composeRecipientInput]);
 
   const currentFolderTitle = useMemo(() => {
+    if (isReverseMode) return "近期往来邮件";
     if (activeFolder === "starred") return "已加星标";
     const base = MAIL_FOLDER_LABELS[activeFolder];
     if (activeFolder === "inbox" && activeCategory !== "all") {
       return `${base} · ${MAIL_CATEGORY_LABELS[activeCategory]}`;
     }
     return base;
-  }, [activeFolder, activeCategory]);
+  }, [isReverseMode, activeFolder, activeCategory]);
 
   const selfParticipant = useMemo(
     () => toMailParticipantFromAccount(mailboxOwnerAccountId, profile.displayName),
@@ -965,10 +1077,14 @@ export function MailApp({
 
     return (
       <div className="flex-1 min-h-0 flex flex-col bg-[var(--c-page-body-bg)]">
-        {/* 详情顶栏 */}
-        <header className="shrink-0 flex items-center justify-between px-2.5 py-2 border-b border-[color-mix(in_srgb,var(--c-card-border)_65%,transparent)] bg-[var(--c-card)]">
+        {/* 详情顶栏（适配 iOS 顶部安全区） */}
+        <header
+          className="shrink-0 flex items-center justify-between px-2.5 pb-2 border-b border-[color-mix(in_srgb,var(--c-card-border)_65%,transparent)] bg-[var(--c-card)]"
+          style={{ paddingTop: isReverseMode ? "8px" : `calc(${topSafeInset} + 8px)` }}
+        >
           <button
             type="button"
+            data-reverse-target="back"
             onClick={() => {
               setSelectedThread(null);
               setThreadMessages([]);
@@ -980,53 +1096,63 @@ export function MailApp({
             <ChevronLeft size={22} />
           </button>
 
-          <div className="flex items-center gap-1">
-            {selectedThread.folder === "trash" || selectedThread.folder === "spam_blocked" ? (
+          {isReverseMode ? (
+            <span className="ts-12 font-medium text-[var(--c-text-muted)] pr-2 truncate">
+              {reverseInspection?.characterName} 正在查看邮件
+            </span>
+          ) : (
+            <div className="flex items-center gap-1">
+              {selectedThread.folder === "trash" || selectedThread.folder === "spam_blocked" ? (
+                <button
+                  type="button"
+                  onClick={() => void handleMoveThreadFolder("inbox", "已恢复到收件箱")}
+                  className="w-9 h-9 rounded-full flex items-center justify-center text-[var(--c-text-title)] active:bg-black/5"
+                  title="恢复到收件箱"
+                  aria-label="恢复到收件箱"
+                >
+                  <ArchiveRestore size={18} />
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => void handleMoveThreadFolder("spam_blocked", "已移入拦截箱")}
+                  className="w-9 h-9 rounded-full flex items-center justify-center text-[var(--c-text-sub)] active:bg-black/5"
+                  title="移入拦截箱"
+                  aria-label="移入拦截箱"
+                >
+                  <ShieldAlert size={18} />
+                </button>
+              )}
+
               <button
                 type="button"
-                onClick={() => void handleMoveThreadFolder("inbox", "已恢复到收件箱")}
-                className="w-9 h-9 rounded-full flex items-center justify-center text-[var(--c-text-title)] active:bg-black/5"
-                title="恢复到收件箱"
-                aria-label="恢复到收件箱"
-              >
-                <ArchiveRestore size={18} />
-              </button>
-            ) : (
-              <button
-                type="button"
-                onClick={() => void handleMoveThreadFolder("spam_blocked", "已移入拦截箱")}
+                onClick={() => void handleMarkUnreadAndBack()}
                 className="w-9 h-9 rounded-full flex items-center justify-center text-[var(--c-text-sub)] active:bg-black/5"
-                title="移入拦截箱"
-                aria-label="移入拦截箱"
+                title="标为未读"
+                aria-label="标为未读"
               >
-                <ShieldAlert size={18} />
+                <MailOpen size={18} />
               </button>
-            )}
 
-            <button
-              type="button"
-              onClick={() => void handleMarkUnreadAndBack()}
-              className="w-9 h-9 rounded-full flex items-center justify-center text-[var(--c-text-sub)] active:bg-black/5"
-              title="标为未读"
-              aria-label="标为未读"
-            >
-              <MailOpen size={18} />
-            </button>
-
-            <button
-              type="button"
-              onClick={() => void handleDeleteOrTrashThread()}
-              className="w-9 h-9 rounded-full flex items-center justify-center text-[var(--c-text-sub)] active:bg-black/5"
-              title={selectedThread.folder === "trash" ? "彻底删除" : "移入垃圾箱"}
-              aria-label={selectedThread.folder === "trash" ? "彻底删除" : "移入垃圾箱"}
-            >
-              <Trash2 size={18} />
-            </button>
-          </div>
+              <button
+                type="button"
+                onClick={() => void handleDeleteOrTrashThread()}
+                className="w-9 h-9 rounded-full flex items-center justify-center text-[var(--c-text-sub)] active:bg-black/5"
+                title={selectedThread.folder === "trash" ? "彻底删除" : "移入垃圾箱"}
+                aria-label={selectedThread.folder === "trash" ? "彻底删除" : "移入垃圾箱"}
+              >
+                <Trash2 size={18} />
+              </button>
+            </div>
+          )}
         </header>
 
-        {/* 线索正文滚动区 */}
-        <div ref={detailScrollRef} className="flex-1 min-h-0 overflow-y-auto px-4 pt-3.5 pb-6 space-y-3">
+        {/* 线索正文滚动区（适配 iOS 底部安全区） */}
+        <div
+          ref={detailScrollRef}
+          className="flex-1 min-h-0 overflow-y-auto px-4 pt-3.5 space-y-3"
+          style={{ paddingBottom: isReverseMode ? "28px" : `calc(${bottomSafeInset} + 28px)` }}
+        >
           {/* 主题与标签 */}
           <div className="flex items-start justify-between gap-2">
             <div className="min-w-0 flex-1">
@@ -1046,8 +1172,8 @@ export function MailApp({
                   </span>
                 ) : null}
                 {selectedThread.hasProxyMessage ? (
-                  <span className="px-2 py-0.5 rounded-md ts-11 font-medium bg-amber-500/15 text-amber-700">
-                    含代发记录
+                  <span className="px-2 py-0.5 rounded-md ts-11 font-semibold bg-amber-500/15 text-amber-700 border border-amber-500/25">
+                    {isCheckPhoneMode ? "含代发记录" : "含由 TA 代回记录"}
                   </span>
                 ) : null}
                 {selectedThread.isSystemOnly ? (
@@ -1137,10 +1263,20 @@ export function MailApp({
                   {isExpanded ? (
                     <div className="px-3.5 pb-3.5 pt-0.5 border-t border-[color-mix(in_srgb,var(--c-card-border)_45%,transparent)]">
                       {msg.proxyMeta ? (
-                        <div className="mt-2 mb-2 px-2.5 py-1.5 rounded-xl bg-amber-500/10 border border-amber-500/20 ts-11 text-amber-800">
-                          {msg.proxyMeta.mode === "char_as_user"
-                            ? `代发提示：此封邮件由「${msg.proxyMeta.actualActorName}」代替你发出`
-                            : `代发提示：此封邮件由「${msg.proxyMeta.actualActorName}」代为发出`}
+                        <div className="mt-2.5 mb-2 px-3 py-2 rounded-xl bg-amber-500/12 border border-amber-500/30 text-amber-900 space-y-0.5">
+                          <div className="flex items-center gap-1.5 ts-12 font-semibold text-amber-800">
+                            <Sparkles size={13} className="shrink-0 text-amber-600" />
+                            <span>
+                              {msg.proxyMeta.mode === "char_as_user"
+                                ? `由「${msg.proxyMeta.actualActorName}」代回`
+                                : `由「${msg.proxyMeta.actualActorName}」代发`}
+                            </span>
+                          </div>
+                          <p className="ts-11 text-amber-800/90 leading-relaxed">
+                            {msg.proxyMeta.mode === "char_as_user"
+                              ? "TA 在查看你的手机时，以你的身份向对方发出了这封邮件（可在聊天中找 TA 对质）。"
+                              : "在查手机时以机主身份代为发出此封邮件。"}
+                          </p>
                         </div>
                       ) : null}
 
@@ -1148,7 +1284,7 @@ export function MailApp({
                         {msg.body || "（空正文）"}
                       </div>
 
-                      {msg.isDraft ? (
+                      {msg.isDraft && !isReverseMode ? (
                         <div className="mt-3 pt-2.5 border-t border-[color-mix(in_srgb,var(--c-card-border)_45%,transparent)] flex items-center gap-2">
                           <button
                             type="button"
@@ -1184,8 +1320,25 @@ export function MailApp({
             })}
           </div>
 
-          {/* 底部快速回复区 */}
-          {replyOpen ? (
+          {/* 底部快速回复区（反查模式下展示角色实时代回输入态，否则展示正常回复操作） */}
+          {isReverseMode ? (
+            reverseInspection?.typingReply && reverseInspection.draftReply ? (
+              <div className="rounded-2xl border border-amber-500/35 bg-amber-50/90 p-3.5 space-y-2 shadow-sm">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="ts-12 font-semibold text-amber-800 flex items-center gap-1.5">
+                    <LoaderCircle size={13} className="animate-spin text-amber-600" />
+                    {reverseInspection.characterName} 正在代替你撰写回信…
+                  </span>
+                  <span className="px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-800 ts-10 font-semibold">
+                    由 TA 代回
+                  </span>
+                </div>
+                <p className="ts-13 text-amber-950 whitespace-pre-wrap break-words leading-relaxed">
+                  {reverseInspection.draftReply}
+                </p>
+              </div>
+            ) : null
+          ) : replyOpen ? (
             <div className="rounded-2xl border border-[var(--c-card-border)] bg-[var(--c-card)] p-3.5 space-y-2.5 shadow-sm">
               <div className="flex items-center justify-between gap-2">
                 <span className="ts-12 text-[var(--c-text-sub)] truncate">
@@ -1288,10 +1441,14 @@ export function MailApp({
 
     return (
       <div className="flex-1 min-h-0 flex flex-col relative">
-        {/* Gmail 顶部胶囊搜索栏 */}
-        <header className="shrink-0 px-3 pt-2 pb-2 flex items-center gap-2">
+        {/* Gmail 顶部胶囊搜索栏（严格适配 iOS 顶部安全区） */}
+        <header
+          className="shrink-0 px-3 pb-2 flex items-center gap-2"
+          style={{ paddingTop: isReverseMode ? "8px" : `calc(${topSafeInset} + 8px)` }}
+        >
           <button
             type="button"
+            data-reverse-target="back"
             onClick={onClose}
             className="w-9 h-9 rounded-full shrink-0 flex items-center justify-center bg-[var(--c-card)] border border-[color-mix(in_srgb,var(--c-card-border)_70%,transparent)] text-[var(--c-text-title)] active:scale-95"
             aria-label="返回桌面"
@@ -1301,24 +1458,27 @@ export function MailApp({
           </button>
 
           <div className="flex-1 min-w-0 h-11 rounded-full bg-[var(--c-card)] border border-[color-mix(in_srgb,var(--c-card-border)_80%,transparent)] shadow-sm flex items-center px-2 gap-1.5">
-            <button
-              type="button"
-              onClick={() => setDrawerOpen(true)}
-              className="w-8 h-8 rounded-full flex items-center justify-center text-[var(--c-text-title)] active:bg-black/5 shrink-0"
-              aria-label="打开邮箱菜单"
-            >
-              <Menu size={19} />
-            </button>
+            {!isReverseMode ? (
+              <button
+                type="button"
+                onClick={() => setDrawerOpen(true)}
+                className="w-8 h-8 rounded-full flex items-center justify-center text-[var(--c-text-title)] active:bg-black/5 shrink-0"
+                aria-label="打开邮箱菜单"
+              >
+                <Menu size={19} />
+              </button>
+            ) : null}
 
-            <Search size={15} className="text-[var(--c-text-muted)] shrink-0" />
+            <Search size={15} className="text-[var(--c-text-muted)] shrink-0 ml-1" />
             <input
               type="text"
               value={searchQuery}
               onChange={e => setSearchQuery(e.target.value)}
-              placeholder="在邮件中搜索…"
+              readOnly={isReverseMode}
+              placeholder={isReverseMode ? `${profile.displayName} 的邮箱` : "在邮件中搜索…"}
               className="flex-1 min-w-0 bg-transparent ts-14 text-[var(--c-text-title)] placeholder:text-[var(--c-text-muted)] focus:outline-none"
             />
-            {searchQuery ? (
+            {!isReverseMode && searchQuery ? (
               <button
                 type="button"
                 onClick={() => setSearchQuery("")}
@@ -1327,7 +1487,7 @@ export function MailApp({
               >
                 <X size={15} />
               </button>
-            ) : (
+            ) : !isReverseMode ? (
               <button
                 type="button"
                 onClick={() => void handleManualSync()}
@@ -1337,11 +1497,11 @@ export function MailApp({
               >
                 <RefreshCw size={14} className={syncingSystem ? "animate-spin text-[#EA4335]" : ""} />
               </button>
-            )}
+            ) : null}
 
             <button
               type="button"
-              onClick={openProfileModal}
+              onClick={isReverseMode ? undefined : openProfileModal}
               className="shrink-0 rounded-full ring-2 ring-transparent active:ring-[#EA4335]/40"
               title={`${profile.displayName} (${profile.address})`}
               aria-label="邮箱账号与地址设置"
@@ -1354,6 +1514,16 @@ export function MailApp({
             </button>
           </div>
         </header>
+
+        {/* 反查手机提示条 */}
+        {isReverseMode && reverseInspection ? (
+          <div className="shrink-0 mx-3.5 mb-2 px-3 py-1.5 rounded-xl bg-amber-500/10 border border-amber-500/20 flex items-center justify-between gap-2">
+            <span className="ts-11 text-amber-800 truncate">
+              {reverseInspection.characterName} 正在查看你的邮箱 ·{" "}
+              {reverseInspection.allowReply ? "已允许代回邮件" : "仅查看，不可代回"}
+            </span>
+          </div>
+        ) : null}
 
         {/* 查手机代发模式提示条 + 可选 AI 生成拟真邮件入口 */}
         {isCheckPhoneMode ? (
@@ -1380,7 +1550,7 @@ export function MailApp({
         ) : null}
 
         {/* 收件箱分类标签条 */}
-        {activeFolder === "inbox" ? (
+        {!isReverseMode && activeFolder === "inbox" ? (
           <div className="shrink-0 px-3.5 pb-2 flex items-center gap-1.5 overflow-x-auto no-scrollbar">
             {categories.map(cat => {
               const active = activeCategory === cat.id;
@@ -1422,8 +1592,11 @@ export function MailApp({
           </span>
         </div>
 
-        {/* 邮件线索列表 */}
-        <div className="flex-1 min-h-0 overflow-y-auto pb-20">
+        {/* 邮件线索列表（适配 iOS 底部安全区） */}
+        <div
+          className="flex-1 min-h-0 overflow-y-auto"
+          style={{ paddingBottom: isReverseMode ? "24px" : `calc(${bottomSafeInset} + 88px)` }}
+        >
           {loadingList ? (
             <div className="py-16 flex flex-col items-center justify-center gap-2 text-[var(--c-text-muted)]">
               <LoaderCircle size={22} className="animate-spin text-[#EA4335]" />
@@ -1436,17 +1609,19 @@ export function MailApp({
               </div>
               <div className="space-y-1">
                 <p className="ts-15 font-semibold text-[var(--c-text-title)]">
-                  {searchQuery ? "没有匹配的邮件" : `${currentFolderTitle}里还没有邮件`}
+                  {searchQuery ? "没有匹配的邮件" : isReverseMode ? "近期没有重要往来邮件" : `${currentFolderTitle}里还没有邮件`}
                 </p>
                 <p className="ts-12 text-[var(--c-text-muted)] max-w-[260px]">
                   {searchQuery
                     ? "试试更换关键词，或清空搜索查看全部邮件。"
-                    : isCheckPhoneMode
-                      ? `点击「写邮件」可以以「${checkPhoneCharName}」的身份代发邮件，或点「AI 刷新」生成 TA 最近的收件箱记录。`
-                      : "点击右下角「写邮件」给角色或外部联系人发信，也可以点击顶部刷新同步金融与 VIP 活动邮件。"}
+                    : isReverseMode
+                      ? "系统账单与广告推广已自动过滤，当前邮箱里没有可查看的真实往来邮件。"
+                      : isCheckPhoneMode
+                        ? `点击「写邮件」可以以「${checkPhoneCharName}」的身份代发邮件，或点「AI 刷新」生成 TA 最近的收件箱记录。`
+                        : "点击右下角「写邮件」给角色或外部联系人发信，也可以点击顶部刷新同步金融与 VIP 活动邮件。"}
                 </p>
               </div>
-              {!searchQuery ? (
+              {!searchQuery && !isReverseMode ? (
                 <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
                   <button
                     type="button"
@@ -1489,6 +1664,7 @@ export function MailApp({
                 return (
                   <div
                     key={thread.id}
+                    data-rp-target={`mail:${thread.id}`}
                     role="button"
                     tabIndex={0}
                     onClick={() => void handleOpenThread(thread)}
@@ -1508,7 +1684,7 @@ export function MailApp({
                     <MailAvatar participant={displayPerson} avatarUrl={personAvatar} size={42} />
 
                     <div className="min-w-0 flex-1">
-                      {/* 第一行：发件人 + 数量 + 时间 */}
+                      {/* 第一行：发件人 + 数量 + 埋点徽章 + 时间 */}
                       <div className="flex items-center justify-between gap-2">
                         <div className="min-w-0 flex items-center gap-1.5">
                           <span
@@ -1527,6 +1703,11 @@ export function MailApp({
                           ) : null}
                           {thread.hasDraft ? (
                             <span className="ts-11 font-semibold text-[#D93025] shrink-0">草稿</span>
+                          ) : null}
+                          {thread.hasProxyMessage ? (
+                            <span className="px-1.5 py-0.2 rounded ts-10 font-semibold bg-amber-500/15 text-amber-700 shrink-0">
+                              {isCheckPhoneMode ? "含代发" : "由TA代回"}
+                            </span>
                           ) : null}
                           {thread.isBlacklistReachout ? (
                             <span className="px-1.5 py-0.2 rounded ts-10 font-medium bg-rose-500/12 text-rose-600 shrink-0">
@@ -1592,16 +1773,19 @@ export function MailApp({
           )}
         </div>
 
-        {/* 右下角 Gmail 悬浮写邮件按钮 */}
-        <button
-          type="button"
-          onClick={openComposeNew}
-          className="absolute right-4 bottom-5 z-20 h-12 px-4 rounded-2xl bg-[#EA4335] text-white shadow-lg flex items-center gap-2 font-semibold ts-14 active:scale-95 transition-transform"
-          aria-label="写邮件"
-        >
-          <PenSquare size={18} />
-          <span>写邮件</span>
-        </button>
+        {/* 右下角 Gmail 悬浮写邮件按钮（适配 iOS 底部安全区） */}
+        {!isReverseMode ? (
+          <button
+            type="button"
+            onClick={openComposeNew}
+            className="absolute right-4 z-20 h-12 px-4 rounded-2xl bg-[#EA4335] text-white shadow-lg flex items-center gap-2 font-semibold ts-14 active:scale-95 transition-transform"
+            style={{ bottom: `calc(${bottomSafeInset} + 20px)` }}
+            aria-label="写邮件"
+          >
+            <PenSquare size={18} />
+            <span>写邮件</span>
+          </button>
+        ) : null}
       </div>
     );
   };
@@ -1641,9 +1825,11 @@ export function MailApp({
           className="w-[78%] max-w-[300px] h-full bg-[var(--c-card)] shadow-2xl flex flex-col overflow-hidden"
           onClick={e => e.stopPropagation()}
         >
-          {!isCheckPhoneMode ? <div className="page-header-safe-area shrink-0" /> : null}
-          {/* 品牌与账号 */}
-          <div className="px-4 pt-3 pb-3 border-b border-[color-mix(in_srgb,var(--c-card-border)_65%,transparent)] flex items-center justify-between gap-2">
+          {/* 品牌与账号（适配 iOS 顶部安全区） */}
+          <div
+            className="px-4 pb-3 border-b border-[color-mix(in_srgb,var(--c-card-border)_65%,transparent)] flex items-center justify-between gap-2"
+            style={{ paddingTop: isReverseMode ? "12px" : `calc(${topSafeInset} + 12px)` }}
+          >
             <div className="min-w-0">
               <div className="flex items-center gap-2">
                 <span className="w-7 h-7 rounded-lg bg-[#EA4335] text-white flex items-center justify-center shrink-0">
@@ -1726,8 +1912,11 @@ export function MailApp({
             })}
           </div>
 
-          {/* 本地存储配额状态（80封 / 60线索红线） */}
-          <div className="shrink-0 p-3.5 border-t border-[color-mix(in_srgb,var(--c-card-border)_65%,transparent)] space-y-1.5">
+          {/* 本地存储配额状态（80封 / 60线索红线，适配 iOS 底部安全区） */}
+          <div
+            className="shrink-0 px-3.5 pt-3.5 border-t border-[color-mix(in_srgb,var(--c-card-border)_65%,transparent)] space-y-1.5"
+            style={{ paddingBottom: isReverseMode ? "14px" : `calc(${bottomSafeInset} + 14px)` }}
+          >
             <div className="flex items-center justify-between ts-11 text-[var(--c-text-muted)]">
               <span>邮箱配额</span>
               <span>
@@ -1761,13 +1950,15 @@ export function MailApp({
 
   // ── 渲染：撰写新邮件 / 编辑草稿弹层 ──────────────────────────────────────────────
   const renderComposeModal = () => {
-    if (!composeOpen) return null;
+    if (!composeOpen || isReverseMode) return null;
 
     return (
       <div className="absolute inset-0 z-50 bg-[var(--c-page-body-bg)] flex flex-col">
-        {!isCheckPhoneMode ? <div className="page-header-safe-area shrink-0" /> : null}
-        {/* 顶栏 */}
-        <header className="shrink-0 px-3 py-2 flex items-center justify-between border-b border-[color-mix(in_srgb,var(--c-card-border)_65%,transparent)] bg-[var(--c-card)]">
+        {/* 顶栏（适配 iOS 顶部安全区） */}
+        <header
+          className="shrink-0 px-3 pb-2 flex items-center justify-between border-b border-[color-mix(in_srgb,var(--c-card-border)_65%,transparent)] bg-[var(--c-card)]"
+          style={{ paddingTop: `calc(${topSafeInset} + 8px)` }}
+        >
           <div className="flex items-center gap-1.5">
             <button
               type="button"
@@ -1803,8 +1994,11 @@ export function MailApp({
           </div>
         </header>
 
-        {/* 表单内容 */}
-        <div className="flex-1 min-h-0 overflow-y-auto px-4 py-3 space-y-3">
+        {/* 表单内容（适配 iOS 底部安全区） */}
+        <div
+          className="flex-1 min-h-0 overflow-y-auto px-4 pt-3 space-y-3"
+          style={{ paddingBottom: `calc(${bottomSafeInset} + 24px)` }}
+        >
           {/* 发件人 */}
           <div className="flex items-center gap-2 pb-2.5 border-b border-[color-mix(in_srgb,var(--c-card-border)_55%,transparent)] ts-13">
             <span className="text-[var(--c-text-muted)] shrink-0 w-14">发件人</span>
@@ -1944,14 +2138,18 @@ export function MailApp({
 
   // ── 渲染：个人邮箱地址与签名设置弹窗 ───────────────────────────────────────────
   const renderProfileModal = () => {
-    if (!profileModalOpen) return null;
+    if (!profileModalOpen || isReverseMode) return null;
     return (
       <div
-        className="absolute inset-0 z-50 bg-black/45 flex items-center justify-center p-4"
+        className="absolute inset-0 z-50 bg-black/45 flex items-center justify-center px-4"
+        style={{
+          paddingTop: `calc(${topSafeInset} + 16px)`,
+          paddingBottom: `calc(${bottomSafeInset} + 16px)`,
+        }}
         onClick={() => setProfileModalOpen(false)}
       >
         <div
-          className="w-full max-w-[340px] rounded-2xl bg-[var(--c-card)] border border-[var(--c-card-border)] shadow-xl p-4 space-y-3.5"
+          className="w-full max-w-[340px] max-h-full overflow-y-auto rounded-2xl bg-[var(--c-card)] border border-[var(--c-card-border)] shadow-xl p-4 space-y-3.5"
           onClick={e => e.stopPropagation()}
         >
           <div className="flex items-center justify-between">
@@ -2049,23 +2247,23 @@ export function MailApp({
   return (
     <div
       className={
-        isCheckPhoneMode
+        isCheckPhoneMode || isReverseMode
           ? "relative h-full w-full flex flex-col overflow-hidden bg-[var(--c-page-body-bg)] text-[var(--c-text-title)]"
           : "absolute inset-0 z-[100] flex flex-col overflow-hidden bg-[var(--c-page-body-bg)] text-[var(--c-text-title)]"
       }
     >
-      {/* 顶部安全区（仅桌面独立 APP 模式避开手机状态栏与灵动岛） */}
-      {!isCheckPhoneMode ? <div className="page-header-safe-area shrink-0" /> : null}
-
-      {/* 局部 Toast */}
+      {/* 局部 Toast（避开状态栏与灵动岛） */}
       {localToast ? (
-        <div className="fixed top-14 left-1/2 -translate-x-1/2 z-[180] px-4 py-2 rounded-full ts-12 font-semibold text-white bg-black/80 shadow-lg max-w-[88%] truncate pointer-events-none">
+        <div
+          className="absolute left-1/2 -translate-x-1/2 z-[180] px-4 py-2 rounded-full ts-12 font-semibold text-white bg-black/80 shadow-lg max-w-[88%] truncate pointer-events-none"
+          style={{ top: isReverseMode ? "12px" : `calc(${topSafeInset} + 12px)` }}
+        >
           {localToast}
         </div>
       ) : null}
 
       {selectedThread ? renderThreadDetail() : renderThreadList()}
-      {renderDrawer()}
+      {!isReverseMode ? renderDrawer() : null}
       {renderComposeModal()}
       {renderProfileModal()}
     </div>
