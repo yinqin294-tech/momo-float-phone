@@ -292,7 +292,7 @@ function addHoursIso(baseMs: number, hours: number): string {
   return new Date(baseMs + Math.round(hours * 3600_000)).toISOString();
 }
 
-function buildPlannedLogisticsTimeline(params: {
+export function buildPlannedLogisticsTimeline(params: {
   orderId: string;
   createdAt: Date;
   originCity: string;
@@ -304,13 +304,19 @@ function buildPlannedLogisticsTimeline(params: {
   address: ShopAddress;
   weatherLabel: string;
   isExtremeWeather: boolean;
+  /** 可选自定义首条下单节点（如角色代付保留「已下单（角色代付）」） */
+  createdNodeId?: string;
+  createdTitle?: string;
+  createdDetail?: string;
+  /** 历史残缺单自愈时关闭随机丢件/拒收，保证恢复正常物流进度 */
+  disableAutoAnomaly?: boolean;
 }): {
   timeline: ShopLogisticsNode[];
   estimatedDeliveryAt: string;
   plannedAnomaly?: ShopLogisticsAnomaly;
 } {
   const cfg = loadShopConfig().logistics;
-  const tier = cfg.distanceTiers[params.distanceLevel];
+  const tier = cfg.distanceTiers[params.distanceLevel] ?? cfg.distanceTiers[2];
   const baseMs = params.createdAt.getTime();
 
   const activeSale = getActiveShopSale(params.createdAt);
@@ -330,50 +336,52 @@ function buildPlannedLogisticsTimeline(params: {
   let plannedAnomaly: ShopLogisticsAnomaly | undefined;
   let extraDelayHours = 0;
 
-  if (rAnom < cfg.anomalyRates.lost) {
-    const anomAt = addHoursIso(baseMs, Math.max(shipDelayHours + 4, Math.round(totalHours * 0.58)));
-    plannedAnomaly = {
-      id: `anom_${params.orderId}_lost`,
-      kind: "lost",
-      triggeredAt: anomAt,
-      source: "auto",
-      reason: `包裹在「${params.hubCity}」分拣装车后长时间未扫描，疑似遗失`,
-      weatherTag: params.weatherLabel,
-    };
-  } else if (rAnom < cfg.anomalyRates.lost + cfg.anomalyRates.damaged) {
-    const anomAt = addHoursIso(baseMs, Math.max(shipDelayHours + 6, Math.round(totalHours * 0.72)));
-    plannedAnomaly = {
-      id: `anom_${params.orderId}_dmg`,
-      kind: "damaged",
-      triggeredAt: anomAt,
-      source: "auto",
-      reason: `包裹在运输途中外箱受压破损，网点已登记异常，建议查验或申请售后`,
-      weatherTag: params.weatherLabel,
-    };
-  } else if (rAnom < cfg.anomalyRates.lost + cfg.anomalyRates.damaged + cfg.anomalyRates.rejected) {
-    const anomAt = addHoursIso(baseMs, totalHours);
-    plannedAnomaly = {
-      id: `anom_${params.orderId}_rej`,
-      kind: "rejected",
-      triggeredAt: anomAt,
-      source: "auto",
-      reason: `派送时发现外包装异常/收件方拒收，包裹将按原路退回商家`,
-      weatherTag: params.weatherLabel,
-    };
-  } else if (rAnom < cfg.anomalyRates.lost + cfg.anomalyRates.damaged + cfg.anomalyRates.rejected + effectiveDelayRate) {
-    extraDelayHours = seededInt(`ord_delay_h:${params.orderId}`, 12, 36);
-    const anomAt = addHoursIso(baseMs, Math.max(shipDelayHours + 4, Math.round(totalHours * 0.52)));
-    plannedAnomaly = {
-      id: `anom_${params.orderId}_dly`,
-      kind: "delay",
-      triggeredAt: anomAt,
-      source: "auto",
-      reason: params.isExtremeWeather && cfg.enableWeatherEffect
-        ? `受${params.destCity}及沿线${params.weatherLabel}天气影响，干线班车晚点约 ${extraDelayHours} 小时`
-        : `转运中心件量繁忙，发车排队延误约 ${extraDelayHours} 小时`,
-      delayHours: extraDelayHours,
-      weatherTag: params.weatherLabel,
-    };
+  if (!params.disableAutoAnomaly) {
+    if (rAnom < cfg.anomalyRates.lost) {
+      const anomAt = addHoursIso(baseMs, Math.max(shipDelayHours + 4, Math.round(totalHours * 0.58)));
+      plannedAnomaly = {
+        id: `anom_${params.orderId}_lost`,
+        kind: "lost",
+        triggeredAt: anomAt,
+        source: "auto",
+        reason: `包裹在「${params.hubCity}」分拣装车后长时间未扫描，疑似遗失`,
+        weatherTag: params.weatherLabel,
+      };
+    } else if (rAnom < cfg.anomalyRates.lost + cfg.anomalyRates.damaged) {
+      const anomAt = addHoursIso(baseMs, Math.max(shipDelayHours + 6, Math.round(totalHours * 0.72)));
+      plannedAnomaly = {
+        id: `anom_${params.orderId}_dmg`,
+        kind: "damaged",
+        triggeredAt: anomAt,
+        source: "auto",
+        reason: `包裹在运输途中外箱受压破损，网点已登记异常，建议查验或申请售后`,
+        weatherTag: params.weatherLabel,
+      };
+    } else if (rAnom < cfg.anomalyRates.lost + cfg.anomalyRates.damaged + cfg.anomalyRates.rejected) {
+      const anomAt = addHoursIso(baseMs, totalHours);
+      plannedAnomaly = {
+        id: `anom_${params.orderId}_rej`,
+        kind: "rejected",
+        triggeredAt: anomAt,
+        source: "auto",
+        reason: `派送时发现外包装异常/收件方拒收，包裹将按原路退回商家`,
+        weatherTag: params.weatherLabel,
+      };
+    } else if (rAnom < cfg.anomalyRates.lost + cfg.anomalyRates.damaged + cfg.anomalyRates.rejected + effectiveDelayRate) {
+      extraDelayHours = seededInt(`ord_delay_h:${params.orderId}`, 12, 36);
+      const anomAt = addHoursIso(baseMs, Math.max(shipDelayHours + 4, Math.round(totalHours * 0.52)));
+      plannedAnomaly = {
+        id: `anom_${params.orderId}_dly`,
+        kind: "delay",
+        triggeredAt: anomAt,
+        source: "auto",
+        reason: params.isExtremeWeather && cfg.enableWeatherEffect
+          ? `受${params.destCity}及沿线${params.weatherLabel}天气影响，干线班车晚点约 ${extraDelayHours} 小时`
+          : `转运中心件量繁忙，发车排队延误约 ${extraDelayHours} 小时`,
+        delayHours: extraDelayHours,
+        weatherTag: params.weatherLabel,
+      };
+    }
   }
 
   const finalHours = totalHours + extraDelayHours;
@@ -386,12 +394,12 @@ function buildPlannedLogisticsTimeline(params: {
 
   const nodes: ShopLogisticsNode[] = [
     {
-      id: `nd_${params.orderId}_0`,
+      id: params.createdNodeId || `nd_${params.orderId}_0`,
       stage: "created",
       at: params.createdAt.toISOString(),
       city: params.originCity,
-      title: "订单已创建",
-      detail: `商家正在「${params.originCity}」配货打包，等待快递揽收`,
+      title: params.createdTitle || "订单已创建",
+      detail: params.createdDetail || `商家正在「${params.originCity}」配货打包，等待快递揽收`,
     },
     {
       id: `nd_${params.orderId}_1`,
@@ -501,6 +509,63 @@ function buildPlannedLogisticsTimeline(params: {
   });
 
   return { timeline: nodes, estimatedDeliveryAt: tArrive, plannedAnomaly };
+}
+
+/** 统一订单物流规划入口（供正常下单、反查角色代付、存量卡死单自愈复用） */
+export function buildOrderLogisticsPlan(params: {
+  orderId: string;
+  createdAt: Date;
+  shipFromCityId: string;
+  shipFromCityName: string;
+  address: ShopAddress;
+  recipientCharacterId?: string;
+  createdNodeId?: string;
+  createdTitle?: string;
+  createdDetail?: string;
+  disableAutoAnomaly?: boolean;
+}): {
+  distanceLevel: ShopDistanceLevel;
+  originCityName: string;
+  destCityName: string;
+  hubCityName: string;
+  weatherLabel: string;
+  isExtremeWeather: boolean;
+  timeline: ShopLogisticsNode[];
+  estimatedDeliveryAt: string;
+  plannedAnomaly?: ShopLogisticsAnomaly;
+} {
+  const dist = computeDeliveryDistanceLevel({
+    shipFromCityId: params.shipFromCityId,
+    shipFromCityName: params.shipFromCityName,
+    destAddress: params.address,
+  });
+  const weather = getLogisticsWeatherForCity(dist.destCityName, formatIsoDate(params.createdAt));
+  const planned = buildPlannedLogisticsTimeline({
+    orderId: params.orderId,
+    createdAt: params.createdAt,
+    originCity: dist.originCityName,
+    destCity: dist.destCityName,
+    hubCity: dist.hubCityName,
+    destPlaceName: params.address.placeName || "默认收货地址",
+    distanceLevel: dist.level,
+    recipientCharacterId: params.recipientCharacterId,
+    address: params.address,
+    weatherLabel: weather.label,
+    isExtremeWeather: weather.isExtreme,
+    createdNodeId: params.createdNodeId,
+    createdTitle: params.createdTitle,
+    createdDetail: params.createdDetail,
+    disableAutoAnomaly: params.disableAutoAnomaly,
+  });
+  return {
+    distanceLevel: dist.level,
+    originCityName: dist.originCityName,
+    destCityName: dist.destCityName,
+    hubCityName: dist.hubCityName,
+    weatherLabel: weather.label,
+    isExtremeWeather: weather.isExtreme,
+    ...planned,
+  };
 }
 
 // ── 4. 查手机短信静默写入（同事件同日只一条，总量封顶） ─────────────────────────────
@@ -639,6 +704,11 @@ export type PlaceShopOrderInput = {
   isGift?: boolean;
   giftNote?: string;
   clearCartKeys?: string[];
+  /** 可选订单来源与日程联动硬去重元数据（在扣款前即做原子校验并直接落盘） */
+  orderSource?: ShopOrder["orderSource"];
+  sourceScheduleEventId?: string;
+  linkedScheduleItemId?: string;
+  purchasedByProxyName?: string;
 };
 
 export async function placeShopOrder(
@@ -648,6 +718,21 @@ export async function placeShopOrder(
     return { ok: false, error: "请选择要购买的商品。" };
   }
   const buyerAccountId = input.buyerAccountId || USER_ACCOUNT_ID;
+
+  // 0. 日程联动网购硬幂等去重校验：同一 sourceScheduleEventId / linkedScheduleItemId 绝不重复扣款下单
+  const cleanSourceSchedId = input.sourceScheduleEventId?.trim();
+  const cleanLinkedSchedId = input.linkedScheduleItemId?.trim();
+  if (cleanSourceSchedId || cleanLinkedSchedId) {
+    const existingData = loadShopAccountData(buyerAccountId);
+    const duplicate = existingData.orders.find(
+      o =>
+        (cleanSourceSchedId && o.sourceScheduleEventId === cleanSourceSchedId) ||
+        (cleanLinkedSchedId && o.linkedScheduleItemId === cleanLinkedSchedId),
+    );
+    if (duplicate) {
+      return { ok: false, order: duplicate, error: "该日程事件已生成过网购订单，已跳过重复下单。" };
+    }
+  }
 
   // 1. 预校验缓存库存（防止超卖）
   const cache = loadShopCache();
@@ -823,6 +908,10 @@ export async function placeShopOrder(
     anomaly: planned.plannedAnomaly,
     isGift: input.isGift,
     giftNote: input.giftNote,
+    ...(input.orderSource ? { orderSource: input.orderSource } : {}),
+    ...(cleanSourceSchedId ? { sourceScheduleEventId: cleanSourceSchedId } : {}),
+    ...(cleanLinkedSchedId ? { linkedScheduleItemId: cleanLinkedSchedId } : {}),
+    ...(input.purchasedByProxyName ? { purchasedByProxyName: input.purchasedByProxyName } : {}),
     notifiedStages: [],
     createdAt: now.toISOString(),
     updatedAt: now.toISOString(),
@@ -907,19 +996,84 @@ export function getVisibleLogisticsNodes(order: ShopOrder, nowMs: number = Date.
   });
 }
 
+/**
+ * 存量卡死订单自动自愈：
+ * 针对历史遗留（含反查手机角色代付）仅有 1 条「已下单」物流节点、且仍停留在「待发货」的订单，
+ * 当下单时间已超过发货间隔时，按原下单时间补全缺失的惰性物流时间线（保留首节点文案），随后交由状态机同步推进状态。
+ */
+export function healStuckPendingShipOrder(order: ShopOrder, now: Date = new Date()): { order: ShopOrder; healed: boolean } {
+  if (order.status !== "pending_ship") return { order, healed: false };
+  const rawTimeline = Array.isArray(order.timeline) ? order.timeline : [];
+  if (rawTimeline.length > 1) return { order, healed: false };
+
+  const existingFirst = rawTimeline[0];
+  const createdIso = order.createdAt || existingFirst?.at || "";
+  const createdMs = Date.parse(createdIso);
+  if (!Number.isFinite(createdMs)) return { order, healed: false };
+
+  const createdAt = new Date(createdMs);
+  const shipFromCityName = order.shipFromCityName || order.items[0]?.shipFromCityName || existingFirst?.city || "本地仓";
+  const shipFromCityId = order.shipFromCityId || order.items[0]?.shipFromCityId || "";
+
+  const planned = buildOrderLogisticsPlan({
+    orderId: order.id,
+    createdAt,
+    shipFromCityId,
+    shipFromCityName,
+    address: order.address,
+    recipientCharacterId: order.recipientCharacterId,
+    createdNodeId: existingFirst?.id,
+    createdTitle: existingFirst?.title,
+    createdDetail: existingFirst?.detail,
+    disableAutoAnomaly: true,
+  });
+
+  const pickedNode = planned.timeline.find(n => n.stage === "picked");
+  const shipAtMs = pickedNode ? Date.parse(pickedNode.at) : (createdMs + 3600_000);
+  if (!Number.isFinite(shipAtMs) || now.getTime() < shipAtMs) {
+    return { order, healed: false };
+  }
+
+  const firstNode: ShopLogisticsNode = existingFirst
+    ? {
+        ...existingFirst,
+        stage: existingFirst.stage || "created",
+        at: existingFirst.at || createdAt.toISOString(),
+        city: existingFirst.city || planned.originCityName,
+      }
+    : planned.timeline[0];
+
+  const repairedTimeline: ShopLogisticsNode[] = [firstNode, ...planned.timeline.slice(1)];
+
+  return {
+    order: {
+      ...order,
+      shipFromCityName: order.shipFromCityName || planned.originCityName,
+      distanceLevel: planned.distanceLevel,
+      weatherTag: order.weatherTag || planned.weatherLabel,
+      timeline: repairedTimeline,
+      estimatedDeliveryAt: planned.estimatedDeliveryAt,
+    },
+    healed: true,
+  };
+}
+
 function advanceSingleOrderLazily(order: ShopOrder, now: Date): { order: ShopOrder; changed: boolean } {
   // 终态或售后中不自动覆盖
   if (["completed", "canceled", "refunded", "refunding", "returning"].includes(order.status)) {
     return { order, changed: false };
   }
 
+  const healedRes = healStuckPendingShipOrder(order, now);
+  const workingOrder = healedRes.order;
+
   const nowMs = now.getTime();
   const cfg = loadShopConfig().logistics;
-  const visible = getVisibleLogisticsNodes(order, nowMs);
-  if (visible.length === 0) return { order, changed: false };
+  const visible = getVisibleLogisticsNodes(workingOrder, nowMs);
+  if (visible.length === 0) return { order: workingOrder, changed: healedRes.healed };
 
-  let next = { ...order, notifiedStages: [...(order.notifiedStages ?? [])] };
-  let changed = false;
+  let next = { ...workingOrder, notifiedStages: [...(workingOrder.notifiedStages ?? [])] };
+  let changed = healedRes.healed;
   const itemName = order.items[0]?.productName?.slice(0, 14) || "包裹";
   const targetCharId = order.recipientCharacterId
     ?? (parseAccountId(order.buyerAccountId).kind === "character" ? parseAccountId(order.buyerAccountId).characterId : undefined);
@@ -1013,7 +1167,7 @@ function advanceSingleOrderLazily(order: ShopOrder, now: Date): { order: ShopOrd
       characterId: targetCharId,
       eventDedupKey: `ship:${order.id}`,
       senderName: "星速快递",
-      text: `【发货提醒】您在「${order.storeName}」的「${itemName}」已从${order.shipFromCityName}发出，预计 ${order.estimatedDeliveryAt.slice(5, 10)} 送达。`,
+      text: `【发货提醒】您在「${next.storeName}」的「${itemName}」已从${next.shipFromCityName}发出，预计 ${next.estimatedDeliveryAt.slice(5, 10)} 送达。`,
     });
   }
 
@@ -1181,6 +1335,16 @@ export function reconcileShopOrdersLazily(accountId: string = USER_ACCOUNT_ID, n
     }
   }
   return updatedOrders;
+}
+
+/** 读取并惰性刷新单笔订单（打开订单详情时可直接触发存量卡死单自愈与状态同步） */
+export function reconcileSingleShopOrderLazily(
+  orderId: string,
+  accountId: string = USER_ACCOUNT_ID,
+  now: Date = new Date(),
+): ShopOrder | null {
+  const orders = reconcileShopOrdersLazily(accountId, now);
+  return orders.find(o => o.id === orderId) ?? null;
 }
 
 // ── 7. 确认收货、发货前取消、异常手动/AI触发与丢件补发 ─────────────────────────────

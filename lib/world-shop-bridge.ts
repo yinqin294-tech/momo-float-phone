@@ -90,7 +90,7 @@ export function collectShoppingScheduleHintsForCharacter(
 
     const activeSale = getActiveShopSale(now);
     if (activeSale) {
-      hints.push(`正值「${activeSale.name}」大促期，可在空档安排「大促囤货」或线上采买`);
+      hints.push(`正值「${activeSale.name}」大促期，可在空档安排「大促囤货」或线上网购下单`);
     }
 
     const hour = now.getHours();
@@ -118,8 +118,12 @@ export function initWorldShopBridge(): () => void {
 
   unsubscribeShopBus = subscribeWorldEvents(event => {
     if (event.source !== "schedule" || !event.actorId) return;
+    // 跳过自身产出的网购/取快递世界事件，防止回环触发
+    if (event.type === "online_shopping" || event.type === "parcel_pickup" || event.type === "parcel_arrived") return;
     const text = `${event.type} ${event.summary}`;
-    if (!/逛街|商场|购物|囤货|采买|买|取快递|快递|驿站/.test(text)) return;
+    // 仅明确线上网购/快递下单或取快递事件才触发购物同步，避免线下逛街/日常含「买」字动作反复触发
+    if (/(?:外卖|美团|饿了么|点餐|打车|叫车|订票|购票|订酒店)/.test(text)) return;
+    if (!/(?:网购|网上买|网上购|线上买|线上购|线上采购|线上补货|网上下单|线上下单|快递下单|商城下单|下单买|下单购|淘宝|天猫|京东|拼多多|得物|星选商城|网店|大促囤货|取快递|拿快递|收快递|去驿站|取包裹|领快递)/.test(text)) return;
 
     const charId = event.actorId;
     // 突发事件触发购物开关：关闭后突发事件不自动联动购物下单

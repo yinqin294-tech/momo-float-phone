@@ -41,6 +41,7 @@ import { USER_ACCOUNT_ID } from "@/lib/account-types";
 import { resolveEffectiveUserAccountId } from "@/lib/account-storage";
 import { ACTIVE_USER_UPDATED_EVENT, getActiveChatActor } from "@/lib/chat-scope-storage";
 import { fetchShopCatalogForQuery } from "@/lib/shop-catalog-engine";
+import { reconcileShopOrdersLazily } from "@/lib/shop-order-engine";
 import {
   ensureSaleCouponsAndEventsForAccount,
   loadCurrentFlashSaleItems,
@@ -293,8 +294,9 @@ export function ShoppingApp({
   }, [reverseInspection?.controlledTab, reverseInspection?.focusedOrderId]);
 
   useEffect(() => {
-    // 惰性检查大促状态、发放大促券并清理过期券（零轮询）
+    // 惰性检查大促状态、发放大促券并清理过期券，同时刷新订单与自愈存量卡死单（零轮询）
     ensureSaleCouponsAndEventsForAccount(activeShopAccountId);
+    reconcileShopOrdersLazily(activeShopAccountId);
     setVersion(v => v + 1);
     const onUpdated = () => setVersion(v => v + 1);
     window.addEventListener(SHOP_UPDATED_EVENT, onUpdated);

@@ -410,7 +410,9 @@ export type ShopOrder = {
   purchasedByProxyName?: string;
   /** 阶段 C：消费来源（normal=常规下单, habit=阶层习惯, schedule=日程联动, chat_proposal=聊天AI提议, pay_for_me=代付） */
   orderSource?: "normal" | "habit" | "schedule" | "chat_proposal" | "pay_for_me";
-  /** 阶段 C：关联的日程条目 ID（防重复提取） */
+  /** 阶段 C：日程联动网购稳定硬去重键（sched:<characterId>:<date>:<itemId>） */
+  sourceScheduleEventId?: string;
+  /** 阶段 C：关联的日程条目 ID（防重复提取，兼容历史数据） */
   linkedScheduleItemId?: string;
   /** 丢件补发关联的上一单 ID */
   reshippedFromOrderId?: string;
@@ -592,7 +594,7 @@ export type ShopAccountData = {
   payForMeRequests: ShopPayForMeRequest[];
   /** 阶段 C：角色最近习惯性消费日期 YYYY-MM-DD（防同日重复生成） */
   lastHabitShopDate?: string;
-  /** 阶段 C：已同步过的日程条目 ID 列表（防重复提取，保留最近 40 条） */
+  /** 阶段 C：已同步过的日程事件去重键列表（防重复提取，保留最近 120 条） */
   syncedScheduleIds?: string[];
   /** 阶段 D：优惠券（上限 30 张，过期自动清理） */
   coupons: ShopCoupon[];

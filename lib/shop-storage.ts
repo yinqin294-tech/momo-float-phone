@@ -1505,7 +1505,9 @@ function compactShopAccountData(data: ShopAccountData): ShopAccountData {
     recentEvents: Array.isArray(data.recentEvents) ? data.recentEvents.slice(0, 6) : [],
     browsingHistory: Array.isArray(data.browsingHistory) ? data.browsingHistory.slice(0, SHOP_MAX_CHAR_BROWSING) : [],
     payForMeRequests: Array.isArray(data.payForMeRequests) ? data.payForMeRequests.slice(0, SHOP_MAX_PAY_FOR_ME) : [],
-    syncedScheduleIds: Array.isArray(data.syncedScheduleIds) ? data.syncedScheduleIds.slice(-40) : [],
+    syncedScheduleIds: Array.isArray(data.syncedScheduleIds)
+      ? Array.from(new Set(data.syncedScheduleIds.filter((id): id is string => typeof id === "string" && id.trim().length > 0))).slice(-120)
+      : [],
     coupons: Array.isArray(data.coupons)
       ? (data.coupons as ShopCoupon[])
           .filter(c => c && typeof c.id === "string" && c.status !== "expired" && c.expiresDate >= formatIsoDate(new Date()))

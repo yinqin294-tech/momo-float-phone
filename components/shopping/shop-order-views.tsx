@@ -179,7 +179,11 @@ export function ShopOrderViews({
 
   useEffect(() => {
     onOrderDetailOpenChange?.(selectedOrderId);
-  }, [selectedOrderId, onOrderDetailOpenChange]);
+    if (selectedOrderId) {
+      reconcileShopOrdersLazily(accountId);
+      setVersion(v => v + 1);
+    }
+  }, [selectedOrderId, accountId, onOrderDetailOpenChange]);
 
   // 惰性刷新订单（绝不使用 setInterval 轮询）
   useEffect(() => {
@@ -629,7 +633,9 @@ export function ShopOrderViews({
                   <span>
                     {activeOrder.payment.kind === "subcard"
                       ? `副卡支付：${activeOrder.payment.subCardLabel || "副卡"}（退款退回主账户）`
-                      : "本人账户现金支付（分类 shop）"}
+                      : activeOrder.orderSource === "pay_for_me" && activeOrder.payment.payerAccountId !== activeOrder.buyerAccountId
+                        ? `${activeOrder.giftFromName || "角色"}代付（原路退款退回代付方账户）`
+                        : "本人账户现金支付（分类 shop）"}
                   </span>
                 </div>
                 <div style={{ display: "flex", alignItems: "center", gap: "5px", fontSize: "11.5px", color: "#71717a" }}>

@@ -6,8 +6,15 @@ import { loadCharacters } from "./character-storage";
 import { kvGet, kvKeysWithPrefix, kvUpdatePersisted } from "./kv-db";
 import { loadShoppingState, SHOPPING_STATE_UPDATED_EVENT } from "./shopping-storage";
 import type { ShoppingOrder, ShoppingState } from "./shopping-types";
-import { loadShopAccountData, loadShopCache, saveShopAccountData } from "./shop-storage";
-import { ensureShopAddresses, ORDER_STATUS_LABELS } from "./shop-order-engine";
+import { loadShopAccountData, loadShopCache, makeCityId, saveShopAccountData } from "./shop-storage";
+import { ensureShopCityRegistered } from "./shop-geo-engine";
+import {
+  buildOrderLogisticsPlan,
+  ensureShopAddresses,
+  getVisibleLogisticsNodes,
+  ORDER_STATUS_LABELS,
+  reconcileShopOrdersLazily,
+} from "./shop-order-engine";
 import { ensureAccountInitialized } from "./account-profile-engine";
 import { pay, settleAccountLazily } from "./account-settlement";
 import { emitAccountNotice, formatCnyInt, getDefaultBoundUserIdForAccountAlias, resolveEffectiveUserAccountId, toPositiveInt } from "./account-storage";
@@ -497,6 +504,8 @@ export function loadReverseCharacterFundsSummary(characterId: string, characterN
 /** 按被查会话里的用户（scope.identityId）读取购物页数据，不依赖当前全局操作用户。 */
 export function loadReverseShoppingViewForScope(scope: ReverseScope): ReverseShoppingView {
   const shopAccountId = resolveReverseUserAccountId(scope);
+  // 读取订单前先惰性推进物流并自愈存量卡死订单
+  reconcileShopOrdersLazily(shopAccountId);
   const newShop = loadShopAccountData(shopAccountId);
   const shopCache = loadShopCache();
   const favorites: ReverseShoppingFavoriteViewItem[] = newShop.favoriteProductIds
@@ -545,7 +554,7 @@ export function loadReverseShoppingViewForScope(scope: ReverseScope): ReverseSho
           tagLabel: "订单",
           tone: "ivory",
         })),
-        shippingTimeline: [],
+        shippingTimeline: getVisibleLogisticsNodes(ord),
       })),
       favorites,
     };
@@ -953,73 +962,126 @@ export async function payReverseCart(character: Character, scope: ReverseScope, 
     }
     const now = new Date();
     const nowIso = now.toISOString();
-    const orderItems: ShopOrderItem[] = pending?.shopOrderV2?.items ?? matchedV2Cart.map(ci => ({
-      productId: ci.productId,
-      skuId: ci.skuId,
-      storeId: ci.storeId,
-      storeName: ci.storeName,
-      categoryId: ci.categoryId,
-      productName: ci.productName,
-      skuName: ci.skuName,
-      icon: ci.icon || "🛍️",
-      toneIdx: ci.toneIdx,
-      unitPrice: Math.max(1, Math.round(ci.currentUnitPrice)),
-      quantity: Math.max(1, Math.round(ci.quantity)),
-      shipFromCityId: "city_default",
-      shipFromCityName: ci.shipFromCityName || "本地仓",
-    }));
+    const orderItems: ShopOrderItem[] = pending?.shopOrderV2?.items ?? matchedV2Cart.map(ci => {
+      const shipCityName = ci.shipFromCityName || "本地仓";
+      return {
+        productId: ci.productId,
+        skuId: ci.skuId,
+        storeId: ci.storeId,
+        storeName: ci.storeName,
+        categoryId: ci.categoryId,
+        productName: ci.productName,
+        skuName: ci.skuName,
+        icon: ci.icon || "🛍️",
+        toneIdx: ci.toneIdx,
+        unitPrice: Math.max(1, Math.round(ci.currentUnitPrice)),
+        quantity: Math.max(1, Math.round(ci.quantity)),
+        shipFromCityId: makeCityId(shipCityName),
+        shipFromCityName: shipCityName,
+      };
+    });
     const amount = pending?.amount ?? orderItems.reduce((sum, item) => sum + item.unitPrice * item.quantity, 0);
     const addresses = ensureShopAddresses(shopAccountId);
     const defaultAddress = addresses.find(a => a.isDefault) ?? addresses[0] ?? {
       id: `addr_${operationId}`,
       recipientKind: "user" as const,
       recipientName: scope.userName || "用户",
-      cityId: "city_default",
+      cityId: makeCityId("本地"),
       cityName: "本地",
       placeName: "默认收货地址",
       isDefault: true,
     };
+    const shipFromCityName = orderItems[0]?.shipFromCityName || "本地仓";
+    const shipFromCityId = orderItems[0]?.shipFromCityId && orderItems[0].shipFromCityId !== "city_default"
+      ? orderItems[0].shipFromCityId
+      : makeCityId(shipFromCityName);
+    try {
+      await ensureShopCityRegistered(defaultAddress.cityName);
+      await ensureShopCityRegistered(shipFromCityName);
+    } catch {
+      // 城市登记失败不影响代付主流程，走本地距离兜底
+    }
     const ownerUserId = scope.identityId ? makeUserEntityId(scope.identityId) : undefined;
     const charEntityId = makeCharEntityId(character.id);
     const summary = orderItems.map(item => item.productName).join("、");
-    const v2Order: ShopOrder = pending?.shopOrderV2 ?? {
-      id: operationId,
-      buyerAccountId: shopAccountId,
-      ...(ownerUserId ? { ownerUserId, recipientEntityId: ownerUserId } : {}),
-      participantIds: dedupeEntityIds([ownerUserId, charEntityId]),
-      storeId: orderItems[0]?.storeId || "reverse_pay_store",
-      storeName: orderItems.length > 1 ? "多店合并订单" : (orderItems[0]?.storeName || "角色代付"),
-      items: orderItems,
-      goodsAmount: amount,
-      shippingFee: 0,
-      discountAmount: 0,
-      paidAmount: amount,
-      address: defaultAddress,
-      payment: {
-        kind: "self",
-        payerAccountId: getCharAccountId(character.id),
-      },
-      shipFromCityId: orderItems[0]?.shipFromCityId || "city_default",
-      shipFromCityName: orderItems[0]?.shipFromCityName || "本地仓",
-      distanceLevel: 1,
-      status: "pending_ship",
-      timeline: [
-        {
-          id: `${operationId}:created`,
-          stage: "created",
-          at: nowIso,
-          city: orderItems[0]?.shipFromCityName || "本地仓",
-          title: "已下单（角色代付）",
-          detail: `${character.name}查岗时替${scope.userName}买单，等待商家发货`,
+    const createdTitle = "已下单（角色代付）";
+    const createdDetail = `${character.name}查岗时替${scope.userName}买单，等待商家发货`;
+
+    let v2Order: ShopOrder;
+    if (pending?.shopOrderV2) {
+      const prevOrd = pending.shopOrderV2;
+      if (Array.isArray(prevOrd.timeline) && prevOrd.timeline.length > 1) {
+        v2Order = prevOrd;
+      } else {
+        const prevCreatedMs = Date.parse(prevOrd.createdAt || prevOrd.timeline?.[0]?.at || "");
+        const prevCreatedAt = Number.isFinite(prevCreatedMs) ? new Date(prevCreatedMs) : now;
+        const firstNode = prevOrd.timeline?.[0];
+        const planned = buildOrderLogisticsPlan({
+          orderId: prevOrd.id || operationId,
+          createdAt: prevCreatedAt,
+          shipFromCityId: prevOrd.shipFromCityId || shipFromCityId,
+          shipFromCityName: prevOrd.shipFromCityName || shipFromCityName,
+          address: prevOrd.address || defaultAddress,
+          createdNodeId: firstNode?.id || `${operationId}:created`,
+          createdTitle: firstNode?.title || createdTitle,
+          createdDetail: firstNode?.detail || createdDetail,
+        });
+        v2Order = {
+          ...prevOrd,
+          shipFromCityId: prevOrd.shipFromCityId || shipFromCityId,
+          shipFromCityName: planned.originCityName,
+          distanceLevel: planned.distanceLevel,
+          weatherTag: prevOrd.weatherTag || planned.weatherLabel,
+          timeline: planned.timeline,
+          estimatedDeliveryAt: planned.estimatedDeliveryAt,
+          anomaly: prevOrd.anomaly ?? planned.plannedAnomaly,
+          notifiedStages: prevOrd.notifiedStages ?? [],
+        };
+      }
+    } else {
+      const planned = buildOrderLogisticsPlan({
+        orderId: operationId,
+        createdAt: now,
+        shipFromCityId,
+        shipFromCityName,
+        address: defaultAddress,
+        createdNodeId: `${operationId}:created`,
+        createdTitle,
+        createdDetail,
+      });
+      v2Order = {
+        id: operationId,
+        buyerAccountId: shopAccountId,
+        ...(ownerUserId ? { ownerUserId, recipientEntityId: ownerUserId } : {}),
+        participantIds: dedupeEntityIds([ownerUserId, charEntityId]),
+        storeId: orderItems[0]?.storeId || "reverse_pay_store",
+        storeName: orderItems.length > 1 ? "多店合并订单" : (orderItems[0]?.storeName || "角色代付"),
+        items: orderItems,
+        goodsAmount: amount,
+        shippingFee: 0,
+        discountAmount: 0,
+        paidAmount: amount,
+        address: defaultAddress,
+        payment: {
+          kind: "self",
+          payerAccountId: getCharAccountId(character.id),
         },
-      ],
-      estimatedDeliveryAt: new Date(now.getTime() + 48 * 3600_000).toISOString(),
-      giftNote: `${character.name}查岗时替你买单`,
-      giftFromName: character.name,
-      orderSource: "pay_for_me",
-      createdAt: nowIso,
-      updatedAt: nowIso,
-    };
+        shipFromCityId,
+        shipFromCityName: planned.originCityName,
+        distanceLevel: planned.distanceLevel,
+        weatherTag: planned.weatherLabel,
+        status: "pending_ship",
+        timeline: planned.timeline,
+        estimatedDeliveryAt: planned.estimatedDeliveryAt,
+        anomaly: planned.plannedAnomaly,
+        giftNote: `${character.name}查岗时替你买单`,
+        giftFromName: character.name,
+        orderSource: "pay_for_me",
+        notifiedStages: [],
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+    }
     const intent = await paymentIntent({
       id: operationId,
       characterId: character.id,
@@ -1099,10 +1161,37 @@ async function settlePayment(intent: PaymentIntent, startDebit: boolean) {
     const currentShop = loadShopAccountData(intent.shopAccountId);
     if (!currentShop.orders.some(ord => ord.id === intent.id)) {
       const removeSet = new Set(intent.itemIds ?? []);
+      let orderToSave = intent.shopOrderV2;
+      // 兜底：若崩溃恢复的旧 intent 仅含单条下单节点，入库前补齐完整惰性物流时间线
+      if (!Array.isArray(orderToSave.timeline) || orderToSave.timeline.length <= 1) {
+        const createdMs = Date.parse(orderToSave.createdAt || orderToSave.timeline?.[0]?.at || "");
+        const createdAt = Number.isFinite(createdMs) ? new Date(createdMs) : new Date();
+        const firstNode = orderToSave.timeline?.[0];
+        const planned = buildOrderLogisticsPlan({
+          orderId: orderToSave.id,
+          createdAt,
+          shipFromCityId: orderToSave.shipFromCityId || makeCityId(orderToSave.shipFromCityName || "本地仓"),
+          shipFromCityName: orderToSave.shipFromCityName || "本地仓",
+          address: orderToSave.address,
+          createdNodeId: firstNode?.id || `${orderToSave.id}:created`,
+          createdTitle: firstNode?.title || "已下单（角色代付）",
+          createdDetail: firstNode?.detail || `${intent.characterName}查岗时替${intent.scope.userName}买单，等待商家发货`,
+        });
+        orderToSave = {
+          ...orderToSave,
+          shipFromCityName: planned.originCityName,
+          distanceLevel: planned.distanceLevel,
+          weatherTag: orderToSave.weatherTag || planned.weatherLabel,
+          timeline: planned.timeline,
+          estimatedDeliveryAt: planned.estimatedDeliveryAt,
+          anomaly: orderToSave.anomaly ?? planned.plannedAnomaly,
+          notifiedStages: orderToSave.notifiedStages ?? [],
+        };
+      }
       saveShopAccountData(
         {
           ...currentShop,
-          orders: [intent.shopOrderV2, ...currentShop.orders],
+          orders: [orderToSave, ...currentShop.orders],
           cart: currentShop.cart.filter(ci => !removeSet.has(ci.key)),
         },
         { immediate: true },

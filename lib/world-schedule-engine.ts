@@ -1180,6 +1180,7 @@ function commitValidatedTimelineBlocks(params: {
         : undefined,
       source: params.eventSource ?? "schedule",
       timestamp: entry.timestamp,
+      dedupeKey: `sched_tag:${params.characterId}:${entry.tag.type}:${entry.timestamp}`,
     });
   }
 
