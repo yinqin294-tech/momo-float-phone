@@ -354,6 +354,7 @@ const PRIMARY_DATA_MODULES: DataModuleDefinition[] = [
     variant: "teal",
     large: true,
     sources: [
+      { type: "indexeddb", dbName: "AiPhoneNovelDB", label: "同人文与小说库" },
       { type: "indexeddb", dbName: "reading-db", label: "阅读书架与章节" },
       { type: "indexeddb", dbName: "reading-raw-files", label: "阅读原始文件" },
       { type: "indexeddb", dbName: "reading-appearance-assets", label: "阅读外观素材" },
@@ -373,6 +374,7 @@ const PRIMARY_DATA_MODULES: DataModuleDefinition[] = [
           "ai_phone_diary_entry_timer_settings_v1",
           "ai_phone_diary_entry_font_asset_v1",
           "ai_phone_diary_entry_font_scale_v1",
+          "ai_phone_novel_config_v1",
           "ai_phone_reading_interaction_config_v1",
           "ai_phone_reading_appearance_v1",
           "ai_phone_menstrual_config_v1",

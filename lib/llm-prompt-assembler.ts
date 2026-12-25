@@ -124,6 +124,12 @@ export interface AssemblerInput {
     chapterTitle?: string;
     chapterContent?: string;
     annotationHistory?: string;
+    novelContext?: string;
+    novelCastRoster?: string;
+    novelOutline?: string;
+    novelMemoryWindow?: string;
+    novelRecentChapters?: string;
+    novelDirective?: string;
     noteWallContext?: string;
     diaryEntryContext?: string;
     xiaohongshuFeedContext?: string;
@@ -755,6 +761,12 @@ export function assemblePromptPayload(input: AssemblerInput): LLMMessage[] {
         engine.chapterTitle = input.chapterTitle ?? "";
         engine.chapterContent = input.chapterContent ?? "";
         engine.annotationHistory = input.annotationHistory ?? "";
+        engine.novelContext = input.novelContext ?? "";
+        engine.novelCastRoster = input.novelCastRoster ?? "";
+        engine.novelOutline = input.novelOutline ?? "";
+        engine.novelMemoryWindow = input.novelMemoryWindow ?? "";
+        engine.novelRecentChapters = input.novelRecentChapters ?? "";
+        engine.novelDirective = input.novelDirective ?? "";
         engine.noteWallContext = input.noteWallContext ?? "";
         engine.diaryEntryContext = input.diaryEntryContext ?? "";
         engine.xiaohongshuFeedContext = input.xiaohongshuFeedContext ?? "";

@@ -197,6 +197,10 @@ function patchMissingBuiltinAccountEntries(existing: PresetConfig): { preset: Pr
         { id: "mail_reply_format", afterId: "mail_common_instruction" },
         { id: "mail_blacklist_reachout", afterId: "mail_reply_format" },
         { id: "mail_proxy_reply", afterId: "mail_blacklist_reachout" },
+        { id: "reading_novel_discover", afterId: "reading_discuss" },
+        { id: "reading_novel_outline", afterId: "reading_novel_discover" },
+        { id: "reading_novel_chapter", afterId: "reading_novel_outline" },
+        { id: "reading_novel_comment_reply", afterId: "reading_novel_chapter" },
     ];
     let nextPrompts = [...(existing.prompts ?? [])];
     let nextOrder = [...(existing.prompt_order ?? [])];

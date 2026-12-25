@@ -72,6 +72,12 @@ export class MacroEngine {
     chapterTitle: string = "";
     chapterContent: string = "";
     annotationHistory: string = "";
+    novelContext: string = "";
+    novelCastRoster: string = "";
+    novelOutline: string = "";
+    novelMemoryWindow: string = "";
+    novelRecentChapters: string = "";
+    novelDirective: string = "";
     noteWallContext: string = "";
     diaryEntryContext: string = "";
     xiaohongshuFeedContext: string = "";
@@ -211,6 +217,12 @@ export class MacroEngine {
         if (body === "chapterTitle") return this.chapterTitle || "\x00TRIM\x00";
         if (body === "chapterContent") return this.chapterContent || "\x00TRIM\x00";
         if (body === "annotationHistory") return this.annotationHistory || "\x00TRIM\x00";
+        if (body === "novelContext") return this.novelContext || "\x00TRIM\x00";
+        if (body === "novelCastRoster") return this.novelCastRoster || "\x00TRIM\x00";
+        if (body === "novelOutline") return this.novelOutline || "（暂无大纲）";
+        if (body === "novelMemoryWindow") return this.novelMemoryWindow || "（暂无折叠摘要）";
+        if (body === "novelRecentChapters") return this.novelRecentChapters || "（暂无前文）";
+        if (body === "novelDirective") return this.novelDirective || "\x00TRIM\x00";
         if (body === "noteWallContext") return this.noteWallContext || "暂无便签";
         if (body === "diaryEntryContext") return this.diaryEntryContext || "暂无日记";
         if (body === "xiaohongshuFeedContext") return this.xiaohongshuFeedContext || "暂无小红书笔记";
