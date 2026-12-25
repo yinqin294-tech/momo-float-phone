@@ -26,6 +26,7 @@ import {
 import {
   DEFAULT_NOVEL_USER_CONFIG,
   type NovelBook,
+  type NovelChapter,
   type NovelUiTheme,
   type NovelUserConfig,
 } from "@/lib/novel-types";
@@ -34,6 +35,7 @@ import { ReadingViewer } from "./reading-viewer";
 import { NovelDiscoverPage, type ReadingHomeTab } from "./novel-discover-page";
 import { NovelDetailPage } from "./novel-detail-page";
 import { NovelReaderPage } from "./novel-reader-page";
+import { NovelShareModal } from "./novel-share-modal";
 
 type Props = {
   onClose: () => void;
@@ -59,6 +61,7 @@ export default function ReadingApp({
   const [userConfig, setUserConfig] = useState<NovelUserConfig>(DEFAULT_NOVEL_USER_CONFIG);
   const [novels, setNovels] = useState<NovelBook[]>([]);
   const [viewState, setViewState] = useState<NovelViewState>({ view: "home" });
+  const [sharePayload, setSharePayload] = useState<{ book: NovelBook; chapter?: NovelChapter | null } | null>(null);
 
   // ── 保留旧本地电子书（TXT/EPUB/PDF）状态，零破坏老书 ──
   const [activeLocalBook, setActiveLocalBook] = useState<Book | null>(null);
@@ -352,6 +355,7 @@ export default function ReadingApp({
           onOpenReader={chapterIndex =>
             setViewState({ view: "reader", novel: viewState.novel, chapterIndex })
           }
+          onShareBook={(book, chapter) => setSharePayload({ book, chapter })}
         />
       )}
 
@@ -364,6 +368,17 @@ export default function ReadingApp({
           onUpdateConfig={setUserConfig}
           onBookUpdated={handleBookUpdated}
           onBack={() => setViewState({ view: "detail", novel: viewState.novel })}
+          onShareBook={(book, chapter) => setSharePayload({ book, chapter })}
+        />
+      )}
+
+      {/* 阶段 3 聊天联动：「发给角色一起看」分享弹层 */}
+      {sharePayload && (
+        <NovelShareModal
+          book={sharePayload.book}
+          chapter={sharePayload.chapter}
+          uiTheme={userConfig.uiTheme}
+          onClose={() => setSharePayload(null)}
         />
       )}
     </div>

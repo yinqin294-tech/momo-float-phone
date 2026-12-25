@@ -1120,6 +1120,10 @@ export function DesktopShell({ initialThemeProfile, initialThemeAssets }: Deskto
   const handleMailInitialThreadConsumed = useCallback(() => {
     setMailInitThreadId(null);
   }, []);
+  const [readingLaunchTarget, setReadingLaunchTarget] = useState<{ novelId: string; chapterIndex?: number | null } | null>(null);
+  const handleReadingLaunchConsumed = useCallback(() => {
+    setReadingLaunchTarget(null);
+  }, []);
   const [chatMessageNotice, setChatMessageNotice] = useState<{
     kind?: "chat" | "mail";
     sessionId: string;
@@ -2484,6 +2488,7 @@ html,body{margin:0;padding:0;width:100%;height:100%;background:#121110;color:rgb
     if (builtinIconId === "chat") setChatInitSessionId(null);
     if (builtinIconId === "finance") setFinanceLaunchTarget(null);
     if (builtinIconId === "mail") setMailInitThreadId(null);
+    if (builtinIconId === "reading") setReadingLaunchTarget(null);
     if (builtinIconId === "shopping") {
       setShoppingLaunchTarget(null);
       setShoppingReturnChatSessionId(null);
@@ -2624,6 +2629,17 @@ html,body{margin:0;padding:0;width:100%;height:100%;background:#121110;color:rgb
             accountId: typeof detail.accountId === "string" && detail.accountId.trim() ? detail.accountId.trim() : undefined,
             tab,
           });
+        }
+        if (nextAppId === "reading") {
+          const novelId = typeof detail.novelId === "string" && detail.novelId.trim() ? detail.novelId.trim() : null;
+          if (novelId) {
+            const chapterIndex = typeof detail.chapterIndex === "number" && Number.isFinite(detail.chapterIndex)
+              ? detail.chapterIndex
+              : null;
+            setReadingLaunchTarget({ novelId, chapterIndex });
+          } else {
+            setReadingLaunchTarget(null);
+          }
         }
         if (nextAppId === "shopping") {
           const snapshot = detail.snapshot && typeof detail.snapshot === "object"
@@ -4428,7 +4444,14 @@ html,body{margin:0;padding:0;width:100%;height:100%;background:#121110;color:rgb
     }
 
     if (activeApp === "reading") {
-      return <ReadingApp onClose={() => setActiveApp(null)} />;
+      return (
+        <ReadingApp
+          onClose={() => setActiveApp(null)}
+          initialNovelId={readingLaunchTarget?.novelId ?? null}
+          initialChapterIndex={readingLaunchTarget?.chapterIndex ?? null}
+          onInitialNovelConsumed={handleReadingLaunchConsumed}
+        />
+      );
     }
 
     if (activeApp === "mapmode") {

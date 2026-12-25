@@ -190,6 +190,7 @@ export type ChatMessage = {
         | "xiaohongshu_note_share"
         | "moment_share"
         | "shop_product_share"
+        | "novel_share"
         | "gift"
         | "contact_card"
         | "app_card"
@@ -319,6 +320,7 @@ export type ChatMessage = {
         xiaohongshuTone?: string;
         momentShare?: import("./chat-share").MomentShareSnapshot;
         shopProductShare?: import("./shop-types").ShopProductShareSnapshot;
+        novelShare?: import("./novel-types").NovelShareSnapshot;
         callDuration?: string;    // 通话时长（如 05:23）
         voiceDuration?: number;   // 语音条时长（秒）
         synthesizedFromText?: string; // 语音条当前音频对应的合成文本
@@ -815,6 +817,14 @@ export function getChatMessagePreview(msg: ChatMessage): string {
             return `[商品] ${snap.name}${price}`;
         }
         return "[商品]";
+    }
+    if (msg.mediaType === "novel_share") {
+        const snap = msg.mediaData?.novelShare;
+        if (snap) {
+            const chSuffix = typeof snap.chapterIndex === "number" ? ` · 第${snap.chapterIndex + 1}章` : "";
+            return `[同人分享] 《${snap.title}》${chSuffix}`;
+        }
+        return "[同人分享]";
     }
 
     if (msg.mediaType) return MEDIA_PREVIEW_MAP[msg.mediaType] || `[${msg.mediaType}]`;

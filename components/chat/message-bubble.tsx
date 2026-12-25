@@ -24,7 +24,7 @@ import remarkGfm from "remark-gfm";
 import remarkCjkFriendly from "remark-cjk-friendly";
 import remarkBreaks from "remark-breaks";
 import { createPortal } from "react-dom";
-import { Aperture, Blocks, ChevronRight, FileSignature, MapPin, Maximize2, ReceiptText, ShoppingBag, Smartphone } from "lucide-react";
+import { Aperture, Blocks, BookOpen, ChevronRight, FileSignature, MapPin, Maximize2, ReceiptText, ShoppingBag, Smartphone } from "lucide-react";
 import { getProductSwatch } from "@/lib/shop-storage";
 import type { ShopProductShareSnapshot } from "@/lib/shop-types";
 import { USER_ACCOUNT_ID } from "@/lib/account-types";
@@ -147,6 +147,8 @@ export const MessageBubble = memo(function MessageBubble({ msg, onUpdate, charNa
             return <MomentShareBubble msg={msg} />;
         case "shop_product_share":
             return <ShopProductShareBubble msg={msg} onOpenShopProduct={onOpenShopProduct} />;
+        case "novel_share":
+            return <NovelShareBubble msg={msg} />;
         case "audio":
             return <VoiceMessageBubble msg={msg} characterId={characterId} onUpdate={onUpdate} defaultTranslationExpanded={defaultTranslationExpanded} />;
         case "meeting_invite":
@@ -185,6 +187,7 @@ export const MessageBubble = memo(function MessageBubble({ msg, onUpdate, charNa
         if (prev.msg.mediaData?.imageGenerationError !== next.msg.mediaData?.imageGenerationError) return false;
         if (prev.msg.mediaData?.meetingInviteStatus !== next.msg.mediaData?.meetingInviteStatus) return false;
         if (prev.msg.mediaData?.momentShare !== next.msg.mediaData?.momentShare) return false;
+        if (prev.msg.mediaData?.novelShare !== next.msg.mediaData?.novelShare) return false;
         if (prev.msg.mediaUrl !== next.msg.mediaUrl) return false;
     }
     if (prev.charName !== next.charName) return false;
@@ -3024,6 +3027,69 @@ function ShopProductShareBubble({
                 </span>
                 <span className="chat-shop-product-card-cta">
                     查看详情
+                    <ChevronRight size={12} strokeWidth={2.2} />
+                </span>
+            </div>
+        </button>
+    );
+}
+
+// ── Novel / Fanfic Share Bubble ─────────────────
+
+function NovelShareBubble({ msg }: { msg: ChatMessage }) {
+    const snap = msg.mediaData?.novelShare;
+    if (!snap) return <TextBubble content={msg.content || "[同人分享]"} />;
+
+    const handleOpen = (e: React.MouseEvent<HTMLButtonElement>) => {
+        e.stopPropagation();
+        if (typeof window !== "undefined") {
+            window.dispatchEvent(
+                new CustomEvent("open-app", {
+                    detail: {
+                        appId: "reading",
+                        novelId: snap.novelId,
+                        chapterIndex: typeof snap.chapterIndex === "number" ? snap.chapterIndex : null,
+                    },
+                }),
+            );
+        }
+    };
+
+    const previewText = snap.chapterTitle
+        ? `第 ${Number(snap.chapterIndex ?? 0) + 1} 章《${snap.chapterTitle}》${snap.chapterSummaryText ? ` · ${snap.chapterSummaryText.replace(/\n+/g, " ")}` : ""}`
+        : snap.summary;
+
+    return (
+        <button type="button" onClick={handleOpen} className="chat-novel-share-card">
+            <div className="chat-novel-share-main">
+                <div className={`novel-cover novel-cover--sm novel-cover--${snap.coverTheme || "midnight-rose"} chat-novel-share-cover`}>
+                    <span className="novel-cover-badge">{snap.status === "completed" ? "完结" : "连载"}</span>
+                    <div className="novel-cover-title" style={{ fontSize: 10.5 }}>{snap.title}</div>
+                    <div className="novel-cover-author">{snap.authorPenName}</div>
+                </div>
+                <div className="chat-novel-share-info">
+                    <div className="chat-novel-share-title">《{snap.title}》</div>
+                    <div className="chat-novel-share-author">
+                        {snap.authorPenName}
+                        {snap.castNames.length > 0 ? ` · ${snap.castNames.slice(0, 3).join("×")}` : ""}
+                    </div>
+                    {snap.tags.length > 0 && (
+                        <div className="chat-novel-share-tags">
+                            {snap.tags.slice(0, 3).map(tag => (
+                                <span key={tag}>#{tag}</span>
+                            ))}
+                        </div>
+                    )}
+                    <div className="chat-novel-share-excerpt">{previewText}</div>
+                </div>
+            </div>
+            <div className="chat-novel-share-footer">
+                <span className="chat-novel-share-source">
+                    <BookOpen size={12} />
+                    <span>{snap.chapterTitle ? "共读章节分享" : "同人文推荐"}</span>
+                </span>
+                <span className="chat-novel-share-cta">
+                    打开阅读
                     <ChevronRight size={12} strokeWidth={2.2} />
                 </span>
             </div>

@@ -30,6 +30,7 @@ import type { DiaryEntry, DiaryEntryBlock } from "./diary-entry-types";
 import { loadNoteWallProjectionEntries } from "./notewall-memory";
 import { loadXiaohongshuProjectionEntries } from "./xiaohongshu-memory";
 import { formatXiaohongshuShareForPrompt } from "./chat-share";
+import { formatNovelShareForPrompt } from "./novel-chat-share";
 import { loadBlackMarketTheaterProjectionEntries } from "./black-market-storage";
 import { loadInterviewMagazineProjectionEntries } from "./interview-magazine-memory";
 import { loadCoCreateProjectionEntries } from "./cocreate-memory";
@@ -350,6 +351,9 @@ function* assembleNativeTimeline(
                     body: msg.mediaData?.xiaohongshuBody,
                     description: msg.mediaData?.xiaohongshuDescription,
                 });
+                else if (msg.mediaType === "novel_share") content = msg.mediaData?.novelShare
+                    ? formatNovelShareForPrompt(msg.mediaData.novelShare)
+                    : "[分享同人文/小说]";
                 else if (msg.mediaType === "location") content = `[位置:${msg.mediaData?.label || ""}]`;
             }
 
@@ -476,6 +480,9 @@ function* assembleNativeTimeline(
                     body: msg.mediaData?.xiaohongshuBody,
                     description: msg.mediaData?.xiaohongshuDescription,
                 });
+                else if (msg.mediaType === "novel_share") content = msg.mediaData?.novelShare
+                    ? formatNovelShareForPrompt(msg.mediaData.novelShare)
+                    : "[分享同人文/小说]";
                 else if (msg.mediaType === "media_file") {
                     const ft = msg.mediaData?.fileType;
                     const label = msg.mediaData?.fileName || "文件";
