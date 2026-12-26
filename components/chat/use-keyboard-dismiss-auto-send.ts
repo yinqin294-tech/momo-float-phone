@@ -83,7 +83,8 @@ export function useKeyboardDismissAutoSend(
                 if (msg.mediaType === "system_instruction") return true;
                 continue;
             }
-            return msg.role === "user";
+            if (msg.role === "tool") continue;
+            return msg.role === "user" && msg.status !== "read" && msg.status !== "rejected";
         }
         return false;
     }, []);

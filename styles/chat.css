@@ -1515,6 +1515,44 @@
   100% { transform: scale(1); opacity: 1; }
 }
 
+/* ── 合法「已读不回」：极克制气泡侧已读小字，遵循现有 CSS 变量且不改动气泡本体排版 ── */
+.chat-msg-read-receipt {
+  flex: 0 0 auto;
+  align-self: flex-end;
+  color: var(--c-icon);
+  opacity: 0.56;
+  font-size: calc(10px * var(--app-text-scale, 1));
+  line-height: 1.2;
+  padding-bottom: 2px;
+  white-space: nowrap;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+/* ── 朋友圈被对方屏蔽：微信式冷冰冰极简横线（—— · ——），无任何提示语 ── */
+.moments-blocked-line {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 64px 0 48px;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.moments-blocked-line-rule {
+  display: block;
+  width: 44px;
+  height: 1px;
+  background: color-mix(in srgb, var(--c-icon) 28%, transparent);
+}
+.moments-blocked-line-dot {
+  display: block;
+  width: 3px;
+  height: 3px;
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--c-icon) 38%, transparent);
+}
+
 .chat-system-instruction-card {
   width: min(90%, 520px);
   color: var(--c-text);

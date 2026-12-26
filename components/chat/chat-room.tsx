@@ -3368,9 +3368,7 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, hasAct
             }
             if (event.type === "completed") {
                 if (event.mode === "online") {
-                    if (hasPendingUserMessageForReply(session.id)) {
-                        setPendingGenerate(true);
-                    }
+                    setPendingGenerate(hasPendingUserMessageForReply(session.id));
                     syncMessagesFromStorage();
                 }
                 return;
@@ -4866,6 +4864,31 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, hasAct
         return { displayContents, hiddenFlags, prevVisible, nextVisible };
     }, [getMessageDisplayContent, projectedMessages, voiceCallGroups.memberSet]);
 
+    // 极克制的「已读」展示：仅单聊且末尾实质消息是自己发的、已标为 read、且对方尚未回话时返回该消息 ID；
+    // 一旦对方回复（哪怕后续气泡）或用户新发未读消息，立刻返回 null 隐去。
+    const lastReadOnlyUserMsgId = useMemo<string | null>(() => {
+        if (session.isGroup || isUserPeerSession) return null;
+        for (let i = projectedMessages.length - 1; i >= 0; i -= 1) {
+            if (voiceCallGroups.memberSet.has(i) || projectedMessageRenderMeta.hiddenFlags[i]) continue;
+            const m = projectedMessages[i];
+            const role = uiRole(m);
+            if (role === "system" || m.role === "tool") continue;
+            if (m.role === "assistant") return null;
+            if (m.role === "user" && isSelfAuthoredMessage(m) && !m.isRetracted) {
+                return m.status === "read" ? m.id : null;
+            }
+            return null;
+        }
+        return null;
+    }, [
+        isSelfAuthoredMessage,
+        isUserPeerSession,
+        projectedMessageRenderMeta.hiddenFlags,
+        projectedMessages,
+        session.isGroup,
+        voiceCallGroups.memberSet,
+    ]);
+
     const visibleSelectableMessageIds = useMemo(() => {
         const ids: string[] = [];
         const seen = new Set<string>();
@@ -5928,6 +5951,10 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, hasAct
                                                         })()}
                                                 </div>
                                             )
+                                        )}
+                                        {/* 合法「已读不回」极克制已读小字：仅用户最后一条已读且对方未回复时显示在气泡外侧 */}
+                                        {isSelfMsg && !isEmptyBubble && msg.id === lastReadOnlyUserMsgId && (
+                                            <span className="chat-msg-read-receipt" aria-label="对方已读">已读</span>
                                         )}
                                         {!isSilentThought && !isEmptyBubble && <div
                                             className={`chat-msg-content-wrap flex flex-col min-w-0 max-w-[70%] ${isStandaloneHtmlPreview ? "chat-msg-content-wrap-html" : ""}`}

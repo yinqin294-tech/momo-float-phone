@@ -27,6 +27,11 @@ import { AlertCircle } from "lucide-react";
 import { kvGet, kvSet, kvSetAsync, registerKvMigration } from "@/lib/kv-db";
 import { onUserComment, MOMENT_PHOTO_GENERATION_FAILED_EVENT } from "@/lib/moments-engine";
 import { GeneratedImageErrorDialog } from "./generated-image-error-dialog";
+import {
+    CHAT_LIVING_STATE_UPDATED_EVENT,
+    getChatLivingRelationState,
+    resolveLivingRelationScopeId,
+} from "@/lib/chat-living-state";
 
 const COVER_ASSET_KEY = "moments_cover_asset_id";
 const IDENTITY_PROFILE_KEY = "moments_identity_profiles_v1";
@@ -100,6 +105,7 @@ export function MomentsFeed({ onCloseApp, compact = false, onUserPublished, prof
     const scrollRef = useRef<HTMLDivElement>(null);
     const [chatScope, setChatScope] = useState<ChatScopeState>(() => loadChatScope());
     const [userIdentity, setUserIdentity] = useState(() => resolveChatScopeUserIdentity());
+    const [livingRevision, setLivingRevision] = useState(0);
     const ownerIdentity = profileUser
         ? profileUser.chatAccountId ? resolveChatAccountUserIdentity(profileUser.chatAccountId) : loadUserIdentities().find(identity => identity.id === profileUser.identityId) || userIdentity
         : userIdentity;
@@ -182,8 +188,33 @@ export function MomentsFeed({ onCloseApp, compact = false, onUserPublished, prof
 
     useEffect(() => stopLoadMoreAnchorTracking, [stopLoadMoreAnchorTracking]);
 
+    const livingScopeId = useMemo(() => {
+        void livingRevision;
+        const effectiveChatAccountId = profileCharacterId
+            ? (profileChatAccountId !== undefined ? profileChatAccountId : chatScope.chatAccountId)
+            : chatScope.chatAccountId;
+        const effectiveOwnerUserId = profileCharacterId
+            ? (coverIdentity?.id || userIdentity?.id || chatScope.userIdentityId || undefined)
+            : (userIdentity?.id || chatScope.userIdentityId || undefined);
+        return resolveLivingRelationScopeId({
+            chatAccountId: effectiveChatAccountId,
+            ownerUserId: effectiveOwnerUserId,
+        });
+    }, [chatScope.chatAccountId, chatScope.userIdentityId, coverIdentity?.id, livingRevision, profileCharacterId, profileChatAccountId, userIdentity?.id]);
+
+    const isProfileMomentsBlocked = useMemo(() => {
+        void livingRevision;
+        if (!profileCharacterId) return false;
+        return Boolean(getChatLivingRelationState(livingScopeId, profileCharacterId).momentsBlocked);
+    }, [livingRevision, livingScopeId, profileCharacterId]);
+
     const refreshPosts = useCallback(() => {
         if (profileCharacterId) {
+            if (getChatLivingRelationState(livingScopeId, profileCharacterId).momentsBlocked) {
+                setPosts([]);
+                setUnreadNotifs([]);
+                return;
+            }
             setPosts(getCharacterMomentPosts(getAllPosts(), profileCharacterId));
             setUnreadNotifs([]);
             return;
@@ -200,10 +231,11 @@ export function MomentsFeed({ onCloseApp, compact = false, onUserPublished, prof
                 if ((post.chatAccountId || null) !== chatScope.chatAccountId) return false;
                 return Boolean(chatScope.chatAccountId) || !chatScope.userIdentityId || !post.userIdentityId || post.userIdentityId === chatScope.userIdentityId;
             }
+            if (getChatLivingRelationState(livingScopeId, post.authorId).momentsBlocked) return false;
             return contactIds.has(post.authorId) && characterMatchesChatScope(post.authorId, chatScope);
         }));
         setUnreadNotifs(getUnreadMomentsNotifications());
-    }, [chatScope, profileCharacterId, profileUser]);
+    }, [chatScope, livingScopeId, profileCharacterId, profileUser]);
 
     const captureScrollAnchor = useCallback((): MomentScrollAnchorSnapshot | null => {
         const el = getScrollElement();
@@ -417,7 +449,12 @@ export function MomentsFeed({ onCloseApp, compact = false, onUserPublished, prof
         refreshPosts();
 
         const handler = () => refreshPosts();
+        const livingHandler = () => {
+            setLivingRevision(v => v + 1);
+            refreshPosts();
+        };
         window.addEventListener("moments-updated", handler);
+        window.addEventListener(CHAT_LIVING_STATE_UPDATED_EVENT, livingHandler);
 
         const photoFailureHandler = (event: Event) => {
             const reason = (event as CustomEvent<{ message?: string }>).detail?.message;
@@ -427,6 +464,7 @@ export function MomentsFeed({ onCloseApp, compact = false, onUserPublished, prof
 
         return () => {
             window.removeEventListener("moments-updated", handler);
+            window.removeEventListener(CHAT_LIVING_STATE_UPDATED_EVENT, livingHandler);
             window.removeEventListener(MOMENT_PHOTO_GENERATION_FAILED_EVENT, photoFailureHandler);
         };
     }, [refreshPosts]);
@@ -703,7 +741,13 @@ export function MomentsFeed({ onCloseApp, compact = false, onUserPublished, prof
                 )}
 
                 {/* Posts list */}
-                {posts.length === 0 ? (
+                {isProfileMomentsBlocked ? (
+                    <div className="moments-blocked-line" role="separator" aria-label="朋友圈横线">
+                        <span className="moments-blocked-line-rule" />
+                        <span className="moments-blocked-line-dot" />
+                        <span className="moments-blocked-line-rule" />
+                    </div>
+                ) : posts.length === 0 ? (
                     <div className="feed-empty-state py-10 text-center text-[var(--c-icon)] ts-14">
                         {personalMode ? "还没有发布过朋友圈" : "还没有动态，发一条吧"}
                     </div>

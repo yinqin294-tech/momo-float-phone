@@ -51,6 +51,7 @@ import { chatAutomationPrompt, extractChatAutomation } from "./chat-automation";
 import { getActiveUnreachableBlock } from "./life-engine-storage";
 import {
     cancelBackgroundGeneration,
+    cancelFollowUp,
     getBackgroundGeneratingSessionIds,
     isBackgroundReplyGenerating,
     scheduleFollowUp,
@@ -1152,7 +1153,12 @@ export async function startOnlineGeneration(
                 if (!isCurrent()) return;
 
                 if (lastSendResult) {
-                    scheduleFollowUp(sessionId, 0, lastSendResult.stateValues);
+                    // 合法「已读不回」：切断客服反射，不安排追发并取消既有追发
+                    if (lastSendResult.readOnly) {
+                        cancelFollowUp(sessionId);
+                    } else {
+                        scheduleFollowUp(sessionId, 0, lastSendResult.stateValues);
+                    }
                     if (lastSendResult.triggerCall) {
                         hooks.onCallTrigger?.({
                             sessionId,
@@ -1160,7 +1166,11 @@ export async function startOnlineGeneration(
                             characterName: ctx.characterName,
                         });
                     }
-                    shouldRunDeclineReply = Boolean(lastSendResult.hasDecline) && options?.autoReplyOnDecline !== false;
+                    // 退还转账/红包防破功：本轮已附带可见气泡或明确已读不回时，绝不强制补跑第二轮
+                    shouldRunDeclineReply = Boolean(lastSendResult.hasDecline)
+                        && !lastSendResult.hasVisible
+                        && !lastSendResult.readOnly
+                        && options?.autoReplyOnDecline !== false;
                 }
             }
 
@@ -1454,8 +1464,10 @@ export function stopSessionGeneration(
     return stopped;
 }
 
-/** 辅助查询：判断会话最后一条消息是否仍为用户消息（供 UI 恢复 pendingGenerate 按钮状态）。 */
+/** 辅助查询：判断会话最后一条消息是否仍为待回复的用户消息（已读不回 / 被拒收均不再视为待回复）。 */
 export function hasPendingUserMessageForReply(sessionId: string): boolean {
     const last = getLastSessionMessage(sessionId);
-    return Boolean(last && last.role === "user");
+    if (!last || last.role !== "user") return false;
+    if (last.status === "read" || last.status === "rejected") return false;
+    return true;
 }

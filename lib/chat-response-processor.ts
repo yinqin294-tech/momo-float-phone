@@ -14,6 +14,7 @@ import {
     getLatestStateValues,
     loadChatAppSettings,
     loadChatSessions,
+    markSessionUserMessagesRead,
     pushChatMessage,
     pushChatMessagesBatch,
     retractChatMessage,
@@ -887,7 +888,7 @@ export async function splitAndSaveAIMessages(
         instantReveal?: boolean;
     } & GenerationRunGuard,
     hooks?: ChatProcessorHooks,
-): Promise<{ hasVisible: boolean; stateValues: StateValue[]; triggerCall?: "voice" | "video"; hasDecline?: boolean }> {
+): Promise<{ hasVisible: boolean; stateValues: StateValue[]; triggerCall?: "voice" | "video"; hasDecline?: boolean; readOnly?: boolean }> {
     throwIfGenerationStopped(options);
     const responseBatchId = options?.responseBatchId || createResponseBatchId();
     const automaticActions = extractChatAutomation(aiResponseText);
@@ -917,6 +918,7 @@ export async function splitAndSaveAIMessages(
     } = parseAIResponse(aiResponseText, previousState);
 
     const livingEnabled = !ctx.isGroup && Boolean(ctx.contactId) && loadChatAppSettings().livingInteractionEnabled !== false;
+    const isReadOnlyRequested = livingEnabled && Boolean(liveStateOps?.readOnly);
     if (livingEnabled && liveStateOps) {
         const livingScopeId = resolveLivingRelationScopeId({
             chatAccountId: ctx.chatAccountId,
@@ -936,6 +938,9 @@ export async function splitAndSaveAIMessages(
                 liveStateOps.blockUser === "block",
                 liveStateOps.residue || undefined,
             );
+        }
+        if (isReadOnlyRequested) {
+            markSessionUserMessagesRead(ctx.sessionId);
         }
     }
 
@@ -1388,6 +1393,16 @@ export async function splitAndSaveAIMessages(
     }
 
     if (filteredParts.length === 0) {
+        // 合法「已读不回」：不落盘空 assistant 气泡，静默结束本轮并保持末尾用户消息为已读态
+        if (isReadOnlyRequested) {
+            hooks?.onAutomationActions?.({
+                sessionId: ctx.sessionId,
+                source: responseBatchId,
+                actions: automaticActions,
+                ctx,
+            });
+            return { hasVisible: false, stateValues, triggerCall, hasDecline, readOnly: true };
+        }
         if (statusPanel || innerMonologue || options?.reasoningText) {
             throwIfGenerationStopped(options);
             const aiMsg = pushChatMessage({
@@ -1411,7 +1426,7 @@ export async function splitAndSaveAIMessages(
             actions: automaticActions,
             ctx,
         });
-        return { hasVisible: false, stateValues, triggerCall, hasDecline };
+        return { hasVisible: false, stateValues, triggerCall, hasDecline, readOnly: false };
     }
 
     const messageDrafts: Array<{
@@ -1548,5 +1563,5 @@ export async function splitAndSaveAIMessages(
         actions: automaticActions,
         ctx,
     });
-    return { hasVisible: true, stateValues, triggerCall, hasDecline };
+    return { hasVisible: true, stateValues, triggerCall, hasDecline, readOnly: false };
 }
