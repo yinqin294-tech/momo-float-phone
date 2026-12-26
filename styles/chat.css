@@ -1524,18 +1524,43 @@
   100% { transform: scale(1); opacity: 1; }
 }
 
-/* ── 合法「已读不回」：极克制气泡侧已读小字，遵循现有 CSS 变量且不改动气泡本体排版 ── */
+/* ── 合法「已读不回」：极克制气泡侧已读小字，防自定义气泡 CSS 裁切与暗色/壁纸透明吞色 ── */
+.chat-app .chat-room-wrapper .chat-msg-wrapper > .chat-msg-read-receipt,
 .chat-msg-read-receipt {
+  position: relative;
+  z-index: 2;
+  display: inline-block;
   flex: 0 0 auto;
   align-self: flex-end;
-  color: var(--c-icon);
-  opacity: 0.56;
+  max-width: none;
+  margin: 0;
+  padding: 0 2px 2px 0;
+  border: 0;
+  background: transparent;
+  color: rgba(82, 82, 91, 0.64);
+  color: color-mix(in srgb, var(--c-text, #52525b) 62%, transparent);
+  opacity: 1;
   font-size: calc(10px * var(--app-text-scale, 1));
+  font-weight: 400;
   line-height: 1.2;
-  padding-bottom: 2px;
+  letter-spacing: 0.02em;
   white-space: nowrap;
+  overflow: visible;
+  text-overflow: clip;
+  pointer-events: none;
   user-select: none;
   -webkit-user-select: none;
+}
+.chat-app .chat-room-wrapper[data-imessage-private] .chat-msg-wrapper > .chat-msg-read-receipt {
+  margin-inline-end: 6px;
+}
+.chat-app .chat-room-wrapper[data-has-bg-image]:not([data-dark-wallpaper]):not([data-chat-dark]) .chat-msg-wrapper > .chat-msg-read-receipt {
+  color: rgba(39, 39, 42, 0.68);
+  text-shadow: 0 1px 2px rgba(255, 255, 255, 0.55);
+}
+.chat-app .chat-room-wrapper:is([data-chat-dark], [data-dark-wallpaper]) .chat-msg-wrapper > .chat-msg-read-receipt {
+  color: rgba(244, 244, 248, 0.72);
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.5);
 }
 
 /* ── 朋友圈被对方屏蔽：微信式冷冰冰极简横线（—— · ——），无任何提示语 ── */

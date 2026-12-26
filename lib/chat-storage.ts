@@ -382,6 +382,8 @@ export type ChatMessage = {
         retractedAt?: string;
         /** 消息拒收方向（user_blocked_char=用户拉黑角色；char_blocked_user=角色拉黑用户） */
         rejectedDirection?: "user_blocked_char" | "char_blocked_user";
+        /** 合法「已读不回」附带的静默状态栏/内心载体（无聊天气泡，不计入预览/未读数，不清除末尾用户消息「已读」态） */
+        readOnlySilentStatus?: boolean;
     };
     isTyping?: boolean; // temporary flag for UI rendering
     statusPanel?: string; // AI display-only status content from [状态栏] tags
@@ -885,6 +887,7 @@ function isSessionPreviewCandidate(msg: ChatMessage): boolean {
     if (msg.mediaType === "memory_write_request") return false;
     if (msg.role === "tool") return false;
     if (msg.nativeToolCalls?.length && !hasPreviewText(msg.content)) return false;
+    if (msg.mediaData?.readOnlySilentStatus) return false;
 
     if (msg.isRetracted) return true;
     if (msg.mediaType) return true;
@@ -2979,7 +2982,13 @@ export function markSessionUserMessagesRead(sessionId: string): number {
     for (let i = _messagesCache.length - 1; i >= 0; i -= 1) {
         const msg = _messagesCache[i];
         if (msg.sessionId !== sessionId) continue;
-        if (msg.role === "tool" || msg.mediaType === "tool_call" || msg.mediaType === "tool_result" || msg.mediaType === "tool_notice") {
+        if (
+            msg.role === "tool"
+            || msg.mediaType === "tool_call"
+            || msg.mediaType === "tool_result"
+            || msg.mediaType === "tool_notice"
+            || msg.mediaData?.readOnlySilentStatus
+        ) {
             continue;
         }
         if (msg.role === "assistant" && !msg.isRetracted) {

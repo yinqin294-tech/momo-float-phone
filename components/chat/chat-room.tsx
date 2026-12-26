@@ -4786,6 +4786,7 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, hasAct
         const isBatchProjectionMember = (msg: ChatMessage): boolean => (
             msg.role === "assistant"
             && Boolean(msg.responseBatchId)
+            && !msg.mediaData?.readOnlySilentStatus
             && msg.mediaType !== "tool_call"
             && msg.mediaType !== "tool_result"
             && msg.mediaType !== "tool_notice"
@@ -4984,7 +4985,17 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, hasAct
             const m = projectedMessages[i];
             const role = uiRole(m);
             if (role === "system" || m.role === "tool") continue;
-            if (m.role === "assistant") return null;
+            if (m.role === "assistant") {
+                // 已读不回期间附带的静默状态栏/内心载体（无可见气泡与媒体）：不视为“对方已回话”，保留末尾用户消息「已读」
+                if (
+                    m.mediaData?.readOnlySilentStatus
+                    && !m.mediaType
+                    && !getChatFlowVisibleContent(m, projectedMessageRenderMeta.displayContents[i])
+                ) {
+                    continue;
+                }
+                return null;
+            }
             if (m.role === "user" && isSelfAuthoredMessage(m) && !m.isRetracted) {
                 return m.status === "read" ? m.id : null;
             }
@@ -4994,6 +5005,7 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, hasAct
     }, [
         isSelfAuthoredMessage,
         isUserPeerSession,
+        projectedMessageRenderMeta.displayContents,
         projectedMessageRenderMeta.hiddenFlags,
         projectedMessages,
         session.isGroup,
@@ -6065,7 +6077,7 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, hasAct
                                         )}
                                         {/* 合法「已读不回」极克制已读小字：仅用户最后一条已读且对方未回复时显示在气泡外侧 */}
                                         {isSelfMsg && !isEmptyBubble && msg.id === lastReadOnlyUserMsgId && (
-                                            <span className="chat-msg-read-receipt" aria-label="对方已读">已读</span>
+                                            <span className="chat-msg-read-receipt" data-read-receipt="true" aria-label="对方已读">已读</span>
                                         )}
                                         {/* 反向拉黑：用户消息被角色拒收的仿微信红色感叹号（用户气泡左侧，对称复用现有样式） */}
                                         {isSelfMsg && !isEmptyBubble && msg.status === "rejected" && (

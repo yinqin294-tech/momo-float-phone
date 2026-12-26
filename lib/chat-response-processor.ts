@@ -1207,6 +1207,71 @@ export async function splitAndSaveAIMessages(
     const parts = [...stripInvalidStickerParts(ctx, rawParts), ...validatedShopShareParts];
     throwIfGenerationStopped(options);
 
+    if (isReadOnlyRequested) {
+        // 合法「已读不回」静默拦截：不要求 filteredParts.length === 0（兼容自定义预设输出 <STATE> 等残余数值行）。
+        // 先保留退还/拒收红包转账等无气泡动作，并正常落盘本轮 [状态栏] / [内心] / 状态值更新（无气泡静默载体）；
+        // 丢弃本轮全部气泡正文，绝不写入 assistant 聊天气泡。
+        let readOnlyHasDecline = false;
+        for (const p of parts) {
+            throwIfGenerationStopped(options);
+            if (
+                p.mediaType === "accept_red_packet" || p.mediaType === "decline_red_packet"
+                || p.mediaType === "accept_transfer" || p.mediaType === "decline_transfer"
+                || p.mediaType === "accept_payment_request" || p.mediaType === "decline_payment_request"
+            ) {
+                if (
+                    p.mediaType === "decline_red_packet"
+                    || p.mediaType === "decline_transfer"
+                    || p.mediaType === "decline_payment_request"
+                ) {
+                    readOnlyHasDecline = true;
+                }
+                handleAIMediaAction(ctx, p.mediaType, hooks);
+            }
+        }
+        markSessionUserMessagesRead(ctx.sessionId);
+        if (statusPanel || innerMonologue || options?.reasoningText || freshStateValues.length > 0) {
+            throwIfGenerationStopped(options);
+            const silentStatusMsg = pushChatMessage({
+                sessionId: ctx.sessionId,
+                role: "assistant",
+                content: "",
+                responseBatchId,
+                mediaData: { readOnlySilentStatus: true },
+                statusPanel: statusPanel || undefined,
+                statusRegionMode: ctx.customStatusActive && statusPanel ? "custom" as const : undefined,
+                innerMonologue: innerMonologue || undefined,
+                reasoningText: options?.reasoningText,
+                stateValues: stateValues.length > 0 ? stateValues : undefined,
+                freshStateValues,
+            });
+            hooks?.onMessagesPersisted?.([silentStatusMsg]);
+        }
+        hooks?.onAutomationActions?.({
+            sessionId: ctx.sessionId,
+            source: responseBatchId,
+            actions: automaticActions,
+            ctx,
+        });
+        if (goOfflineScene) {
+            hooks?.onGoOffline?.({
+                sessionId: ctx.sessionId,
+                source: responseBatchId,
+                description: goOfflineScene,
+                ctx,
+            });
+        }
+        return {
+            hasVisible: false,
+            stateValues,
+            triggerCall: undefined,
+            hasDecline: readOnlyHasDecline,
+            readOnly: true,
+            blockedUserNow,
+            goOffline: goOfflineScene,
+        };
+    }
+
     let triggerCall: "voice" | "video" | undefined;
     let hasDecline = false;
     const filteredParts: typeof parts = [];
@@ -1422,24 +1487,6 @@ export async function splitAndSaveAIMessages(
     }
 
     if (filteredParts.length === 0) {
-        // 合法「已读不回」：不落盘空 assistant 气泡，静默结束本轮并保持末尾用户消息为已读态
-        if (isReadOnlyRequested) {
-            hooks?.onAutomationActions?.({
-                sessionId: ctx.sessionId,
-                source: responseBatchId,
-                actions: automaticActions,
-                ctx,
-            });
-            if (goOfflineScene) {
-                hooks?.onGoOffline?.({
-                    sessionId: ctx.sessionId,
-                    source: responseBatchId,
-                    description: goOfflineScene,
-                    ctx,
-                });
-            }
-            return { hasVisible: false, stateValues, triggerCall, hasDecline, readOnly: true, blockedUserNow, goOffline: goOfflineScene };
-        }
         if (statusPanel || innerMonologue || options?.reasoningText) {
             throwIfGenerationStopped(options);
             const aiMsg = pushChatMessage({
