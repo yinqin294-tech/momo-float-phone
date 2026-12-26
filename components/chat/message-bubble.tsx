@@ -15,7 +15,7 @@ import { MediaPreviewOverlay } from "@/components/chat/media-preview-overlay";
 import { GeneratedImagePromptDialog } from "@/components/chat/generated-image-prompt-dialog";
 import { findStickerByName } from "@/lib/sticker-data";
 import { splitBilingualText } from "@/lib/bilingual-text";
-import { isInvisibleOrWhitespaceOnly } from "@/lib/rich-message-parser";
+import { isInvisibleOrWhitespaceOnly, stripChatLiveStateTags } from "@/lib/rich-message-parser";
 import ReactMarkdown from "react-markdown";
 import rehypeRaw from "rehype-raw";
 import remarkGfm from "remark-gfm";
@@ -158,7 +158,7 @@ export const MessageBubble = memo(function MessageBubble({ msg, onUpdate, charNa
             if (msg.mediaType?.startsWith("plugin:")) {
                 return <PluginKindBubble msg={msg} kind={msg.mediaType.slice("plugin:".length)} />;
             }
-            const textBubble = <TextBubble content={displayContent ?? msg.content} onActionSelect={onActionSelect} defaultTranslationExpanded={defaultTranslationExpanded} />;
+            const textBubble = <TextBubble content={stripChatLiveStateTags(displayContent ?? msg.content)} onActionSelect={onActionSelect} defaultTranslationExpanded={defaultTranslationExpanded} />;
             return (
                 <>
                     {textBubble}

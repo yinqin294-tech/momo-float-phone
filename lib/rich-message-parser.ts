@@ -136,6 +136,21 @@ export type ParsedAccountProposal =
         executorHint?: string;
     };
 
+export interface ParsedChatLiveStateOps {
+    /** 心里留下的刺：非空字符串=更新；空字符串 ""=清空翻篇；undefined=本轮未变更 */
+    residue?: string;
+    /** 合法已读不回 */
+    readOnly?: boolean;
+    /** 2 秒内短时撤回的原话列表（单轮最多保留 2 条） */
+    recalls?: string[];
+    /** 角色对当前用户的朋友圈屏蔽控制 */
+    moments?: "block" | "unblock";
+    /** 角色反向拉黑当前用户控制 */
+    blockUser?: "block" | "unblock";
+    /** 强硬人设直接切入线下模式/对质场景的简述 */
+    goOffline?: string;
+}
+
 export interface ParsedAIResponse {
     parts: ParsedMessagePart[];
     /** 与历史合并后的完整状态快照（用于状态链传递与下一轮提示词） */
@@ -158,6 +173,8 @@ export interface ParsedAIResponse {
     calendarReminders?: ParsedCalendarReminder[];
     /** 角色在聊天中发出的隐藏资金/副卡/收款提议（已从正文剥离，交代码校验后才生效） */
     accountProposals?: ParsedAccountProposal[];
+    /** 活人感与真实手机权限隐藏控制协议（<chat_live_state>...</chat_live_state>） */
+    liveStateOps?: ParsedChatLiveStateOps;
 }
 
 // ── Rich-media patterns (non-global, for single match with index) ──
@@ -1046,13 +1063,120 @@ function parseAccountProposalControls(rawText: string): ParsedAccountProposal[] 
     return proposals;
 }
 
+const CHAT_LIVE_STATE_BLOCK_RE = /<chat_live_state\b[^>]*>([\s\S]*?)<\/chat_live_state>/gi;
+const CHAT_LIVE_STATE_UNCLOSED_RE = /<chat_live_state\b[^>]*>[\s\S]*$/gi;
+
+/** 彻底剥离 <chat_live_state> 控制块（含流式截断导致的未闭合残留）。幂等安全。 */
+export function stripChatLiveStateTags(text: string): string {
+    if (!text || !text.includes("<chat_live_state")) return text;
+    return text
+        .replace(CHAT_LIVE_STATE_BLOCK_RE, "")
+        .replace(CHAT_LIVE_STATE_UNCLOSED_RE, "")
+        .replace(/\n{3,}/g, "\n\n")
+        .trim();
+}
+
+/** 从模型输出中提取 <chat_live_state>...</chat_live_state> 控制协议。 */
+export function parseChatLiveStateOps(rawText: string): ParsedChatLiveStateOps | undefined {
+    if (!rawText || !/<chat_live_state\b/i.test(rawText)) return undefined;
+    const ops: ParsedChatLiveStateOps = {};
+    let hasAny = false;
+
+    const blocks: string[] = [];
+    for (const m of rawText.matchAll(CHAT_LIVE_STATE_BLOCK_RE)) {
+        if (m[1]) blocks.push(m[1]);
+    }
+    if (blocks.length === 0) return undefined;
+
+    for (const body of blocks) {
+        // <residue>...</residue> 或 <residue/>
+        const residueEmptyRe = /<residue\s*\/>/i;
+        const residueRe = /<residue\b[^>]*>([\s\S]*?)<\/residue>/gi;
+        const residueMatches = Array.from(body.matchAll(residueRe));
+        if (residueMatches.length > 0) {
+            const rawVal = (residueMatches[residueMatches.length - 1][1] || "").trim();
+            const lower = rawVal.toLowerCase();
+            if (!rawVal || lower === "clear" || lower === "none" || lower === "null" || rawVal === "无" || rawVal === "清空" || rawVal === "已翻篇" || rawVal === "翻篇") {
+                ops.residue = "";
+            } else {
+                ops.residue = rawVal.replace(/\s+/g, " ").slice(0, 180);
+            }
+            hasAny = true;
+        } else if (residueEmptyRe.test(body)) {
+            ops.residue = "";
+            hasAny = true;
+        }
+
+        // <read_only/> 或 <read_only>true</read_only>
+        const readOnlySelfClose = /<read_only\s*\/>/i.test(body);
+        const readOnlyPair = body.match(/<read_only\b[^>]*>([\s\S]*?)<\/read_only>/i);
+        if (readOnlySelfClose || (readOnlyPair && !/^(false|0|no|off)$/i.test((readOnlyPair[1] || "").trim()))) {
+            ops.readOnly = true;
+            hasAny = true;
+        }
+
+        // <recall>...</recall>（最多保留 2 条）
+        const recalls: string[] = ops.recalls ? [...ops.recalls] : [];
+        for (const rm of body.matchAll(/<recall\b[^>]*>([\s\S]*?)<\/recall>/gi)) {
+            const line = (rm[1] || "").trim();
+            if (line && recalls.length < 2) {
+                recalls.push(line.slice(0, 400));
+            }
+        }
+        if (recalls.length > 0) {
+            ops.recalls = recalls;
+            hasAny = true;
+        }
+
+        // <moments>block|unblock</moments>
+        const momentsMatch = body.match(/<moments\b[^>]*>([\s\S]*?)<\/moments>/i);
+        if (momentsMatch) {
+            const flag = (momentsMatch[1] || "").trim().toLowerCase();
+            if (flag === "block" || flag === "屏蔽" || flag === "hide") {
+                ops.moments = "block";
+                hasAny = true;
+            } else if (flag === "unblock" || flag === "解除" || flag === "恢复" || flag === "show") {
+                ops.moments = "unblock";
+                hasAny = true;
+            }
+        }
+
+        // <block_user>block|unblock</block_user>
+        const blockMatch = body.match(/<block_user\b[^>]*>([\s\S]*?)<\/block_user>/i);
+        if (blockMatch) {
+            const flag = (blockMatch[1] || "").trim().toLowerCase();
+            if (flag === "block" || flag === "拉黑" || flag === "true") {
+                ops.blockUser = "block";
+                hasAny = true;
+            } else if (flag === "unblock" || flag === "解除" || flag === "解除拉黑" || flag === "false") {
+                ops.blockUser = "unblock";
+                hasAny = true;
+            }
+        }
+
+        // <go_offline>场景衔接</go_offline>
+        const offlineMatch = body.match(/<go_offline\b[^>]*>([\s\S]*?)<\/go_offline>/i);
+        if (offlineMatch) {
+            const desc = (offlineMatch[1] || "").replace(/\s+/g, " ").trim();
+            if (desc) {
+                ops.goOffline = desc.slice(0, 240);
+                hasAny = true;
+            }
+        }
+    }
+
+    return hasAny ? ops : undefined;
+}
+
 export function parseAIResponse(rawText: string, previousState: StateValue[]): ParsedAIResponse {
-    const acceptedAvatarRecommendation = /[\[【]\s*接受头像推荐\s*[\]】]/.test(rawText);
-    const declinedAvatarRecommendation = /[\[【]\s*拒绝头像推荐\s*[\]】]/.test(rawText);
-    const characterRemarkMatch = rawText.match(/[\[【]\s*(?:给用户备注|给你备注|用户备注)\s*[：:]\s*([^\]】\n]{1,40})\s*[\]】]/);
+    const liveStateOps = parseChatLiveStateOps(rawText);
+    const liveStateStrippedRaw = stripChatLiveStateTags(rawText);
+    const acceptedAvatarRecommendation = /[\[【]\s*接受头像推荐\s*[\]】]/.test(liveStateStrippedRaw);
+    const declinedAvatarRecommendation = /[\[【]\s*拒绝头像推荐\s*[\]】]/.test(liveStateStrippedRaw);
+    const characterRemarkMatch = liveStateStrippedRaw.match(/[\[【]\s*(?:给用户备注|给你备注|用户备注)\s*[：:]\s*([^\]】\n]{1,40})\s*[\]】]/);
     const characterRemarkForUser = characterRemarkMatch?.[1]?.trim();
-    const lifeStatusUpdate = parseLifeStatusControl(rawText);
-    const scheduleChangeProposal = parseScheduleChangeControl(rawText) ?? (lifeStatusUpdate
+    const lifeStatusUpdate = parseLifeStatusControl(liveStateStrippedRaw);
+    const scheduleChangeProposal = parseScheduleChangeControl(liveStateStrippedRaw) ?? (lifeStatusUpdate
         ? {
             activity: lifeStatusUpdate.activity,
             location: lifeStatusUpdate.location,
@@ -1060,12 +1184,12 @@ export function parseAIResponse(rawText: string, previousState: StateValue[]): P
             durationMinutes: lifeStatusUpdate.durationMinutes,
         }
         : undefined);
-    const lifeCommitmentUpdate = parseLifeCommitmentControl(rawText);
-    const calendarReminders = parseCalendarReminderControls(rawText);
-    const accountProposals = parseAccountProposalControls(rawText);
+    const lifeCommitmentUpdate = parseLifeCommitmentControl(liveStateStrippedRaw);
+    const calendarReminders = parseCalendarReminderControls(liveStateStrippedRaw);
+    const accountProposals = parseAccountProposalControls(liveStateStrippedRaw);
     // 0. FIRST: extract ```html blocks and <style>+HTML before any processing
     const htmlBlockPlaceholders: { placeholder: string; original: string }[] = [];
-    let protected_ = rawText;
+    let protected_ = liveStateStrippedRaw;
     // Protect ```html...``` blocks
     protected_ = protected_.replace(/```html\s*\n[\s\S]*?```/g, (match) => {
         const placeholder = `\x00HTML_BLOCK_${htmlBlockPlaceholders.length}\x00`;
@@ -1186,7 +1310,7 @@ export function parseAIResponse(rawText: string, previousState: StateValue[]): P
     //    part empty → filtered out → inner monologue lands on the first real reply.
     const cleaned = parts.map(p => {
         if (p.mediaType) return p;
-        const display = stripTextToolDirectives(restore(p.content));
+        const display = stripChatLiveStateTags(stripTextToolDirectives(restore(p.content)));
         return { ...p, content: display };
     }).filter(p => p.mediaType || !isInvisibleOrWhitespaceOnly(p.content));
 
@@ -1203,5 +1327,6 @@ export function parseAIResponse(rawText: string, previousState: StateValue[]): P
         lifeCommitmentUpdate,
         calendarReminders: calendarReminders.length > 0 ? calendarReminders : undefined,
         accountProposals: accountProposals.length > 0 ? accountProposals : undefined,
+        liveStateOps,
     };
 }

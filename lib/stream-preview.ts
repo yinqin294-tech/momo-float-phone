@@ -50,6 +50,7 @@ export function splitStreamPreviewSegments(text: string): string[] {
 export function cleanStreamText(raw: string, options?: { stripXmlTags?: readonly string[]; stripLiterals?: readonly string[] }): string {
     if (!raw) return "";
     let text = raw;
+    text = stripXmlTagBlocks(text, ["chat_live_state"]);
     if (options?.stripXmlTags?.length) text = stripXmlTagBlocks(text, options.stripXmlTags);
     if (options?.stripLiterals?.length) text = stripLiteralTexts(text, options.stripLiterals);
     text = stripCoverActionPreview(text);

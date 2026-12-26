@@ -12,11 +12,19 @@ import {
     getLatestCharacterStateValues,
     getLatestCharacterStateValuesBatch,
     getLatestStateValues,
+    loadChatAppSettings,
     loadChatSessions,
     pushChatMessage,
     pushChatMessagesBatch,
+    retractChatMessage,
     saveChatSessions,
 } from "./chat-storage";
+import {
+    resolveLivingRelationScopeId,
+    setBlockedByCharacter,
+    setEmotionalResidue,
+    setMomentsBlockedByCharacter,
+} from "./chat-living-state";
 import { parseAIResponse, type ParsedMessagePart } from "./rich-message-parser";
 import { resolveOrAutoPlaceLocationForChat } from "./facing-map-location";
 import { extractChatAutomation } from "./chat-automation";
@@ -905,7 +913,31 @@ export async function splitAndSaveAIMessages(
         lifeCommitmentUpdate,
         calendarReminders,
         accountProposals,
+        liveStateOps,
     } = parseAIResponse(aiResponseText, previousState);
+
+    const livingEnabled = !ctx.isGroup && Boolean(ctx.contactId) && loadChatAppSettings().livingInteractionEnabled !== false;
+    if (livingEnabled && liveStateOps) {
+        const livingScopeId = resolveLivingRelationScopeId({
+            chatAccountId: ctx.chatAccountId,
+            ownerUserEntityId: ctx.ownerUserEntityId,
+            ownerUserId: ctx.ownerUserId,
+        });
+        if (liveStateOps.residue !== undefined) {
+            setEmotionalResidue(livingScopeId, ctx.contactId, liveStateOps.residue || null);
+        }
+        if (liveStateOps.moments) {
+            setMomentsBlockedByCharacter(livingScopeId, ctx.contactId, liveStateOps.moments === "block");
+        }
+        if (liveStateOps.blockUser) {
+            setBlockedByCharacter(
+                livingScopeId,
+                ctx.contactId,
+                liveStateOps.blockUser === "block",
+                liveStateOps.residue || undefined,
+            );
+        }
+    }
 
     const charN = ctx.characterName;
     const userN = ctx.userName;
@@ -1334,6 +1366,25 @@ export async function splitAndSaveAIMessages(
             }
         }
         pushFilteredPart(p);
+    }
+
+    // 角色短时撤回（<recall>...</recall>）：前台短暂呈现约 1.8s 后自动变为撤回灰条，
+    // 后台或低内存保护模式直接落盘为撤回态；原文本保留供下轮上下文感知。
+    if (livingEnabled && liveStateOps?.recalls?.length) {
+        for (const recallText of liveStateOps.recalls) {
+            pushFilteredPart({ content: recallText }, (message) => {
+                const canAnimateRecall = typeof window !== "undefined"
+                    && !ctx.lowMemoryProtection
+                    && isSessionForegroundVisible(ctx.sessionId);
+                if (canAnimateRecall) {
+                    window.setTimeout(() => {
+                        retractChatMessage(message.id, { bypassTimeLimit: true, retractedBy: "assistant" });
+                    }, 1800);
+                } else {
+                    retractChatMessage(message.id, { bypassTimeLimit: true, retractedBy: "assistant" });
+                }
+            });
+        }
     }
 
     if (filteredParts.length === 0) {

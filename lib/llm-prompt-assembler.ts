@@ -160,6 +160,7 @@ export interface AssemblerInput {
     mailRecipientInfo?: string;
     mailSenderAddress?: string;
     mailRecipientAddress?: string;
+    chatEmotionalResidue?: string;
 }
 
 type PromptBlock = {
@@ -797,6 +798,7 @@ export function assemblePromptPayload(input: AssemblerInput): LLMMessage[] {
         engine.mailRecipientInfo = input.mailRecipientInfo ?? "";
         engine.mailSenderAddress = input.mailSenderAddress ?? "";
         engine.mailRecipientAddress = input.mailRecipientAddress ?? "";
+        engine.chatEmotionalResidue = input.chatEmotionalResidue ?? "";
 
         const userPersonaText = buildUserPersonaText(userIdentity, resolvedUserName);
         const processingOrder = buildProcessingOrder(preset!);

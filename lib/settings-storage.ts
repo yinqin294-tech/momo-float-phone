@@ -188,6 +188,7 @@ function patchMissingBuiltinAccountEntries(existing: PresetConfig): { preset: Pr
     const fresh = createBuiltinPreset();
     const targetSpecs: Array<{ id: string; afterId: string }> = [
         { id: "accountStatus", afterId: "calendarSchedule" },
+        { id: "chat_living_interaction", afterId: "chat_blacklist" },
         { id: "chat_account_proposal", afterId: "chat_optional_actions" },
         { id: "calendar_rolling_schedule", afterId: "calendar_plan_generation" },
         { id: "calendar_world_finance_event", afterId: "calendar_rolling_schedule" },

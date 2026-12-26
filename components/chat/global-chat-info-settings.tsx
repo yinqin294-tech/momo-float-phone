@@ -143,6 +143,8 @@ export function GlobalChatInfoSettings({ onBack }: { onBack: () => void }) {
     const [globalThinkingLength, setGlobalThinkingLength] = useState(() => normalizeChineseThinkingPromptLength(initial.globalChineseThinkingPromptLength));
     const thinkingLengthId = useId();
     const [storyAsOfflineMode, setStoryAsOfflineMode] = useState(initial.storyAsOfflineMode === true);
+    const [livingInteractionEnabled, setLivingInteractionEnabled] = useState(initial.livingInteractionEnabled !== false);
+    const [retractTwoMinuteLimitEnabled, setRetractTwoMinuteLimitEnabled] = useState(initial.retractTwoMinuteLimitEnabled !== false);
     const [globalChatUiStyle, setGlobalChatUiStyle] = useState<"classic" | "imessage">(
         () => initial.globalChatUiStyle || "classic"
     );
@@ -450,6 +452,28 @@ export function GlobalChatInfoSettings({ onBack }: { onBack: () => void }) {
                         <Play size={20} className="text-[var(--c-icon)]" />
                         <div className="menu-label-group"><span className="menu-label">剧情入口</span><span className="menu-desc">用剧情作为线下模式；旧线下记录进入时可选择迁移方式</span></div>
                         <Toggle checked={storyAsOfflineMode} onChange={changeStoryAsOfflineMode} />
+                    </div>
+                    <div className="menu-item">
+                        <Sparkles size={20} className="text-[var(--c-icon)]" />
+                        <div className="menu-label-group">
+                            <span className="menu-label">真实互动与手机权限</span>
+                            <span className="menu-desc">允许角色保留情绪余温、短时撤回、已读不回、屏蔽朋友圈、反向拉黑或直切线下</span>
+                        </div>
+                        <Toggle checked={livingInteractionEnabled} onChange={value => {
+                            setLivingInteractionEnabled(value);
+                            saveSettings({ livingInteractionEnabled: value });
+                        }} />
+                    </div>
+                    <div className="menu-item">
+                        <RotateCcw size={20} className="text-[var(--c-icon)]" />
+                        <div className="menu-label-group">
+                            <span className="menu-label">2 分钟撤回时间限制</span>
+                            <span className="menu-desc">开启后超过 2 分钟的已发消息无法撤回</span>
+                        </div>
+                        <Toggle checked={retractTwoMinuteLimitEnabled} onChange={value => {
+                            setRetractTwoMinuteLimitEnabled(value);
+                            saveSettings({ retractTwoMinuteLimitEnabled: value });
+                        }} />
                     </div>
                     <div className="menu-item">
                         <Sparkles size={20} className="text-[var(--c-icon)]" />

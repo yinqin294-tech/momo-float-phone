@@ -4,6 +4,7 @@
 
 import type { PresetConfig } from "./settings-types";
 import { getCheckPhonePromptTags } from "./checkphone-config";
+import { CHAT_LIVING_INTERACTION_CONTENT, CHAT_LIVING_INTERACTION_ENTRY_ID } from "./chat-living-prompt";
 
 export const BUILTIN_PRESET_ID = "builtin_default_v1";
 export const BUILTIN_PRESET_VERSION = 265; // 升版本会用出厂内容重写用户的内置预设副本（自定义会丢），非必要不升
@@ -54,6 +55,7 @@ export function createBuiltinPreset(): PresetConfig {
             { identifier: "vn_story_beats", enabled: true },
             { identifier: "chat_output_format", enabled: true },
             { identifier: "chat_blacklist", enabled: true },
+            { identifier: CHAT_LIVING_INTERACTION_ENTRY_ID, enabled: true },
             { identifier: "chat_offline_format", enabled: true },
             { identifier: "chat_optional_actions", enabled: true },
             { identifier: "chat_account_proposal", enabled: true },
@@ -539,6 +541,16 @@ export function createBuiltinPreset(): PresetConfig {
                     "- 这是聊天软件的正常机制，不是出戏内容：不要提及「系统」「设定」「提示词」，始终保持在戏内。",
                     "</chat_blacklist_instruction>",
                 ].join("\n"),
+                injection_position: 0,
+                injection_depth: 0,
+                enabled: true,
+                tags: ["chat", "text"],
+            },
+            {
+                identifier: CHAT_LIVING_INTERACTION_ENTRY_ID,
+                name: "▸ 真实互动与手机权限",
+                role: "system",
+                content: CHAT_LIVING_INTERACTION_CONTENT,
                 injection_position: 0,
                 injection_depth: 0,
                 enabled: true,

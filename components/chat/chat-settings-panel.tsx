@@ -53,8 +53,20 @@ import { loadCharacters, saveCharacters } from "@/lib/character-storage";
 import { isAgentComputerConfigured } from "@/lib/agent-computer";
 import { CharacterComputerPage } from "./character-computer-page";
 import { resolveUserIdentity, loadApiConfigs, loadBindingConfig, loadPresets, resolveBinding } from "@/lib/settings-storage";
-import { resolveChatAccountUserIdentity } from "@/lib/chat-scope-storage";
+import { getActiveChatActor, resolveChatAccountUserIdentity } from "@/lib/chat-scope-storage";
 import { removeChatAltAccountFriend } from "@/lib/chat-alt-account-storage";
+import { resolveSessionOwnership } from "@/lib/data-access";
+import {
+    CHAT_LIVING_STATE_UPDATED_EVENT,
+    getChatLivingRelationState,
+    hasActiveLivingRelationState,
+    resetChatLivingRelationState,
+    resolveLivingRelationScopeId,
+    setBlockedByCharacter,
+    setEmotionalResidue,
+    setMomentsBlockedByCharacter,
+    type ChatLivingRelationState,
+} from "@/lib/chat-living-state";
 import { sendLLMRequest } from "@/lib/chat-engine";
 import { clearStatusRegionConfig, getStatusRegionConfig, hasOwnStatusRegionConfig, saveStatusRegionConfig, presetSupportsStatusRegion, isCustomStatusRegionActive, STATUS_REGION_SCHEME_TARGET, STATUS_REGION_UPDATED_EVENT, type StatusRegionConfig } from "@/lib/chat-status-region";
 import { downloadFile } from "@/lib/download-utils";
@@ -487,6 +499,39 @@ export function ChatSettingsPanel({
     const [showConfirmClearTools, setShowConfirmClearTools] = useState(false);
     const [showConfirmDeleteSession, setShowConfirmDeleteSession] = useState(false);
     const [showConfirmDelete, setShowConfirmDelete] = useState(false);
+    const [showLivingEscapeHatch, setShowLivingEscapeHatch] = useState(false);
+    const livingScopeId = useMemo(() => {
+        if (session.isGroup) return "";
+        const ownership = resolveSessionOwnership(session);
+        const ownerEntityId = ownership.ownerUserIds[0] || getActiveChatActor().ownerUserEntityId || null;
+        return resolveLivingRelationScopeId({
+            chatAccountId: session.chatAccountId,
+            ownerUserEntityId: ownerEntityId,
+        });
+    }, [session]);
+    const [livingState, setLivingState] = useState<ChatLivingRelationState | null>(() => (
+        !session.isGroup && session.contactId && livingScopeId
+            ? getChatLivingRelationState(livingScopeId, session.contactId)
+            : null
+    ));
+    useEffect(() => {
+        if (session.isGroup || !session.contactId || !livingScopeId) {
+            setLivingState(null);
+            return;
+        }
+        const refresh = () => setLivingState(getChatLivingRelationState(livingScopeId, session.contactId));
+        refresh();
+        window.addEventListener(CHAT_LIVING_STATE_UPDATED_EVENT, refresh);
+        return () => window.removeEventListener(CHAT_LIVING_STATE_UPDATED_EVENT, refresh);
+    }, [livingScopeId, session.contactId, session.isGroup]);
+    const livingSummaryText = useMemo(() => {
+        if (!livingState || !hasActiveLivingRelationState(livingState)) return "当前正常（无心结、未屏蔽、未被拉黑）";
+        const tags: string[] = [];
+        if (livingState.emotionalResidue?.trim()) tags.push("有心结");
+        if (livingState.momentsBlocked) tags.push("屏蔽朋友圈");
+        if (livingState.blockedByCharacter) tags.push("已被对方拉黑");
+        return tags.join(" · ");
+    }, [livingState]);
     const [editingAlias, setEditingAlias] = useState(false);
     const [editingBilingualPrompt, setEditingBilingualPrompt] = useState(false);
     const [editingCSS, setEditingCSS] = useState(false);
@@ -1749,6 +1794,18 @@ export function ChatSettingsPanel({
 
                 {/* Destructive Actions */}
                 <div className="menu-group">
+                    {!session.isGroup && session.peerKind !== "user" && (
+                    <button className="menu-item" onClick={() => setShowLivingEscapeHatch(true)}>
+                        <ChatInfoIcon icon={AlertCircle} color={hasActiveLivingRelationState(livingState) ? "var(--c-danger)" : "var(--c-icon)"} />
+                        <div className="menu-label-group">
+                            <span className="menu-label">关系状态与重置</span>
+                            <span className="menu-desc">{livingSummaryText}</span>
+                        </div>
+                        <div className="menu-right">
+                            <ChevronRight size={16} />
+                        </div>
+                    </button>
+                    )}
                     {!session.isGroup && (
                     <button className="menu-item" onClick={() => setShowConfirmDelete(true)}>
                         <ChatInfoIcon icon={UserMinus} color="var(--c-danger)" />
@@ -1818,6 +1875,90 @@ export function ChatSettingsPanel({
                 </div>
 
             </div>
+
+            {/* Modal: Living relation state escape hatch */}
+            {showLivingEscapeHatch && !session.isGroup && livingScopeId && (
+                <div className="modal-overlay" onClick={() => setShowLivingEscapeHatch(false)}>
+                    <div className="modal-dialog" onClick={e => e.stopPropagation()}>
+                        <span className="modal-header-title">关系状态与重置</span>
+                        <div className="flex flex-col gap-2.5 w-full text-left">
+                            <div className="rounded-xl p-3" style={{ background: "color-mix(in srgb, var(--c-text) 5%, transparent)" }}>
+                                <div className="flex items-center justify-between gap-2">
+                                    <span className="ts-12 font-semibold text-[var(--c-text-title)]">心里的那根刺（情绪余温）</span>
+                                    {livingState?.emotionalResidue?.trim() && (
+                                        <button
+                                            type="button"
+                                            className="ts-11 text-[var(--c-icon-active)]"
+                                            onClick={() => setLivingState(setEmotionalResidue(livingScopeId, session.contactId, null))}
+                                        >
+                                            清空
+                                        </button>
+                                    )}
+                                </div>
+                                <div className="mt-1 ts-12 leading-relaxed opacity-80 break-words">
+                                    {livingState?.emotionalResidue?.trim() || "暂无心结，情绪平稳。"}
+                                </div>
+                            </div>
+
+                            <div className="rounded-xl p-3 flex items-center justify-between gap-2" style={{ background: "color-mix(in srgb, var(--c-text) 5%, transparent)" }}>
+                                <div className="min-w-0">
+                                    <div className="ts-12 font-semibold text-[var(--c-text-title)]">对方朋友圈权限</div>
+                                    <div className="mt-0.5 ts-11 opacity-70">
+                                        {livingState?.momentsBlocked ? "对方当前对你屏蔽了朋友圈" : "正常可见"}
+                                    </div>
+                                </div>
+                                {livingState?.momentsBlocked && (
+                                    <button
+                                        type="button"
+                                        className="ui-btn ui-btn-ghost ts-12 shrink-0"
+                                        onClick={() => setLivingState(setMomentsBlockedByCharacter(livingScopeId, session.contactId, false))}
+                                    >
+                                        恢复可见
+                                    </button>
+                                )}
+                            </div>
+
+                            <div className="rounded-xl p-3 flex items-center justify-between gap-2" style={{ background: "color-mix(in srgb, var(--c-text) 5%, transparent)" }}>
+                                <div className="min-w-0">
+                                    <div className="ts-12 font-semibold text-[var(--c-text-title)]">对方拉黑状态</div>
+                                    <div className="mt-0.5 ts-11 opacity-70">
+                                        {livingState?.blockedByCharacter
+                                            ? `你已被对方拉黑${livingState.blockedByCharacterReason ? `（${livingState.blockedByCharacterReason}）` : ""}`
+                                            : "正常联系中"}
+                                    </div>
+                                </div>
+                                {livingState?.blockedByCharacter && (
+                                    <button
+                                        type="button"
+                                        className="ui-btn ui-btn-ghost ts-12 shrink-0"
+                                        onClick={() => setLivingState(setBlockedByCharacter(livingScopeId, session.contactId, false))}
+                                    >
+                                        解除拉黑
+                                    </button>
+                                )}
+                            </div>
+                        </div>
+                        <div className="flex gap-2 w-full mt-1">
+                            {hasActiveLivingRelationState(livingState) && (
+                                <button
+                                    type="button"
+                                    className="ui-btn ui-btn-danger flex-1"
+                                    onClick={() => setLivingState(resetChatLivingRelationState(livingScopeId, session.contactId))}
+                                >
+                                    一键全部重置
+                                </button>
+                            )}
+                            <button
+                                type="button"
+                                className="ui-btn ui-btn-ghost flex-1"
+                                onClick={() => setShowLivingEscapeHatch(false)}
+                            >
+                                关闭
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            )}
 
             {/* Modal: Group member actions */}
             {memberActionKey && (

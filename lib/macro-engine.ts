@@ -107,6 +107,7 @@ export class MacroEngine {
     mailRecipientInfo: string = "";
     mailSenderAddress: string = "";
     mailRecipientAddress: string = "";
+    chatEmotionalResidue: string = "";
 
     constructor(charName: string, userName: string) {
         this.charName = charName;
@@ -252,6 +253,7 @@ export class MacroEngine {
         if (body === "mailRecipientInfo") return this.mailRecipientInfo || "\x00TRIM\x00";
         if (body === "mailSenderAddress") return this.mailSenderAddress || "\x00TRIM\x00";
         if (body === "mailRecipientAddress") return this.mailRecipientAddress || "\x00TRIM\x00";
+        if (body === "chatEmotionalResidue") return this.chatEmotionalResidue || "\x00TRIM\x00";
 
         // realCharacterList — 用户创建的其他角色名单（不含当前角色），供朋友圈等场景做"真实角色"判定
         if (body === "realCharacterList") {

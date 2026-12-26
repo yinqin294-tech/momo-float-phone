@@ -376,6 +376,11 @@ export type ChatMessage = {
         compactSystemInstruction?: boolean;
         /** 该内部系统事件需要作为私聊短期事件进入统一记忆时间线。 */
         shortTermMemoryEvent?: boolean;
+        /** 撤回发起方与时间（用于区分用户撤回与角色短时撤回） */
+        retractedBy?: "user" | "assistant";
+        retractedAt?: string;
+        /** 消息拒收方向（user_blocked_char=用户拉黑角色；char_blocked_user=角色拉黑用户） */
+        rejectedDirection?: "user_blocked_char" | "char_blocked_user";
     };
     isTyping?: boolean; // temporary flag for UI rendering
     statusPanel?: string; // AI display-only status content from [状态栏] tags
@@ -489,6 +494,10 @@ export type ChatAppSettings = {
     globalBeautyPreset?: "classic" | "glass";
     /** 低内存保护模式（默认 true）：限制聊天 DOM 上限、流式节流、生成期关闭毛玻璃并错峰执行重任务，防 iOS 闪退 */
     lowMemoryProtectionEnabled?: boolean;
+    /** 聊天活人感与真实手机权限（情绪余温/已读不回/短时撤回/朋友圈屏蔽/反向拉黑/直切线下）。默认 true */
+    livingInteractionEnabled?: boolean;
+    /** 严格 2 分钟撤回时间限制（用户撤回超过 2 分钟不可撤回）。默认 true */
+    retractTwoMinuteLimitEnabled?: boolean;
 };
 
 export function isLowMemoryProtectionEnabled(settings?: ChatAppSettings): boolean {
@@ -2877,22 +2886,103 @@ export function editChatMessage(messageId: string, newContent: string) {
     }
 }
 
-export function retractChatMessage(messageId: string) {
-    const msgIdx = _messagesCache.findIndex(m => m.id === messageId);
-    if (msgIdx !== -1) {
-        _messagesCache[msgIdx] = { ..._messagesCache[msgIdx], isRetracted: true };
-        dbPutMessage(_messagesCache[msgIdx]);
+export const CHAT_RETRACT_TIME_LIMIT_MS = 120_000;
 
-        const sessionId = _messagesCache[msgIdx].sessionId;
-        const lastMsg = getLastVisibleSessionMessage(sessionId);
-
-        const sessions = loadChatSessions();
-        const sessIdx = sessions.findIndex(s => s.id === sessionId);
-        if (sessIdx !== -1 && lastMsg && sessions[sessIdx].lastMessageId === lastMsg.id) {
-            sessions[sessIdx].lastMessagePreview = "撤回了一条消息";
-            saveChatSessions(sessions);
+export function canRetractChatMessage(
+    msg: Pick<ChatMessage, "createdAt" | "isRetracted" | "role">,
+    nowMs = Date.now(),
+): { ok: boolean; reason?: "expired" | "already_retracted" } {
+    if (msg.isRetracted) return { ok: false, reason: "already_retracted" };
+    if (msg.role === "user" && loadChatAppSettings().retractTwoMinuteLimitEnabled !== false) {
+        const createdMs = Date.parse(msg.createdAt);
+        if (Number.isFinite(createdMs) && nowMs - createdMs > CHAT_RETRACT_TIME_LIMIT_MS) {
+            return { ok: false, reason: "expired" };
         }
     }
+    return { ok: true };
+}
+
+export function retractChatMessage(
+    messageId: string,
+    options?: { bypassTimeLimit?: boolean; retractedBy?: "user" | "assistant" },
+): { ok: boolean; reason?: "not_found" | "expired" | "already_retracted" } {
+    const msgIdx = _messagesCache.findIndex(m => m.id === messageId);
+    if (msgIdx === -1) return { ok: false, reason: "not_found" };
+
+    const target = _messagesCache[msgIdx];
+    if (target.isRetracted) return { ok: false, reason: "already_retracted" };
+    if (!options?.bypassTimeLimit) {
+        const check = canRetractChatMessage(target);
+        if (!check.ok) return { ok: false, reason: check.reason };
+    }
+
+    const retractedBy = options?.retractedBy ?? (target.role === "user" ? "user" : "assistant");
+    const updated: ChatMessage = {
+        ...target,
+        isRetracted: true,
+        mediaData: {
+            ...(target.mediaData ?? {}),
+            retractedBy,
+            retractedAt: new Date().toISOString(),
+        },
+    };
+    _messagesCache[msgIdx] = updated;
+    dbPutMessage(updated);
+
+    const sessionId = updated.sessionId;
+    const lastMsg = getLastVisibleSessionMessage(sessionId);
+
+    const sessions = loadChatSessions();
+    const sessIdx = sessions.findIndex(s => s.id === sessionId);
+    if (sessIdx !== -1 && lastMsg && sessions[sessIdx].lastMessageId === lastMsg.id) {
+        sessions[sessIdx].lastMessagePreview = getChatMessagePreview(lastMsg);
+        saveChatSessions(sessions);
+    }
+
+    if (typeof window !== "undefined") {
+        window.dispatchEvent(new CustomEvent("chat-messages-updated", {
+            detail: { sessionId, messageId },
+        }));
+    }
+    return { ok: true };
+}
+
+/**
+ * 将会话末尾连续未读的用户消息标记为已读（用于合法「已读不回」状态落盘）。
+ */
+export function markSessionUserMessagesRead(sessionId: string): number {
+    const indices: number[] = [];
+    for (let i = _messagesCache.length - 1; i >= 0; i -= 1) {
+        const msg = _messagesCache[i];
+        if (msg.sessionId !== sessionId) continue;
+        if (msg.role === "tool" || msg.mediaType === "tool_call" || msg.mediaType === "tool_result" || msg.mediaType === "tool_notice") {
+            continue;
+        }
+        if (msg.role === "assistant" && !msg.isRetracted) {
+            break;
+        }
+        if (msg.role === "user") {
+            if (msg.status === "sent" || msg.status === "sending") {
+                indices.push(i);
+            }
+        }
+    }
+    if (indices.length === 0) return 0;
+
+    const changed: ChatMessage[] = [];
+    for (const idx of indices) {
+        const next: ChatMessage = { ..._messagesCache[idx], status: "read" };
+        _messagesCache[idx] = next;
+        changed.push(next);
+    }
+    dbPutMessages(changed);
+
+    if (typeof window !== "undefined") {
+        window.dispatchEvent(new CustomEvent("chat-messages-updated", {
+            detail: { sessionId },
+        }));
+    }
+    return changed.length;
 }
 
 export function clearChatSessionMessages(sessionId: string, options?: { preserveShortTermMemory?: boolean }) {

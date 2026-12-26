@@ -59,6 +59,14 @@ import { assemblePromptPayload, applyOutputRegex, type LLMMessage, type LLMConte
 import { MacroEngine, postProcessTrim } from "./macro-engine";
 import { getStatusRegionConfig, resolveStatusRegionSection, resolveStatusRegionExampleLine, resolveStatusRegionComposition, resolveStatusRegionFullExample } from "./chat-status-region";
 import {
+    CHAT_LIVING_INTERACTION_CONTENT,
+    CHAT_LIVING_INTERACTION_ENTRY_ID,
+    buildChatEmotionalResidueMacroText,
+    isLivingInteractionActiveForPreset,
+    resolveLivingRelationScopeId,
+    shouldInjectFallbackLivingInteraction,
+} from "./chat-living-state";
+import {
     buildProviderDebugMessages,
     buildProviderRequest,
     debugMessagesFromRequest,
@@ -1958,10 +1966,28 @@ export async function buildChatPromptMessages(
     if (preset && promptProfile) {
         preset = applyCustomPromptProfileToPreset(preset, promptProfile);
     }
-    const chineseThinking = resolveChineseThinkingPrompt(session, loadChatAppSettings());
+    const chatAppSettings = loadChatAppSettings();
+    const livingInteractionSetting = chatAppSettings.livingInteractionEnabled !== false;
+    const chineseThinking = resolveChineseThinkingPrompt(session, chatAppSettings);
     const chineseThinkingEnabled = chineseThinking.enabled
         && resolvedAppId === "chat" && !options?.appTags?.includes("offline") && !promptProfile;
     preset = withChineseThinkingPrompt(preset, chineseThinkingEnabled);
+    // 若用户全局关闭了活人感，本次请求临时禁用 preset 中的内置活人感条目，不改动原持久化预设
+    if (preset && !livingInteractionSetting) {
+        preset = {
+            ...preset,
+            prompts: preset.prompts.map(item => (
+                item.identifier === CHAT_LIVING_INTERACTION_ENTRY_ID
+                    ? { ...item, enabled: false }
+                    : item
+            )),
+            prompt_order: preset.prompt_order?.map(entry => (
+                entry.identifier === CHAT_LIVING_INTERACTION_ENTRY_ID
+                    ? { ...entry, enabled: false }
+                    : entry
+            )),
+        };
+    }
 
     const allWorldBooks = loadWorldBooks();
     const extraWorldBookIds = options?.extraWorldBookIds ?? [];
@@ -2103,6 +2129,17 @@ export async function buildChatPromptMessages(
             session.offlineBilingualTranslationPrompt,
         )
         : "";
+    const livingScopeId = (!session.isGroup && !isOfflineMode && resolvedAppId === "chat" && !promptProfile)
+        ? resolveLivingRelationScopeId({
+            chatAccountId: session.chatAccountId,
+            ownerUserEntityId: targetUserEntityId,
+        })
+        : null;
+    const livingInteractionActive = Boolean(livingScopeId)
+        && isLivingInteractionActiveForPreset(preset, livingInteractionSetting);
+    const chatEmotionalResidue = (livingInteractionActive && livingScopeId)
+        ? buildChatEmotionalResidueMacroText(livingScopeId, character.id, userIdentity?.name || "用户")
+        : "";
 
     const llmMessages = assemblePromptPayload({
         character,
@@ -2136,10 +2173,11 @@ export async function buildChatPromptMessages(
         timeContext: promptTimeContext,
         promptTimestampOptions,
         enableVision: config.enableImageRecognition,
-        timeAware: loadChatAppSettings().timeAware,
+        timeAware: chatAppSettings.timeAware,
         tools: toolsPrompt,
         customAppRichMediaDirectives,
         chatBilingualInstruction,
+        chatEmotionalResidue,
         statusRegionSection: resolveStatusRegionSection(statusRegionCfg),
         statusRegionExampleLine: resolveStatusRegionExampleLine(statusRegionCfg),
         statusRegionComposition: resolveStatusRegionComposition(statusRegionCfg),
@@ -2148,6 +2186,19 @@ export async function buildChatPromptMessages(
         offlineSummaryTag: preset?.story_summary_tag?.trim() || "summary",
         nativeToolHistory: usesNativeActions,
     });
+    // 自定义预设不含 chat_living_interaction 条目且活人感开关开启时，自动兜底注入同一套克制协议与情绪余温
+    if (livingScopeId && shouldInjectFallbackLivingInteraction(preset, livingInteractionSetting)) {
+        const fallbackMacro = new MacroEngine(character.name, userIdentity?.name || "用户");
+        fallbackMacro.chatEmotionalResidue = chatEmotionalResidue;
+        const fallbackContent = postProcessTrim(fallbackMacro.expand(CHAT_LIVING_INTERACTION_CONTENT)).trim();
+        if (fallbackContent) {
+            llmMessages.push({
+                role: "system",
+                content: fallbackContent,
+                _debugMeta: { marker: "chat_living_interaction_fallback" },
+            });
+        }
+    }
     if (chineseThinkingEnabled) {
         llmMessages.push({ role: "system", content: buildChineseThinkingPrompt(
             userIdentity?.name || "你", preset?.online_thinking_tag?.trim() || "thinking", [character.name],

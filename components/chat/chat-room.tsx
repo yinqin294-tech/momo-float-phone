@@ -1,12 +1,12 @@
 "use client";
 
 import { forwardRef, Fragment, memo, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { ChatSession, ChatMessage, CHAT_APP_SETTINGS_UPDATED_EVENT, CHAT_INITIAL_VISIBLE_MESSAGE_COUNT, CHAT_LOAD_MORE_MESSAGE_COUNT, CHAT_REQUEST_REPLY_EVENT, loadChatAppSettings, loadChatMessages, getLastSessionMessage, loadChatContacts, loadChatSessions, saveChatSessions, pushChatMessage, pushChatMessagesBatch, updateChatMessage, deleteChatMessage, deleteChatMessagesFrom, deleteChatMessagesByIds, retractChatMessage, editChatMessage, updateMessageMediaData, replaceResponseBatchWithParts, replaceGroupResponseRound, resolveBatchRawResponseText, resolveRoundEditableResponseText, isReadingDiscussMessage, isSystemInstructionMessage, getSystemInstructionDisplayContent, createResponseBatchId, createResponseRoundId, getLatestStateValues, getLatestCharacterStateValues, getLatestCharacterStateValuesBatch, compareChatMessages, isSessionStreamingEnabled, resolveChatBackgroundImage, resolveChatCharacterAvatar, resolveChatUserAvatar } from "@/lib/chat-storage";
+import { ChatSession, ChatMessage, CHAT_APP_SETTINGS_UPDATED_EVENT, CHAT_INITIAL_VISIBLE_MESSAGE_COUNT, CHAT_LOAD_MORE_MESSAGE_COUNT, CHAT_REQUEST_REPLY_EVENT, canRetractChatMessage, loadChatAppSettings, loadChatMessages, getLastSessionMessage, loadChatContacts, loadChatSessions, saveChatSessions, pushChatMessage, pushChatMessagesBatch, updateChatMessage, deleteChatMessage, deleteChatMessagesFrom, deleteChatMessagesByIds, retractChatMessage, editChatMessage, updateMessageMediaData, replaceResponseBatchWithParts, replaceGroupResponseRound, resolveBatchRawResponseText, resolveRoundEditableResponseText, isReadingDiscussMessage, isSystemInstructionMessage, getSystemInstructionDisplayContent, createResponseBatchId, createResponseRoundId, getLatestStateValues, getLatestCharacterStateValues, getLatestCharacterStateValuesBatch, compareChatMessages, isSessionStreamingEnabled, resolveChatBackgroundImage, resolveChatCharacterAvatar, resolveChatUserAvatar } from "@/lib/chat-storage";
 import { ensureAvatarThumb, getCachedAvatarThumb } from "@/lib/avatar-thumb-cache";
 import { cleanStreamText, splitStreamPreviewSegments, stripLiteralTexts, stripXmlTagBlocks } from "@/lib/stream-preview";
 import type { StateValue } from "@/lib/chat-storage";
 import { parseStateValues, mergeStateValues } from "@/lib/state-value-parser";
-import { parseAIResponse, type ParsedMessagePart } from "@/lib/rich-message-parser";
+import { parseAIResponse, stripChatLiveStateTags, type ParsedMessagePart } from "@/lib/rich-message-parser";
 import { isKnownStickerLabel } from "@/lib/sticker-data";
 import { translateReasoningText } from "@/lib/reasoning-translate";
 import { resolveChineseThinkingPrompt, withChineseThinkingPrompt } from "@/lib/chinese-thinking-prompt";
@@ -2117,9 +2117,11 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, hasAct
     }, [activeRegexes, displayRegexMacroEngine, getRegexActiveTags]);
 
     const getMessageDisplayContent = useCallback((message: RenderChatMessage): string => (
-        message.displayProjected
-            ? message.content
-            : renderDisplayText(message.content, message.role === "user" ? 1 : 2, false)
+        stripChatLiveStateTags(
+            message.displayProjected
+                ? message.content
+                : renderDisplayText(message.content, message.role === "user" ? 1 : 2, false),
+        )
     ), [renderDisplayText]);
 
     const applyEditTextRegex = useCallback((
@@ -3913,7 +3915,14 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, hasAct
     };
 
     const handleRetractMessage = (msgId: string) => {
-        retractChatMessage(msgId);
+        const res = retractChatMessage(msgId);
+        if (!res.ok) {
+            if (res.reason === "expired") {
+                showChatToast("发送已超过 2 分钟，无法撤回");
+            }
+            setActiveMessageId(null);
+            return;
+        }
         setMessages(prev => prev.map(m => m.id === msgId ? { ...m, isRetracted: true } : m));
         setActiveMessageId(null);
     };
@@ -4472,9 +4481,20 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, hasAct
                     {m.mediaType === "audio" && m.mediaData?.label && (
                         <button onClick={() => { setVoiceTextIds(prev => { const next = new Set(prev); if (next.has(m.id)) next.delete(m.id); else next.add(m.id); return next; }); setActiveMessageId(null); }} className="ctx-menu-btn">转文字</button>
                     )}
-                    {isSelfMsg && (
-                        <button onClick={() => handleRetractMessage(storedMessageId)} className="ctx-menu-btn">撤回消息</button>
-                    )}
+                    {isSelfMsg && (() => {
+                        const retractCheck = canRetractChatMessage(m);
+                        const expired = !retractCheck.ok && retractCheck.reason === "expired";
+                        return (
+                            <button
+                                onClick={() => handleRetractMessage(storedMessageId)}
+                                className="ctx-menu-btn"
+                                style={expired ? { opacity: 0.45 } : undefined}
+                                title={expired ? "发送已超过 2 分钟，无法撤回" : undefined}
+                            >
+                                撤回消息
+                            </button>
+                        );
+                    })()}
                     {isAiMsg && !isUserPeerSession && (
                         <>
                             <button onClick={() => handleRetry(storedMessageId)} className="ctx-menu-btn ctx-menu-btn-danger">重试以下</button>
