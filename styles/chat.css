@@ -1498,6 +1498,10 @@
   cursor: pointer;
   animation: chat-rejected-pop 240ms ease-out;
 }
+.chat-msg-rejected-mark-user {
+  margin-inline-start: 0;
+  margin-inline-end: 6px;
+}
 .chat-msg-rejected-note {
   align-self: flex-start;
   margin-left: 46px; /* 对齐角色头像右缘（头像 40px + gap） */
@@ -1508,6 +1512,11 @@
   line-height: 1.4;
   user-select: none;
   -webkit-user-select: none;
+}
+.chat-msg-rejected-note-user {
+  align-self: flex-end;
+  margin-left: 0;
+  margin-right: 46px; /* 对齐用户头像左缘（头像 40px + gap） */
 }
 @keyframes chat-rejected-pop {
   0% { transform: scale(0.4); opacity: 0; }

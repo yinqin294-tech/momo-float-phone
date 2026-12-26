@@ -6,6 +6,7 @@
  */
 
 import {
+    loadChatAppSettings,
     loadChatSessions,
     loadChatMessages,
     pushChatMessage,
@@ -55,6 +56,7 @@ import { resolveEffectiveUserAccountId } from "./account-storage";
 import { getCharAccountId, USER_ACCOUNT_ID } from "./account-types";
 import { resolveSessionOwnership } from "./data-access";
 import { getActiveUserEntityId, resolveDefaultUserIdForCharacter } from "./chat-scope-storage";
+import { getChatLivingRelationState, resolveLivingRelationScopeId } from "./chat-living-state";
 import { makeUserEntityId } from "./entity-id";
 import {
     createPendingChatGeneratedImageData,
@@ -81,6 +83,17 @@ const POLL_INTERVAL_MS = 3000; // check every 3 s
 const PERIOD_CARE_POLL_INTERVAL_MS = 60_000;
 const BACKGROUND_MESSAGE_STAGGER_MS = 800;
 const SCHEDULED_OUTBOX_GRACE_MS = 8000;
+
+function isSessionBlockedByCharacter(session: ReturnType<typeof loadChatSessions>[number] | undefined): boolean {
+    if (!session || session.isGroup || session.peerKind === "user" || !session.contactId) return false;
+    if (loadChatAppSettings().livingInteractionEnabled === false) return false;
+    const ownership = resolveSessionOwnership(session);
+    const livingScopeId = resolveLivingRelationScopeId({
+        chatAccountId: session.chatAccountId,
+        ownerUserEntityId: ownership.ownerUserIds[0],
+    });
+    return getChatLivingRelationState(livingScopeId, session.contactId).blockedByCharacter === true;
+}
 
 function resolveFollowUpSenderName(sessionId: string): string {
     const sess = loadChatSessions().find(s => s.id === sessionId);
@@ -258,7 +271,11 @@ export function stopFollowUpService() {
 export function scheduleFollowUp(sessionId: string, count: number, stateValues?: StateValue[]) {
     const config = loadFollowUpConfig();
     const targetSession = loadChatSessions().find(session => session.id === sessionId);
-    if (!targetSession || (config.disableAllCharacters && !config.allowCharacterIds.includes(targetSession.contactId))) {
+    if (
+        !targetSession
+        || isSessionBlockedByCharacter(targetSession)
+        || (config.disableAllCharacters && !config.allowCharacterIds.includes(targetSession.contactId))
+    ) {
         clearFollowUpSchedule(sessionId);
         cancelFollowUpBailout(sessionId);
         return;
@@ -301,6 +318,7 @@ export async function requestBackgroundChatReply(sessionId: string): Promise<{ o
     if (backgroundReplyFiringSet.has(sessionId)) return { ok: false, skipped: "already_running" };
     const session = loadChatSessions().find(s => s.id === sessionId);
     if (!session) return { ok: false, skipped: "missing_session" };
+    if (isSessionBlockedByCharacter(session)) return { ok: false, skipped: "blocked_by_character" };
 
     backgroundReplyFiringSet.add(sessionId);
     let backgroundController: AbortController | null = null;
@@ -606,7 +624,7 @@ async function fireFollowUp(sched: { sessionId: string; count: number; delaySec?
     try {
         const sessions = loadChatSessions();
         const session = sessions.find(s => s.id === sched.sessionId);
-        if (!session) return;
+        if (!session || isSessionBlockedByCharacter(session)) return;
         const followUpConfig = loadFollowUpConfig();
         if (followUpConfig.disableAllCharacters && !followUpConfig.allowCharacterIds.includes(session.contactId)) return;
 
@@ -771,7 +789,7 @@ async function fireIdleReconnect(rule: IdleReconnectRule, lastUserAt: number) {
     };
     try {
         const session = loadChatSessions().find(s => s.id === rule.sessionId);
-        if (!session || session.isGroup || session.contactId !== rule.characterId) return;
+        if (!session || session.isGroup || session.contactId !== rule.characterId || isSessionBlockedByCharacter(session)) return;
 
         // 本地接手当前这次生成，先撤销服务端同规则排队任务；生成成功后才记连发次数。
         void cancelBailoutPrefix(`idle:${rule.id}:`);

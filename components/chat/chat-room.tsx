@@ -7,6 +7,11 @@ import { cleanStreamText, splitStreamPreviewSegments, stripLiteralTexts, stripXm
 import type { StateValue } from "@/lib/chat-storage";
 import { parseStateValues, mergeStateValues } from "@/lib/state-value-parser";
 import { parseAIResponse, stripChatLiveStateTags, type ParsedMessagePart } from "@/lib/rich-message-parser";
+import {
+    CHAT_LIVING_STATE_UPDATED_EVENT,
+    getChatLivingRelationState,
+    resolveLivingRelationScopeId,
+} from "@/lib/chat-living-state";
 import { isKnownStickerLabel } from "@/lib/sticker-data";
 import { translateReasoningText } from "@/lib/reasoning-translate";
 import { resolveChineseThinkingPrompt, withChineseThinkingPrompt } from "@/lib/chinese-thinking-prompt";
@@ -1842,6 +1847,41 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, hasAct
         [currentUserId],
     );
 
+    const [livingStateRevision, setLivingStateRevision] = useState(0);
+    useEffect(() => {
+        if (session.isGroup || isUserPeerSession) return;
+        const onLivingUpdated = () => setLivingStateRevision(v => v + 1);
+        window.addEventListener(CHAT_LIVING_STATE_UPDATED_EVENT, onLivingUpdated);
+        return () => window.removeEventListener(CHAT_LIVING_STATE_UPDATED_EVENT, onLivingUpdated);
+    }, [session.isGroup, isUserPeerSession]);
+
+    const isBlockedByCharacter = useMemo(() => {
+        void livingStateRevision;
+        void chatAppSettingsRevision;
+        if (session.isGroup || isUserPeerSession || !session.contactId) return false;
+        if (loadChatAppSettings().livingInteractionEnabled === false) return false;
+        const scopeId = resolveLivingRelationScopeId({
+            chatAccountId: session.chatAccountId,
+            ownerUserEntityId: session.ownerUserIds?.[0] || currentUserEntityId,
+        });
+        return getChatLivingRelationState(scopeId, session.contactId).blockedByCharacter === true;
+    }, [
+        chatAppSettingsRevision,
+        currentUserEntityId,
+        isUserPeerSession,
+        livingStateRevision,
+        session.chatAccountId,
+        session.contactId,
+        session.isGroup,
+        session.ownerUserIds,
+    ]);
+
+    useEffect(() => {
+        if (isBlockedByCharacter) {
+            setPendingGenerate(false);
+        }
+    }, [isBlockedByCharacter]);
+
     const peerUserIdentity = useMemo(() => {
         void activeUserRevision;
         if (!isUserPeerSession) return null;
@@ -2765,9 +2805,19 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, hasAct
         }
     };
 
-    const launchForcedOfflineStory = async (description: string, source:string, kind:"proactive"|"arrival"="proactive") => {
+    const launchForcedOfflineStory = async (
+        description: string,
+        source: string,
+        kind: "proactive" | "arrival" = "proactive",
+        options?: { bypassAutomationGate?: boolean },
+    ) => {
         const latestSession=loadChatSessions().find(item=>item.id===session.id)??session;
-        if (inspection || session.isGroup || forcedStoryLaunchingRef.current || !resolveStoryAutomation(latestSession)[kind]) return;
+        if (
+            inspection
+            || session.isGroup
+            || forcedStoryLaunchingRef.current
+            || (!options?.bypassAutomationGate && !resolveStoryAutomation(latestSession)[kind])
+        ) return;
         const scope=reverseScope();
         if(!sessionMatchesReverseScope(latestSession,scope))return;
         try {
@@ -2825,6 +2875,40 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, hasAct
         setReversePhone(null);
         const pending=pendingStoryRef.current;pendingStoryRef.current=undefined;
         if(pending&&record?.status==="completed")void launchForcedOfflineStory(pending.description,pending.source,pending.kind);
+    };
+
+    // 强硬/行动派人设 <go_offline> 直切线下：统一跟随 livingInteractionEnabled，不受原 allowForcedOfflineStory 阻塞
+    const handleLivingGoOffline = async (description: string, source: string) => {
+        if (inspection || session.isGroup || isUserPeerSession || offlineMode || !mountedRef.current) return;
+        const appSettings = loadChatAppSettings();
+        if (appSettings.livingInteractionEnabled === false) return;
+        const sceneDesc = description.trim();
+        if (!sceneDesc) return;
+        cancelFollowUp(session.id);
+
+        if (appSettings.storyAsOfflineMode === true) {
+            await launchForcedOfflineStory(sceneDesc, source, "proactive", { bypassAutomationGate: true });
+            return;
+        }
+
+        // 平滑切入当前会话内置 offlineMode 并自然衔接对质/找上门现场开场，无系统说教弹窗
+        const currentTurns = loadChatOfflineTurns(session.id);
+        setShowPlusMenu(false);
+        setShowEmojiPanel(false);
+        setShowStickerPanel(false);
+        setRichModal(null);
+        setQuotingMessage(null);
+        setActiveOfflineTarget(null);
+        setOfflineTurns(currentTurns);
+        setOfflineVisibleCount(OFFLINE_INITIAL_LOAD);
+        kvSet(CHAT_OFFLINE_MODE_PREFIX + session.id, "1");
+        setOfflineMode(true);
+        void startOfflineGeneration(session.id, {
+            inputText: "",
+            openingScenePrompt: sceneDesc,
+            turns: currentTurns,
+            sessionFallback: session,
+        });
     };
 
     const persistHiddenToolResult = (content?: string, toolExecutionId?: string) => {
@@ -3202,26 +3286,44 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, hasAct
                 senderName: senderDisplayName,
             });
             setMessages(prev => [...prev, sysMsg]);
-            if (!isUserPeerSession) setPendingGenerate(true);
+            if (!isUserPeerSession && !isBlockedByCharacter) setPendingGenerate(true);
             return true;
         }
 
-        const walletDebit = debitOutgoingMoneyMessage(mediaType, mediaData, funding);
-        if (!walletDebit.ok) return false;
+        // 角色反向拉黑期间发红包/转账：直接拒收，绝不扣除真实钱包余额
+        let outgoingMediaData = mediaData;
+        if (isBlockedByCharacter && (mediaType === "red_packet" || mediaType === "transfer")) {
+            const amount = Math.round(getMoneyMediaAmount(mediaData));
+            if (amount <= 0) {
+                showChatToast("金额需为正整数");
+                return false;
+            }
+            outgoingMediaData = {
+                ...mediaData,
+                amount,
+                senderName: mediaData?.senderName || senderDisplayName,
+                status: "declined",
+                walletTransactionId: "blocked_rejected",
+            };
+        } else {
+            const walletDebit = debitOutgoingMoneyMessage(mediaType, mediaData, funding);
+            if (!walletDebit.ok) return false;
+            outgoingMediaData = walletDebit.mediaData;
+        }
 
         const newMsg = pushChatMessage({
             sessionId: session.id,
             role: "user",
             content,
             mediaType,
-            mediaData: walletDebit.mediaData,
+            mediaData: outgoingMediaData,
             ...(mediaUrl ? { mediaUrl } : {}),
             ...(currentActorEntityId ? { senderEntityId: currentActorEntityId } : {}),
             senderName: senderDisplayName,
         });
         setMessages(prev => [...prev, newMsg]);
         onUserMessageSent?.(newMsg);
-        if (!isUserPeerSession) setPendingGenerate(true);
+        if (!isUserPeerSession && !isBlockedByCharacter) setPendingGenerate(true);
         return true;
     };
 
@@ -3325,12 +3427,15 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, hasAct
             senderName: userIdentity?.name || "你",
             ...recipientMeta,
         });
-        if (sent) showChatToast("礼物已送出");
+        if (sent && !isBlockedByCharacter) showChatToast("礼物已送出");
         return sent;
     };
 
     const triggerAIResponse = async (options?: { bypassUnreachable?: boolean }) => {
-        if (inspection || reversePhone || reverseInvitation || isUserPeerSession) return;
+        if (inspection || reversePhone || reverseInvitation || isUserPeerSession || isBlockedByCharacter) {
+            setPendingGenerate(false);
+            return;
+        }
         setPendingGenerate(false);
         const res = await startOnlineGeneration(session.id, {
             theaterMode,
@@ -3347,7 +3452,7 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, hasAct
     // 收起键盘（或关掉表情/加号面板）并安静 N 秒后自动触发回复，
     // 等价于替用户点一次「触发回复」。判定全在 hook 内部，配置关掉后与手动模式一致。
     useKeyboardDismissAutoSend(wrapperRef, {
-        active: !inspection && !reversePhone && !reverseInvitation && !offlineMode && !isMultiSelectMode && !isUserPeerSession,
+        active: !inspection && !reversePhone && !reverseInvitation && !offlineMode && !isMultiSelectMode && !isUserPeerSession && !isBlockedByCharacter,
         pending: pendingGenerate,
         generating: isGenerating,
         panelOpen: showEmojiPanel || showStickerPanel || showPlusMenu,
@@ -3359,6 +3464,8 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, hasAct
     // CHAT_REQUEST_REPLY_EVENT 已统一收敛到 chat-generation-manager 全局单点监听，避免双触发）
     const processChatAutomationRef = useRef(processChatAutomation);
     processChatAutomationRef.current = processChatAutomation;
+    const handleLivingGoOfflineRef = useRef(handleLivingGoOffline);
+    handleLivingGoOfflineRef.current = handleLivingGoOffline;
     useEffect(() => {
         return subscribeChatGenerationEvents((event) => {
             if (event.sessionId !== session.id) return;
@@ -3385,6 +3492,10 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, hasAct
                 if (isChatRoomElementVisible(wrapperRef.current)) {
                     showChatToast(event.text, event.durationMs ?? 2000);
                 }
+                return;
+            }
+            if (event.type === "go_offline") {
+                void handleLivingGoOfflineRef.current(event.description, event.source);
                 return;
             }
             if (event.type === "automation") {
@@ -3456,7 +3567,7 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, hasAct
                 });
                 setMessages(prev => [...prev, diceAside]);
             }
-            if (isUserPeerSession) {
+            if (isUserPeerSession || isBlockedByCharacter) {
                 setPendingGenerate(false);
                 return;
             }
@@ -5956,6 +6067,21 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, hasAct
                                         {isSelfMsg && !isEmptyBubble && msg.id === lastReadOnlyUserMsgId && (
                                             <span className="chat-msg-read-receipt" aria-label="对方已读">已读</span>
                                         )}
+                                        {/* 反向拉黑：用户消息被角色拒收的仿微信红色感叹号（用户气泡左侧，对称复用现有样式） */}
+                                        {isSelfMsg && !isEmptyBubble && msg.status === "rejected" && (
+                                            <span
+                                                className="chat-msg-rejected-mark chat-msg-rejected-mark-user"
+                                                role="img"
+                                                aria-label="消息已发出，但被对方拒收了"
+                                                title="消息已发出，但被对方拒收了"
+                                            >
+                                                <svg viewBox="0 0 20 20" width="18" height="18" style={{ display: "block" }}>
+                                                    <circle cx="10" cy="10" r="9" fill="#fa5151" />
+                                                    <rect x="9" y="4.6" width="2" height="7.4" rx="1" fill="#fff" />
+                                                    <circle cx="10" cy="14.9" r="1.15" fill="#fff" />
+                                                </svg>
+                                            </span>
+                                        )}
                                         {!isSilentThought && !isEmptyBubble && <div
                                             className={`chat-msg-content-wrap flex flex-col min-w-0 max-w-[70%] ${isStandaloneHtmlPreview ? "chat-msg-content-wrap-html" : ""}`}
                                             {...(isStandaloneHtmlPreview ? { "data-html": "true" } : {})}
@@ -6071,9 +6197,12 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, hasAct
                                     </>
                                 )}
                             </div>
-                            {/* 仿真拉黑：拒收提示（仿微信灰字，靠角色一侧） */}
+                            {/* 仿真拉黑：拒收提示（仿微信灰字，按拒收方向靠角色或用户一侧） */}
                             {msg.role === "assistant" && msg.status === "rejected" && (
                                 <div className="chat-msg-rejected-note">消息已发出，但被对方拒收了</div>
+                            )}
+                            {isSelfMsg && msg.status === "rejected" && (
+                                <div className="chat-msg-rejected-note chat-msg-rejected-note-user">消息已发出，但被对方拒收了</div>
                             )}
                             {/* Voice message: text transcription bubble */}
                             {renderMsg.mediaType === "audio" && voiceTextIds.has(msg.id) && renderMsg.mediaData?.label && (
@@ -6562,6 +6691,22 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, hasAct
                             showChatToast("无法向自己发起借条");
                             return;
                         }
+                        const dirLabel = direction === "lend" ? "借出" : "借入";
+                        const rateLabel = `${Number((annualRate * 100).toFixed(1))}%`;
+                        if (isBlockedByCharacter) {
+                            const sent = sendRichMessage("iou", {
+                                amount,
+                                label: note,
+                                status: "declined",
+                                iouDirection: direction,
+                                iouAnnualRate: annualRate,
+                                iouTermDays: termDays,
+                                iouRepaymentMode: repaymentMode,
+                                walletTransactionId: "blocked_rejected",
+                            }, `[借条:${dirLabel}:${amount}:${termDays}:${rateLabel}:${note}]`);
+                            if (sent) setRichModal(null);
+                            return;
+                        }
                         const res = proposeIou({
                             proposerAccountId: activeUserAccountId,
                             lenderAccountId: direction === "lend" ? activeUserAccountId : peerAcctId,
@@ -6577,8 +6722,6 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, hasAct
                             showChatToast(res.error || "发起借条失败");
                             return;
                         }
-                        const dirLabel = direction === "lend" ? "借出" : "借入";
-                        const rateLabel = `${Number((annualRate * 100).toFixed(1))}%`;
                         const sent = sendRichMessage("iou", {
                             amount,
                             label: note,

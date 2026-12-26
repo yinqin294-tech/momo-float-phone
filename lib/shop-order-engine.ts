@@ -10,6 +10,7 @@ import { getActiveChatActor } from "./chat-scope-storage";
 import { loadUserIdentities } from "./settings-storage";
 import { dedupeEntityIds, extractRawUserId, makeCharEntityId, makeNpcEntityId, makeUserEntityId } from "./entity-id";
 import { loadCharacters } from "./character-storage";
+import { scheduleShopGiftLivingReeval } from "./chat-living-reeval";
 import { publishWorldEvent } from "./world-event-bus";
 import { sendLLMRequest } from "./chat-engine";
 import type {
@@ -963,6 +964,19 @@ export async function placeShopOrder(
       },
       { immediate: true },
     );
+    // 跨 APP 哄人后台重评：用户给正在反向拉黑自己的角色下单送礼时，由该角色后台自行评估（未拉黑时 O(1) 跳过）
+    if (ownerUserId) {
+      scheduleShopGiftLivingReeval({
+        ownerUserId,
+        characterId: recipientCharacterId,
+        orderId: order.id,
+        itemSummary: itemSummaryTitle,
+        storeName: order.storeName,
+        paidAmount: preview.paidAmount,
+        isGift: order.isGift,
+        giftNote: order.giftNote,
+      });
+    }
   }
 
   emitShopDomainEvent("order", {

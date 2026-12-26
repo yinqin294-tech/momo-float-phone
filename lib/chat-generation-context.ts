@@ -146,6 +146,12 @@ export interface ChatProcessorHooks {
         actions: ReturnType<typeof extractChatAutomation>;
         ctx: ChatGenerationContextSnapshot;
     }) => void;
+    onGoOffline?: (detail: {
+        sessionId: string;
+        source: string;
+        description: string;
+        ctx: ChatGenerationContextSnapshot;
+    }) => void;
     onMessagesPersisted?: (messages: ChatMessage[]) => void;
 }
 

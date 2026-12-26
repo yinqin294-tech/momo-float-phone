@@ -11,7 +11,17 @@ import type { Character } from "./character-types";
 import { sendBrowserNotification } from "./browser-notification";
 import { sendLLMRequest } from "./chat-engine";
 import { getActiveChatActor } from "./chat-scope-storage";
-import { loadChatMessages, loadChatSessions, type ChatSession } from "./chat-storage";
+import { loadChatAppSettings, loadChatMessages, loadChatSessions, type ChatSession } from "./chat-storage";
+import {
+  buildChatEmotionalResidueMacroText,
+  getChatLivingRelationState,
+  recordReevalEventHandled,
+  resolveLivingRelationScopeId,
+  setBlockedByCharacter,
+  setEmotionalResidue,
+  setMomentsBlockedByCharacter,
+} from "./chat-living-state";
+import { stripChatLiveStateTags } from "./rich-message-parser";
 import { buildCalendarScheduleMarker } from "./calendar-storage";
 import { getWeekStartIso } from "./calendar-utils";
 import { resolveSessionOwnership } from "./data-access";
@@ -61,6 +71,9 @@ export type MailLlmParsedResult = {
   subject: string;
   body: string;
   saveAsDraft?: boolean;
+  unblockChat?: boolean;
+  unblockMoments?: boolean;
+  residue?: string;
 };
 
 function formatThreadForPrompt(messages: MailMessage[]): string {
@@ -101,12 +114,16 @@ function parseMailLlmJson(raw: string, fallbackSubject: string): MailLlmParsedRe
         typeof parsed.subject === "string" && parsed.subject.trim()
           ? parsed.subject.trim().slice(0, 120)
           : fallbackSubject;
-      const body = typeof parsed.body === "string" ? parsed.body.trim() : "";
+      const body = typeof parsed.body === "string" ? stripChatLiveStateTags(parsed.body).trim() : "";
+      const residue = typeof parsed.residue === "string" ? parsed.residue.trim() : undefined;
       if (body) {
         return {
           subject,
           body,
           saveAsDraft: parsed.saveAsDraft === true,
+          ...(parsed.unblockChat === true ? { unblockChat: true } : {}),
+          ...(parsed.unblockMoments === true ? { unblockMoments: true } : {}),
+          ...(residue !== undefined ? { residue } : {}),
         };
       }
     } catch {
@@ -116,7 +133,7 @@ function parseMailLlmJson(raw: string, fallbackSubject: string): MailLlmParsedRe
 
   return {
     subject: fallbackSubject,
-    body: cleaned || "已收到你的邮件，稍后详复。",
+    body: stripChatLiveStateTags(cleaned).trim() || "已收到你的邮件，稍后详复。",
   };
 }
 
@@ -217,6 +234,13 @@ export async function assembleMailPromptForCharacter(params: {
 
   const senderProfile = ensureMailAccountProfile(makeCharEntityId(character.id), character.name);
   const appTags = ["mail", subTag];
+  const chatEmotionalResidue = effectiveTargetUserId
+    ? buildChatEmotionalResidueMacroText(
+        resolveLivingRelationScopeId({ ownerUserEntityId: effectiveTargetUserId }),
+        character.id,
+        userIdentity?.name || recipient.name,
+      )
+    : "";
 
   const llmMessages = assemblePromptPayload({
     character,
@@ -232,6 +256,7 @@ export async function assembleMailPromptForCharacter(params: {
     currentSchedule,
     coreMemories,
     longTermMemories,
+    chatEmotionalResidue,
     worldBookActivationContext: combinedActivationContext || undefined,
     recentBlocks: prepared.recentBlocks,
     unifiedRecentItems: prepared.unifiedRecentItems,
@@ -322,13 +347,35 @@ export async function generateMailReplyForThread(params: {
 
       const ownerIsChar = parseEntityId(ownerAccountId).kind === "character";
       const subTag: MailReplySubTag = params.subTag ?? (ownerIsChar ? "proxy_reply" : "reply");
+      const targetUserId = thread.ownerUserId ?? (parseEntityId(ownerAccountId).kind === "user" ? ownerAccountId : null);
+      const livingScopeId = !ownerIsChar && targetUserId && loadChatAppSettings().livingInteractionEnabled !== false
+        ? resolveLivingRelationScopeId({ ownerUserEntityId: targetUserId })
+        : null;
+      const livingStateBefore = livingScopeId ? getChatLivingRelationState(livingScopeId, character.id) : null;
+      const isCharBlockingUser = Boolean(livingStateBefore?.blockedByCharacter);
+
+      let effectiveSceneHint = params.sceneHint;
+      if (isCharBlockingUser) {
+        const blockHint = [
+          `你之前在私聊里把对方拉黑了（对方发私聊都会被拒收），所以对方改用电子邮件来联系你。`,
+          livingStateBefore?.blockedByCharacterReason
+            ? `当时拉黑的原因/心结：${livingStateBefore.blockedByCharacterReason}`
+            : "",
+          `请完全忠于你的人设与当下真实情绪决定如何回信，绝不勉强原谅或强行洗白。`,
+          `在返回的 JSON 中，除 subject 与 body 外，可按真实决定附带可选字段："unblockChat": true/false（仅在发自内心决定把对方移出私聊黑名单时设为 true，否则省略或 false）、"unblockMoments": true/false（是否同时解除朋友圈屏蔽）、"residue": "可选：1~2句更新后的心里话，翻篇写 clear"。`,
+        ]
+          .filter(Boolean)
+          .join("\n");
+        effectiveSceneHint = effectiveSceneHint ? `${effectiveSceneHint}\n\n${blockHint}` : blockHint;
+      }
+
       const assembled = await assembleMailPromptForCharacter({
         character,
         subTag,
         recipient: ownerParticipant,
         threadMessages: nonDrafts,
-        sceneHint: params.sceneHint,
-        targetUserId: thread.ownerUserId ?? (parseEntityId(ownerAccountId).kind === "user" ? ownerAccountId : null),
+        sceneHint: effectiveSceneHint,
+        targetUserId,
       });
       if (!assembled) throw new Error("请先在「设置 → API 设置 / 绑定设置」中为邮箱配置文字 API。");
 
@@ -345,7 +392,24 @@ export async function generateMailReplyForThread(params: {
           signal: params.signal,
         },
       );
-      return parseMailLlmJson(raw, fallbackSubject);
+      const parsedReply = parseMailLlmJson(raw, fallbackSubject);
+      if (isCharBlockingUser && livingScopeId) {
+        const latestLiving = getChatLivingRelationState(livingScopeId, character.id);
+        if (latestLiving.blockedByCharacter) {
+          const latestMsgId = nonDrafts[nonDrafts.length - 1]?.id || thread.id;
+          recordReevalEventHandled(livingScopeId, character.id, `mail:${latestMsgId}`, "mail");
+          if (parsedReply.residue !== undefined) {
+            setEmotionalResidue(livingScopeId, character.id, parsedReply.residue || null);
+          }
+          if (parsedReply.unblockMoments) {
+            setMomentsBlockedByCharacter(livingScopeId, character.id, false);
+          }
+          if (parsedReply.unblockChat) {
+            setBlockedByCharacter(livingScopeId, character.id, false);
+          }
+        }
+      }
+      return parsedReply;
     }
 
     // 情况 2：对方是 NPC / 外部发件人 -> 结合邮箱绑定世界书与线索上下文生成自然回信（无额外字数硬截断）

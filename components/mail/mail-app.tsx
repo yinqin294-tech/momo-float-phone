@@ -34,6 +34,7 @@ import {
   isCharacterBlacklistedByUser,
   resetBlacklistReachoutStreak,
 } from "@/lib/mail-engine";
+import { scheduleMailLivingReeval } from "@/lib/chat-living-reeval";
 import {
   MAIL_UPDATED_EVENT,
   deleteMailMessage,
@@ -731,7 +732,7 @@ export function MailApp({
 
     setSendingReply(true);
     try {
-      await sendMailBetweenAccounts({
+      const sentReplyRes = await sendMailBetweenAccounts({
         senderAccountId: mailboxOwnerAccountId,
         to: [target],
         subject: replySubject,
@@ -745,10 +746,22 @@ export function MailApp({
       setReplyBody("");
       setReplyOpen(false);
       await refreshSelectedThread(selectedThread.id);
-      if (!isCheckPhoneMode && selectedThread.isBlacklistReachout) {
+      if (!isCheckPhoneMode) {
         const rawTargetCharId = extractRawCharId(target.entityId);
         if (rawTargetCharId) {
-          resetBlacklistReachoutStreak(rawTargetCharId, activeUserAccountId);
+          if (selectedThread.isBlacklistReachout) {
+            resetBlacklistReachoutStreak(rawTargetCharId, activeUserAccountId);
+          }
+          // 跨 APP 哄人后台重评（若该角色正反向拉黑当前用户，未拉黑时 O(1) 立即跳过）
+          scheduleMailLivingReeval({
+            ownerUserId: selectedThread.ownerUserId ?? activeUserAccountId,
+            characterId: rawTargetCharId,
+            threadId: sentReplyRes.senderThread.id,
+            messageId: sentReplyRes.senderMessage.id,
+            subject: replySubject,
+            body: fullBody,
+            conversationKey: sentReplyRes.conversationKey,
+          });
         }
       }
       if (isCheckPhoneMode && target.entityId === activeUserAccountId) {
@@ -990,8 +1003,25 @@ export function MailApp({
         } finally {
           setGeneratingAiReply(false);
         }
-      } else if (selectedThread && selectedThread.conversationKey === res.conversationKey) {
-        await refreshSelectedThread(selectedThread.id);
+      } else {
+        if (!isCheckPhoneMode) {
+          for (const rec of finalRecipients) {
+            const rawCharId = extractRawCharId(rec.entityId);
+            if (!rawCharId) continue;
+            scheduleMailLivingReeval({
+              ownerUserId: activeUserAccountId,
+              characterId: rawCharId,
+              threadId: res.senderThread.id,
+              messageId: res.senderMessage.id,
+              subject: composeSubject.trim() || "（无主题）",
+              body: fullBody,
+              conversationKey: res.conversationKey,
+            });
+          }
+        }
+        if (selectedThread && selectedThread.conversationKey === res.conversationKey) {
+          await refreshSelectedThread(selectedThread.id);
+        }
       }
     } catch {
       showToast("发送失败，请稍后重试");

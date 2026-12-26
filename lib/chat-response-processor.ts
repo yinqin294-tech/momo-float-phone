@@ -13,6 +13,7 @@ import {
     getLatestCharacterStateValuesBatch,
     getLatestStateValues,
     loadChatAppSettings,
+    loadChatMessages,
     loadChatSessions,
     markSessionUserMessagesRead,
     pushChatMessage,
@@ -26,6 +27,7 @@ import {
     setEmotionalResidue,
     setMomentsBlockedByCharacter,
 } from "./chat-living-state";
+import { maybeScheduleIntercessionReevalFromChat } from "./chat-living-reeval";
 import { parseAIResponse, type ParsedMessagePart } from "./rich-message-parser";
 import { resolveOrAutoPlaceLocationForChat } from "./facing-map-location";
 import { extractChatAutomation } from "./chat-automation";
@@ -872,6 +874,29 @@ export async function processGroupParts(
         throwIfGenerationStopped(guard);
     }
 
+    // 跨 APP 托人说情重评（群聊）：严格使用启动冻结的 ownerScopeId，无拉黑关系时 O(1) 跳过
+    if (totalPersistedCount > 0 && !ctx.isSpectator && loadChatAppSettings().livingInteractionEnabled !== false) {
+        const livingScopeId = resolveLivingRelationScopeId({
+            chatAccountId: ctx.chatAccountId,
+            ownerUserEntityId: ctx.ownerUserEntityId,
+            ownerUserId: ctx.ownerUserId,
+        });
+        const latestRepliesSummary = results
+            .map(item => `${item.characterName}：${item.responseText}`)
+            .join("\n");
+        maybeScheduleIntercessionReevalFromChat({
+            ownerScopeId: livingScopeId,
+            sessionId: ctx.sessionId,
+            isGroup: true,
+            groupName: ctx.groupName,
+            groupParticipantIds: ctx.participantIds,
+            recentMessages: loadChatMessages(ctx.sessionId, 10),
+            latestAssistantText: latestRepliesSummary,
+            batchId: responseRoundId,
+            mediatorLabel: ctx.groupName || "群聊",
+        });
+    }
+
     return { totalPersistedCount };
 }
 
@@ -888,7 +913,7 @@ export async function splitAndSaveAIMessages(
         instantReveal?: boolean;
     } & GenerationRunGuard,
     hooks?: ChatProcessorHooks,
-): Promise<{ hasVisible: boolean; stateValues: StateValue[]; triggerCall?: "voice" | "video"; hasDecline?: boolean; readOnly?: boolean }> {
+): Promise<{ hasVisible: boolean; stateValues: StateValue[]; triggerCall?: "voice" | "video"; hasDecline?: boolean; readOnly?: boolean; blockedUserNow?: boolean; goOffline?: string }> {
     throwIfGenerationStopped(options);
     const responseBatchId = options?.responseBatchId || createResponseBatchId();
     const automaticActions = extractChatAutomation(aiResponseText);
@@ -919,12 +944,16 @@ export async function splitAndSaveAIMessages(
 
     const livingEnabled = !ctx.isGroup && Boolean(ctx.contactId) && loadChatAppSettings().livingInteractionEnabled !== false;
     const isReadOnlyRequested = livingEnabled && Boolean(liveStateOps?.readOnly);
-    if (livingEnabled && liveStateOps) {
-        const livingScopeId = resolveLivingRelationScopeId({
+    const blockedUserNow = livingEnabled && liveStateOps?.blockUser === "block";
+    const goOfflineScene = livingEnabled ? (liveStateOps?.goOffline?.trim() || undefined) : undefined;
+    const livingScopeId = livingEnabled
+        ? resolveLivingRelationScopeId({
             chatAccountId: ctx.chatAccountId,
             ownerUserEntityId: ctx.ownerUserEntityId,
             ownerUserId: ctx.ownerUserId,
-        });
+        })
+        : null;
+    if (livingEnabled && livingScopeId && liveStateOps) {
         if (liveStateOps.residue !== undefined) {
             setEmotionalResidue(livingScopeId, ctx.contactId, liveStateOps.residue || null);
         }
@@ -1401,7 +1430,15 @@ export async function splitAndSaveAIMessages(
                 actions: automaticActions,
                 ctx,
             });
-            return { hasVisible: false, stateValues, triggerCall, hasDecline, readOnly: true };
+            if (goOfflineScene) {
+                hooks?.onGoOffline?.({
+                    sessionId: ctx.sessionId,
+                    source: responseBatchId,
+                    description: goOfflineScene,
+                    ctx,
+                });
+            }
+            return { hasVisible: false, stateValues, triggerCall, hasDecline, readOnly: true, blockedUserNow, goOffline: goOfflineScene };
         }
         if (statusPanel || innerMonologue || options?.reasoningText) {
             throwIfGenerationStopped(options);
@@ -1426,7 +1463,15 @@ export async function splitAndSaveAIMessages(
             actions: automaticActions,
             ctx,
         });
-        return { hasVisible: false, stateValues, triggerCall, hasDecline, readOnly: false };
+        if (goOfflineScene) {
+            hooks?.onGoOffline?.({
+                sessionId: ctx.sessionId,
+                source: responseBatchId,
+                description: goOfflineScene,
+                ctx,
+            });
+        }
+        return { hasVisible: false, stateValues, triggerCall, hasDecline, readOnly: false, blockedUserNow, goOffline: goOfflineScene };
     }
 
     const messageDrafts: Array<{
@@ -1563,5 +1608,32 @@ export async function splitAndSaveAIMessages(
         actions: automaticActions,
         ctx,
     });
-    return { hasVisible: true, stateValues, triggerCall, hasDecline, readOnly: false };
+    if (goOfflineScene) {
+        hooks?.onGoOffline?.({
+            sessionId: ctx.sessionId,
+            source: responseBatchId,
+            description: goOfflineScene,
+            ctx,
+        });
+    }
+
+    // 跨 APP 托人说情重评（与其他角色私聊）：严格按冻结 ownerScopeId 隔离，无被拉黑角色时 O(1) 跳过
+    if (livingEnabled && livingScopeId) {
+        const visibleTextSummary = messageDrafts
+            .map(entry => entry.draft.content)
+            .filter(Boolean)
+            .join("\n");
+        maybeScheduleIntercessionReevalFromChat({
+            ownerScopeId: livingScopeId,
+            sessionId: ctx.sessionId,
+            isGroup: false,
+            contactId: ctx.contactId,
+            recentMessages: loadChatMessages(ctx.sessionId, 10),
+            latestAssistantText: visibleTextSummary,
+            batchId: responseBatchId,
+            mediatorLabel: ctx.characterName || "对方",
+        });
+    }
+
+    return { hasVisible: true, stateValues, triggerCall, hasDecline, readOnly: false, blockedUserNow, goOffline: goOfflineScene };
 }

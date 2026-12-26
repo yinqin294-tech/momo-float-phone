@@ -39,6 +39,7 @@ import {
     type VisibilityDecision,
 } from "./data-access";
 import { preserveChatMessagesToShortTermMemory } from "./short-term-memory-preserve";
+import { getChatLivingRelationState, resolveLivingRelationScopeId } from "./chat-living-state";
 import type { Character } from "./character-types";
 import type { ChineseThinkingPromptLength } from "./chinese-thinking-prompt";
 
@@ -2271,13 +2272,36 @@ function prepareChatMessageForPersist(
         newMsg = pluginResult.message;
     }
 
-    // 仿真拉黑（私聊）：用户把角色拉黑后，角色发出去的消息会被用户拒收——
-    // 角色消息标记 rejected（界面上显示仿微信红色感叹号 + 拒收提示）；
-    // 用户自己发的消息正常送达，不带任何标记。统一在这里处理，
-    // 聊天页生成、后台兜底回复、follow-up 等所有落库路径全覆盖。
+    // 仿真拉黑（私聊）：
+    // 1. 用户把角色拉黑后，角色发出去的消息被用户拒收（气泡右侧红感叹号）；
+    // 2. 角色把用户反向拉黑后，用户发出去的消息被角色拒收（气泡左侧红感叹号）。
+    // 统一在落库入口处理，覆盖聊天页发送、后台生成、follow-up 等全部路径。
     if (newMsg.role === "assistant") {
         if (ownerSession && !ownerSession.isGroup && ownerSession.isBlacklisted) {
             newMsg.status = "rejected";
+            newMsg.mediaData = {
+                ...newMsg.mediaData,
+                rejectedDirection: "user_blocked_char",
+            };
+        }
+    } else if (
+        newMsg.role === "user"
+        && ownerSession
+        && !ownerSession.isGroup
+        && ownerSession.peerKind !== "user"
+        && ownerSession.contactId
+        && loadChatAppSettings().livingInteractionEnabled !== false
+    ) {
+        const livingScopeId = resolveLivingRelationScopeId({
+            chatAccountId: ownerSession.chatAccountId,
+            ownerUserEntityId: ownerSessionOwnership?.ownerUserIds[0] || newMsg.senderOwnerUserId || newMsg.senderId,
+        });
+        if (getChatLivingRelationState(livingScopeId, ownerSession.contactId).blockedByCharacter) {
+            newMsg.status = "rejected";
+            newMsg.mediaData = {
+                ...newMsg.mediaData,
+                rejectedDirection: "char_blocked_user",
+            };
         }
     }
 

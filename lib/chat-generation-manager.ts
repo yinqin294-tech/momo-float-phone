@@ -17,11 +17,13 @@ import {
     getLastSessionMessage,
     getLatestCharacterStateValues,
     isSessionStreamingEnabled,
+    loadChatAppSettings,
     loadChatMessages,
     loadChatSessions,
     pushChatMessage,
     pushChatMessagesBatch,
 } from "./chat-storage";
+import { getChatLivingRelationState, resolveLivingRelationScopeId } from "./chat-living-state";
 import { loadChatScope, sessionMatchesChatScope } from "./chat-scope-storage";
 import {
     generateChatCompletion,
@@ -127,6 +129,13 @@ export type ChatGenerationEvent =
         actions: ReturnType<typeof extractChatAutomation>;
         ctx: ChatGenerationContextSnapshot;
     }
+    | {
+        type: "go_offline";
+        sessionId: string;
+        source: string;
+        description: string;
+        ctx: ChatGenerationContextSnapshot;
+    }
     | { type: "messages_persisted"; sessionId: string; messages: ChatMessage[] }
     | { type: "offline_turn_saved"; sessionId: string; turn: ChatOfflineTurn }
     | { type: "offline_failed_restore_input"; sessionId: string; text: string };
@@ -152,6 +161,8 @@ export interface StartOnlineGenerationOptions {
 
 export interface StartOfflineGenerationOptions {
     inputText: string;
+    /** 强硬人设 <go_offline> 直切线下时的对质/找上门场景衔接（允许 inputText 为空直接由角色开场） */
+    openingScenePrompt?: string;
     /** 指定基准 turns；缺省从 chat-offline-storage 读取 */
     turns?: ChatOfflineTurn[];
     /** 若指定 turnId，则截断该轮及之后记录后重试 */
@@ -161,7 +172,7 @@ export interface StartOfflineGenerationOptions {
 
 export interface StartGenerationResult {
     started: boolean;
-    skippedReason?: "missing_session" | "user_peer" | "unreachable" | "already_running" | "empty_input" | "missing_turn";
+    skippedReason?: "missing_session" | "user_peer" | "unreachable" | "blocked_by_character" | "already_running" | "empty_input" | "missing_turn";
     runId?: string;
 }
 
@@ -453,6 +464,15 @@ function buildProcessorHooks(sessionId: string): ChatProcessorHooks {
                 ctx: detail.ctx,
             });
         },
+        onGoOffline: (detail) => {
+            emitEvent({
+                type: "go_offline",
+                sessionId: detail.sessionId,
+                source: detail.source,
+                description: detail.description,
+                ctx: detail.ctx,
+            });
+        },
         onMessagesPersisted: (messages) => {
             if (messages.length > 0) {
                 emitEvent({ type: "messages_persisted", sessionId, messages });
@@ -674,6 +694,19 @@ export async function startOnlineGeneration(
     const ctx = captureChatGenerationContext(sessionId, options?.sessionFallback);
     if (!ctx) return { started: false, skippedReason: "missing_session" };
     if (ctx.isUserPeer) return { started: false, skippedReason: "user_peer" };
+
+    // 角色反向拉黑当前用户期间：消息已被拒收，不触发 AI 聊天生成，也不安排追发
+    if (!ctx.isGroup && ctx.contactId && loadChatAppSettings().livingInteractionEnabled !== false) {
+        const livingScopeId = resolveLivingRelationScopeId({
+            chatAccountId: ctx.chatAccountId,
+            ownerUserEntityId: ctx.ownerUserEntityId,
+            ownerUserId: ctx.ownerUserId,
+        });
+        if (getChatLivingRelationState(livingScopeId, ctx.contactId).blockedByCharacter) {
+            cancelFollowUp(sessionId);
+            return { started: false, skippedReason: "blocked_by_character" };
+        }
+    }
 
     if (!ctx.isGroup && !options?.bypassUnreachable) {
         const block = getActiveUnreachableBlock(ctx.contactId);
@@ -1153,8 +1186,8 @@ export async function startOnlineGeneration(
                 if (!isCurrent()) return;
 
                 if (lastSendResult) {
-                    // 合法「已读不回」：切断客服反射，不安排追发并取消既有追发
-                    if (lastSendResult.readOnly) {
+                    // 合法「已读不回」、刚刚拉黑用户、或直切线下时：切断客服反射，不安排追发并取消既有追发
+                    if (lastSendResult.readOnly || lastSendResult.blockedUserNow || lastSendResult.goOffline) {
                         cancelFollowUp(sessionId);
                     } else {
                         scheduleFollowUp(sessionId, 0, lastSendResult.stateValues);
@@ -1241,6 +1274,7 @@ export async function startOfflineGeneration(
 
     let baseTurns = options.turns ? [...options.turns] : loadChatOfflineTurns(sessionId);
     let currentText = options.inputText.trim();
+    const openingScenePrompt = options.openingScenePrompt?.trim() || "";
 
     if (options.retryFromTurnId) {
         const idx = baseTurns.findIndex(t => t.id === options.retryFromTurnId);
@@ -1250,7 +1284,7 @@ export async function startOfflineGeneration(
         if (!currentText) return { started: false, skippedReason: "empty_input" };
         baseTurns = baseTurns.slice(0, idx);
         saveChatOfflineTurns(sessionId, baseTurns);
-    } else if (!currentText && !(ctx.isGroup && ctx.isSpectator)) {
+    } else if (!currentText && !openingScenePrompt && !(ctx.isGroup && ctx.isSpectator)) {
         return { started: false, skippedReason: "empty_input" };
     }
 
@@ -1320,7 +1354,31 @@ export async function startOfflineGeneration(
     void (async () => {
         try {
             const mutableSession: ChatSession = { ...ctx.sessionSnapshot };
-            const history = buildOfflinePromptHistory(mutableSession, baseTurns, currentText);
+            let history = buildOfflinePromptHistory(mutableSession, baseTurns, currentText);
+            if (openingScenePrompt) {
+                const recentOnline = loadChatMessages(sessionId)
+                    .filter(m => (m.role === "user" || m.role === "assistant") && !m.isRetracted && m.content.trim())
+                    .slice(-12)
+                    .map(m => `${m.role === "user" ? ctx.userName : ctx.characterName}：${m.content.replace(/\s+/g, " ").trim().slice(0, 240)}`)
+                    .join("\n");
+                history = [
+                    ...history,
+                    {
+                        id: `_go_offline_scene_${Date.now()}`,
+                        sessionId,
+                        role: "system",
+                        content: [
+                            `【承接线上对话直切线下现场】`,
+                            `你刚刚决定不再隔着手机拉扯，而是直接切入线下当面对质/见面。`,
+                            `现场衔接：${openingScenePrompt}`,
+                            recentOnline ? `刚才线上最近的对话：\n${recentOnline}` : "",
+                            `请直接以角色视角写出线下见面/找上门的这一幕开场，自然承接刚才的情绪与冲突；不要替${ctx.userName}决定言行或反应，也不要提及任何系统提示。`,
+                        ].filter(Boolean).join("\n"),
+                        status: "sent",
+                        createdAt: new Date().toISOString(),
+                    },
+                ];
+            }
             const result = ctx.isGroup
                 ? await generateGroupOfflineChatCompletion(mutableSession, history, {
                     signal: controller.signal,
