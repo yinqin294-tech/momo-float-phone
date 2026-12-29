@@ -40,6 +40,9 @@ import {
   type XhsFanGroupMessageV2,
   type XhsFanGroupV2,
   type XhsLiveBucket,
+  type XhsLiveContributor,
+  type XhsLiveDanmakuItem,
+  type XhsLiveRoomV2,
   type XhsNoteV2,
   type XhsComprehensiveSearchResult,
   type XhsHotTrend,
@@ -2003,4 +2006,176 @@ export function recallFanGroupMessageV2(
     fanGroups: social.fanGroups.map(g => (g.id === groupId ? nextGroup : g)),
   });
   return { ok: true, group: nextGroup };
+}
+
+// ── Phase 4：实时直播间 CRUD、实时贡献榜合并与热搜名场面沉淀 ────────────────────
+
+export function createUserHostLiveRoomV2(
+  ownerUserId: string,
+  params: {
+    title: string;
+    category: string;
+    themePrompt: string;
+    allowMic: boolean;
+  },
+): XhsLiveRoomV2 {
+  const userAcc = getActiveXhsUserAccount(ownerUserId);
+  const now = new Date().toISOString();
+  const hostNickname = userAcc?.nickname || "我";
+  const hostAvatar = userAcc?.avatar || pickXhsDefaultAvatar(`user:${ownerUserId}`);
+  const hostAccountId = userAcc?.id || `u_${ownerUserId}`;
+  const title = cleanText(params.title, 44) || `${hostNickname}的实时直播间`;
+  const category = cleanText(params.category, 14) || "闲聊";
+  const themePrompt = cleanText(params.themePrompt, 160) || "轻松唠嗑互动";
+
+  const room: XhsLiveRoomV2 = {
+    id: makeId("xhs_live"),
+    mode: "user_host",
+    hostAccountId,
+    hostNickname,
+    hostAvatar,
+    title,
+    category,
+    themePrompt,
+    allowMic: params.allowMic,
+    status: "live",
+    viewerCount: 16 + Math.floor(Math.random() * 24),
+    peakViewerCount: 40,
+    likeCount: 0,
+    earnedBeans: 0,
+    newFollowersCount: 0,
+    danmaku: [
+      {
+        id: makeId("dmk"),
+        kind: "system",
+        senderName: "直播助手",
+        text: `直播已开启！本场分区「${category}」，快说句开场白或做个动作热场吧～`,
+        createdAt: now,
+      },
+    ],
+    contributors: [],
+    micSlots: [],
+    startedAt: now,
+  };
+
+  const liveBucket = loadXhsLiveBucket(ownerUserId);
+  saveXhsLiveBucket(ownerUserId, {
+    ...liveBucket,
+    activeRoomId: room.id,
+    rooms: [room, ...liveBucket.rooms.filter(r => r.id !== room.id)].slice(0, 24),
+  });
+  return room;
+}
+
+export function getLiveRoomByIdV2(
+  ownerUserId: string,
+  roomId: string,
+): XhsLiveRoomV2 | null {
+  const liveBucket = loadXhsLiveBucket(ownerUserId);
+  return liveBucket.rooms.find(r => r.id === roomId) ?? null;
+}
+
+export function upsertLiveRoomV2(
+  ownerUserId: string,
+  room: XhsLiveRoomV2,
+  options?: { setActive?: boolean; clearActive?: boolean },
+): XhsLiveRoomV2 {
+  const liveBucket = loadXhsLiveBucket(ownerUserId);
+  const trimmedRoom: XhsLiveRoomV2 = {
+    ...room,
+    danmaku: room.danmaku.slice(-140),
+    contributors: [...room.contributors]
+      .sort((a, b) => b.totalCoins - a.totalCoins)
+      .slice(0, 20),
+  };
+  const nextActiveId: string | null = options?.clearActive
+    ? null
+    : options?.setActive
+      ? trimmedRoom.id
+      : liveBucket.activeRoomId;
+  saveXhsLiveBucket(ownerUserId, {
+    ...liveBucket,
+    activeRoomId: nextActiveId,
+    rooms: [trimmedRoom, ...liveBucket.rooms.filter(r => r.id !== trimmedRoom.id)].slice(0, 24),
+  });
+  return trimmedRoom;
+}
+
+export function mergeLiveContributorsV2(
+  existing: XhsLiveContributor[],
+  additions: Array<{
+    accountId: string;
+    nickname: string;
+    avatar: string;
+    wealthLevel: number;
+    coins: number;
+  }>,
+): XhsLiveContributor[] {
+  const map = new Map<string, XhsLiveContributor>();
+  for (const item of existing) {
+    map.set(item.accountId, { ...item });
+  }
+  for (const add of additions) {
+    if (!add.accountId || add.coins <= 0) continue;
+    const prev = map.get(add.accountId);
+    if (prev) {
+      map.set(add.accountId, {
+        ...prev,
+        nickname: add.nickname || prev.nickname,
+        avatar: add.avatar || prev.avatar,
+        wealthLevel: Math.max(prev.wealthLevel, add.wealthLevel || 1),
+        totalCoins: prev.totalCoins + add.coins,
+      });
+    } else {
+      map.set(add.accountId, {
+        accountId: add.accountId,
+        nickname: add.nickname || "神秘大佬",
+        avatar: add.avatar || pickXhsDefaultAvatar(add.accountId),
+        wealthLevel: Math.max(1, add.wealthLevel || 1),
+        totalCoins: add.coins,
+      });
+    }
+  }
+  return Array.from(map.values())
+    .sort((a, b) => b.totalCoins - a.totalCoins)
+    .slice(0, 20);
+}
+
+export function appendLiveHighlightAsHotTrendV2(
+  ownerUserId: string,
+  params: {
+    keyword: string;
+    summary: string;
+    heatValue?: number;
+    relatedAccountIds?: string[];
+  },
+): XhsHotTrend | null {
+  const keyword = cleanText(params.keyword, 32);
+  if (!keyword) return null;
+  const content = loadXhsContentBucket(ownerUserId);
+  const now = new Date().toISOString();
+  const newTrend: XhsHotTrend = {
+    id: makeId("xhs_trend_live"),
+    rank: 1,
+    keyword,
+    badge: "沸",
+    heatValue: Math.max(120000, Math.round(params.heatValue || 268000)),
+    category: "live_clip",
+    summary: cleanText(params.summary, 140) || `直播间名场面引发全站热议：${keyword}`,
+    relatedAccountIds: params.relatedAccountIds?.filter(Boolean),
+    relatedNoteIds: [],
+    updatedAt: now,
+  };
+  const deduped = [
+    newTrend,
+    ...content.hotTrends.filter(t => t.keyword !== keyword),
+  ]
+    .slice(0, 12)
+    .map((item, idx) => ({ ...item, rank: idx + 1 }));
+
+  saveXhsContentBucket(ownerUserId, {
+    ...content,
+    hotTrends: deduped,
+  });
+  return newTrend;
 }

@@ -2507,3 +2507,83 @@
   background: rgba(245, 158, 11, 0.14);
   color: #fcd34d;
 }
+
+/* Phase 4 轻液态玻璃适配（冰透银白 / 柔光珍珠雾 / 黑曜琉璃）+ 顶栏左偏防回归守卫 */
+.phone-shell[data-ui-style="liquid-glass"] .xhs-app .cp-xhs-header-stack {
+  position: static !important;
+  left: auto !important;
+  right: auto !important;
+  transform: none !important;
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .xhs-app .cp-xhs-appbar .cp-float-back {
+  flex: 0 0 auto !important;
+  flex-shrink: 0 !important;
+}
+
+/* 直播广场卡片严格零 backdrop-filter，保证 iOS 滚屏丝滑 */
+.phone-shell[data-ui-style="liquid-glass"] .xhs-live-plaza-hero,
+.phone-shell[data-ui-style="liquid-glass"] .xhs-live-empty-card,
+.phone-shell[data-ui-style="liquid-glass"] .xhs-live-history-row {
+  background: var(--lg-card-bg);
+  border: 0.5px solid var(--lg-edge);
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  box-shadow:
+    inset 0 1px 0 var(--lg-hi-top),
+    var(--lg-shadow-card);
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .xhs-live-plaza-brand strong,
+.phone-shell[data-ui-style="liquid-glass"] .xhs-live-section-title strong,
+.phone-shell[data-ui-style="liquid-glass"] .xhs-live-empty-card strong,
+.phone-shell[data-ui-style="liquid-glass"] .xhs-live-history-copy strong {
+  color: var(--lg-ink);
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .xhs-live-plaza-desc,
+.phone-shell[data-ui-style="liquid-glass"] .xhs-live-section-title span,
+.phone-shell[data-ui-style="liquid-glass"] .xhs-live-empty-card p,
+.phone-shell[data-ui-style="liquid-glass"] .xhs-live-history-copy span,
+.phone-shell[data-ui-style="liquid-glass"] .xhs-live-history-hint {
+  color: var(--lg-ink-sub);
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .xhs-live-secondary-cta {
+  background: var(--lg-input-bg);
+  border: 0.5px solid var(--lg-edge-soft);
+  color: var(--lg-ink);
+}
+
+/* Obsidian 暗色下薯币钱包与开播弹窗高对比度适配 */
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-eco-real-funding-bar,
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-eco-preset-card:not(.is-active),
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-eco-card-option:not(.is-active),
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-eco-gift-tile,
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-eco-ledger-row,
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-live-cat-grid button:not(.is-active),
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-live-idea-chips button,
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-live-report-card .xhs-live-report-metrics > div,
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-live-report-card .xhs-live-report-highlight {
+  background: rgba(255, 255, 255, 0.08);
+  border-color: rgba(255, 255, 255, 0.14);
+  color: var(--lg-ink);
+}
+
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-eco-real-funding-bar b,
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-eco-gift-tile strong,
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-eco-ledger-copy strong,
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-live-report-card h4 {
+  color: var(--lg-ink);
+}
+
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-eco-preset-card span,
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-eco-ledger-copy time {
+  color: var(--lg-ink-sub);
+}
+
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-live-eco-chip {
+  background: rgba(245, 158, 11, 0.22);
+  border-color: rgba(251, 191, 36, 0.36);
+  color: #fde68a;
+}

@@ -238,7 +238,129 @@ export type XhsFanGroupV2 = {
   updatedAt: string;
 };
 
-export type XhsLiveRoomRecord = Record<string, unknown>;
+export type XhsGiftEffectTier = "normal" | "banner" | "fullscreen";
+
+export type XhsGiftDefinition = {
+  id: string;
+  name: string;
+  icon: string;
+  coins: number;
+  effectTier: XhsGiftEffectTier;
+  accentColor: string;
+};
+
+export type XhsLiveDanmakuKind =
+  | "chat"
+  | "enter_vip"
+  | "gift"
+  | "system"
+  | "host_speech"
+  | "host_action"
+  | "pk_notice"
+  | "mic_speech";
+
+export type XhsLiveDanmakuItem = {
+  id: string;
+  kind: XhsLiveDanmakuKind;
+  senderAccountId?: string;
+  senderName: string;
+  wealthLevel?: number;
+  fanBadge?: string;
+  text: string;
+  giftId?: string;
+  giftName?: string;
+  giftIcon?: string;
+  giftCoins?: number;
+  giftCount?: number;
+  createdAt: string;
+};
+
+export type XhsLiveContributor = {
+  accountId: string;
+  nickname: string;
+  avatar: string;
+  wealthLevel: number;
+  totalCoins: number;
+};
+
+export type XhsLivePkState = {
+  status: "idle" | "active" | "punishment" | "finished";
+  opponentAccountId: string;
+  opponentNickname: string;
+  opponentAvatar: string;
+  opponentCharacterId?: string;
+  myScore: number;
+  opponentScore: number;
+  endsAt: string;
+  snipeAlert?: string;
+  punishmentText?: string;
+  winner?: "me" | "opponent" | "draw";
+};
+
+export type XhsLiveMicSlot = {
+  slotIndex: number;
+  guestAccountId: string;
+  guestNickname: string;
+  guestAvatar: string;
+  guestArchetype: "superfan" | "troll" | "character_real" | "character_masked" | "passerby";
+  linkedCharacterId?: string;
+  isMuted: boolean;
+  recentLines: string[];
+};
+
+export type XhsLiveLuckyBag = {
+  id: string;
+  totalCoins: number;
+  slots: number;
+  endsAt: string;
+  condition: "comment" | "follow";
+  keyword?: string;
+  claimedBy: string[];
+  userClaimed?: boolean;
+};
+
+export type XhsLiveSummaryReport = {
+  durationSec: number;
+  peakViewerCount: number;
+  totalLikes: number;
+  earnedBeans: number;
+  withdrawableCny: number;
+  newFollowersCount: number;
+  topContributor?: { accountId: string; nickname: string; totalCoins: number; wealthLevel: number };
+  highlightHeadline: string;
+  highlightSummary: string;
+  involvedCharacterIds: string[];
+  endedAt: string;
+};
+
+export type XhsLiveRoomV2 = {
+  id: string;
+  mode: "user_host" | "watch_host";
+  hostAccountId: string;
+  hostNickname: string;
+  hostAvatar: string;
+  hostCharacterId?: string;
+  title: string;
+  category: string;
+  themePrompt: string;
+  allowMic: boolean;
+  status: "live" | "ended";
+  viewerCount: number;
+  peakViewerCount: number;
+  likeCount: number;
+  earnedBeans: number;
+  newFollowersCount: number;
+  danmaku: XhsLiveDanmakuItem[];
+  contributors: XhsLiveContributor[];
+  pkState?: XhsLivePkState;
+  micSlots: XhsLiveMicSlot[];
+  luckyBag?: XhsLiveLuckyBag;
+  summaryReport?: XhsLiveSummaryReport;
+  startedAt: string;
+  endedAt?: string;
+};
+
+export type XhsLiveRoomRecord = XhsLiveRoomV2;
 
 export type XhsEconomyLedgerItem = {
   id: string;

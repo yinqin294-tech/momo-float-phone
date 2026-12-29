@@ -8,6 +8,7 @@ import {
   Bookmark,
   ChevronDown,
   ChevronLeft,
+  Coins,
   Flame,
   Globe2,
   Heart,
@@ -18,7 +19,6 @@ import {
   MessageCircle,
   MoreHorizontal,
   Plus,
-  Radio,
   RotateCw,
   Search,
   Send,
@@ -95,6 +95,8 @@ import {
   loadXhsAccountsBucket,
   loadXhsContentBucket,
   loadXhsCoreBucket,
+  loadXhsEconomyBucket,
+  loadXhsLiveBucket,
   loadXhsSocialBucket,
   resolveCurrentXhsOwnerUserId,
   setXhsDebugRevealMasks,
@@ -105,7 +107,10 @@ import type {
   XhsAccountsBucket,
   XhsContentBucket,
   XhsCoreBucket,
+  XhsEconomyBucket,
   XhsHotTrend,
+  XhsLiveBucket,
+  XhsLiveRoomV2,
   XhsNoteV2,
   XhsSocialBucket,
 } from "@/lib/xiaohongshu-v2-types";
@@ -120,6 +125,9 @@ import { XhsStickerMessageBody, XhsStickerPicker } from "./xhs-sticker-picker";
 import { XhsDmThreadView } from "./xhs-dm-thread-view";
 import { XhsFanGroupSheet } from "./xhs-fan-group-sheet";
 import { XhsSocialGraphModal } from "./xhs-social-graph-modal";
+import { XhsEconomyWalletModal } from "./xhs-economy-wallet-modal";
+import { XhsLivePlaza } from "./xhs-live-plaza";
+import { XhsLiveRoomView } from "./xhs-live-room-view";
 import {
   DEFAULT_XIAOHONGSHU_SETTINGS,
   type ParsedXiaohongshuCharacterActivity,
@@ -798,6 +806,8 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
   const [accountsBucket, setAccountsBucket] = useState<XhsAccountsBucket>(() => loadXhsAccountsBucket());
   const [contentBucket, setContentBucket] = useState<XhsContentBucket>(() => loadXhsContentBucket());
   const [socialBucket, setSocialBucket] = useState<XhsSocialBucket>(() => loadXhsSocialBucket());
+  const [liveBucket, setLiveBucket] = useState<XhsLiveBucket>(() => loadXhsLiveBucket());
+  const [economyBucket, setEconomyBucket] = useState<XhsEconomyBucket>(() => loadXhsEconomyBucket());
   const [state, setState] = useState<XiaohongshuState>(() => loadXiaohongshuState());
   const [characters, setCharacters] = useState<Character[]>([]);
   const [selectedTab, setSelectedTab] = useState<XiaohongshuTabId>("home");
@@ -809,6 +819,8 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
   const [accountSwitcherOpen, setAccountSwitcherOpen] = useState(false);
   const [characterCircleOpen, setCharacterCircleOpen] = useState(false);
   const [searchPageOpen, setSearchPageOpen] = useState(false);
+  const [activeLiveRoomId, setActiveLiveRoomId] = useState<string | null>(null);
+  const [walletModalTab, setWalletModalTab] = useState<"recharge" | "withdraw" | "ledger" | null>(null);
   const [searchInitialQuery, setSearchInitialQuery] = useState("");
   const [searchInitialTrend, setSearchInitialTrend] = useState<XhsHotTrend | null>(null);
   const [searchInitialTopicTag, setSearchInitialTopicTag] = useState<string | null>(null);
@@ -1006,6 +1018,10 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
     () => (viewingAccountId ? accountsBucket.accounts[viewingAccountId] ?? null : null),
     [accountsBucket, viewingAccountId],
   );
+  const activeLiveRoom = useMemo<XhsLiveRoomV2 | null>(
+    () => (activeLiveRoomId ? liveBucket.rooms.find(r => r.id === activeLiveRoomId) ?? null : null),
+    [activeLiveRoomId, liveBucket.rooms],
+  );
   const userAvatar = activeUserAccount?.avatar || userIdentity?.avatarUrl || pickDefaultAvatar(`user:${ownerUserId || state.profile.nickname}`);
   const profileCoverImage = state.profile.coverImageAssetId ? imageMap[state.profile.coverImageAssetId] : "";
   const profileCoverStyle: CSSProperties | undefined = profileCoverImage
@@ -1103,11 +1119,15 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
     const nextAccounts = loadXhsAccountsBucket(uid);
     const nextContent = loadXhsContentBucket(uid);
     const nextSocial = loadXhsSocialBucket(uid);
+    const nextLive = loadXhsLiveBucket(uid);
+    const nextEconomy = loadXhsEconomyBucket(uid);
     const nextState = loadXiaohongshuState(uid);
     setCoreBucket(nextCore);
     setAccountsBucket(nextAccounts);
     setContentBucket(nextContent);
     setSocialBucket(nextSocial);
+    setLiveBucket(nextLive);
+    setEconomyBucket(nextEconomy);
     setState(nextState);
     setProfileDraft(nextState.profile);
     setSettingsDraft(nextState.settings);
@@ -1201,6 +1221,7 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
     setSelectedNoteId(null);
     setViewingAccountId(null);
     setSearchPageOpen(false);
+    setActiveLiveRoomId(null);
     setMessagePanel(null);
     setSelectedDmThreadId(null);
     setSelectedTab("messages");
@@ -1592,6 +1613,8 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
       setAccountSwitcherOpen(false);
       setWorldviewOpen(false);
       setSearchPageOpen(false);
+      setActiveLiveRoomId(null);
+      setWalletModalTab(null);
       setActiveDmThreadV2Id(null);
       setFanGroupsOpen(false);
       setSocialGraphTab(null);
@@ -2940,6 +2963,18 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
                       role="menuitem"
                       onClick={() => {
                         setHeaderMoreOpen(false);
+                        setWalletModalTab("recharge");
+                      }}
+                    >
+                      <Coins size={15} />
+                      <span>薯币钱包</span>
+                      <em>Lv.{economyBucket.wealthLevel} · {economyBucket.coins}币</em>
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setHeaderMoreOpen(false);
                         setWorldviewOpen(true);
                       }}
                     >
@@ -3365,25 +3400,19 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
         <div ref={mainScrollRef} className={`cp-xhs-scroll ${selectedTab === "profile" ? "cp-xhs-scroll--profile" : ""}`} onScroll={handleMainScroll}>
           {selectedTab === "home" ? (
             homeFeedTab === "live" ? (
-              <section className="xhs-live-placeholder-page">
-                <div className="xhs-live-placeholder-card">
-                  <div className="xhs-live-placeholder-badge">
-                    <Radio size={15} />
-                    <span>LIVE · 即将开放</span>
-                  </div>
-                  <h3>小红书实时直播广场</h3>
-                  <p>
-                    Phase 4 将正式开放：支持自己当主播赚钱（实时弹幕接梗、连麦 PK 血条偷塔、随机抽粉丝/披马甲角色上麦、发福袋拉人气），以及看角色/NPC 实时直播，并与钱包/金融 APP 真金白银打通薯币充值与提现。
-                  </p>
-                  <div className="xhs-live-placeholder-pills">
-                    <span>自己开播</span>
-                    <span>连麦 PK</span>
-                    <span>抽麦位整活</span>
-                    <span>财富等级 Lv.1~60</span>
-                    <span>钱包/银行卡互通</span>
-                  </div>
-                </div>
-              </section>
+              <XhsLivePlaza
+                ownerUserId={ownerUserId}
+                liveBucket={liveBucket}
+                economyBucket={economyBucket}
+                activeUserAccount={activeUserAccount}
+                onEnterRoom={(room) => {
+                  syncV2BucketsFromStorage(ownerUserId);
+                  setActiveLiveRoomId(room.id);
+                }}
+                onOpenWallet={(tab) => setWalletModalTab(tab || "recharge")}
+                onDataChanged={() => syncV2BucketsFromStorage(ownerUserId)}
+                onNotice={onNotice}
+              />
             ) : (
               <section className="cp-xhs-home">
                 {homeFeedTab === "discover" ? (
@@ -3647,6 +3676,10 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
                   </button>
                 </div>
                 <div className="cp-xhs-profile-tools">
+                  <button type="button" className="xhs-profile-tool-btn" onClick={() => setWalletModalTab("recharge")}>
+                    <strong>薯币钱包</strong>
+                    <span>Lv.{economyBucket.wealthLevel} · {economyBucket.coins}币</span>
+                  </button>
                   <button type="button" className="xhs-profile-tool-btn" onClick={() => setAccountSwitcherOpen(true)}>
                     <strong>多号切换</strong>
                     <span>{userAccounts.length} 个账号</span>
@@ -4310,6 +4343,31 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
         />
       ) : null}
 
+      {activeLiveRoom ? (
+        <XhsLiveRoomView
+          key={activeLiveRoom.id}
+          ownerUserId={ownerUserId}
+          initialRoom={activeLiveRoom}
+          activeUserAccount={activeUserAccount}
+          characters={characters}
+          appVisible={visible}
+          onExit={() => {
+            setActiveLiveRoomId(null);
+            syncV2BucketsFromStorage(ownerUserId);
+          }}
+          onOpenWallet={(tab) => setWalletModalTab(tab || "recharge")}
+          onOpenActorProfile={(actor) => {
+            void openAnyActorProfile({
+              accountId: actor.accountId,
+              authorName: actor.authorName,
+              contextSnippet: actor.contextSnippet,
+            });
+          }}
+          onDataChanged={() => syncV2BucketsFromStorage(ownerUserId)}
+          onNotice={onNotice}
+        />
+      ) : null}
+
       {viewingAccount ? (
         <XhsAccountProfileSheet
           ownerUserId={ownerUserId}
@@ -4322,13 +4380,28 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
           onToggleFollow={handleToggleFollowXhsAccount}
           onStartDm={handleStartDmWithAccount}
           onOpenFanGroup={(groupId) => {
+            setActiveLiveRoomId(null);
             setFanGroupInitialId(groupId);
             setFanGroupsOpen(true);
           }}
-          onOpenNote={(noteId) => openNote(noteId)}
+          onOpenNote={(noteId) => {
+            setActiveLiveRoomId(null);
+            setViewingAccountId(null);
+            openNote(noteId);
+          }}
           onRegenerateCharacter={(charId) => void handleRegenerateCharacterAccount(charId)}
           onAccountUpdated={() => syncV2BucketsFromStorage(ownerUserId)}
           onClose={() => setViewingAccountId(null)}
+          onNotice={onNotice}
+        />
+      ) : null}
+
+      {walletModalTab ? (
+        <XhsEconomyWalletModal
+          ownerUserId={ownerUserId}
+          initialTab={walletModalTab}
+          onClose={() => setWalletModalTab(null)}
+          onUpdated={() => syncV2BucketsFromStorage(ownerUserId)}
           onNotice={onNotice}
         />
       ) : null}

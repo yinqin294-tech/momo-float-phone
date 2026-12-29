@@ -315,6 +315,28 @@ export function recordXiaohongshuBlockEvent(input: {
   });
 }
 
+export function recordXiaohongshuLiveHighlightEvent(input: {
+  characterId: string;
+  characterName: string;
+  roomTitle: string;
+  summary: string;
+  ownerUserId?: string;
+  timestamp?: string;
+}): void {
+  const timestamp = input.timestamp || new Date().toISOString();
+  const time = formatChatTimestamp(timestamp);
+  const characterName = cleanEventText(input.characterName, 80) || "角色";
+  const roomTitle = cleanEventText(input.roomTitle, 60) || "小红书直播间";
+  const summary = cleanEventText(input.summary, 360);
+
+  upsertEvent(input.characterId, {
+    id: `xiaohongshu_live_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    timestamp,
+    ...resolveOwnershipForXhsMemory(input.characterId, input.ownerUserId),
+    content: `[小红书直播 ${time}] 在小红书直播间《${roomTitle}》中，${characterName}经历了名场面：${summary}`,
+  });
+}
+
 export function deleteXiaohongshuProjectionEventsForNote(noteId: string): void {
   if (!noteId || typeof window === "undefined") return;
   for (const key of kvKeysWithPrefix(XIAOHONGSHU_EVENT_PREFIX)) {
