@@ -22,6 +22,7 @@ import {
   RotateCw,
   Search,
   Send,
+  ShieldBan,
   Smile,
   Sparkles,
   Trash2,
@@ -78,14 +79,23 @@ import { resolveCharacterXiaohongshuDisplayName } from "@/lib/xiaohongshu-charac
 import type { ChatSharePayload } from "@/lib/chat-share";
 import { CheckPhoneDebugErrorCard } from "@/components/checkphone/checkphone-debug-error-card";
 import { ACTIVE_USER_UPDATED_EVENT } from "@/lib/chat-scope-storage";
-import { generateCharacterXhsProfileOnDemand } from "@/lib/xiaohongshu-v2-engine";
+import { formatXhsStickerPlainPreview, resolveAllXhsStickerUrlMap } from "@/lib/xiaohongshu-stickers";
+import {
+  ensureNpcAccountProfileOnDemand,
+  generateCharacterXhsProfileOnDemand,
+} from "@/lib/xiaohongshu-v2-engine";
 import {
   XHS_V2_UPDATED_EVENT,
+  findXhsAccountForActor,
   getActiveXhsUserAccount,
+  getOrCreateDmThreadV2,
+  isCommentBlockedBySet,
+  isNoteBlockedBySet,
   listXhsUserAccounts,
   loadXhsAccountsBucket,
   loadXhsContentBucket,
   loadXhsCoreBucket,
+  loadXhsSocialBucket,
   resolveCurrentXhsOwnerUserId,
   setXhsDebugRevealMasks,
   updateXhsUserAccountProfile,
@@ -97,6 +107,7 @@ import type {
   XhsCoreBucket,
   XhsHotTrend,
   XhsNoteV2,
+  XhsSocialBucket,
 } from "@/lib/xiaohongshu-v2-types";
 import { XhsOnboardingView } from "./xhs-onboarding-view";
 import { XhsWorldviewModal } from "./xhs-worldview-modal";
@@ -105,6 +116,10 @@ import { XhsCharacterCircleModal } from "./xhs-character-circle-modal";
 import { XhsAccountProfileSheet } from "./xhs-account-profile-sheet";
 import { XhsSearchPage } from "./xhs-search-page";
 import { XhsTextVideoPlayer } from "./xhs-text-video-player";
+import { XhsStickerMessageBody, XhsStickerPicker } from "./xhs-sticker-picker";
+import { XhsDmThreadView } from "./xhs-dm-thread-view";
+import { XhsFanGroupSheet } from "./xhs-fan-group-sheet";
+import { XhsSocialGraphModal } from "./xhs-social-graph-modal";
 import {
   DEFAULT_XIAOHONGSHU_SETTINGS,
   type ParsedXiaohongshuCharacterActivity,
@@ -687,6 +702,7 @@ function collectCommentThreadIds(comments: XiaohongshuComment[], rootId: string)
 function CommentList({
   comments,
   getAvatar,
+  stickerUrlMap,
   onReply,
   onDeleteComment,
   onVoteComment,
@@ -695,6 +711,7 @@ function CommentList({
 }: {
   comments: XiaohongshuComment[];
   getAvatar: (comment: XiaohongshuComment) => string;
+  stickerUrlMap: Record<string, string>;
   onReply: (comment: XiaohongshuComment) => void;
   onDeleteComment: (comment: XiaohongshuComment) => void;
   onVoteComment: (comment: XiaohongshuComment, vote: "like" | "dislike") => void;
@@ -732,14 +749,14 @@ function CommentList({
                 </button>
                 {targetName ? <><span className="cp-xhs-comment-reply-label">回复</span>{targetName}</> : null}
               </strong>
-              <p>
-                <CheckPhoneBilingualText
-                  text={comment.text}
-                  tone="xiaohongshu"
-                  variant="inline"
-                  collapseBilingualTranslation={collapseBilingualTranslation}
-                />
-              </p>
+              <XhsStickerMessageBody
+                text={comment.text}
+                stickerName={comment.stickerName}
+                stickerUrl={comment.stickerUrl}
+                stickerUrlMap={stickerUrlMap}
+                tone="xiaohongshu"
+                collapseBilingualTranslation={collapseBilingualTranslation}
+              />
               <div className="xhs-comment-actions">
                 <div className="xhs-comment-text-actions">
                   <time className="xhs-comment-time" dateTime={comment.createdAt}>{formatTime(comment.createdAt)}</time>
@@ -780,6 +797,7 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
   const [coreBucket, setCoreBucket] = useState<XhsCoreBucket>(() => loadXhsCoreBucket());
   const [accountsBucket, setAccountsBucket] = useState<XhsAccountsBucket>(() => loadXhsAccountsBucket());
   const [contentBucket, setContentBucket] = useState<XhsContentBucket>(() => loadXhsContentBucket());
+  const [socialBucket, setSocialBucket] = useState<XhsSocialBucket>(() => loadXhsSocialBucket());
   const [state, setState] = useState<XiaohongshuState>(() => loadXiaohongshuState());
   const [characters, setCharacters] = useState<Character[]>([]);
   const [selectedTab, setSelectedTab] = useState<XiaohongshuTabId>("home");
@@ -795,6 +813,13 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
   const [searchInitialTrend, setSearchInitialTrend] = useState<XhsHotTrend | null>(null);
   const [searchInitialTopicTag, setSearchInitialTopicTag] = useState<string | null>(null);
   const [viewingAccountId, setViewingAccountId] = useState<string | null>(null);
+  const [loadingNpcProfileName, setLoadingNpcProfileName] = useState<string | null>(null);
+  const [activeDmThreadV2Id, setActiveDmThreadV2Id] = useState<string | null>(null);
+  const [fanGroupsOpen, setFanGroupsOpen] = useState(false);
+  const [fanGroupInitialId, setFanGroupInitialId] = useState<string | null>(null);
+  const [socialGraphTab, setSocialGraphTab] = useState<"following" | "followers" | "mutual" | "blocked" | null>(null);
+  const [stickerUrlMap, setStickerUrlMap] = useState<Record<string, string>>({});
+  const [pendingCommentSticker, setPendingCommentSticker] = useState<{ name: string; url?: string; emoji?: string } | null>(null);
   const [regeneratingCharId, setRegeneratingCharId] = useState<string | null>(null);
   const [advancedDebugOpen, setAdvancedDebugOpen] = useState(false);
   const [selectedNoteId, setSelectedNoteId] = useState<string | null>(null);
@@ -846,8 +871,9 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
 
   const selectedNote = selectedNoteId ? state.notes.find(note => note.id === selectedNoteId) ?? null : null;
   const requestClose = () => onClose(busy !== "idle");
-  const commentComposerExpanded = commentComposerFocused || Boolean(commentDraft.trim()) || Boolean(replyTarget) || commentEmojiOpen || commentMentionOpen;
-  const unreadCount = state.notifications.reduce((total, item) => total + notificationUnreadWeight(item), 0);
+  const commentComposerExpanded = commentComposerFocused || Boolean(commentDraft.trim()) || Boolean(pendingCommentSticker) || Boolean(replyTarget) || commentEmojiOpen || commentMentionOpen;
+  const dmV2UnreadCount = socialBucket.dmThreads.reduce((sum, t) => sum + (t.unreadCount || 0), 0);
+  const unreadCount = state.notifications.reduce((total, item) => total + notificationUnreadWeight(item), 0) + dmV2UnreadCount;
   const engagementUnreadCount = state.notifications.reduce((total, item) => {
     if (item.type !== "like" && item.type !== "save") return total;
     return total + notificationUnreadWeight(item);
@@ -884,7 +910,15 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
     : [];
   const selectedMessagePanelLabel = messagePanel === "engagement" ? "点赞和收藏" : messagePanel === "follow" ? "新增关注" : messagePanel === "comment" ? "评论" : "";
   const selectedMessagePanelTitle = messagePanel === "engagement" ? "收到的赞和收藏" : selectedMessagePanelLabel;
-  const isMessageSubpage = selectedTab === "messages" && (Boolean(messagePanel) || Boolean(selectedDmThread));
+  const activeDmThreadV2 = useMemo(
+    () => (activeDmThreadV2Id ? socialBucket.dmThreads.find(t => t.id === activeDmThreadV2Id) ?? null : null),
+    [activeDmThreadV2Id, socialBucket.dmThreads],
+  );
+  const activeDmPeerV2 = useMemo(
+    () => (activeDmThreadV2 ? accountsBucket.accounts[activeDmThreadV2.peerAccountId] ?? null : null),
+    [activeDmThreadV2, accountsBucket],
+  );
+  const isMessageSubpage = selectedTab === "messages" && (Boolean(messagePanel) || Boolean(selectedDmThread) || Boolean(activeDmThreadV2));
   const selectedAuthorAccount = selectedNote ? makeAccountFromNote(selectedNote) : null;
   const selectedAuthorFollowing = isFollowingAccount(selectedAuthorAccount);
 
@@ -896,12 +930,21 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
     }
   }, [busy, visible, onBusyChange, onIdle]);
 
+  const blockedAccountSet = useMemo(() => new Set(socialBucket.blockedAccountIds ?? []), [socialBucket.blockedAccountIds]);
   const hiddenFeedNoteIds = useMemo(() => new Set(state.feedHiddenNoteIds), [state.feedHiddenNoteIds]);
   const followedAccountKeys = useMemo(() => new Set(state.socialGraph.following.map(accountKey)), [state.socialGraph.following]);
-  const discoverNotes = useMemo(() => state.notes.filter(note => note.type === "post" && note.feedScope !== "nearby" && !hiddenFeedNoteIds.has(note.id)).sort((a, b) => b.createdAt.localeCompare(a.createdAt)), [hiddenFeedNoteIds, state.notes]);
-  const nearbyNotes = useMemo(() => state.notes.filter(note => note.type === "post" && note.feedScope === "nearby" && !hiddenFeedNoteIds.has(note.id)).sort((a, b) => b.createdAt.localeCompare(a.createdAt)), [hiddenFeedNoteIds, state.notes]);
-  const followedNotes = useMemo(() => state.notes.filter(note => note.source !== "user" && !hiddenFeedNoteIds.has(note.id) && followedAccountKeys.has(noteAuthorKey(note))).sort((a, b) => b.createdAt.localeCompare(a.createdAt)), [followedAccountKeys, hiddenFeedNoteIds, state.notes]);
-  const videoNotes = useMemo(() => state.notes.filter(note => note.type === "video" && !hiddenFeedNoteIds.has(note.id)).sort((a, b) => b.createdAt.localeCompare(a.createdAt)), [hiddenFeedNoteIds, state.notes]);
+  const visibleNotes = useMemo(
+    () => state.notes.filter(note => !isNoteBlockedBySet(note as XhsNoteV2, blockedAccountSet, accountsBucket)),
+    [state.notes, blockedAccountSet, accountsBucket],
+  );
+  const selectedNoteVisibleComments = useMemo(
+    () => (selectedNote ? selectedNote.comments.filter(c => !isCommentBlockedBySet(c, blockedAccountSet, accountsBucket)) : []),
+    [selectedNote, blockedAccountSet, accountsBucket],
+  );
+  const discoverNotes = useMemo(() => visibleNotes.filter(note => note.type === "post" && note.feedScope !== "nearby" && !hiddenFeedNoteIds.has(note.id)).sort((a, b) => b.createdAt.localeCompare(a.createdAt)), [hiddenFeedNoteIds, visibleNotes]);
+  const nearbyNotes = useMemo(() => visibleNotes.filter(note => note.type === "post" && note.feedScope === "nearby" && !hiddenFeedNoteIds.has(note.id)).sort((a, b) => b.createdAt.localeCompare(a.createdAt)), [hiddenFeedNoteIds, visibleNotes]);
+  const followedNotes = useMemo(() => visibleNotes.filter(note => note.source !== "user" && !hiddenFeedNoteIds.has(note.id) && followedAccountKeys.has(noteAuthorKey(note))).sort((a, b) => b.createdAt.localeCompare(a.createdAt)), [followedAccountKeys, hiddenFeedNoteIds, visibleNotes]);
+  const videoNotes = useMemo(() => visibleNotes.filter(note => note.type === "video" && !hiddenFeedNoteIds.has(note.id)).sort((a, b) => b.createdAt.localeCompare(a.createdAt)), [hiddenFeedNoteIds, visibleNotes]);
   const activeHomeNotes = homeFeedTab === "follow" ? followedNotes : homeFeedTab === "video" ? videoNotes : discoverNotes;
   const activeVideoNoteIndex = useMemo(() => videoNotes.findIndex(note => note.id === selectedNoteId), [selectedNoteId, videoNotes]);
   const activeVideoCaption = selectedNote?.type === "video" ? selectedNote.body : "";
@@ -1058,14 +1101,24 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
     const nextCore = loadXhsCoreBucket(uid);
     const nextAccounts = loadXhsAccountsBucket(uid);
     const nextContent = loadXhsContentBucket(uid);
+    const nextSocial = loadXhsSocialBucket(uid);
     const nextState = loadXiaohongshuState(uid);
     setCoreBucket(nextCore);
     setAccountsBucket(nextAccounts);
     setContentBucket(nextContent);
+    setSocialBucket(nextSocial);
     setState(nextState);
     setProfileDraft(nextState.profile);
     setSettingsDraft(nextState.settings);
   }
+
+  function refreshStickerUrlMap() {
+    resolveAllXhsStickerUrlMap().then(setStickerUrlMap).catch(() => {});
+  }
+
+  useEffect(() => {
+    refreshStickerUrlMap();
+  }, []);
 
   function openSearchOverlay(options?: { query?: string; trend?: XhsHotTrend | null; topicTag?: string | null }) {
     setSearchInitialQuery(options?.query ?? "");
@@ -1074,30 +1127,83 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
     setSearchPageOpen(true);
   }
 
-  function handleOpenCommentAuthor(comment: XiaohongshuComment) {
-    if (comment.authorType === "user" && activeUserAccount) {
+  /** 任意站内角色/NPC 点击头像/昵称必达完整个人主页（NPC 首次懒加载生成并持久化，二次秒开） */
+  async function openAnyActorProfile(params: {
+    accountId?: string;
+    authorType?: "user" | "character" | "npc";
+    authorId?: string;
+    authorName: string;
+    contextSnippet?: string;
+  }) {
+    if (loadingNpcProfileName) return;
+    if (params.authorType === "user" && activeUserAccount) {
       setViewingAccountId(activeUserAccount.id);
       return;
     }
-    const direct = accountsBucket.accounts[comment.authorId];
-    if (direct) {
-      setViewingAccountId(direct.id);
+    const existing = findXhsAccountForActor(ownerUserId, params, accountsBucket);
+    if (existing && existing.generationState === "generated") {
+      setViewingAccountId(existing.id);
       return;
     }
-    if (comment.authorType === "character") {
-      const charAcc = accountsBucket.accounts[`char_${comment.authorId}_main`];
-      if (charAcc) {
-        setViewingAccountId(charAcc.id);
+    if (existing && (existing.kind === "user_main" || existing.kind === "user_alt")) {
+      setViewingAccountId(existing.id);
+      return;
+    }
+    if (params.authorType === "character" && params.authorId) {
+      const charObj = characters.find(c => c.id === params.authorId);
+      if (charObj) {
+        setLoadingNpcProfileName(charObj.name);
+        try {
+          const result = await generateCharacterXhsProfileOnDemand({ characterId: charObj.id, ownerUserId });
+          syncV2BucketsFromStorage(ownerUserId);
+          if (result.publicAccount) setViewingAccountId(result.publicAccount.id);
+          else onNotice?.(`${charObj.name}暂未公开小红书大号`);
+        } catch (err) {
+          handleGenerationError(err, "加载角色主页失败");
+        } finally {
+          setLoadingNpcProfileName(null);
+        }
         return;
       }
     }
-    const byNick = Object.values(accountsBucket.accounts).find(acc => acc.nickname === comment.authorName);
-    if (byNick) {
-      setViewingAccountId(byNick.id);
-      return;
+
+    setLoadingNpcProfileName(params.authorName);
+    try {
+      const generated = await ensureNpcAccountProfileOnDemand({
+        ownerUserId,
+        nickname: params.authorName,
+        hintAccountId: params.accountId || (params.authorType === "npc" ? params.authorId : undefined),
+        contextSnippet: params.contextSnippet,
+      });
+      syncV2BucketsFromStorage(ownerUserId);
+      setViewingAccountId(generated.id);
+    } catch (err) {
+      handleGenerationError(err, `暂时无法加载「${params.authorName}」的小红书主页`);
+    } finally {
+      setLoadingNpcProfileName(null);
     }
-    // Phase 3 将在此处接入任意路人 NPC 懒加载持久化主页
-    onNotice?.(`「${comment.authorName}」尚未生成个人主页（Phase 3 将支持点击任意路人懒加载主页）`);
+  }
+
+  function handleOpenCommentAuthor(comment: XiaohongshuComment) {
+    void openAnyActorProfile({
+      accountId: comment.authorAccountId,
+      authorType: comment.authorType,
+      authorId: comment.authorId,
+      authorName: comment.authorName,
+      contextSnippet: comment.text,
+    });
+  }
+
+  function handleStartDmWithAccount(account: XhsAccountProfile) {
+    const thread = getOrCreateDmThreadV2(ownerUserId, account.id, activeUserAccount?.id);
+    syncV2BucketsFromStorage(ownerUserId);
+    setSelectedNoteId(null);
+    setViewingAccountId(null);
+    setSearchPageOpen(false);
+    setMessagePanel(null);
+    setSelectedDmThreadId(null);
+    setSelectedTab("messages");
+    setActiveDmThreadV2Id(thread.id);
   }
 
   function isFollowingXhsAccountProfile(account: XhsAccountProfile): boolean {
@@ -1485,6 +1591,10 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
       setAccountSwitcherOpen(false);
       setWorldviewOpen(false);
       setSearchPageOpen(false);
+      setActiveDmThreadV2Id(null);
+      setFanGroupsOpen(false);
+      setSocialGraphTab(null);
+      setPendingCommentSticker(null);
       setImageMap({});
     };
     window.addEventListener("xiaohongshu-updated", handleExternalUpdate);
@@ -2075,19 +2185,28 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
     }));
   }
 
-  async function submitUserComment(options: { mentionCharacter?: Character; textOverride?: string } = {}) {
+  async function submitUserComment(options: {
+    mentionCharacter?: Character;
+    textOverride?: string;
+    stickerOverride?: { name: string; url?: string; emoji?: string } | null;
+  } = {}) {
     const text = (options.textOverride ?? commentDraft).trim();
-    if (busy !== "idle" || !selectedNote || !text) return;
+    const chosenSticker = options.stickerOverride !== undefined ? options.stickerOverride : pendingCommentSticker;
+    if (busy !== "idle" || !selectedNote || (!text && !chosenSticker)) return;
     const target = replyTarget && selectedNote.comments.some(comment => comment.id === replyTarget.id)
       ? replyTarget
       : undefined;
     const mentionCharacter = options.mentionCharacter ?? findMentionCharacterInText(text);
+    const commentTextForModel = text || (chosenSticker ? `[表情包:${chosenSticker.name}]` : "");
     const userComment = makeXiaohongshuComment({
       noteId: selectedNote.id,
       authorType: "user",
-      authorId: "user",
+      authorId: activeUserAccount?.id || "user",
+      authorAccountId: activeUserAccount?.id,
       authorName: state.profile.nickname || "我",
       text,
+      stickerName: chosenSticker?.name,
+      stickerUrl: chosenSticker?.url,
       replyTo: target?.authorName,
       replyToCommentId: target?.id,
     });
@@ -2108,17 +2227,19 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
     });
     setState(current);
     setCommentDraft("");
+    setPendingCommentSticker(null);
     setCommentComposerFocused(false);
     setCommentEmojiOpen(false);
     setCommentMentionOpen(false);
     setReplyTarget(null);
+    const commentForEngine = userComment.text ? userComment : { ...userComment, text: commentTextForModel };
     setBusy(mentionCharacter ? "mention-reply" : "comment-reply");
     clearErrorState();
     try {
       let latestNote = current.notes.find(note => note.id === selectedNote.id);
       if (!latestNote) return;
       if (mentionCharacter) {
-        const reaction = await generateXiaohongshuCharacterMentionReply(mentionCharacter.id, latestNote, userComment, target, current.settings);
+        const reaction = await generateXiaohongshuCharacterMentionReply(mentionCharacter.id, latestNote, commentForEngine, target, current.settings);
         if (!reaction) {
           onNotice?.("该角色暂时没有可用的小红书回复配置");
           return;
@@ -2154,7 +2275,7 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
       const character = roleCharacterId ? characters.find(item => item.id === roleCharacterId) : undefined;
       if (character) {
         try {
-          const reaction = await generateXiaohongshuCharacterReplyToUserComment(character.id, latestNote, userComment, target, current.settings);
+          const reaction = await generateXiaohongshuCharacterReplyToUserComment(character.id, latestNote, commentForEngine, target, current.settings);
           if (reaction?.comment.trim()) {
             const applied = applyCharacterCommentReply(latestNote, character, reaction, userComment.id);
             const addedComment = findAddedCharacterComment(latestNote, applied.note, character);
@@ -2181,7 +2302,7 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
           handleGenerationError(err, "暂时无法生成评论回复。");
         }
       }
-      const npcReply = await generateXiaohongshuNpcReplyToUserComment(latestNote, userComment, current.settings, target);
+      const npcReply = await generateXiaohongshuNpcReplyToUserComment(latestNote, commentForEngine, current.settings, target);
       const npcApplied = applyNpcCommentReply(latestNote, npcReply, userComment.id);
       current = saveXiaohongshuState({
         ...current,
@@ -2376,19 +2497,27 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
           )}
         </div>
       ) : null}
-      {commentEmojiOpen ? (
-        <div className="xhs-comment-emoji-panel">
-          {XHS_DM_EMOJIS.map(emoji => (
-            <button
-              key={emoji}
-              type="button"
-              onMouseDown={event => event.preventDefault()}
-              onClick={() => handlePickCommentEmoji(emoji)}
-            >
-              {emoji}
-            </button>
-          ))}
+      {pendingCommentSticker ? (
+        <div className="xhs-v3-pending-sticker-bar">
+          {pendingCommentSticker.url ? (
+            <img src={pendingCommentSticker.url} alt={pendingCommentSticker.name} />
+          ) : (
+            <span>{pendingCommentSticker.emoji || "🙂"}</span>
+          )}
+          <em>已附带表情包：{pendingCommentSticker.name}</em>
+          <button type="button" onClick={() => setPendingCommentSticker(null)}>移除</button>
         </div>
+      ) : null}
+      {commentEmojiOpen ? (
+        <XhsStickerPicker
+          onPickEmoji={emoji => handlePickCommentEmoji(emoji)}
+          onPickSticker={(st) => {
+            setPendingCommentSticker(st);
+            setCommentComposerFocused(true);
+          }}
+          onStickerCatalogUpdated={refreshStickerUrlMap}
+          onNotice={onNotice}
+        />
       ) : null}
       <div className="xhs-comment-toolbar">
         <div className="xhs-comment-toolbar-icons">
@@ -2408,7 +2537,7 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
           <button
             type="button"
             className={commentEmojiOpen ? "is-active" : ""}
-            aria-label="选择表情"
+            aria-label="选择表情与表情包"
             onMouseDown={event => event.preventDefault()}
             onClick={() => {
               setCommentEmojiOpen(prev => !prev);
@@ -2423,7 +2552,7 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
           type="button"
           className="xhs-comment-toolbar-send"
           onClick={handleSubmitUserComment}
-          disabled={busy !== "idle" || !commentDraft.trim()}
+          disabled={busy !== "idle" || (!commentDraft.trim() && !pendingCommentSticker)}
         >
           {busy === "comment-reply" || busy === "mention-reply" ? <Loader2 className="cp-spin" size={15} /> : "发送"}
         </button>
@@ -2736,7 +2865,7 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
 
   return (
     <section className="xhs-app cp-xhs-module">
-      {selectedTab !== "profile" && !selectedNote && !selectedDmThread ? (
+      {selectedTab !== "profile" && !selectedNote && !selectedDmThread && !activeDmThreadV2 ? (
         <header className="cp-xhs-appbar xhs-appbar">
           <button
             type="button"
@@ -2813,10 +2942,12 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
         </header>
       ) : null}
 
-      {busy !== "idle" ? (
+      {busy !== "idle" || loadingNpcProfileName ? (
         <div className="cp-refresh-indicator cp-refresh-indicator--floating" aria-live="polite">
           <span className="cp-refresh-indicator-text">
-            {busy === "npc-feed" ? "正在生成帖子内容" : busy === "character-activity" ? "正在生成角色互动内容" : busy === "publish" ? "正在发布笔记" : busy === "comment-reply" || busy === "mention-reply" ? "正在生成回复内容" : busy === "dm-reply" ? "正在生成私信回复" : "正在生成互动内容"}
+            {loadingNpcProfileName
+              ? `正在加载「${loadingNpcProfileName}」的小红书主页`
+              : busy === "npc-feed" ? "正在生成帖子内容" : busy === "character-activity" ? "正在生成角色互动内容" : busy === "publish" ? "正在发布笔记" : busy === "comment-reply" || busy === "mention-reply" ? "正在生成回复内容" : busy === "dm-reply" ? "正在生成私信回复" : "正在生成互动内容"}
           </span>
           <span className="cp-refresh-indicator-dots" aria-hidden="true">
             <i></i><i></i><i></i>
@@ -2834,7 +2965,21 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
       ) : null}
 
       <main className="cp-xhs-body">
-        {selectedDmThread ? (
+        {activeDmThreadV2 && activeDmPeerV2 && activeUserAccount ? (
+          <XhsDmThreadView
+            ownerUserId={ownerUserId}
+            thread={activeDmThreadV2}
+            peerAccount={activeDmPeerV2}
+            userAccount={activeUserAccount}
+            stickerUrlMap={stickerUrlMap}
+            collapseBilingualTranslation={state.settings.collapseBilingualTranslation}
+            onOpenPeerProfile={(acc) => setViewingAccountId(acc.id)}
+            onStickerCatalogUpdated={refreshStickerUrlMap}
+            onDataChanged={() => syncV2BucketsFromStorage(ownerUserId)}
+            onBack={() => setActiveDmThreadV2Id(null)}
+            onNotice={onNotice}
+          />
+        ) : selectedDmThread ? (
           <div className="cp-xhs-thread-screen xhs-dm-thread-screen">
             <header className="cp-xhs-thread-appbar">
               <button type="button" className="cp-xhs-thread-nav-button" onClick={() => setSelectedDmThreadId(null)} aria-label="返回消息">
@@ -2952,12 +3097,13 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
             onShare={() => handleShareNote(selectedNote)}
             onDelete={() => requestDeleteNote(selectedNote)}
             onOpenAuthor={() => {
-              const target = resolveNoteV2Account(selectedNote);
-              if (target) {
-                setViewingAccountId(target.id);
-              } else {
-                onNotice?.(`「${selectedNote.authorName}」尚未生成个人主页（Phase 3 将支持点击任意路人懒加载主页）`);
-              }
+              void openAnyActorProfile({
+                accountId: (selectedNote as XhsNoteV2).authorAccountId,
+                authorType: selectedNote.source,
+                authorId: selectedNote.authorId,
+                authorName: selectedNote.authorName,
+                contextSnippet: `视频笔记《${selectedNote.title}》：${selectedNote.body.slice(0, 100)}`,
+              });
             }}
             onClickTag={(tag) => {
               setSelectedNoteId(null);
@@ -2973,8 +3119,9 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
                   </header>
                   <div className="cp-xhs-comment-list xhs-video-comment-list">
                     <CommentList
-                      comments={selectedNote.comments}
+                      comments={selectedNoteVisibleComments}
                       getAvatar={getCommentAvatar}
+                      stickerUrlMap={stickerUrlMap}
                       onReply={comment => setReplyTarget(comment)}
                       onDeleteComment={requestDeleteComment}
                       onVoteComment={handleVoteComment}
@@ -3030,8 +3177,13 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
                 type="button"
                 className="cp-xhs-detail-author-info xhs-detail-author-trigger"
                 onClick={() => {
-                  const target = resolveNoteV2Account(selectedNote);
-                  if (target) setViewingAccountId(target.id);
+                  void openAnyActorProfile({
+                    accountId: (selectedNote as XhsNoteV2).authorAccountId,
+                    authorType: selectedNote.source,
+                    authorId: selectedNote.authorId,
+                    authorName: selectedNote.authorName,
+                    contextSnippet: `笔记《${selectedNote.title}》：${selectedNote.body.slice(0, 100)}`,
+                  });
                 }}
               >
                 <XhsAvatar className="cp-xhs-detail-avatar" src={getNoteAvatar(selectedNote)} name={selectedNote.authorName} />
@@ -3108,8 +3260,9 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
                 <div className="cp-xhs-comment-count">共 {formatCount(selectedNote.commentCount)} 条评论</div>
                 <div className="cp-xhs-comment-list">
                   <CommentList
-                    comments={selectedNote.comments}
+                    comments={selectedNoteVisibleComments}
                     getAvatar={getCommentAvatar}
+                    stickerUrlMap={stickerUrlMap}
                     onReply={comment => setReplyTarget(comment)}
                     onDeleteComment={requestDeleteComment}
                     onVoteComment={handleVoteComment}
@@ -3299,12 +3452,72 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
                   </button>
                 ))}
               </div>
+              <div className="xhs-v3-msg-quick-bar">
+                <button
+                  type="button"
+                  className="xhs-v3-msg-fg-btn"
+                  onClick={() => {
+                    setFanGroupInitialId(null);
+                    setFanGroupsOpen(true);
+                  }}
+                >
+                  <Users size={15} />
+                  <span>粉丝群</span>
+                  <em>{socialBucket.fanGroups.length}</em>
+                </button>
+                <button
+                  type="button"
+                  className="xhs-v3-msg-fg-btn"
+                  onClick={() => setSocialGraphTab("following")}
+                >
+                  <span>关注 / 互关 / 粉丝</span>
+                </button>
+              </div>
+
               <div className="xhs-message-section-title">
                 <strong>私信</strong>
-                {dmThreads.length > 0 ? <span>{dmThreads.length} 个对话</span> : null}
+                {socialBucket.dmThreads.length + dmThreads.length > 0 ? (
+                  <span>{socialBucket.dmThreads.length + dmThreads.length} 个对话</span>
+                ) : null}
               </div>
               <div className="cp-xhs-thread-list">
-                {dmThreads.length === 0 ? <div className="cp-xhs-mini-empty">暂无私信</div> : null}
+                {socialBucket.dmThreads.length === 0 && dmThreads.length === 0 ? (
+                  <div className="cp-xhs-mini-empty">暂无私信（点开任意角色或路人主页即可发起私信）</div>
+                ) : null}
+                {socialBucket.dmThreads.map((thread) => {
+                  const peer = accountsBucket.accounts[thread.peerAccountId];
+                  if (!peer) return null;
+                  const lastMsg = thread.messages[thread.messages.length - 1];
+                  const previewText = lastMsg
+                    ? lastMsg.recalled
+                      ? "撤回了一条消息"
+                      : formatXhsStickerPlainPreview(lastMsg.text, lastMsg.stickerName) || "点击查看消息"
+                    : "点击开始私信";
+                  return (
+                    <button
+                      key={thread.id}
+                      type="button"
+                      className="cp-xhs-thread-card"
+                      onClick={() => setActiveDmThreadV2Id(thread.id)}
+                    >
+                      <XhsAvatar className="cp-xhs-thread-avatar" src={peer.avatar} name={peer.nickname} />
+                      <div className="cp-xhs-thread-meta">
+                        <div className="cp-xhs-thread-text">
+                          <span className="cp-xhs-thread-name">{peer.nickname}</span>
+                          <span className="cp-xhs-thread-preview">{previewText}</span>
+                        </div>
+                        <div className="cp-xhs-thread-status">
+                          <time className="cp-xhs-thread-time">{formatTime(thread.updatedAt)}</time>
+                          {thread.unreadCount > 0 ? (
+                            <span className="cp-xhs-thread-unread-badge">{formatBadgeCount(thread.unreadCount)}</span>
+                          ) : (
+                            <span className="cp-xhs-thread-spacer" />
+                          )}
+                        </div>
+                      </div>
+                    </button>
+                  );
+                })}
                 {dmThreads.map((thread, index) => (
                   <button key={thread.id} type="button" className="cp-xhs-thread-card" onClick={() => handleOpenDmThread(thread)}>
                     <XhsAvatar
@@ -3382,8 +3595,12 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
                 </div>
                 <div className="cp-xhs-profile-actions">
                   <div className="cp-xhs-profile-stats">
-                    <div><strong>{formatCount(profileStats.followingCount)}</strong><span>关注</span></div>
-                    <div><strong>{formatCount(profileStats.followerCount)}</strong><span>粉丝</span></div>
+                    <button type="button" className="xhs-v3-stat-btn" onClick={() => setSocialGraphTab("following")}>
+                      <strong>{formatCount(profileStats.followingCount)}</strong><span>关注</span>
+                    </button>
+                    <button type="button" className="xhs-v3-stat-btn" onClick={() => setSocialGraphTab("followers")}>
+                      <strong>{formatCount(profileStats.followerCount)}</strong><span>粉丝</span>
+                    </button>
                     <div><strong>{formatCount(profileStats.likedAndSavedCount)}</strong><span>获赞与收藏</span></div>
                   </div>
                   <button type="button" className="cp-xhs-profile-edit" onClick={() => { setProfileDraft(state.profile); setProfileOpen(true); }}>编辑资料</button>
@@ -3730,6 +3947,18 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
                     切换/管理小号
                   </button>
                 </div>
+                <button
+                  type="button"
+                  className="xhs-v2-ghost-btn"
+                  style={{ marginTop: 8 }}
+                  onClick={() => {
+                    setSettingsOpen(false);
+                    setSocialGraphTab("blocked");
+                  }}
+                >
+                  <ShieldBan size={14} />
+                  黑名单管理（{(socialBucket.blockedAccountIds ?? []).length}）
+                </button>
               </div>
 
               <div className="xhs-profile-edit-field">
@@ -3994,6 +4223,55 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
         />
       ) : null}
 
+      {fanGroupsOpen && activeUserAccount ? (
+        <XhsFanGroupSheet
+          ownerUserId={ownerUserId}
+          socialBucket={socialBucket}
+          accountsBucket={accountsBucket}
+          activeUserAccount={activeUserAccount}
+          stickerUrlMap={stickerUrlMap}
+          collapseBilingualTranslation={state.settings.collapseBilingualTranslation}
+          initialGroupId={fanGroupInitialId}
+          onOpenAccountProfile={(acc) => {
+            setFanGroupsOpen(false);
+            setViewingAccountId(acc.id);
+          }}
+          onOpenNpcByName={(name, accountId, snippet) => {
+            setFanGroupsOpen(false);
+            void openAnyActorProfile({
+              accountId,
+              authorType: "npc",
+              authorName: name,
+              contextSnippet: snippet,
+            });
+          }}
+          onStickerCatalogUpdated={refreshStickerUrlMap}
+          onDataChanged={() => syncV2BucketsFromStorage(ownerUserId)}
+          onClose={() => setFanGroupsOpen(false)}
+          onNotice={onNotice}
+        />
+      ) : null}
+
+      {socialGraphTab ? (
+        <XhsSocialGraphModal
+          ownerUserId={ownerUserId}
+          initialTab={socialGraphTab}
+          socialBucket={socialBucket}
+          accountsBucket={accountsBucket}
+          onOpenAccountProfile={(acc) => setViewingAccountId(acc.id)}
+          onOpenNpcByName={(name, accountId) => {
+            void openAnyActorProfile({
+              accountId,
+              authorType: "npc",
+              authorName: name,
+            });
+          }}
+          onDataChanged={() => syncV2BucketsFromStorage(ownerUserId)}
+          onClose={() => setSocialGraphTab(null)}
+          onNotice={onNotice}
+        />
+      ) : null}
+
       {viewingAccount ? (
         <XhsAccountProfileSheet
           ownerUserId={ownerUserId}
@@ -4004,6 +4282,11 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
           debugRevealMasks={coreBucket.debug.revealHiddenMasksInDebug}
           regenerating={Boolean(regeneratingCharId && viewingAccount.linkedCharacterId === regeneratingCharId)}
           onToggleFollow={handleToggleFollowXhsAccount}
+          onStartDm={handleStartDmWithAccount}
+          onOpenFanGroup={(groupId) => {
+            setFanGroupInitialId(groupId);
+            setFanGroupsOpen(true);
+          }}
           onOpenNote={(noteId) => openNote(noteId)}
           onRegenerateCharacter={(charId) => void handleRegenerateCharacterAccount(charId)}
           onAccountUpdated={() => syncV2BucketsFromStorage(ownerUserId)}

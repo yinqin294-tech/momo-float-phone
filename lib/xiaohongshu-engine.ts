@@ -51,6 +51,7 @@ import {
 import { getActiveChatActor } from "./chat-scope-storage";
 import { makeUserEntityId } from "./entity-id";
 import { resolveCharacterXiaohongshuDisplayName } from "./xiaohongshu-character-profile";
+import { buildXhsStickerPromptHint } from "./xiaohongshu-stickers";
 import { formatXhsWorldviewContext } from "./xiaohongshu-v2-engine";
 import {
   collectAllXhsAccountDisplayNames,
@@ -155,15 +156,18 @@ function buildXiaohongshuNpcPrompt(
   const guard = expandXiaohongshuNpcMacros(guardTemplate, context).trim();
   const body = expandXiaohongshuNpcMacros(prompt, context).trim();
   let worldviewBlock = "";
+  let stickerHint = "";
   if (typeof window !== "undefined") {
     try {
       const core = loadXhsCoreBucket();
       worldviewBlock = formatXhsWorldviewContext(core.worldview);
+      stickerHint = buildXhsStickerPromptHint();
     } catch {
       worldviewBlock = "";
+      stickerHint = "";
     }
   }
-  return [worldviewBlock, guard, body].filter(Boolean).join("\n\n");
+  return [worldviewBlock, stickerHint, guard, body].filter(Boolean).join("\n\n");
 }
 
 // 解析层剪枝：保留名单守卫只是提示词约束，模型不听话时仍会产出冒用
@@ -1122,7 +1126,8 @@ async function resolveCharacterAssemblerInput(
     retrieveMemoriesForPrompt(characterId, wbActivationContext, memConfig).catch(() => []),
     retrieveCoreMemoriesForPrompt(characterId, memConfig).catch(() => []),
   ]);
-  const prependWorldview = (text?: string) => (text ? [worldviewBlock, text].filter(Boolean).join("\n\n") : "");
+  const stickerHint = buildXhsStickerPromptHint(character.id);
+  const prependWorldview = (text?: string) => (text ? [worldviewBlock, stickerHint, text].filter(Boolean).join("\n\n") : "");
   const input: AssemblerInput = {
     character,
     history: [],

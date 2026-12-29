@@ -2435,3 +2435,34 @@
   background: #c084fc;
   color: #0b1220;
 }
+
+/* Phase 3 Obsidian 暗色对比度专项（表情包面板、私信、粉丝群、黑名单） */
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-sticker-picker,
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-v3-msg-fg-btn,
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-v3-dm-lock-bar,
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-v3-fg-bubble:not(.is-mine),
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-v3-more-menu,
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-v3-dm-pill-btn {
+  background: rgba(255, 255, 255, 0.08);
+  border-color: rgba(255, 255, 255, 0.14);
+  color: var(--lg-ink);
+}
+
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-sticker-tile {
+  background: rgba(255, 255, 255, 0.07);
+}
+
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-sticker-picker-tabs button.is-active {
+  background: rgba(255, 255, 255, 0.16);
+  color: #ff6b81;
+}
+
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-v3-recall-pill {
+  background: rgba(255, 255, 255, 0.1);
+  color: var(--lg-ink-sub);
+}
+
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-v3-fg-announcement {
+  background: rgba(245, 158, 11, 0.14);
+  color: #fcd34d;
+}

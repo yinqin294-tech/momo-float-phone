@@ -1,0 +1,306 @@
+"use client";
+
+import { useEffect, useMemo, useRef, useState } from "react";
+import { ChevronLeft, Loader2, Lock, RotateCcw, Send, ShieldBan, Smile, Sparkles } from "lucide-react";
+import { generateXhsDmReplyV2 } from "@/lib/xiaohongshu-v2-engine";
+import {
+  appendDmMessageV2,
+  canRecallMessageWithinWindow,
+  evaluateDmSendPermission,
+  markDmThreadReadV2,
+  recallDmMessageV2,
+} from "@/lib/xiaohongshu-v2-storage";
+import type { XhsAccountProfile, XhsDmThreadV2 } from "@/lib/xiaohongshu-v2-types";
+import { XhsStickerMessageBody, XhsStickerPicker } from "./xhs-sticker-picker";
+
+type XhsDmThreadViewProps = {
+  ownerUserId: string;
+  thread: XhsDmThreadV2;
+  peerAccount: XhsAccountProfile;
+  userAccount: XhsAccountProfile;
+  stickerUrlMap: Record<string, string>;
+  collapseBilingualTranslation: boolean;
+  onOpenPeerProfile: (account: XhsAccountProfile) => void;
+  onStickerCatalogUpdated: () => void;
+  onDataChanged: () => void;
+  onBack: () => void;
+  onNotice?: (message: string) => void;
+};
+
+function formatMsgTime(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "";
+  return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+}
+
+export function XhsDmThreadView({
+  ownerUserId,
+  thread,
+  peerAccount,
+  userAccount,
+  stickerUrlMap,
+  collapseBilingualTranslation,
+  onOpenPeerProfile,
+  onStickerCatalogUpdated,
+  onDataChanged,
+  onBack,
+  onNotice,
+}: XhsDmThreadViewProps) {
+  const [draft, setDraft] = useState("");
+  const [pickerOpen, setPickerOpen] = useState(false);
+  const [generating, setGenerating] = useState(false);
+  const [selectedMsgIdForRecall, setSelectedMsgIdForRecall] = useState<string | null>(null);
+  const listRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    markDmThreadReadV2(ownerUserId, thread.id);
+    onDataChanged();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [ownerUserId, thread.id]);
+
+  useEffect(() => {
+    if (listRef.current) {
+      listRef.current.scrollTop = listRef.current.scrollHeight;
+    }
+  }, [thread.messages.length]);
+
+  const permission = useMemo(
+    () => evaluateDmSendPermission(ownerUserId, thread, peerAccount),
+    [ownerUserId, thread, peerAccount],
+  );
+
+  function handleSend(override?: { text?: string; stickerName?: string; stickerUrl?: string }) {
+    if (!permission.canSend) {
+      if (permission.hintText) onNotice?.(permission.hintText);
+      return;
+    }
+    const text = (override?.text !== undefined ? override.text : draft).trim();
+    const stickerName = override?.stickerName;
+    const stickerUrl = override?.stickerUrl;
+    if (!text && !stickerName) return;
+
+    appendDmMessageV2(ownerUserId, thread.id, {
+      senderAccountId: userAccount.id,
+      isFromUser: true,
+      text,
+      stickerName,
+      stickerUrl,
+    });
+    if (override?.text === undefined) setDraft("");
+    setPickerOpen(false);
+    setSelectedMsgIdForRecall(null);
+    onDataChanged();
+  }
+
+  async function handleTriggerReply() {
+    if (generating) return;
+    if (permission.reason === "blocked") {
+      onNotice?.("你已拉黑对方，无法接收回复");
+      return;
+    }
+    setGenerating(true);
+    setPickerOpen(false);
+    try {
+      const res = await generateXhsDmReplyV2({ ownerUserId, threadId: thread.id });
+      onDataChanged();
+      if (res.maskExposed) {
+        onNotice?.("对方的小红书马甲已被你识破掉马！");
+      } else if (res.followedBack) {
+        onNotice?.(`${peerAccount.nickname} 回关了你，已解锁畅聊`);
+      }
+    } catch (err) {
+      onNotice?.(err instanceof Error ? err.message : "生成私信回复失败");
+    } finally {
+      setGenerating(false);
+    }
+  }
+
+  function handleRecallUserMessage(messageId: string) {
+    const res = recallDmMessageV2(ownerUserId, thread.id, messageId, "user");
+    setSelectedMsgIdForRecall(null);
+    if (!res.ok) {
+      onNotice?.(res.error || "无法撤回该消息");
+      return;
+    }
+    onDataChanged();
+    onNotice?.("已撤回一条消息");
+  }
+
+  return (
+    <div className="cp-xhs-thread-screen xhs-dm-thread-screen xhs-v3-dm-screen">
+      <header className="cp-xhs-thread-appbar">
+        <button type="button" className="cp-xhs-thread-nav-button" onClick={onBack} aria-label="返回私信列表">
+          <ChevronLeft size={25} strokeWidth={2.2} />
+        </button>
+        <button
+          type="button"
+          className="cp-xhs-thread-title-block xhs-v3-header-peer-btn"
+          onClick={() => onOpenPeerProfile(peerAccount)}
+        >
+          <img src={peerAccount.avatar} alt="" className="xhs-v3-header-peer-avatar" />
+          <div className="xhs-v3-header-peer-copy">
+            <strong>{peerAccount.nickname}</strong>
+            <span>小红书号：{peerAccount.xhsId}</span>
+          </div>
+        </button>
+        <button
+          type="button"
+          className="cp-xhs-thread-nav-button"
+          onClick={() => void handleTriggerReply()}
+          disabled={generating || permission.reason === "blocked"}
+          aria-label="等待对方回复"
+          title="让对方回复私信"
+        >
+          {generating ? <Loader2 size={19} className="cp-spin" /> : <Sparkles size={19} />}
+        </button>
+      </header>
+
+      <div ref={listRef} className="cp-xhs-thread-messages xhs-v3-dm-messages">
+        <div className="cp-xhs-chat-stack">
+          {thread.messages.length === 0 ? (
+            <div className="xhs-v3-dm-empty-tip">
+              你们还没有聊过天，发一条私信打个招呼吧～
+            </div>
+          ) : null}
+
+          {thread.messages.map((msg) => {
+            const isOutgoing = msg.senderAccountId === userAccount.id;
+            if (msg.recalled) {
+              return (
+                <div key={msg.id} className="xhs-v3-recall-pill">
+                  {msg.recalledBy === "user" ? "你撤回了一条消息" : `${peerAccount.nickname} 撤回了一条消息`}
+                </div>
+              );
+            }
+            const canRecall = isOutgoing && canRecallMessageWithinWindow(msg.createdAt);
+            const showRecallMenu = selectedMsgIdForRecall === msg.id && canRecall;
+            return (
+              <div key={msg.id} className="cp-xhs-chat-message-block">
+                <div className={`cp-xhs-chat-row ${isOutgoing ? "is-outgoing" : "is-incoming"}`}>
+                  {!isOutgoing ? (
+                    <button
+                      type="button"
+                      className="xhs-v3-chat-avatar-btn"
+                      onClick={() => onOpenPeerProfile(peerAccount)}
+                    >
+                      <img src={peerAccount.avatar} alt="" className="cp-xhs-chat-avatar" />
+                    </button>
+                  ) : null}
+                  <div className="xhs-v3-bubble-wrap">
+                    <div
+                      className="cp-xhs-chat-content xhs-v3-chat-bubble"
+                      onClick={() => {
+                        if (canRecall) {
+                          setSelectedMsgIdForRecall(prev => (prev === msg.id ? null : msg.id));
+                        }
+                      }}
+                      onContextMenu={(e) => {
+                        if (!canRecall) return;
+                        e.preventDefault();
+                        setSelectedMsgIdForRecall(msg.id);
+                      }}
+                    >
+                      <XhsStickerMessageBody
+                        text={msg.text}
+                        stickerName={msg.stickerName}
+                        stickerUrl={msg.stickerUrl}
+                        stickerUrlMap={stickerUrlMap}
+                        collapseBilingualTranslation={collapseBilingualTranslation}
+                      />
+                    </div>
+                    <div className={`xhs-v3-msg-meta ${isOutgoing ? "is-out" : ""}`}>
+                      <span>{formatMsgTime(msg.createdAt)}</span>
+                      {showRecallMenu ? (
+                        <button
+                          type="button"
+                          className="xhs-v3-recall-btn"
+                          onClick={() => handleRecallUserMessage(msg.id)}
+                        >
+                          <RotateCcw size={11} />
+                          撤回
+                        </button>
+                      ) : null}
+                    </div>
+                  </div>
+                  {isOutgoing ? (
+                    <img src={userAccount.avatar} alt="" className="cp-xhs-chat-avatar cp-xhs-chat-avatar--me" />
+                  ) : null}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      </div>
+
+      <div className="cp-xhs-thread-composer">
+        {!permission.canSend ? (
+          <div className="xhs-v3-dm-lock-bar">
+            {permission.reason === "blocked" ? <ShieldBan size={15} /> : <Lock size={15} />}
+            <span>{permission.hintText}</span>
+            {permission.reason === "limit_one_before_reply" ? (
+              <button
+                type="button"
+                className="xhs-v3-dm-wait-btn"
+                onClick={() => void handleTriggerReply()}
+                disabled={generating}
+              >
+                {generating ? <Loader2 size={13} className="cp-spin" /> : <Sparkles size={13} />}
+                {generating ? "对方输入中..." : "等对方回复"}
+              </button>
+            ) : null}
+          </div>
+        ) : (
+          <>
+            {pickerOpen ? (
+              <XhsStickerPicker
+                onPickEmoji={emoji => setDraft(prev => `${prev}${emoji}`)}
+                onPickSticker={st => handleSend({ text: "", stickerName: st.name, stickerUrl: st.url })}
+                onStickerCatalogUpdated={onStickerCatalogUpdated}
+                onNotice={onNotice}
+              />
+            ) : null}
+            <div className="cp-xhs-thread-inputbar">
+              <button
+                type="button"
+                aria-label="表情与表情包"
+                className={pickerOpen ? "is-active" : ""}
+                onClick={() => setPickerOpen(prev => !prev)}
+              >
+                <Smile size={23} strokeWidth={1.8} />
+              </button>
+              <input
+                className="cp-xhs-thread-input-field"
+                value={draft}
+                onChange={e => setDraft(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && !e.shiftKey) {
+                    e.preventDefault();
+                    handleSend();
+                  }
+                }}
+                placeholder="发私信..."
+              />
+              <button
+                type="button"
+                className="xhs-dm-generate-btn"
+                aria-label="生成对方回复"
+                disabled={generating}
+                onClick={() => void handleTriggerReply()}
+              >
+                {generating ? <Loader2 className="cp-spin" size={20} /> : <Sparkles size={20} strokeWidth={1.8} />}
+              </button>
+              <button
+                type="button"
+                aria-label="发送"
+                disabled={generating || !draft.trim()}
+                onClick={() => handleSend()}
+              >
+                <Send size={20} strokeWidth={1.8} />
+              </button>
+            </div>
+          </>
+        )}
+      </div>
+    </div>
+  );
+}

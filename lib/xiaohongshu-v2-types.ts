@@ -189,8 +189,13 @@ export type XhsDmMessageV2 = {
   id: string;
   senderAccountId: string;
   text: string;
+  stickerName?: string;
+  stickerUrl?: string;
   cardType?: "text" | "note_share" | "live_invite" | "fan_group_invite";
   cardRefId?: string;
+  recalled?: boolean;
+  recalledAt?: string;
+  recalledBy?: "user" | "peer";
   createdAt: string;
   read: boolean;
 };
@@ -206,6 +211,19 @@ export type XhsDmThreadV2 = {
   updatedAt: string;
 };
 
+export type XhsFanGroupMessageV2 = {
+  id: string;
+  senderAccountId: string;
+  senderName: string;
+  text: string;
+  stickerName?: string;
+  stickerUrl?: string;
+  recalled?: boolean;
+  recalledAt?: string;
+  recalledBy?: "user" | "other";
+  createdAt: string;
+};
+
 export type XhsFanGroupV2 = {
   id: string;
   ownerAccountId: string;
@@ -215,13 +233,7 @@ export type XhsFanGroupV2 = {
   joinRule: "open" | "follow_required" | "wealth_level_min";
   minWealthLevel?: number;
   memberAccountIds: string[];
-  messages: Array<{
-    id: string;
-    senderAccountId: string;
-    senderName: string;
-    text: string;
-    createdAt: string;
-  }>;
+  messages: XhsFanGroupMessageV2[];
   joined: boolean;
   updatedAt: string;
 };
@@ -275,6 +287,9 @@ export type XhsSocialBucket = {
   socialGraph: XiaohongshuSocialGraph;
   dmThreads: XhsDmThreadV2[];
   fanGroups: XhsFanGroupV2[];
+  /** 小红书账号级黑名单（按 ownerUserId 严格隔离，绝不影响聊天 APP 黑名单） */
+  blockedAccountIds?: string[];
+  blockedAtById?: Record<string, string>;
   updatedAt: string;
 };
 

@@ -5464,3 +5464,614 @@ textarea.xhs-profile-edit-pill.xhs-profile-edit-bio {
   font-size: calc(12px * var(--app-text-scale, 1));
   color: #fca5a5;
 }
+
+/* ===== Xiaohongshu v2 Phase 3: Stickers, DM Lock & Recall, Fan Groups, Block & Social Graph ===== */
+
+.xhs-rich-sticker-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.xhs-rich-sticker-body p {
+  margin: 0;
+}
+
+.xhs-rendered-stickers-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.xhs-rendered-sticker-img {
+  width: 82px;
+  height: 82px;
+  object-fit: contain;
+  border-radius: 10px;
+  background: rgba(0, 0, 0, 0.03);
+}
+
+.xhs-rendered-sticker-emoji {
+  font-size: 38px;
+  line-height: 1.1;
+}
+
+/* Sticker Picker */
+.xhs-sticker-picker {
+  display: flex;
+  flex-direction: column;
+  border-radius: 14px;
+  background: #f5f6f9;
+  border: 1px solid rgba(15, 23, 42, 0.06);
+  overflow: hidden;
+  margin-bottom: 6px;
+}
+
+.xhs-sticker-picker-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 6px 8px;
+  border-bottom: 1px solid rgba(15, 23, 42, 0.05);
+}
+
+.xhs-sticker-picker-tabs {
+  display: flex;
+  gap: 4px;
+}
+
+.xhs-sticker-picker-tabs button {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border: 0;
+  border-radius: 999px;
+  padding: 4px 10px;
+  background: transparent;
+  color: #6b7280;
+  font-size: calc(11.5px * var(--app-text-scale, 1));
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.xhs-sticker-picker-tabs button.is-active {
+  background: #ffffff;
+  color: #ff2442;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.06);
+}
+
+.xhs-sticker-upload-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border: 0;
+  border-radius: 999px;
+  padding: 4px 9px;
+  background: #ff2442;
+  color: #ffffff;
+  font-size: calc(11px * var(--app-text-scale, 1));
+  font-weight: 650;
+  cursor: pointer;
+}
+
+.xhs-sticker-picker-body {
+  max-height: 186px;
+  overflow-y: auto;
+  overscroll-behavior-y: contain;
+  padding: 8px;
+}
+
+.xhs-sticker-pack-pills {
+  display: flex;
+  gap: 5px;
+  overflow-x: auto;
+  padding-bottom: 6px;
+}
+
+.xhs-sticker-pack-pills button {
+  border: 0;
+  border-radius: 999px;
+  padding: 3px 9px;
+  background: #e9ecf1;
+  color: #4b5563;
+  font-size: calc(11px * var(--app-text-scale, 1));
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.xhs-sticker-pack-pills button.is-active {
+  background: #181a1f;
+  color: #ffffff;
+}
+
+.xhs-sticker-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.xhs-sticker-grid--builtin {
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+}
+
+.xhs-sticker-tile {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
+  border: 0;
+  border-radius: 10px;
+  padding: 5px 4px;
+  background: #ffffff;
+  cursor: pointer;
+  min-width: 0;
+}
+
+.xhs-sticker-tile img {
+  width: 44px;
+  height: 44px;
+  object-fit: contain;
+}
+
+.xhs-sticker-tile-emoji {
+  font-size: 26px;
+  line-height: 1.2;
+}
+
+.xhs-sticker-tile em {
+  font-style: normal;
+  font-size: 10px;
+  color: #6b7280;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.xhs-sticker-emoji-grid {
+  display: grid;
+  grid-template-columns: repeat(8, minmax(0, 1fr));
+  gap: 4px;
+}
+
+.xhs-sticker-emoji-grid button {
+  border: 0;
+  background: transparent;
+  font-size: 20px;
+  padding: 4px 0;
+  border-radius: 8px;
+  cursor: pointer;
+}
+
+.xhs-sticker-empty {
+  padding: 18px 8px;
+  text-align: center;
+  font-size: calc(12px * var(--app-text-scale, 1));
+  color: #8b919d;
+}
+
+.xhs-v3-pending-sticker-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: 10px;
+  background: #fff5f6;
+  border: 1px solid #ffd5dc;
+  margin-bottom: 6px;
+}
+
+.xhs-v3-pending-sticker-bar img {
+  width: 30px;
+  height: 30px;
+  object-fit: contain;
+  border-radius: 6px;
+}
+
+.xhs-v3-pending-sticker-bar em {
+  flex: 1;
+  font-style: normal;
+  font-size: calc(12px * var(--app-text-scale, 1));
+  color: #464c56;
+}
+
+.xhs-v3-pending-sticker-bar button {
+  border: 0;
+  background: transparent;
+  color: #ff2442;
+  font-size: calc(11.5px * var(--app-text-scale, 1));
+  font-weight: 650;
+  cursor: pointer;
+}
+
+/* Profile More Menu, DM & Fan Group Entry */
+.xhs-v3-more-wrap {
+  position: relative;
+}
+
+.xhs-v3-more-menu {
+  position: absolute;
+  top: 34px;
+  right: 0;
+  z-index: 20;
+  min-width: 124px;
+  padding: 4px;
+  border-radius: 12px;
+  background: #ffffff;
+  border: 1px solid rgba(15, 23, 42, 0.08);
+  box-shadow: 0 8px 24px rgba(15, 23, 42, 0.14);
+}
+
+.xhs-v3-more-menu button {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 10px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: #363c46;
+  font-size: calc(12.5px * var(--app-text-scale, 1));
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.xhs-v3-more-menu button.is-danger {
+  color: #dc2626;
+}
+
+.xhs-v3-profile-action-btns {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.xhs-v3-dm-pill-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  height: 32px;
+  padding: 0 12px;
+  border-radius: 999px;
+  border: 1px solid #e2e5ec;
+  background: #ffffff;
+  color: #16181d;
+  font-size: calc(12.5px * var(--app-text-scale, 1));
+  font-weight: 650;
+  cursor: pointer;
+}
+
+.xhs-v3-profile-fg-entry {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  padding: 9px 12px;
+  border-radius: 11px;
+  border: 1px solid rgba(255, 36, 66, 0.16);
+  background: #fff6f7;
+  color: #ff2442;
+  font-size: calc(12px * var(--app-text-scale, 1));
+  font-weight: 650;
+  text-align: left;
+  cursor: pointer;
+}
+
+.xhs-v3-stat-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  padding: 0;
+  cursor: pointer;
+}
+
+.xhs-v3-unblock-btn {
+  border: 1px solid rgba(255, 36, 66, 0.25);
+  background: #fff5f6;
+  color: #ff2442;
+  border-radius: 999px;
+  padding: 5px 11px;
+  font-size: calc(11.5px * var(--app-text-scale, 1));
+  font-weight: 650;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+/* Message Quick Bar */
+.xhs-v3-msg-quick-bar {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.xhs-v3-msg-fg-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 38px;
+  padding: 0 12px;
+  border-radius: 12px;
+  border: 1px solid rgba(15, 23, 42, 0.06);
+  background: #f6f7f9;
+  color: #1e2128;
+  font-size: calc(12.5px * var(--app-text-scale, 1));
+  font-weight: 650;
+  cursor: pointer;
+}
+
+.xhs-v3-msg-fg-btn em {
+  font-style: normal;
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: #ffe4e8;
+  color: #ff2442;
+}
+
+/* DM v2 & Recall & Lock Bar */
+.xhs-v3-header-peer-btn {
+  border: 0;
+  background: transparent;
+  padding: 0;
+  cursor: pointer;
+  text-align: left;
+}
+
+.xhs-v3-header-peer-avatar {
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  object-fit: cover;
+}
+
+.xhs-v3-header-peer-copy {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.xhs-v3-header-peer-copy span {
+  font-size: 10px;
+  color: #8b919d;
+}
+
+.xhs-v3-dm-messages {
+  overscroll-behavior-y: contain;
+}
+
+.xhs-v3-dm-empty-tip {
+  text-align: center;
+  padding: 24px 14px;
+  font-size: calc(12.5px * var(--app-text-scale, 1));
+  color: #8c929d;
+}
+
+.xhs-v3-recall-pill {
+  align-self: center;
+  margin: 6px auto;
+  padding: 3px 11px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.06);
+  color: #8b919d;
+  font-size: calc(11px * var(--app-text-scale, 1));
+}
+
+.xhs-v3-chat-avatar-btn {
+  border: 0;
+  background: transparent;
+  padding: 0;
+  cursor: pointer;
+}
+
+.xhs-v3-bubble-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  max-width: 76%;
+}
+
+.xhs-v3-msg-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 10px;
+  color: #9ca3af;
+}
+
+.xhs-v3-msg-meta.is-out {
+  justify-content: flex-end;
+}
+
+.xhs-v3-recall-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  border: 0;
+  border-radius: 999px;
+  padding: 2px 8px;
+  background: #fee2e2;
+  color: #dc2626;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.xhs-v3-dm-lock-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: #f3f4f6;
+  color: #6b7280;
+  font-size: calc(12px * var(--app-text-scale, 1));
+}
+
+.xhs-v3-dm-lock-bar span {
+  flex: 1;
+  min-width: 0;
+  line-height: 1.35;
+}
+
+.xhs-v3-dm-wait-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border: 0;
+  border-radius: 999px;
+  padding: 6px 11px;
+  background: #ff2442;
+  color: #ffffff;
+  font-size: calc(11.5px * var(--app-text-scale, 1));
+  font-weight: 650;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+/* Fan Group Sheet */
+.xhs-v3-fangroup-sheet {
+  height: 82vh;
+  max-height: 86vh;
+}
+
+.xhs-v3-fg-chat-wrap {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.xhs-v3-fg-announcement {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 14px;
+  background: #fff8eb;
+  color: #b45309;
+  font-size: calc(11.5px * var(--app-text-scale, 1));
+  border-bottom: 1px solid rgba(180, 83, 9, 0.12);
+}
+
+.xhs-v3-fg-messages {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior-y: contain;
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.xhs-v3-fg-msg-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.xhs-v3-fg-msg-row.is-mine {
+  justify-content: flex-end;
+}
+
+.xhs-v3-fg-avatar-btn {
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  border: 0;
+  padding: 0;
+  overflow: hidden;
+  flex-shrink: 0;
+  cursor: pointer;
+}
+
+.xhs-v3-fg-avatar-btn img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.xhs-v3-fg-msg-col {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  max-width: 78%;
+}
+
+.xhs-v3-fg-msg-row.is-mine .xhs-v3-fg-msg-col {
+  align-items: flex-end;
+}
+
+.xhs-v3-fg-sender-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border: 0;
+  background: transparent;
+  padding: 0;
+  color: #6b7280;
+  font-size: calc(11px * var(--app-text-scale, 1));
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.xhs-v3-fg-sender-name em {
+  font-style: normal;
+  font-size: 9.5px;
+  padding: 1px 5px;
+  border-radius: 999px;
+  background: #fef3c7;
+  color: #b45309;
+}
+
+.xhs-v3-fg-bubble {
+  padding: 9px 12px;
+  border-radius: 14px;
+  background: #f3f4f6;
+  color: #16181d;
+  font-size: calc(13.5px * var(--app-text-scale, 1));
+  line-height: 1.45;
+}
+
+.xhs-v3-fg-bubble.is-mine {
+  background: #ff2442;
+  color: #ffffff;
+}
+
+.xhs-v3-fg-composer,
+.xhs-v3-fg-join-bar {
+  padding: 8px 12px calc(10px + max(var(--safe-area-bottom, 0px), env(safe-area-inset-bottom, 0px)));
+  border-top: 1px solid rgba(15, 23, 42, 0.06);
+}
+
+.xhs-v3-rule-row {
+  display: flex;
+  gap: 6px;
+}
+
+.xhs-v3-rule-row button {
+  flex: 1;
+  height: 32px;
+  border-radius: 8px;
+  border: 1px solid #e2e5ec;
+  background: #ffffff;
+  color: #606672;
+  font-size: calc(11.5px * var(--app-text-scale, 1));
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.xhs-v3-rule-row button.is-active {
+  border-color: #ff2442;
+  background: #fff0f2;
+  color: #ff2442;
+}

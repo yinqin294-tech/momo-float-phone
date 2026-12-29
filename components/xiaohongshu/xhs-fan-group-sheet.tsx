@@ -1,0 +1,441 @@
+"use client";
+
+import { useEffect, useMemo, useRef, useState } from "react";
+import { ChevronLeft, Crown, Loader2, LogOut, Plus, RotateCcw, Send, Smile, Sparkles, Users } from "lucide-react";
+import { generateXhsFanGroupRepliesV2 } from "@/lib/xiaohongshu-v2-engine";
+import {
+  appendFanGroupMessagesV2,
+  canRecallMessageWithinWindow,
+  createFanGroupV2,
+  joinFanGroupV2,
+  leaveFanGroupV2,
+  recallFanGroupMessageV2,
+} from "@/lib/xiaohongshu-v2-storage";
+import type { XhsAccountProfile, XhsAccountsBucket, XhsFanGroupV2, XhsSocialBucket } from "@/lib/xiaohongshu-v2-types";
+import { XhsStickerMessageBody, XhsStickerPicker } from "./xhs-sticker-picker";
+
+type XhsFanGroupSheetProps = {
+  ownerUserId: string;
+  socialBucket: XhsSocialBucket;
+  accountsBucket: XhsAccountsBucket;
+  activeUserAccount: XhsAccountProfile;
+  stickerUrlMap: Record<string, string>;
+  collapseBilingualTranslation: boolean;
+  initialGroupId?: string | null;
+  onOpenAccountProfile: (account: XhsAccountProfile) => void;
+  onOpenNpcByName: (name: string, accountId?: string, contextSnippet?: string) => void;
+  onStickerCatalogUpdated: () => void;
+  onDataChanged: () => void;
+  onClose: () => void;
+  onNotice?: (message: string) => void;
+};
+
+export function XhsFanGroupSheet({
+  ownerUserId,
+  socialBucket,
+  accountsBucket,
+  activeUserAccount,
+  stickerUrlMap,
+  collapseBilingualTranslation,
+  initialGroupId = null,
+  onOpenAccountProfile,
+  onOpenNpcByName,
+  onStickerCatalogUpdated,
+  onDataChanged,
+  onClose,
+  onNotice,
+}: XhsFanGroupSheetProps) {
+  const [activeGroupId, setActiveGroupId] = useState<string | null>(initialGroupId);
+  const [creating, setCreating] = useState(false);
+  const [newName, setNewName] = useState("");
+  const [newAnnouncement, setNewAnnouncement] = useState("");
+  const [newJoinRule, setNewJoinRule] = useState<XhsFanGroupV2["joinRule"]>("open");
+  const [newMinLevel, setNewMinLevel] = useState(5);
+  const [draft, setDraft] = useState("");
+  const [pickerOpen, setPickerOpen] = useState(false);
+  const [generating, setGenerating] = useState(false);
+  const [selectedMsgIdForRecall, setSelectedMsgIdForRecall] = useState<string | null>(null);
+  const listRef = useRef<HTMLDivElement | null>(null);
+
+  const activeGroup = useMemo(
+    () => (activeGroupId ? socialBucket.fanGroups.find(g => g.id === activeGroupId) ?? null : null),
+    [activeGroupId, socialBucket.fanGroups],
+  );
+
+  useEffect(() => {
+    if (listRef.current) {
+      listRef.current.scrollTop = listRef.current.scrollHeight;
+    }
+  }, [activeGroup?.messages.length]);
+
+  function handleCreateMyGroup() {
+    const cleanName = newName.trim();
+    if (!cleanName) {
+      onNotice?.("请填写粉丝群名称");
+      return;
+    }
+    const group = createFanGroupV2(ownerUserId, {
+      ownerAccountId: activeUserAccount.id,
+      name: cleanName,
+      announcement: newAnnouncement.trim() || undefined,
+      avatar: activeUserAccount.avatar,
+      joinRule: newJoinRule,
+      minWealthLevel: newJoinRule === "wealth_level_min" ? newMinLevel : undefined,
+      joined: true,
+    });
+    setCreating(false);
+    setNewName("");
+    setNewAnnouncement("");
+    setActiveGroupId(group.id);
+    onDataChanged();
+    onNotice?.(`粉丝群「${group.name}」已创建`);
+  }
+
+  function handleSendGroupMessage(override?: { text?: string; stickerName?: string; stickerUrl?: string }) {
+    if (!activeGroup || !activeGroup.joined) return;
+    const text = (override?.text !== undefined ? override.text : draft).trim();
+    const stickerName = override?.stickerName;
+    const stickerUrl = override?.stickerUrl;
+    if (!text && !stickerName) return;
+
+    appendFanGroupMessagesV2(ownerUserId, activeGroup.id, [
+      {
+        senderAccountId: activeUserAccount.id,
+        senderName: activeUserAccount.nickname,
+        text,
+        stickerName,
+        stickerUrl,
+      },
+    ]);
+    if (override?.text === undefined) setDraft("");
+    setPickerOpen(false);
+    setSelectedMsgIdForRecall(null);
+    onDataChanged();
+  }
+
+  async function handleTriggerGroupChat() {
+    if (!activeGroup || generating) return;
+    setGenerating(true);
+    setPickerOpen(false);
+    try {
+      const res = await generateXhsFanGroupRepliesV2({ ownerUserId, groupId: activeGroup.id });
+      onDataChanged();
+      if (res.addedCount === 0) onNotice?.("群里暂时安静了一下");
+    } catch (err) {
+      onNotice?.(err instanceof Error ? err.message : "生成粉丝群互动失败");
+    } finally {
+      setGenerating(false);
+    }
+  }
+
+  function handleRecallMsg(messageId: string) {
+    if (!activeGroup) return;
+    const res = recallFanGroupMessageV2(ownerUserId, activeGroup.id, messageId, "user");
+    setSelectedMsgIdForRecall(null);
+    if (!res.ok) {
+      onNotice?.(res.error || "无法撤回");
+      return;
+    }
+    onDataChanged();
+    onNotice?.("已撤回一条群消息");
+  }
+
+  return (
+    <div className="xhs-modal-backdrop" onClick={onClose}>
+      <section
+        className="xhs-profile-edit-sheet xhs-v2-sheet xhs-v3-fangroup-sheet"
+        onClick={e => e.stopPropagation()}
+        role="dialog"
+        aria-modal="true"
+        aria-label="小红书粉丝群"
+      >
+        <header className="xhs-profile-edit-header">
+          {activeGroup ? (
+            <button
+              type="button"
+              className="xhs-v2-mini-icon-btn"
+              onClick={() => setActiveGroupId(null)}
+              aria-label="返回粉丝群列表"
+            >
+              <ChevronLeft size={16} />
+            </button>
+          ) : null}
+          <strong>{activeGroup ? `${activeGroup.name} (${activeGroup.memberAccountIds.length})` : "小红书粉丝群"}</strong>
+          <div className="xhs-v2-sheet-head-actions">
+            {activeGroup && activeGroup.joined ? (
+              <button
+                type="button"
+                className="xhs-v2-mini-icon-btn"
+                onClick={() => {
+                  leaveFanGroupV2(ownerUserId, activeGroup.id);
+                  onDataChanged();
+                  onNotice?.(`已退出「${activeGroup.name}」`);
+                }}
+                title="退出粉丝群"
+                aria-label="退出粉丝群"
+              >
+                <LogOut size={14} />
+              </button>
+            ) : null}
+            <button type="button" className="xhs-sheet-close-btn" onClick={onClose} aria-label="关闭">×</button>
+          </div>
+        </header>
+
+        {activeGroup ? (
+          <div className="xhs-v3-fg-chat-wrap">
+            <div className="xhs-v3-fg-announcement">
+              <Crown size={13} />
+              <span>群公告：{activeGroup.announcement}</span>
+            </div>
+
+            <div ref={listRef} className="xhs-v3-fg-messages">
+              {activeGroup.messages.length === 0 ? (
+                <div className="xhs-v3-dm-empty-tip">
+                  群里刚开张，发条消息或点右下角 ✨ 让大家热闹起来～
+                </div>
+              ) : null}
+
+              {activeGroup.messages.map((msg) => {
+                const isMine = msg.senderAccountId === activeUserAccount.id;
+                if (msg.recalled) {
+                  return (
+                    <div key={msg.id} className="xhs-v3-recall-pill">
+                      {msg.recalledBy === "user" ? "你撤回了一条消息" : `${msg.senderName} 撤回了一条消息`}
+                    </div>
+                  );
+                }
+                const senderAcc = accountsBucket.accounts[msg.senderAccountId];
+                const canRecall = isMine && canRecallMessageWithinWindow(msg.createdAt);
+                const showRecall = selectedMsgIdForRecall === msg.id && canRecall;
+                return (
+                  <div key={msg.id} className={`xhs-v3-fg-msg-row ${isMine ? "is-mine" : ""}`}>
+                    {!isMine ? (
+                      <button
+                        type="button"
+                        className="xhs-v3-fg-avatar-btn"
+                        onClick={() => {
+                          if (senderAcc) onOpenAccountProfile(senderAcc);
+                          else onOpenNpcByName(msg.senderName, msg.senderAccountId, `在粉丝群「${activeGroup.name}」说：${msg.text}`);
+                        }}
+                      >
+                        <img
+                          src={senderAcc?.avatar || activeGroup.avatar}
+                          alt=""
+                        />
+                      </button>
+                    ) : null}
+                    <div className="xhs-v3-fg-msg-col">
+                      {!isMine ? (
+                        <button
+                          type="button"
+                          className="xhs-v3-fg-sender-name"
+                          onClick={() => {
+                            if (senderAcc) onOpenAccountProfile(senderAcc);
+                            else onOpenNpcByName(msg.senderName, msg.senderAccountId, `在粉丝群「${activeGroup.name}」说：${msg.text}`);
+                          }}
+                        >
+                          {msg.senderName}
+                          {msg.senderAccountId === activeGroup.ownerAccountId ? <em>群主</em> : null}
+                        </button>
+                      ) : null}
+                      <div
+                        className={`xhs-v3-fg-bubble ${isMine ? "is-mine" : ""}`}
+                        onClick={() => {
+                          if (canRecall) setSelectedMsgIdForRecall(prev => (prev === msg.id ? null : msg.id));
+                        }}
+                      >
+                        <XhsStickerMessageBody
+                          text={msg.text}
+                          stickerName={msg.stickerName}
+                          stickerUrl={msg.stickerUrl}
+                          stickerUrlMap={stickerUrlMap}
+                          collapseBilingualTranslation={collapseBilingualTranslation}
+                        />
+                      </div>
+                      {showRecall ? (
+                        <button
+                          type="button"
+                          className="xhs-v3-recall-btn"
+                          onClick={() => handleRecallMsg(msg.id)}
+                        >
+                          <RotateCcw size={11} />
+                          撤回
+                        </button>
+                      ) : null}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+
+            {activeGroup.joined ? (
+              <div className="xhs-v3-fg-composer">
+                {pickerOpen ? (
+                  <XhsStickerPicker
+                    onPickEmoji={emoji => setDraft(prev => `${prev}${emoji}`)}
+                    onPickSticker={st => handleSendGroupMessage({ text: "", stickerName: st.name, stickerUrl: st.url })}
+                    onStickerCatalogUpdated={onStickerCatalogUpdated}
+                    onNotice={onNotice}
+                  />
+                ) : null}
+                <div className="cp-xhs-thread-inputbar">
+                  <button
+                    type="button"
+                    aria-label="表情与表情包"
+                    className={pickerOpen ? "is-active" : ""}
+                    onClick={() => setPickerOpen(prev => !prev)}
+                  >
+                    <Smile size={22} strokeWidth={1.8} />
+                  </button>
+                  <input
+                    className="cp-xhs-thread-input-field"
+                    value={draft}
+                    onChange={e => setDraft(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && !e.shiftKey) {
+                        e.preventDefault();
+                        handleSendGroupMessage();
+                      }
+                    }}
+                    placeholder="在粉丝群里说点什么..."
+                  />
+                  <button
+                    type="button"
+                    className="xhs-dm-generate-btn"
+                    aria-label="让群友和角色接话"
+                    disabled={generating}
+                    onClick={() => void handleTriggerGroupChat()}
+                  >
+                    {generating ? <Loader2 size={19} className="cp-spin" /> : <Sparkles size={19} />}
+                  </button>
+                  <button
+                    type="button"
+                    aria-label="发送"
+                    disabled={generating || !draft.trim()}
+                    onClick={() => handleSendGroupMessage()}
+                  >
+                    <Send size={19} />
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className="xhs-v3-fg-join-bar">
+                <button
+                  type="button"
+                  className="xhs-onboarding-primary-btn"
+                  onClick={() => {
+                    const res = joinFanGroupV2(ownerUserId, activeGroup.id);
+                    if (!res.ok) {
+                      onNotice?.(res.error || "入群失败");
+                      return;
+                    }
+                    onDataChanged();
+                    onNotice?.(`已加入粉丝群「${activeGroup.name}」`);
+                  }}
+                >
+                  申请 / 一键加入粉丝群
+                </button>
+              </div>
+            )}
+          </div>
+        ) : (
+          <div className="xhs-profile-edit-body">
+            {!creating ? (
+              <button type="button" className="xhs-v2-ghost-btn" onClick={() => setCreating(true)}>
+                <Plus size={15} />
+                创建我的粉丝群
+              </button>
+            ) : (
+              <div className="xhs-v2-ai-box">
+                <span className="xhs-profile-edit-section-title">NEW FAN GROUP <em>新建粉丝群</em></span>
+                <input
+                  className="xhs-profile-edit-pill"
+                  value={newName}
+                  onChange={e => setNewName(e.target.value)}
+                  placeholder="群名，如：熬夜薯片分享群"
+                  maxLength={36}
+                />
+                <input
+                  className="xhs-profile-edit-pill"
+                  value={newAnnouncement}
+                  onChange={e => setNewAnnouncement(e.target.value)}
+                  placeholder="群公告（可选）"
+                  maxLength={200}
+                />
+                <div className="xhs-v3-rule-row">
+                  {([
+                    { id: "open", label: "自由加入" },
+                    { id: "follow_required", label: "需先关注" },
+                    { id: "wealth_level_min", label: "财富等级门槛" },
+                  ] as const).map(rule => (
+                    <button
+                      key={rule.id}
+                      type="button"
+                      className={newJoinRule === rule.id ? "is-active" : ""}
+                      onClick={() => setNewJoinRule(rule.id)}
+                    >
+                      {rule.label}
+                    </button>
+                  ))}
+                </div>
+                {newJoinRule === "wealth_level_min" ? (
+                  <input
+                    type="number"
+                    min={1}
+                    max={60}
+                    className="xhs-profile-edit-pill"
+                    value={newMinLevel}
+                    onChange={e => setNewMinLevel(Math.max(1, Math.min(60, Number(e.target.value) || 1)))}
+                    placeholder="最低财富等级 (1~60)"
+                  />
+                ) : null}
+                <div className="xhs-v2-inline-actions">
+                  <button type="button" className="xhs-profile-edit-footer-cancel" onClick={() => setCreating(false)}>
+                    取消
+                  </button>
+                  <button type="button" className="xhs-profile-edit-footer-save" onClick={handleCreateMyGroup}>
+                    创建粉丝群
+                  </button>
+                </div>
+              </div>
+            )}
+
+            <div className="xhs-v2-account-list" style={{ marginTop: 12 }}>
+              {socialBucket.fanGroups.length === 0 ? (
+                <div className="xhs-v2-empty-hint">
+                  <Users size={22} style={{ margin: "0 auto 6px", opacity: 0.45 }} />
+                  <div>还没有粉丝群，可以自己建群，或在大 V 角色/NPC 的主页创建并加入 TA 的粉丝群</div>
+                </div>
+              ) : (
+                socialBucket.fanGroups.map((group) => {
+                  const ownerAcc = accountsBucket.accounts[group.ownerAccountId];
+                  return (
+                    <button
+                      key={group.id}
+                      type="button"
+                      className="xhs-v2-account-row xhs-v2-account-pick"
+                      onClick={() => setActiveGroupId(group.id)}
+                    >
+                      <img src={group.avatar} alt="" className="xhs-v2-account-avatar" />
+                      <div className="xhs-v2-account-meta">
+                        <div>
+                          <strong>{group.name}</strong>
+                          <span className={`xhs-v2-kind-pill ${group.joined ? "is-exact" : ""}`}>
+                            {group.joined ? "已加入" : "未加入"}
+                          </span>
+                        </div>
+                        <em>
+                          群主：{ownerAcc?.nickname || "群主"} · {group.memberAccountIds.length} 人
+                        </em>
+                      </div>
+                    </button>
+                  );
+                })
+              )}
+            </div>
+          </div>
+        )}
+      </section>
+    </div>
+  );
+}

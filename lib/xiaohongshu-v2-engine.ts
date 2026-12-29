@@ -30,23 +30,41 @@ import { DEFAULT_XIAOHONGSHU_BILINGUAL_PROMPT, resolveBilingualPrompt } from "./
 import { makeXiaohongshuComment, makeXiaohongshuNpcId } from "./xiaohongshu-storage";
 import type { XiaohongshuSettings, XiaohongshuTone } from "./xiaohongshu-types";
 import {
+  recordXiaohongshuDmEvent,
+  recordXiaohongshuFanGroupEvent,
+  recordXiaohongshuMaskExposedEvent,
+} from "./xiaohongshu-memory";
+import { buildXhsStickerPromptHint, formatXhsStickerPlainPreview } from "./xiaohongshu-stickers";
+import {
+  addPeerFollowerToSocialBucket,
+  appendDmMessageV2,
+  appendFanGroupMessagesV2,
   appendNotesToXhsHotTrend,
   collectAllXhsAccountDisplayNames,
   computeXhsWorldviewHash,
+  findXhsAccountForActor,
   generateUniqueXhsId,
+  getActiveXhsUserAccount,
+  isXhsAccountHiddenMask,
   loadXhsAccountsBucket,
   loadXhsContentBucket,
   loadXhsCoreBucket,
+  loadXhsSocialBucket,
+  markXhsAccountMaskExposed,
   pickXhsDefaultAvatar,
+  recallDmMessageV2,
   resolveCurrentXhsOwnerUserId,
   saveXhsHotTrends,
   upsertGeneratedCharacterXhsBundle,
+  upsertGeneratedNpcAccountAndNotes,
 } from "./xiaohongshu-v2-storage";
 import {
   DEFAULT_XHS_CUSTOM_WORLDVIEW,
   type XhsAccountProfile,
   type XhsCharacterIdentityStrategy,
   type XhsCustomWorldview,
+  type XhsDmThreadV2,
+  type XhsFanGroupV2,
   type XhsHotTrend,
   type XhsNoteV2,
   type XhsTextVideoScene,
@@ -1091,7 +1109,9 @@ export async function generateXhsTrendTopicNotesWithAI(
             cAuthor = `围观薯_${cIdx + 1}`;
           }
           const cText = cleanMultiline(c.text ?? c.content, 400);
-          if (!cText) return null;
+          const cStickerName = cleanText(c.stickerName, 40) || undefined;
+          const cStickerUrl = cleanText(c.stickerUrl, 1200) || undefined;
+          if (!cText && !cStickerName) return null;
           const replyIdx = typeof c.replyToIndex === "number" ? c.replyToIndex : -1;
           return {
             ...makeXiaohongshuComment({
@@ -1100,6 +1120,8 @@ export async function generateXhsTrendTopicNotesWithAI(
               authorId: makeXiaohongshuNpcId(cAuthor),
               authorName: cAuthor,
               text: cText,
+              stickerName: cStickerName,
+              stickerUrl: cStickerUrl,
               replyToCommentId: replyIdx >= 0 && replyIdx < cIdx ? `${noteId}_comment_${replyIdx + 1}` : undefined,
               unread: false,
             }),
@@ -1176,4 +1198,569 @@ export async function generateXhsTrendTopicNotesWithAI(
     appendNotesToXhsHotTrend(ownerUserId, trend.id, generatedNotes);
   }
   return generatedNotes;
+}
+
+// ── 6. Phase 3：任意 NPC 懒加载真实主页（首次点击按需生成并落盘，二次秒开） ────
+
+export async function ensureNpcAccountProfileOnDemand(params: {
+  ownerUserId?: string;
+  nickname: string;
+  hintAccountId?: string;
+  contextSnippet?: string;
+}): Promise<XhsAccountProfile> {
+  const ownerUserId = params.ownerUserId || resolveCurrentXhsOwnerUserId();
+  const cleanNick = cleanText(params.nickname, 40) || "小红薯网友";
+  const accountsBucket = loadXhsAccountsBucket(ownerUserId);
+
+  const existing = findXhsAccountForActor(
+    ownerUserId,
+    { accountId: params.hintAccountId, authorType: "npc", authorName: cleanNick },
+    accountsBucket,
+  );
+  if (existing && existing.generationState === "generated") {
+    return existing;
+  }
+
+  const apiConfig = resolveGlobalApiConfig();
+  if (!apiConfig) {
+    throw new ChatEngineError("未配置可用 LLM API，请先前往「设置 → API 设置」配置。");
+  }
+
+  const core = loadXhsCoreBucket(ownerUserId);
+  const content = loadXhsContentBucket(ownerUserId);
+  const worldviewBlock = formatXhsWorldviewContext(core.worldview);
+  const worldviewHash = computeXhsWorldviewHash(core.worldview);
+
+  // 收集该 NPC 在站内历史出镜记录（帖子/评论），让生成的人设与之前说的话完全自洽
+  const appearances: string[] = [];
+  if (params.contextSnippet?.trim()) {
+    appearances.push(`当前出镜语境：${params.contextSnippet.trim().slice(0, 260)}`);
+  }
+  for (const note of content.notes) {
+    if (appearances.length >= 6) break;
+    if (note.source === "npc" && note.authorName === cleanNick) {
+      appearances.push(`曾发过笔记《${note.title}》：${note.body.slice(0, 100)}`);
+    }
+    for (const c of note.comments) {
+      if (appearances.length >= 6) break;
+      if (c.authorType === "npc" && c.authorName === cleanNick) {
+        appearances.push(`曾在《${note.title}》下评论：“${c.text.slice(0, 90)}”`);
+      }
+    }
+  }
+
+  const stickerHint = buildXhsStickerPromptHint();
+  const systemPrompt = [
+    "你是虚拟手机「小红书」的真实路人主页生成引擎。",
+    worldviewBlock,
+    stickerHint,
+    "",
+    `现在用户点击了小红书路人「${cleanNick}」的头像/昵称。请为这位网友补全一个真实、鲜活、不脸谱化的个人主页和 2~3 篇过往笔记。`,
+    "要求：",
+    "- 简介、IP 属地、粉丝量级、财富等级（1~60）与过往笔记必须高度贴合其历史发言风格和当前世界观；",
+    "- 严禁使用机械模板，绝不暴露 AI/NPC 概念，笔记带 2~3 条路人评论；",
+    "- 只输出严格 JSON 对象，不要 Markdown 代码块或任何解释：",
+    "{",
+    '  "xhsId": "9位数字或自然网感字母数字ID",',
+    '  "bio": "个人简介（10~80字）",',
+    '  "gender": "♀ 或 ♂",',
+    '  "ipLocation": "IP属地",',
+    '  "verifiedTitle": "可选领域认证，普通路人留空字符串",',
+    '  "tags": ["标签1", "标签2"],',
+    '  "followerCount": 240,',
+    '  "followingCount": 86,',
+    '  "likedAndSavedCount": 1480,',
+    '  "wealthLevel": 8,',
+    '  "notes": [',
+    '    {"type": "post", "title": "标题", "body": "正文", "imageDescription": "配图画面", "coverIcon": "🧋", "tags": ["日常"], "likeCount": 42, "saveCount": 11, "commentCount": 8, "comments": [{"authorName": "路人名", "text": "评论"}]}',
+    "  ]",
+    "}",
+  ].join("\n");
+
+  const userPrompt = [
+    `目标小红书网友昵称：${cleanNick}`,
+    appearances.length > 0 ? `TA 在站内的过往发言线索：\n${appearances.join("\n")}` : "TA 是首次被点开主页的普通站内网友。",
+    "请直接输出严格 JSON。",
+  ].join("\n\n");
+
+  const raw = await sendLLMRequest(
+    apiConfig,
+    null,
+    [
+      { role: "system", content: systemPrompt, _debugMeta: { marker: "xhs_npc_profile_init_sys" } },
+      { role: "user", content: userPrompt, _debugMeta: { marker: "xhs_npc_profile_init_user" } },
+    ],
+    [],
+    { characterName: `小红书路人:${cleanNick}` },
+    { appId: "xiaohongshu", appTags: ["xiaohongshu", "npc_profile_init"], skipOutputRegex: true },
+  );
+
+  const parsed = parseLooseJsonObject(raw);
+  const spec = normalizeGeneratedAccountSpec(parsed, cleanNick);
+  const npcId = existing?.id || params.hintAccountId || makeXiaohongshuNpcId(cleanNick);
+  const now = new Date().toISOString();
+  const tones: XiaohongshuTone[] = ["ivory", "mist", "blush", "graphite"];
+
+  const account: XhsAccountProfile = {
+    id: npcId,
+    xhsId: generateUniqueXhsId(accountsBucket, spec.xhsId, `npc:${npcId}:${cleanNick}`, npcId),
+    kind: "npc",
+    ownerUserId,
+    nickname: cleanNick,
+    avatar: existing?.avatar || pickXhsDefaultAvatar(`npc:${cleanNick}`),
+    bio: spec.bio,
+    gender: spec.gender,
+    ipLocation: spec.ipLocation,
+    verifiedTitle: spec.verifiedTitle,
+    tags: spec.tags,
+    followerCount: spec.followerCount,
+    followingCount: spec.followingCount,
+    likedAndSavedCount: spec.likedAndSavedCount,
+    wealthLevel: spec.wealthLevel,
+    generationState: "generated",
+    generatedWorldviewHash: worldviewHash,
+    createdAt: existing?.createdAt || now,
+    updatedAt: now,
+  };
+
+  const generatedNotes: XhsNoteV2[] = spec.notes.slice(0, 3).map((item, idx) => {
+    const noteId = makeId(item.type === "video" ? "xhs_npc_v" : "xhs_npc_n");
+    const createdAt = new Date(Date.now() - (idx + 1) * 1000 * 60 * 60 * (9 + idx * 14)).toISOString();
+    const comments = item.comments.map((c, cIdx) => ({
+      ...makeXiaohongshuComment({
+        noteId,
+        authorType: "npc",
+        authorId: makeXiaohongshuNpcId(c.authorName),
+        authorName: c.authorName,
+        text: c.text,
+        replyToCommentId:
+          typeof c.replyToIndex === "number" && c.replyToIndex >= 0 && c.replyToIndex < cIdx
+            ? `${noteId}_comment_${c.replyToIndex + 1}`
+            : undefined,
+        unread: false,
+      }),
+      id: `${noteId}_comment_${cIdx + 1}`,
+    }));
+    return {
+      id: noteId,
+      type: item.type,
+      feedScope: "discover",
+      source: "npc",
+      authorId: npcId,
+      authorAccountId: npcId,
+      authorXhsId: account.xhsId,
+      authorName: cleanNick,
+      title: item.title,
+      body: item.body,
+      imageDescription: item.imageDescription,
+      videoDescription: item.videoDescription,
+      coverIcon: item.coverIcon,
+      tone: tones[idx % tones.length],
+      tags: item.tags,
+      likeCount: item.likeCount,
+      saveCount: item.saveCount,
+      commentCount: Math.max(item.commentCount, comments.length),
+      liked: false,
+      saved: false,
+      recentLikeNames: comments.slice(0, 2).map(c => c.authorName),
+      recentSaveNames: comments.slice(0, 1).map(c => c.authorName),
+      comments,
+      createdAt,
+      updatedAt: createdAt,
+    };
+  });
+
+  const saved = upsertGeneratedNpcAccountAndNotes(ownerUserId, {
+    account,
+    notes: generatedNotes,
+  });
+  return saved.account;
+}
+
+// ── 7. Phase 3：独立私信 AI 回复（角色 100% 走 assemblePromptPayload + 掉马 + 偶发撤回） ──
+
+export type XhsDmReplyResult = {
+  thread: XhsDmThreadV2 | null;
+  repliedCount: number;
+  maskExposed: boolean;
+  followedBack: boolean;
+  recalledLastMsg: boolean;
+};
+
+export async function generateXhsDmReplyV2(params: {
+  ownerUserId?: string;
+  threadId: string;
+}): Promise<XhsDmReplyResult> {
+  const ownerUserId = params.ownerUserId || resolveCurrentXhsOwnerUserId();
+  const social = loadXhsSocialBucket(ownerUserId);
+  const accounts = loadXhsAccountsBucket(ownerUserId);
+  const core = loadXhsCoreBucket(ownerUserId);
+  const thread = social.dmThreads.find(t => t.id === params.threadId);
+  if (!thread) throw new ChatEngineError("私信会话不存在。");
+
+  const peer = accounts.accounts[thread.peerAccountId];
+  if (!peer) throw new ChatEngineError("找不到对方小红书账号。");
+  const userAcc = accounts.accounts[thread.ownerAccountId] ?? getActiveXhsUserAccount(ownerUserId);
+  const userName = userAcc?.nickname || "小红薯用户";
+
+  const recentHistory = thread.messages.slice(-24).map((m) => {
+    const speaker = m.senderAccountId === peer.id ? peer.nickname : userName;
+    if (m.recalled) return `[${speaker}] （撤回了一条消息）`;
+    const preview = formatXhsStickerPlainPreview(m.text, m.stickerName) || m.text;
+    const stickerNote = m.stickerName ? ` [表情包:${m.stickerName}]` : "";
+    return `[${speaker}] ${m.text ? m.text : preview}${m.text && stickerNote ? stickerNote : ""}`;
+  });
+  const latestUserMsg = [...thread.messages]
+    .reverse()
+    .find(m => m.senderAccountId !== peer.id && !m.recalled);
+  const latestUserText = latestUserMsg
+    ? (latestUserMsg.text || (latestUserMsg.stickerName ? `[表情包:${latestUserMsg.stickerName}]` : ""))
+    : "";
+
+  const isCharacterPeer = Boolean(peer.linkedCharacterId);
+  const isHiddenMask = isXhsAccountHiddenMask(peer);
+  const worldviewBlock = formatXhsWorldviewContext(core.worldview);
+  const stickerHint = buildXhsStickerPromptHint(peer.linkedCharacterId);
+
+  let raw = "";
+  let linkedChar: Character | undefined;
+
+  if (isCharacterPeer && peer.linkedCharacterId) {
+    linkedChar = loadCharacters().find(c => c.id === peer.linkedCharacterId);
+    const taskInstruction = [
+      "<xiaohongshu_dm_reply_v2>",
+      "你正在以 {{char}} 的身份回复小红书站内私信。",
+      worldviewBlock,
+      stickerHint,
+      "",
+      `你当前使用的小红书账号：${peer.nickname}（小红书号：${peer.xhsId}，IP：${peer.ipLocation}）`,
+      isHiddenMask
+        ? `【马甲状态：隐藏中】你正在披马甲冲浪（原因：${peer.identityMask?.maskReason || "不想直接暴露身份"}）。对方未必知道你是 {{char}}；如果对方在私信里明确戳穿了你的真实身份、或你决定主动摊牌，请把 JSON 中 maskExposed 设为 true，否则保持 false 继续按马甲语气周旋。`
+        : "【账号状态：公开/已相认】对方知道这是你的小红书账号。",
+      `对方小红书账号：${userName}（小红书号：${userAcc?.xhsId || "未知"}）`,
+      "",
+      "近期私信对话记录：",
+      recentHistory.length > 0 ? recentHistory.join("\n") : "（新会话）",
+      "",
+      "活人感与真实小红书私信规则：",
+      "- 连续输出 1~3 条短句回复（符合 {{char}} 人设，自然口语，禁止客服腔、说教或小作文）；",
+      "- 可在消息里自然夹带 [表情包:名称]（仅限清单内名称）；",
+      "- 若符合人设（如口嫌体正直、手滑发错、话说重了又怂了），可偶发把 recallLastMessage 设为 true（表示刚发出去的最后一条消息在 2 秒内手滑撤回，概率很低，不要滥用）；",
+      "- followBack 表示你是否顺手回关对方的小红书账号（true/false）。",
+      "",
+      "只输出严格 JSON 对象，不要输出 Markdown 代码块或任何解释：",
+      '{"messages":["第1条消息","可选第2条消息"],"followBack":false,"maskExposed":false,"exposeClue":"","recallLastMessage":false,"afterRecallText":""}',
+      "{{xiaohongshuBilingualInstruction}}",
+      "</xiaohongshu_dm_reply_v2>",
+    ].join("\n");
+
+    const assembled = await assembleXhsCharacterTaskPayload({
+      characterId: peer.linkedCharacterId,
+      ownerUserId,
+      taskIdentifier: "xhs_v2_dm_reply",
+      taskName: "▸ 小红书 v2 · 私信回复",
+      taskTags: ["xiaohongshu", "xhs_dm_v2"],
+      taskInstruction,
+      extraWorldBookContext: `小红书私信 ${peer.nickname} ${latestUserText}`,
+    });
+
+    raw = await sendLLMRequest(
+      assembled.apiConfig,
+      assembled.preset,
+      assembled.messages,
+      assembled.regexes,
+      { characterName: `小红书私信:${assembled.character.name}`, userName: assembled.userName },
+      { appId: "xiaohongshu", appTags: ["xiaohongshu", "xhs_dm_v2"], skipOutputRegex: true },
+    );
+  } else {
+    const apiConfig = resolveGlobalApiConfig();
+    if (!apiConfig) throw new ChatEngineError("未配置可用 LLM API。");
+    const sysPrompt = [
+      "你正在扮演小红书站内的一位真实网友回复私信。",
+      worldviewBlock,
+      stickerHint,
+      `你的资料：昵称「${peer.nickname}」，小红书号 ${peer.xhsId}，IP ${peer.ipLocation}，简介「${peer.bio}」，标签：${peer.tags.join("、") || "日常"}。`,
+      "要求：",
+      "- 像真实陌生/刚认识的小红书网友一样回复 1~3 条短句，口语化、有个人性格，不客服腔不装熟；",
+      "- 可自然使用清单里的 [表情包:名称]；",
+      "- followBack 表示你是否愿意回关对方；",
+      "- 只输出严格 JSON：",
+      '{"messages":["回复1","可选回复2"],"followBack":false,"recallLastMessage":false,"afterRecallText":""}',
+    ].join("\n");
+
+    raw = await sendLLMRequest(
+      apiConfig,
+      null,
+      [
+        { role: "system", content: sysPrompt, _debugMeta: { marker: "xhs_npc_dm_v2_sys" } },
+        {
+          role: "user",
+          content: `对方（${userName}）与你的私信记录：\n${recentHistory.join("\n")}\n\n请以 ${peer.nickname} 身份回复严格 JSON。`,
+          _debugMeta: { marker: "xhs_npc_dm_v2_user" },
+        },
+      ],
+      [],
+      { characterName: `小红书私信:${peer.nickname}`, userName },
+      { appId: "xiaohongshu", appTags: ["xiaohongshu", "npc_dm_v2"], skipOutputRegex: true },
+    );
+  }
+
+  const parsed = parseLooseJsonObject(raw);
+  const rawMsgs = Array.isArray(parsed.messages)
+    ? parsed.messages.map(m => cleanMultiline(m, 600)).filter(Boolean).slice(0, 4)
+    : [];
+  if (rawMsgs.length === 0) {
+    throw new Error("未解析到对方私信回复内容");
+  }
+
+  let updatedThread: XhsDmThreadV2 | null = thread;
+  let lastMsgId = "";
+  for (const text of rawMsgs) {
+    const res = appendDmMessageV2(ownerUserId, thread.id, {
+      senderAccountId: peer.id,
+      isFromUser: false,
+      text,
+      markUnread: false,
+    });
+    if (res.thread) updatedThread = res.thread;
+    if (res.message) lastMsgId = res.message.id;
+  }
+
+  let recalledLastMsg = false;
+  if (parsed.recallLastMessage === true && lastMsgId) {
+    const recRes = recallDmMessageV2(ownerUserId, thread.id, lastMsgId, "peer", { bypassWindowCheck: true });
+    if (recRes.ok && recRes.thread) {
+      updatedThread = recRes.thread;
+      recalledLastMsg = true;
+      const afterText = cleanMultiline(parsed.afterRecallText, 300);
+      if (afterText) {
+        const followUp = appendDmMessageV2(ownerUserId, thread.id, {
+          senderAccountId: peer.id,
+          isFromUser: false,
+          text: afterText,
+          markUnread: false,
+        });
+        if (followUp.thread) updatedThread = followUp.thread;
+      }
+    }
+  }
+
+  let followedBack = false;
+  if (parsed.followBack === true) {
+    addPeerFollowerToSocialBucket(ownerUserId, peer);
+    followedBack = true;
+  }
+
+  let maskExposed = false;
+  if (isCharacterPeer && linkedChar) {
+    if (isHiddenMask && parsed.maskExposed === true) {
+      const clue = cleanText(parsed.exposeClue, 180) || "在小红书私信中被用户识破了马甲身份";
+      markXhsAccountMaskExposed(ownerUserId, peer.id, clue);
+      recordXiaohongshuMaskExposedEvent({
+        characterId: linkedChar.id,
+        characterName: linkedChar.name,
+        maskNickname: peer.nickname,
+        clue,
+        ownerUserId,
+      });
+      maskExposed = true;
+    }
+
+    recordXiaohongshuDmEvent({
+      characterId: linkedChar.id,
+      characterName: linkedChar.name,
+      accountNickname: peer.nickname,
+      isHiddenMask: isHiddenMask && !maskExposed,
+      userDisplayName: userName,
+      userMessage: latestUserText || "（发起私信）",
+      characterReply: rawMsgs.join(" / "),
+      ownerUserId,
+    });
+  }
+
+  return {
+    thread: updatedThread,
+    repliedCount: rawMsgs.length,
+    maskExposed,
+    followedBack,
+    recalledLastMsg,
+  };
+}
+
+// ── 8. Phase 3：粉丝群高活人感多方群聊（含角色按人设走预设冒泡 + 表情包 + 偶发撤回） ──
+
+export async function generateXhsFanGroupRepliesV2(params: {
+  ownerUserId?: string;
+  groupId: string;
+}): Promise<{ group: XhsFanGroupV2 | null; addedCount: number }> {
+  const ownerUserId = params.ownerUserId || resolveCurrentXhsOwnerUserId();
+  const social = loadXhsSocialBucket(ownerUserId);
+  const accounts = loadXhsAccountsBucket(ownerUserId);
+  const core = loadXhsCoreBucket(ownerUserId);
+  const group = social.fanGroups.find(g => g.id === params.groupId);
+  if (!group) throw new ChatEngineError("粉丝群不存在。");
+
+  const ownerAcc = accounts.accounts[group.ownerAccountId];
+  const activeUser = getActiveXhsUserAccount(ownerUserId);
+  const worldviewBlock = formatXhsWorldviewContext(core.worldview);
+  const recentLines = group.messages.slice(-20).map((m) => {
+    if (m.recalled) return `[${m.senderName}] （撤回了一条消息）`;
+    const stickerNote = m.stickerName ? ` [表情包:${m.stickerName}]` : "";
+    return `[${m.senderName}] ${m.text}${stickerNote}`;
+  });
+
+  const reservedNames = collectReservedNamesForTrend(ownerUserId);
+  const reservedSet = new Set(reservedNames.map(n => n.toLowerCase()));
+  const stickerHint = buildXhsStickerPromptHint(ownerAcc?.linkedCharacterId);
+  const generatedBatch: Array<{
+    senderAccountId: string;
+    senderName: string;
+    text: string;
+    recalled?: boolean;
+    recalledBy?: "user" | "other";
+  }> = [];
+
+  // 1) 群内粉丝网友热闹接梗（3~5 条）
+  const apiConfig = resolveGlobalApiConfig();
+  if (!apiConfig) throw new ChatEngineError("未配置可用 LLM API。");
+
+  const fanSysPrompt = [
+    "你是虚拟手机「小红书」粉丝群的活人群聊导演。",
+    worldviewBlock,
+    stickerHint,
+    "<xiaohongshu_npc_identity_guard>",
+    "以下名字为真实用户或角色，普通粉丝严禁冒用：",
+    reservedNames.length > 0 ? reservedNames.map(n => `- ${n}`).join("\n") : "- 暂无",
+    "</xiaohongshu_npc_identity_guard>",
+    "",
+    `粉丝群名称：「${group.name}」`,
+    `群主：${ownerAcc?.nickname || "群主"}；群公告：${group.announcement}`,
+    "请生成 3~5 条来自不同群友/粉丝的活人群聊消息（抢沙发、接梗、催更、互怼、斗图），短句口语化，可带清单内 [表情包:名称]，不要像机器人排队吹捧。",
+    "偶发可将某条消息的 recalled 设为 true（模拟手滑撤回）。",
+    '只输出严格 JSON：{"messages":[{"senderName":"粉丝网名","text":"消息内容","recalled":false}]}',
+  ].join("\n");
+
+  const fanRaw = await sendLLMRequest(
+    apiConfig,
+    null,
+    [
+      { role: "system", content: fanSysPrompt, _debugMeta: { marker: "xhs_fangroup_npc_sys" } },
+      {
+        role: "user",
+        content: `近期群聊记录：\n${recentLines.length > 0 ? recentLines.join("\n") : "（刚开群，大家准备暖场）"}\n\n请生成群友接话严格 JSON。`,
+        _debugMeta: { marker: "xhs_fangroup_npc_user" },
+      },
+    ],
+    [],
+    { characterName: `小红书粉丝群:${group.name}` },
+    { appId: "xiaohongshu", appTags: ["xiaohongshu", "fan_group_npc"], skipOutputRegex: true },
+  );
+
+  const fanParsed = parseLooseJsonObject(fanRaw);
+  const rawFanMsgs = Array.isArray(fanParsed.messages) ? fanParsed.messages : [];
+  for (const item of rawFanMsgs.slice(0, 5)) {
+    if (!item || typeof item !== "object") continue;
+    const rec = item as Record<string, unknown>;
+    let senderName = cleanText(rec.senderName ?? rec.name, 40) || "热心粉丝薯";
+    if (reservedSet.has(senderName.toLowerCase())) {
+      senderName = `群友薯_${Math.floor(100 + Math.random() * 899)}`;
+    }
+    const text = cleanMultiline(rec.text ?? rec.content, 400);
+    if (!text) continue;
+    generatedBatch.push({
+      senderAccountId: makeXiaohongshuNpcId(senderName),
+      senderName,
+      text,
+      recalled: rec.recalled === true,
+      recalledBy: "other",
+    });
+  }
+
+  // 2) 若群主或群成员中存在真实角色，走 100% assemblePromptPayload + 预设让角色冒泡发言并写共享记忆
+  const memberCharacterAccounts = group.memberAccountIds
+    .map(id => accounts.accounts[id])
+    .filter((acc): acc is XhsAccountProfile => Boolean(acc && acc.linkedCharacterId));
+  const charAccountToSpeak =
+    (ownerAcc?.linkedCharacterId ? ownerAcc : null)
+    ?? memberCharacterAccounts[0]
+    ?? null;
+
+  if (charAccountToSpeak?.linkedCharacterId) {
+    const linkedChar = loadCharacters().find(c => c.id === charAccountToSpeak.linkedCharacterId);
+    if (linkedChar) {
+      const isMasked = isXhsAccountHiddenMask(charAccountToSpeak);
+      const combinedTranscript = [
+        ...recentLines,
+        ...generatedBatch.map(m => `[${m.senderName}] ${m.recalled ? "（撤回了一条消息）" : m.text}`),
+      ].slice(-22);
+
+      const charTask = [
+        "<xiaohongshu_fan_group_speak>",
+        `你正在以 {{char}} 的身份在小红书粉丝群「${group.name}」里看消息并冒泡发言。`,
+        worldviewBlock,
+        buildXhsStickerPromptHint(linkedChar.id),
+        `你当前在群里的账号：${charAccountToSpeak.nickname}（${isMasked ? "隐藏马甲，严禁主动自爆真名" : ownerAcc?.id === charAccountToSpeak.id ? "本群群主" : "群成员"}）`,
+        `群里用户账号名：${activeUser?.nickname || "用户"}`,
+        "",
+        "近期群聊：",
+        combinedTranscript.join("\n"),
+        "",
+        "请输出 1~2 条符合 {{char}} 人设的简短冒泡消息（可带 [表情包:名称]；若觉得此时不想说话可输出空数组 []；偶发手滑撤回可将 recalled 设为 true）。",
+        '只输出严格 JSON：{"messages":[{"text":"发言内容","recalled":false}]}',
+        "{{xiaohongshuBilingualInstruction}}",
+        "</xiaohongshu_fan_group_speak>",
+      ].join("\n");
+
+      try {
+        const assembled = await assembleXhsCharacterTaskPayload({
+          characterId: linkedChar.id,
+          ownerUserId,
+          taskIdentifier: "xhs_v2_fan_group_speak",
+          taskName: "▸ 小红书 v2 · 粉丝群发言",
+          taskTags: ["xiaohongshu", "xhs_fan_group"],
+          taskInstruction: charTask,
+          extraWorldBookContext: `小红书粉丝群 ${group.name}`,
+        });
+        const charRaw = await sendLLMRequest(
+          assembled.apiConfig,
+          assembled.preset,
+          assembled.messages,
+          assembled.regexes,
+          { characterName: `小红书粉丝群:${linkedChar.name}`, userName: assembled.userName },
+          { appId: "xiaohongshu", appTags: ["xiaohongshu", "xhs_fan_group"], skipOutputRegex: true },
+        );
+        const charParsed = parseLooseJsonObject(charRaw);
+        const charMsgs = Array.isArray(charParsed.messages) ? charParsed.messages : [];
+        const spokenTexts: string[] = [];
+        for (const item of charMsgs.slice(0, 2)) {
+          if (!item || typeof item !== "object") continue;
+          const rec = item as Record<string, unknown>;
+          const text = cleanMultiline(rec.text ?? rec.content, 400);
+          if (!text) continue;
+          spokenTexts.push(text);
+          generatedBatch.push({
+            senderAccountId: charAccountToSpeak.id,
+            senderName: charAccountToSpeak.nickname,
+            text,
+            recalled: rec.recalled === true,
+            recalledBy: "other",
+          });
+        }
+        if (spokenTexts.length > 0) {
+          recordXiaohongshuFanGroupEvent({
+            characterId: linkedChar.id,
+            characterName: linkedChar.name,
+            groupName: group.name,
+            summary: `${isMasked ? `披着马甲“${charAccountToSpeak.nickname}”` : ""}在群里说：“${spokenTexts.join(" / ")}”`,
+            ownerUserId,
+          });
+        }
+      } catch (err) {
+        console.warn("[XiaohongshuV2] Fan group character speak skipped:", err);
+      }
+    }
+  }
+
+  const saved = appendFanGroupMessagesV2(ownerUserId, group.id, generatedBatch);
+  return { group: saved.group, addedCount: saved.added.length };
 }

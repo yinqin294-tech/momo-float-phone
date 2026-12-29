@@ -233,8 +233,10 @@ export function normalizeXiaohongshuComment(raw: unknown, fallbackNoteId = ""): 
   const record = raw as Record<string, unknown>;
   const noteId = cleanText(record.noteId ?? record.note_id, 160) || fallbackNoteId;
   const text = cleanMultiline(record.text ?? record.content ?? record.body, 600);
+  const stickerName = cleanText(record.stickerName ?? record.sticker_name, 40) || undefined;
+  const stickerUrl = cleanText(record.stickerUrl ?? record.sticker_url, 1200) || undefined;
   const authorName = cleanText(record.authorName ?? record.author_name, 60);
-  if (!noteId || !text || !authorName) return null;
+  if (!noteId || (!text && !stickerName && !stickerUrl) || !authorName) return null;
   const id = cleanText(record.id, 180) || makeId("xhs_comment");
   const createdAt = typeof record.createdAt === "string" ? record.createdAt : new Date().toISOString();
   return {
@@ -242,8 +244,11 @@ export function normalizeXiaohongshuComment(raw: unknown, fallbackNoteId = ""): 
     noteId,
     authorType: record.authorType === "user" || record.authorType === "character" ? record.authorType : "npc",
     authorId: cleanText(record.authorId ?? record.author_id, 120) || makeXiaohongshuNpcId(authorName),
+    authorAccountId: cleanText(record.authorAccountId ?? record.author_account_id, 120) || undefined,
     authorName,
     text,
+    ...(stickerName ? { stickerName } : {}),
+    ...(stickerUrl ? { stickerUrl } : {}),
     replyTo: cleanText(record.replyTo ?? record.reply_to, 80) || undefined,
     replyToCommentId: cleanText(record.replyToCommentId ?? record.reply_to_comment_id, 180) || undefined,
     likeCount: numberOr(record.likeCount ?? record.like_count, 0),
@@ -493,8 +498,11 @@ export function makeXiaohongshuComment(input: {
   noteId: string;
   authorType: "user" | "npc" | "character";
   authorId: string;
+  authorAccountId?: string;
   authorName: string;
   text: string;
+  stickerName?: string;
+  stickerUrl?: string;
   replyTo?: string;
   replyToCommentId?: string;
   unread?: boolean;
@@ -504,8 +512,11 @@ export function makeXiaohongshuComment(input: {
     noteId: input.noteId,
     authorType: input.authorType,
     authorId: input.authorId || (input.authorType === "npc" ? makeXiaohongshuNpcId(input.authorName) : input.authorType),
+    ...(input.authorAccountId ? { authorAccountId: cleanText(input.authorAccountId, 120) } : {}),
     authorName: cleanText(input.authorName, 60) || "小红书用户",
     text: cleanMultiline(input.text, 600),
+    ...(input.stickerName ? { stickerName: cleanText(input.stickerName, 40) } : {}),
+    ...(input.stickerUrl ? { stickerUrl: cleanText(input.stickerUrl, 1200) } : {}),
     replyTo: cleanText(input.replyTo, 80) || undefined,
     replyToCommentId: cleanText(input.replyToCommentId, 180) || undefined,
     likeCount: 0,

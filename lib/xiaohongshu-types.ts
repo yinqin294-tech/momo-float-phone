@@ -11,8 +11,11 @@ export type XiaohongshuComment = {
   noteId: string;
   authorType: XiaohongshuAuthorType;
   authorId: string;
+  authorAccountId?: string;
   authorName: string;
   text: string;
+  stickerName?: string;
+  stickerUrl?: string;
   replyTo?: string;
   replyToCommentId?: string;
   likeCount: number;

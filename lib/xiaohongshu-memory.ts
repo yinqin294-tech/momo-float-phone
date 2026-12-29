@@ -242,6 +242,79 @@ export function recordXiaohongshuMaskExposedEvent(input: {
   });
 }
 
+export function recordXiaohongshuDmEvent(input: {
+  characterId: string;
+  characterName: string;
+  accountNickname: string;
+  isHiddenMask?: boolean;
+  userDisplayName: string;
+  userMessage: string;
+  characterReply: string;
+  ownerUserId?: string;
+  timestamp?: string;
+}): void {
+  const timestamp = input.timestamp || new Date().toISOString();
+  const time = formatChatTimestamp(timestamp);
+  const characterName = cleanEventText(input.characterName, 80) || "角色";
+  const accountLabel = input.isHiddenMask
+    ? `披着马甲“${cleanEventText(input.accountNickname, 60)}”`
+    : `用小红书账号“${cleanEventText(input.accountNickname, 60)}”`;
+  const userName = cleanEventText(input.userDisplayName, 60) || "用户";
+  const userText = cleanEventText(input.userMessage, 220);
+  const replyText = cleanEventText(input.characterReply, 260);
+
+  upsertEvent(input.characterId, {
+    id: `xiaohongshu_dm_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    timestamp,
+    ...resolveOwnershipForXhsMemory(input.characterId, input.ownerUserId),
+    content: `[小红书私信 ${time}] ${characterName}${accountLabel}和“${userName}”互发了小红书私信。对方说：“${userText}”；${characterName}回复：“${replyText}”。`,
+  });
+}
+
+export function recordXiaohongshuFanGroupEvent(input: {
+  characterId: string;
+  characterName: string;
+  groupName: string;
+  summary: string;
+  ownerUserId?: string;
+  timestamp?: string;
+}): void {
+  const timestamp = input.timestamp || new Date().toISOString();
+  const time = formatChatTimestamp(timestamp);
+  const characterName = cleanEventText(input.characterName, 80) || "角色";
+  const groupName = cleanEventText(input.groupName, 60) || "粉丝群";
+  const summary = cleanEventText(input.summary, 320);
+
+  upsertEvent(input.characterId, {
+    id: `xiaohongshu_fangroup_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    timestamp,
+    ...resolveOwnershipForXhsMemory(input.characterId, input.ownerUserId),
+    content: `[小红书粉丝群 ${time}] ${characterName}在小红书粉丝群「${groupName}」里参与了群聊互动：${summary}`,
+  });
+}
+
+export function recordXiaohongshuBlockEvent(input: {
+  characterId: string;
+  characterName: string;
+  accountNickname: string;
+  blocked: boolean;
+  ownerUserId?: string;
+  timestamp?: string;
+}): void {
+  const timestamp = input.timestamp || new Date().toISOString();
+  const time = formatChatTimestamp(timestamp);
+  const characterName = cleanEventText(input.characterName, 80) || "角色";
+  const accName = cleanEventText(input.accountNickname, 60) || characterName;
+  const action = input.blocked ? "拉黑了" : "解除拉黑了";
+
+  upsertEvent(input.characterId, {
+    id: `xiaohongshu_block_${input.characterId}_${Date.now()}`,
+    timestamp,
+    ...resolveOwnershipForXhsMemory(input.characterId, input.ownerUserId),
+    content: `[小红书 ${time}] 用户在小红书里${action}${characterName}的小红书账号“${accName}”（仅限小红书站内，不影响微信聊天）。`,
+  });
+}
+
 export function deleteXiaohongshuProjectionEventsForNote(noteId: string): void {
   if (!noteId || typeof window === "undefined") return;
   for (const key of kvKeysWithPrefix(XIAOHONGSHU_EVENT_PREFIX)) {
