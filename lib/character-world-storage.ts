@@ -71,6 +71,8 @@ export type CharacterWorldGroup = {
     relations: CharacterWorldRelation[];
     /** 手动加入当前世界的身份；角色绑定的身份会自动出现，无需重复保存。 */
     userIdentityIds: string[];
+    /** 被用户显式移出当前世界看板的身份 ID（仅影响本页展示与坐标，严禁删除全局用户档案或角色绑定） */
+    hiddenUserIdentityIds?: string[];
     userNodes: Record<string, {
         canvasX: number;
         canvasY: number;
@@ -155,6 +157,7 @@ function normalizeGroups(groups: CharacterWorldGroup[], characters: Character[])
             const rawGroup = group as CharacterWorldGroup & {
                 userNode?: { canvasX?: number; canvasY?: number; canvasRot?: number; canvasZIndex?: number };
                 userIdentityIds?: string[];
+                hiddenUserIdentityIds?: string[];
                 userNodes?: CharacterWorldGroup["userNodes"];
             };
             if (!Array.isArray(rawGroup.userIdentityIds) || !rawGroup.userNodes) changed = true;
@@ -162,14 +165,19 @@ function normalizeGroups(groups: CharacterWorldGroup[], characters: Character[])
                 (Array.isArray(rawGroup.userIdentityIds) ? rawGroup.userIdentityIds : [])
                     .filter(identityId => validIdentityIds.has(identityId))
             ));
+            const hiddenUserIdentityIds = Array.from(new Set(
+                (Array.isArray(rawGroup.hiddenUserIdentityIds) ? rawGroup.hiddenUserIdentityIds : [])
+                    .filter(identityId => validIdentityIds.has(identityId) && !userIdentityIds.includes(identityId))
+            ));
+            const hiddenUserIdSet = new Set(hiddenUserIdentityIds);
             const boundIdentityIds = members
                 .map(memberId => resolveUserIdentity(memberId)?.id)
-                .filter((identityId): identityId is string => Boolean(identityId));
+                .filter((identityId): identityId is string => Boolean(identityId) && !hiddenUserIdSet.has(identityId));
             const defaultIdentityId = resolveUserIdentity()?.id || identities[0]?.id;
             const visibleIdentityIds = Array.from(new Set([
                 ...userIdentityIds,
                 ...boundIdentityIds,
-                ...(userIdentityIds.length === 0 && boundIdentityIds.length === 0 && defaultIdentityId ? [defaultIdentityId] : []),
+                ...(userIdentityIds.length === 0 && boundIdentityIds.length === 0 && hiddenUserIdentityIds.length === 0 && defaultIdentityId ? [defaultIdentityId] : []),
             ]));
             const fallbackIdentityId = visibleIdentityIds[0] || defaultIdentityId;
             const userNodes: CharacterWorldGroup["userNodes"] = {};
@@ -233,6 +241,7 @@ function normalizeGroups(groups: CharacterWorldGroup[], characters: Character[])
                 memberIds: members,
                 relations,
                 userIdentityIds,
+                ...(hiddenUserIdentityIds.length > 0 ? { hiddenUserIdentityIds } : {}),
                 userNodes,
                 createdAt: group.createdAt || now,
                 updatedAt: group.updatedAt || now,
@@ -839,10 +848,16 @@ export function batchAppendCharacterWorldRelations(
                     nextUserIdentityIds = [...group.userIdentityIds, ...toAddUsers];
                 }
             }
+            const nextHiddenUserIds = extraUserIds && extraUserIds.size > 0
+                ? (group.hiddenUserIdentityIds ?? []).filter(uid => !extraUserIds.has(uid))
+                : group.hiddenUserIdentityIds;
             return {
                 ...group,
                 relations: [...group.relations, ...additions],
                 userIdentityIds: nextUserIdentityIds,
+                ...(nextHiddenUserIds && nextHiddenUserIds.length > 0
+                    ? { hiddenUserIdentityIds: nextHiddenUserIds }
+                    : { hiddenUserIdentityIds: undefined }),
                 updatedAt: now,
             };
         });
@@ -1071,15 +1086,55 @@ export function addCharacterWorldRelation(groupId: string, fromCharacterId: stri
 export function addUserIdentityToCharacterWorld(groupId: string, identityId: string): void {
     const now = new Date().toISOString();
     saveCharacterWorldGroups(loadCharacterWorldGroups().map(group => {
-        if (group.id !== groupId || group.userIdentityIds.includes(identityId)) return group;
+        if (group.id !== groupId) return group;
+        const wasHidden = Boolean(group.hiddenUserIdentityIds?.includes(identityId));
+        const alreadyListed = group.userIdentityIds.includes(identityId);
+        if (alreadyListed && !wasHidden && group.userNodes[identityId]) return group;
         const index = Object.keys(group.userNodes).length;
+        const nextHidden = (group.hiddenUserIdentityIds ?? []).filter(id => id !== identityId);
         return {
             ...group,
-            userIdentityIds: [...group.userIdentityIds, identityId],
+            userIdentityIds: alreadyListed ? group.userIdentityIds : [...group.userIdentityIds, identityId],
+            hiddenUserIdentityIds: nextHidden.length > 0 ? nextHidden : undefined,
             userNodes: {
                 ...group.userNodes,
-                [identityId]: { canvasX: 70 + index * 150, canvasY: 90 + (index % 2) * 180, canvasRot: -3 + index * 2, canvasZIndex: 180 + index },
+                [identityId]: group.userNodes[identityId] || {
+                    canvasX: 70 + index * 150,
+                    canvasY: 90 + (index % 2) * 180,
+                    canvasRot: -3 + index * 2,
+                    canvasZIndex: 180 + index,
+                },
             },
+            updatedAt: now,
+        };
+    }));
+}
+
+/**
+ * 无损将用户卡片移出指定世界/城市看板：
+ * - 仅解除该用户与当前世界看板的挂载、删除本画布坐标，并清理本画布上依赖此节点的悬空连线；
+ * - 记录到本世界 hiddenUserIdentityIds，避免因同城角色绑定或默认兜底重新弹回，后续仍可随时重新加入；
+ * - 严禁删除全局用户档案、小号数据、角色绑定及该用户名下的任何聊天记录、记忆或状态。
+ */
+export function removeUserIdentityFromCharacterWorld(groupId: string, identityId: string): void {
+    if (!groupId || !identityId) return;
+    const now = new Date().toISOString();
+    const userNodeId = getCharacterWorldUserNodeId(identityId);
+    saveCharacterWorldGroups(loadCharacterWorldGroups().map(group => {
+        if (group.id !== groupId) return group;
+        const nextUserIdentityIds = group.userIdentityIds.filter(id => id !== identityId);
+        const nextHiddenUserIds = Array.from(new Set([...(group.hiddenUserIdentityIds ?? []), identityId]));
+        const nextUserNodes = { ...group.userNodes };
+        delete nextUserNodes[identityId];
+        const nextRelations = group.relations.filter(
+            relation => relation.fromCharacterId !== userNodeId && relation.toCharacterId !== userNodeId,
+        );
+        return {
+            ...group,
+            userIdentityIds: nextUserIdentityIds,
+            hiddenUserIdentityIds: nextHiddenUserIds,
+            userNodes: nextUserNodes,
+            relations: nextRelations,
             updatedAt: now,
         };
     }));

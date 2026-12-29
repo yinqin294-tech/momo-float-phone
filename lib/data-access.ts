@@ -15,9 +15,12 @@ import { getDefaultBoundUserIdForAccountAlias } from "./account-storage";
 import {
     getActiveChatActor,
     getChatScopeRevision,
+    loadChatScope,
     resolveStrictCharacterBoundUserId,
+    setActiveUserIdentity,
 } from "./chat-scope-storage";
 import { findChatAltAccount } from "./chat-alt-account-storage";
+import { loadUserIdentities } from "./settings-storage";
 import {
     dedupeEntityIds,
     extractCharacterIdsFromParticipants,
@@ -483,6 +486,103 @@ function getSessionCacheEntry(session: ChatSession): SessionCacheEntry {
 /** 解析会话的参与方与归属主用户（带 WeakMap 缓存）。 */
 export function resolveSessionOwnership(session: ChatSession): ResolvedParticipants {
     return getSessionCacheEntry(session).resolved;
+}
+
+export type ChatSessionScopeTarget = {
+    ownerUserId: string | null;
+    chatAccountId: string | null;
+};
+
+/**
+ * 解析聊天会话所属的主用户裸 ID 与小号 ID：
+ * - 小号会话锚定到该小号所属主用户；
+ * - 多用户群聊或用户间私聊若当前活跃用户本就是参与方之一，保持当前用户不变；
+ * - 其余单聊/群聊按会话归属主用户解析（含旧数据回退）。
+ */
+export function resolveSessionTargetScope(session: ChatSession): ChatSessionScopeTarget {
+    const chatAccountId = session.chatAccountId || null;
+    if (chatAccountId) {
+        const alt = findChatAltAccount(chatAccountId);
+        if (alt && !alt.deletedAt && alt.userIdentityId) {
+            return { ownerUserId: alt.userIdentityId, chatAccountId: alt.id };
+        }
+    }
+    const ownership = resolveSessionOwnership(session);
+    const activeActor = getActiveChatActor();
+    const activeOwnerEntity = activeActor.ownerUserEntityId;
+    if (
+        (session.isGroup || session.peerKind === "user")
+        && activeOwnerEntity
+        && ownership.ownerUserIds.includes(activeOwnerEntity)
+    ) {
+        return { ownerUserId: activeActor.ownerUserId, chatAccountId: null };
+    }
+    const primaryOwnerEntity = session.createdByUserId || ownership.ownerUserIds[0] || null;
+    const rawOwnerId = primaryOwnerEntity ? (extractRawUserId(primaryOwnerEntity) || primaryOwnerEntity) : null;
+    return { ownerUserId: rawOwnerId, chatAccountId: null };
+}
+
+/**
+ * 通知/推送点击跳转前的多用户隔离校验与静默切号：
+ * 优先依据会话真实归属或通知携带的 ownerUserId / chatAccountId 校验，
+ * 若与当前活跃用户/小号不一致则先静默切换至目标用户，确保聊天列表与单聊上下文完全对齐。
+ */
+export function alignActiveUserScopeForSession(input: {
+    session?: ChatSession | null;
+    ownerUserId?: string | null;
+    chatAccountId?: string | null;
+}): { switched: boolean; ownerUserId: string | null; chatAccountId: string | null } {
+    const fromSession = input.session
+        ? resolveSessionTargetScope(input.session)
+        : { ownerUserId: null, chatAccountId: null };
+    const rawInputOwner = input.ownerUserId
+        ? (extractRawUserId(input.ownerUserId) || input.ownerUserId.trim())
+        : null;
+    const targetAltId = (input.chatAccountId !== undefined ? input.chatAccountId : fromSession.chatAccountId) || null;
+    const alt = targetAltId ? findChatAltAccount(targetAltId) : null;
+    const validAlt = alt && !alt.deletedAt ? alt : null;
+
+    const identities = loadUserIdentities();
+    const isValidIdentity = (id: string | null | undefined): id is string =>
+        Boolean(id && identities.some(item => item.id === id));
+
+    let targetOwnerId: string | null = validAlt?.userIdentityId || null;
+    if (!targetOwnerId) {
+        if (input.session && !input.session.isGroup && input.session.peerKind !== "user") {
+            // 普通人-角色单聊：优先信任本地会话的权威归属，缺省再回退通知携带的 ownerUserId
+            targetOwnerId = isValidIdentity(fromSession.ownerUserId)
+                ? fromSession.ownerUserId
+                : (isValidIdentity(rawInputOwner) ? rawInputOwner : null);
+        } else {
+            targetOwnerId = isValidIdentity(rawInputOwner)
+                ? rawInputOwner
+                : (isValidIdentity(fromSession.ownerUserId) ? fromSession.ownerUserId : null);
+        }
+    }
+
+    const currentScope = loadChatScope();
+    const currentActor = getActiveChatActor(currentScope);
+    const nextAltId = validAlt ? validAlt.id : null;
+    const needsSwitch = Boolean(
+        targetOwnerId && (
+            currentActor.ownerUserId !== targetOwnerId
+            || currentScope.userIdentityId !== targetOwnerId
+            || currentScope.chatAccountId !== nextAltId
+        ),
+    );
+
+    if (needsSwitch && targetOwnerId) {
+        setActiveUserIdentity(targetOwnerId, {
+            chatAccountId: nextAltId,
+            worldId: null,
+        });
+        return { switched: true, ownerUserId: targetOwnerId, chatAccountId: nextAltId };
+    }
+    return {
+        switched: false,
+        ownerUserId: currentActor.ownerUserId,
+        chatAccountId: currentScope.chatAccountId,
+    };
 }
 
 /**

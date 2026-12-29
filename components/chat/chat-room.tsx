@@ -2040,6 +2040,12 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, hasAct
 
     const isSelfAuthoredMessage = useCallback((msg: ChatMessage): boolean => {
         if (msg.role !== "user") return false;
+        // 人-角色普通 1v1 单聊中只有“本会话归属用户(user)”与“角色(assistant)”两方，
+        // 用户侧消息恒定位于右侧，彻底杜绝任何切号瞬间或历史 senderEntityId 差异把己方消息误判到左侧。
+        // 群聊与用户间私聊保留严格多用户 senderEntityId 归属比对。
+        if (!session.isGroup && !isUserPeerSession) {
+            return true;
+        }
         if (!msg.senderEntityId) {
             if ((session.isGroup || isUserPeerSession) && currentUserId && fallbackSessionOwnerRawId) {
                 return fallbackSessionOwnerRawId === currentUserId;

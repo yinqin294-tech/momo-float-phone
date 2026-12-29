@@ -160,6 +160,7 @@ import type { ChatSharePayload } from "@/lib/chat-share";
 import { completePendingMcpOAuthCallback } from "@/lib/tool-executor";
 import { LayoutGrid, LoaderCircle, RefreshCw } from "lucide-react";
 import { loadChatScope, sessionMatchesChatScope } from "@/lib/chat-scope-storage";
+import { alignActiveUserScopeForSession, resolveSessionTargetScope } from "@/lib/data-access";
 
 const EMOJI_FONTS = '"Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", "Twemoji Mozilla"';
 
@@ -1132,6 +1133,8 @@ export function DesktopShell({ initialThemeProfile, initialThemeAssets }: Deskto
     body: string;
     avatar: string | null;
     isGroup?: boolean;
+    ownerUserId?: string | null;
+    chatAccountId?: string | null;
   } | null>(null);
   const chatMessageNoticeTimerRef = useRef<number | null>(null);
   // Swipe-up-to-dismiss state for the chat message notice banner.
@@ -2055,9 +2058,13 @@ export function DesktopShell({ initialThemeProfile, initialThemeAssets }: Deskto
         charAvatar: char?.avatar || null,
         isGroup,
       });
+      const callScope = resolveSessionTargetScope(session);
       sendBrowserNotification("来电", {
         body: `${charName} ${isGroup ? "群" : ""}${detail.type === "voice" ? "语音通话" : "视频通话"}`,
         icon: char?.avatar || undefined,
+        sessionId: detail.sessionId,
+        ownerUserId: callScope.ownerUserId,
+        chatAccountId: callScope.chatAccountId,
       });
     };
     // Chat-room dispatches this when it handles the call directly
@@ -2077,11 +2084,22 @@ export function DesktopShell({ initialThemeProfile, initialThemeAssets }: Deskto
   useEffect(() => {
     if (!desktopReady) return;
     const CALL_VALID_MS = 120_000;
-    const trigger = (sessionId: string, callTs: number, answered: boolean) => {
+    const trigger = (
+      sessionId: string,
+      callTs: number,
+      answered: boolean,
+      scopeHint?: { ownerUserId?: string | null; chatAccountId?: string | null },
+    ) => {
       if (!sessionId) return;
       if (callTs > 0 && Date.now() - callTs > CALL_VALID_MS) return;
+      const targetSession = findChatSessionById(sessionId);
+      alignActiveUserScopeForSession({
+        session: targetSession,
+        ownerUserId: scopeHint?.ownerUserId,
+        chatAccountId: scopeHint?.chatAccountId,
+      });
       if (answered) {
-        // 壳上已经按过接听：跳过横幅，直接开聊天进通话屏（同横幅接听键的路径）
+        // 壳上已经按过接听：跳过横幅，先对齐所属用户，再开聊天进通话屏（同横幅接听键的路径）
         setActiveApp("chat" as IconId);
         setChatInitSessionId(sessionId);
         window.setTimeout(() => {
@@ -2094,9 +2112,39 @@ export function DesktopShell({ initialThemeProfile, initialThemeAssets }: Deskto
       window.dispatchEvent(new CustomEvent("ai-call-trigger", { detail: { sessionId, type: "voice" } }));
     };
     const onSwMessage = (event: MessageEvent) => {
-      const data = event.data as { type?: string; sessionId?: string; callTs?: number } | null;
-      if (!data || data.type !== "incoming_call_push") return;
-      trigger(String(data.sessionId || ""), Number(data.callTs) || 0, false);
+      const data = event.data as {
+        type?: string;
+        sessionId?: string;
+        ownerUserId?: string;
+        chatAccountId?: string;
+        callTs?: number;
+      } | null;
+      if (!data) return;
+      if (data.type === "incoming_call_push") {
+        trigger(String(data.sessionId || ""), Number(data.callTs) || 0, false, {
+          ownerUserId: data.ownerUserId || null,
+          chatAccountId: data.chatAccountId || null,
+        });
+        return;
+      }
+      if (data.type === "open_chat_session" && data.sessionId) {
+        const sid = String(data.sessionId);
+        const ownerUid = data.ownerUserId || null;
+        const altId = data.chatAccountId || null;
+        alignActiveUserScopeForSession({
+          session: findChatSessionById(sid),
+          ownerUserId: ownerUid,
+          chatAccountId: altId,
+        });
+        setShowMiniChat(false);
+        setActiveApp("chat" as IconId);
+        setChatInitSessionId(sid);
+        window.setTimeout(() => {
+          window.dispatchEvent(new CustomEvent(CHAT_OPEN_SESSION_EVENT, {
+            detail: { sessionId: sid, ownerUserId: ownerUid, chatAccountId: altId, alignScope: true },
+          }));
+        }, 0);
+      }
     };
     try { navigator.serviceWorker?.addEventListener("message", onSwMessage); } catch { /* 无 SW 环境 */ }
     const consumeCallHash = () => {
@@ -2112,11 +2160,35 @@ export function DesktopShell({ initialThemeProfile, initialThemeAssets }: Deskto
         const url = new URL(window.location.href);
         const ring = url.searchParams.get("ring");
         const rt = Number(url.searchParams.get("rt")) || 0;
+        const chatSession = url.searchParams.get("chatSession");
+        const ownerUserId = url.searchParams.get("ownerUserId") || null;
+        const chatAccountId = url.searchParams.get("chatAccountId") || null;
         if (ring) {
           url.searchParams.delete("ring");
           url.searchParams.delete("rt");
+          url.searchParams.delete("ownerUserId");
+          url.searchParams.delete("chatAccountId");
           window.history.replaceState(null, "", url.pathname + url.search + url.hash);
-          trigger(decodeURIComponent(ring), rt, false);
+          trigger(decodeURIComponent(ring), rt, false, { ownerUserId, chatAccountId });
+        } else if (chatSession) {
+          url.searchParams.delete("chatSession");
+          url.searchParams.delete("ownerUserId");
+          url.searchParams.delete("chatAccountId");
+          window.history.replaceState(null, "", url.pathname + url.search + url.hash);
+          const sid = decodeURIComponent(chatSession);
+          alignActiveUserScopeForSession({
+            session: findChatSessionById(sid),
+            ownerUserId,
+            chatAccountId,
+          });
+          setShowMiniChat(false);
+          setActiveApp("chat" as IconId);
+          setChatInitSessionId(sid);
+          window.setTimeout(() => {
+            window.dispatchEvent(new CustomEvent(CHAT_OPEN_SESSION_EVENT, {
+              detail: { sessionId: sid, ownerUserId, chatAccountId, alignScope: true },
+            }));
+          }, 0);
         } else {
           consumeCallHash();
         }
@@ -2679,11 +2751,25 @@ html,body{margin:0;padding:0;width:100%;height:100%;background:#121110;color:rgb
           && typeof detail.returnChatSessionId === "string" ? detail.returnChatSessionId : null);
         setActiveApp(nextAppId as DesktopIconId);
         if (detail.sessionId) {
-          setChatInitSessionId(detail.sessionId);
+          const targetSessionId = String(detail.sessionId);
+          if (nextAppId === "chat" && (detail.alignScope || detail.ownerUserId || detail.chatAccountId)) {
+            alignActiveUserScopeForSession({
+              session: findChatSessionById(targetSessionId),
+              ownerUserId: typeof detail.ownerUserId === "string" ? detail.ownerUserId : null,
+              chatAccountId: typeof detail.chatAccountId === "string" ? detail.chatAccountId : null,
+            });
+          }
+          setChatInitSessionId(targetSessionId);
           if (nextAppId === "chat") {
-            const targetSessionId = String(detail.sessionId);
             window.setTimeout(() => {
-              window.dispatchEvent(new CustomEvent(CHAT_OPEN_SESSION_EVENT, { detail: { sessionId: targetSessionId } }));
+              window.dispatchEvent(new CustomEvent(CHAT_OPEN_SESSION_EVENT, {
+                detail: {
+                  sessionId: targetSessionId,
+                  ownerUserId: typeof detail.ownerUserId === "string" ? detail.ownerUserId : null,
+                  chatAccountId: typeof detail.chatAccountId === "string" ? detail.chatAccountId : null,
+                  alignScope: Boolean(detail.alignScope),
+                },
+              }));
             }, 0);
           }
         } else {
@@ -2726,17 +2812,34 @@ html,body{margin:0;padding:0;width:100%;height:100%;background:#121110;color:rgb
     return () => window.removeEventListener("open-mini-chat", handler);
   }, []);
 
-  const openChatSessionFromNotice = useCallback((sessionId: string) => {
+  const openChatSessionFromNotice = useCallback((
+    sessionId: string,
+    options?: { ownerUserId?: string | null; chatAccountId?: string | null },
+  ) => {
     if (chatMessageNoticeTimerRef.current !== null) {
       window.clearTimeout(chatMessageNoticeTimerRef.current);
       chatMessageNoticeTimerRef.current = null;
     }
+    // 点击通知跳转前先校验并静默对齐该会话所属的用户身份（含小号），避免跨用户打开导致气泡错位
+    const targetSession = findChatSessionById(sessionId);
+    const aligned = alignActiveUserScopeForSession({
+      session: targetSession,
+      ownerUserId: options?.ownerUserId,
+      chatAccountId: options?.chatAccountId,
+    });
     setChatMessageNotice(null);
     setShowMiniChat(false);
     setActiveApp("chat" as IconId);
     setChatInitSessionId(sessionId);
     window.setTimeout(() => {
-      window.dispatchEvent(new CustomEvent(CHAT_OPEN_SESSION_EVENT, { detail: { sessionId } }));
+      window.dispatchEvent(new CustomEvent(CHAT_OPEN_SESSION_EVENT, {
+        detail: {
+          sessionId,
+          ownerUserId: aligned.ownerUserId,
+          chatAccountId: aligned.chatAccountId,
+          alignScope: true,
+        },
+      }));
     }, 0);
   }, []);
 
@@ -2832,7 +2935,10 @@ html,body{margin:0;padding:0;width:100%;height:100%;background:#121110;color:rgb
       openMailThreadFromNotice(chatMessageNotice.mailThreadId);
       return;
     }
-    openChatSessionFromNotice(chatMessageNotice.sessionId);
+    openChatSessionFromNotice(chatMessageNotice.sessionId, {
+      ownerUserId: chatMessageNotice.ownerUserId,
+      chatAccountId: chatMessageNotice.chatAccountId,
+    });
   }, [chatMessageNotice, openChatSessionFromNotice, openMailThreadFromNotice]);
 
   useEffect(() => {
@@ -2862,12 +2968,15 @@ html,body{margin:0;padding:0;width:100%;height:100%;background:#121110;color:rgb
       }
       noticeDragRef.current = { startY: 0, dy: 0, dragging: false, far: false };
       setNoticeDragY(0);
+      const resolvedScope = resolveSessionTargetScope(session);
       setChatMessageNotice({
         sessionId: detail.sessionId,
         title,
         body: detail.body.trim(),
         avatar: detail.avatar ?? char?.avatar ?? null,
         isGroup,
+        ownerUserId: detail.ownerUserId ?? resolvedScope.ownerUserId,
+        chatAccountId: detail.chatAccountId ?? resolvedScope.chatAccountId,
       });
       chatMessageNoticeTimerRef.current = window.setTimeout(() => {
         setChatMessageNotice(null);
@@ -4800,6 +4909,7 @@ html,body{margin:0;padding:0;width:100%;height:100%;background:#121110;color:rgb
                       className="incoming-call-bar-btn incoming-call-bar-accept"
                       onClick={() => {
                         const call = incomingCall;
+                        alignActiveUserScopeForSession({ session: findChatSessionById(call.sessionId) });
                         setIncomingCall(null);
                         setActiveApp("chat" as IconId);
                         setChatInitSessionId(call.sessionId);

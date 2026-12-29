@@ -863,6 +863,8 @@ export async function processGroupParts(
             senderName: ctx.groupName || "群聊",
             body: lastNoticeBody,
             isGroup: true,
+            ownerUserId: ctx.ownerUserId,
+            chatAccountId: ctx.chatAccountId,
         });
     }
 
@@ -1617,10 +1619,15 @@ export async function splitAndSaveAIMessages(
                 senderName: charN,
                 avatar: ctx.characterAvatar || null,
                 body: body.slice(0, 80),
+                ownerUserId: ctx.ownerUserId,
+                chatAccountId: ctx.chatAccountId,
             });
             sendBrowserNotification(charN, {
                 body: body.slice(0, 60),
                 icon: ctx.characterAvatar || undefined,
+                sessionId: ctx.sessionId,
+                ownerUserId: ctx.ownerUserId,
+                chatAccountId: ctx.chatAccountId,
             });
         }
         const afterPublishResult = entry.afterPublish?.(msg);

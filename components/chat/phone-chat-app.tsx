@@ -22,10 +22,11 @@ import "@/styles/chat-night.css";
 import { kvGet } from "@/lib/kv-db";
 import { recordBlackbox } from "@/lib/crash-blackbox";
 import { formatXiaohongshuShareForPrompt, type ChatSharePayload } from "@/lib/chat-share";
-import { CHAT_OPEN_SESSION_EVENT, CHAT_OPEN_ADD_CONTACT_EVENT } from "@/lib/chat-notification-events";
+import { CHAT_OPEN_SESSION_EVENT, CHAT_OPEN_ADD_CONTACT_EVENT, type ChatOpenSessionDetail } from "@/lib/chat-notification-events";
 import { CHAT_SESSIONS_MERGED_EVENT, type ChatSessionsMergedDetail } from "@/lib/chat-session-merge";
 import { getMascotSettingsSnapshot } from "@/lib/mascot-settings";
-import { CHAT_SCOPE_UPDATED_EVENT, loadChatScope, sessionMatchesChatScope, type ChatScopeState } from "@/lib/chat-scope-storage";
+import { CHAT_SCOPE_UPDATED_EVENT, getActiveChatActor, loadChatScope, sessionMatchesChatScope, type ChatScopeState } from "@/lib/chat-scope-storage";
+import { alignActiveUserScopeForSession, createUserObserver, evaluateSessionVisibility } from "@/lib/data-access";
 import type { ReverseChatControl, ReverseScope } from "@/lib/reverse-phone-types";
 import { resolveReverseUserAccountId, reverseAllowedSessions } from "@/lib/reverse-phone-actions";
 import { resolveReversePermissions } from "@/lib/reverse-phone-storage";
@@ -52,27 +53,54 @@ function sameGroupMembers(a?: string[], b?: string[]): boolean {
 }
 
 /**
- * 外部入口可能携带另一个聊天账号的旧 sessionId。当前界面显示哪个账号，
- * 就只允许进入该账号的会话；私聊/群聊均尽量映射到当前账号下的对应会话。
+ * 同时校验小号作用域（chatAccountId）与当前主用户归属（多用户隔离），
+ * 防止在主用户 B 下误打开主用户 A 的会话导致气泡归属错乱。
  */
-function resolveSessionInCurrentScope(sessionId: string): ChatSession | null {
+function sessionMatchesActiveUserScope(session: ChatSession, scope = loadChatScope()): boolean {
+    if (!sessionMatchesChatScope(session, scope)) return false;
+    const actor = getActiveChatActor(scope);
+    if (!actor.ownerUserId) return true;
+    const observer = createUserObserver(actor.ownerUserId, {
+        altAccountId: actor.chatAccountId,
+        strictAltMatch: Boolean(actor.chatAccountId),
+    });
+    return evaluateSessionVisibility(session, observer).visible;
+}
+
+/**
+ * 外部入口可能携带另一个用户/小号的 sessionId。
+ * - 默认按当前活跃用户与小号隔离解析，绝不把另一用户的会话硬塞给当前用户；
+ * - 若调用方显式传 alignScope: true（如通知横条/推送点击），先静默切换至目标会话所属用户再打开。
+ */
+function resolveSessionInCurrentScope(
+    sessionId: string,
+    options?: { ownerUserId?: string | null; chatAccountId?: string | null; alignScope?: boolean },
+): ChatSession | null {
     const sessions = loadChatSessions();
     const requested = sessions.find(item => item.id === sessionId);
     if (!requested) return null;
+    if (options?.alignScope) {
+        alignActiveUserScopeForSession({
+            session: requested,
+            ownerUserId: options.ownerUserId,
+            chatAccountId: options.chatAccountId,
+        });
+        return requested;
+    }
     const scope = loadChatScope();
-    if (sessionMatchesChatScope(requested, scope)) return requested;
+    if (sessionMatchesActiveUserScope(requested, scope)) return requested;
     if (!requested.isGroup) {
         return sessions.find(item => (
             !item.isGroup
             && item.contactId === requested.contactId
-            && sessionMatchesChatScope(item, scope)
+            && sessionMatchesActiveUserScope(item, scope)
         )) || null;
     }
     return sessions.find(item => (
         item.isGroup
         && Boolean(item.isSpectator) === Boolean(requested.isSpectator)
         && sameGroupMembers(item.participantIds, requested.participantIds)
-        && sessionMatchesChatScope(item, scope)
+        && sessionMatchesActiveUserScope(item, scope)
     )) || null;
 }
 
@@ -217,9 +245,14 @@ export const PhoneChatApp = memo(function PhoneChatApp({ onClose, initialSession
     useEffect(() => {
         if (inspectionControl) return;
         const handler = (e: Event) => {
-            const sessionId = (e as CustomEvent<{ sessionId?: string }>).detail?.sessionId;
+            const detail = (e as CustomEvent<Partial<ChatOpenSessionDetail>>).detail;
+            const sessionId = detail?.sessionId;
             if (!sessionId) return;
-            const session = resolveSessionInCurrentScope(sessionId);
+            const session = resolveSessionInCurrentScope(sessionId, {
+                ownerUserId: detail?.ownerUserId,
+                chatAccountId: detail?.chatAccountId,
+                alignScope: detail?.alignScope === true,
+            });
             if (!session) return;
             setActiveMascot(false);
             setActiveSession(session);
@@ -229,13 +262,13 @@ export const PhoneChatApp = memo(function PhoneChatApp({ onClose, initialSession
         return () => window.removeEventListener(CHAT_OPEN_SESSION_EVENT, handler);
     }, [Boolean(inspectionControl)]);
 
-    // 切换主号/小号后，旧账号的聊天室与通话不能继续留在前台（后台反查渲染不受全局切号干扰）。
+    // 切换主用户或主号/小号后，旧身份的聊天室与通话不能继续留在前台（后台反查渲染不受全局切号干扰）。
     useEffect(() => {
         if (inspectionControl) return;
         const handler = (event: Event) => {
             const scope = (event as CustomEvent<ChatScopeState>).detail || loadChatScope();
-            setActiveDirectCall(current => current && sessionMatchesChatScope(current.session, scope) ? current : null);
-            setActiveSession(current => current && sessionMatchesChatScope(current, scope) ? current : null);
+            setActiveDirectCall(current => current && sessionMatchesActiveUserScope(current.session, scope) ? current : null);
+            setActiveSession(current => current && sessionMatchesActiveUserScope(current, scope) ? current : null);
         };
         window.addEventListener(CHAT_SCOPE_UPDATED_EVENT, handler);
         return () => window.removeEventListener(CHAT_SCOPE_UPDATED_EVENT, handler);

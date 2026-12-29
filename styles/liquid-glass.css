@@ -36,8 +36,14 @@
   -webkit-backdrop-filter: none;
 }
 
-/* 核心滚动容器统一防橡皮筋穿透与轻量合成隔离 */
-.page-body,
+/* 核心滚动容器统一防橡皮筋穿透与轻量合成隔离
+   注意：.page-body 内部会挂载 .modal-overlay (position: fixed)，严禁对 .page-body
+   设置 contain: layout，否则会创建新的 fixed 包含块与独立堆叠上下文，导致顶部
+   .page-header 露出且编辑抽屉底部截断透出底层列表。 */
+.page-body {
+  overscroll-behavior-y: contain;
+}
+
 .mail-scroll-body,
 .shop-scroll-body,
 .cp-roster-view,

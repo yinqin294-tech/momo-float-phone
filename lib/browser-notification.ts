@@ -2,8 +2,28 @@
 // Browser Notification API wrapper for background alerts.
 
 import { loadChatAppSettings } from "./chat-storage";
+import { CHAT_OPEN_SESSION_EVENT } from "./chat-notification-events";
 
 let _notifCounter = 0;
+
+export type BrowserNotificationOptions = {
+    body?: string;
+    icon?: string;
+    sessionId?: string;
+    ownerUserId?: string | null;
+    chatAccountId?: string | null;
+    url?: string;
+};
+
+function buildNotificationTargetUrl(options?: BrowserNotificationOptions): string {
+    if (options?.url) return options.url;
+    if (!options?.sessionId) return "/";
+    const params = new URLSearchParams();
+    params.set("chatSession", options.sessionId);
+    if (options.ownerUserId) params.set("ownerUserId", options.ownerUserId);
+    if (options.chatAccountId) params.set("chatAccountId", options.chatAccountId);
+    return `/?${params.toString()}`;
+}
 
 /** Check if notifications are enabled in app settings. */
 export function isNotificationEnabled(): boolean {
@@ -42,12 +62,35 @@ export async function requestNotificationPermission(): Promise<boolean> {
     return result === "granted";
 }
 
-function constructNotification(title: string, payload: NotificationOptions): void {
+function constructNotification(
+    title: string,
+    payload: NotificationOptions,
+    options?: BrowserNotificationOptions,
+): void {
     try {
         const notification = new Notification(title, payload);
         notification.onclick = () => {
             window.focus();
             notification.close();
+            if (options?.sessionId) {
+                window.dispatchEvent(new CustomEvent("open-app", {
+                    detail: {
+                        appId: "chat",
+                        sessionId: options.sessionId,
+                        ownerUserId: options.ownerUserId ?? null,
+                        chatAccountId: options.chatAccountId ?? null,
+                        alignScope: true,
+                    },
+                }));
+                window.dispatchEvent(new CustomEvent(CHAT_OPEN_SESSION_EVENT, {
+                    detail: {
+                        sessionId: options.sessionId,
+                        ownerUserId: options.ownerUserId ?? null,
+                        chatAccountId: options.chatAccountId ?? null,
+                        alignScope: true,
+                    },
+                }));
+            }
         };
     } catch {
         // Android Chrome/Edge: "Illegal constructor" — handled by the SW path below.
@@ -65,15 +108,23 @@ function constructNotification(title: string, payload: NotificationOptions): voi
  */
 export function sendBrowserNotification(
     title: string,
-    options?: { body?: string; icon?: string },
+    options?: BrowserNotificationOptions,
 ): void {
     if (!isNotificationEnabled()) return;
     if (!document.hidden) return;
 
+    const targetUrl = buildNotificationTargetUrl(options);
     const payload: NotificationOptions = {
         body: options?.body,
         icon: options?.icon || "/icon-192.png",
         tag: `ai-phone-${Date.now()}-${_notifCounter++}`,
+        data: {
+            url: targetUrl,
+            type: options?.sessionId ? "chat_message" : "",
+            sessionId: options?.sessionId || "",
+            ownerUserId: options?.ownerUserId || "",
+            chatAccountId: options?.chatAccountId || "",
+        },
     };
 
     if ("serviceWorker" in navigator) {
@@ -85,10 +136,10 @@ export function sendBrowserNotification(
                 if (registration && typeof registration.showNotification === "function") {
                     return registration.showNotification(title, payload);
                 }
-                constructNotification(title, payload);
+                constructNotification(title, payload, options);
             })
-            .catch(() => constructNotification(title, payload));
+            .catch(() => constructNotification(title, payload, options));
         return;
     }
-    constructNotification(title, payload);
+    constructNotification(title, payload, options);
 }

@@ -7,8 +7,20 @@ export type ChatMessageNoticeDetail = {
   senderName?: string;
   avatar?: string | null;
   isGroup?: boolean;
+  /** 目标会话归属的主用户裸 ID（多用户隔离：点击通知跳转前用于校验并自动切换身份） */
+  ownerUserId?: string | null;
+  /** 目标会话归属的小号 ID（null/缺省表示主号） */
+  chatAccountId?: string | null;
   /** 提示音设置的“测试弹窗”：即使正在查看该会话也照样弹出横幅 */
   isTest?: boolean;
+};
+
+export type ChatOpenSessionDetail = {
+  sessionId: string;
+  ownerUserId?: string | null;
+  chatAccountId?: string | null;
+  /** true 时若当前活跃用户与目标会话所属用户不一致，自动静默切换后再进入会话 */
+  alignScope?: boolean;
 };
 
 export function dispatchChatMessageNotice(detail: ChatMessageNoticeDetail): void {

@@ -1166,10 +1166,17 @@ Deno.serve(async (req: Request) => {
     if (!vapid && webSubs.length > 0) pushErrors.push("no vapid config");
     const title = payload.notify?.title || "小手机";
     const callSessionId = typeof payload.merge?.sessionId === "string" ? payload.merge.sessionId : "";
-    // 来电：单条推送（不分段），点开带 ring 参数直达振铃；正文照常进 outbox
+    const ownerUserId = typeof payload.merge?.ownerUserId === "string" ? payload.merge.ownerUserId : "";
+    const chatAccountId = typeof payload.merge?.chatAccountId === "string" ? payload.merge.chatAccountId : "";
+    const scopeQuery = `${ownerUserId ? `&ownerUserId=${encodeURIComponent(ownerUserId)}` : ""}${chatAccountId ? `&chatAccountId=${encodeURIComponent(chatAccountId)}` : ""}`;
+    // 来电：单条推送（不分段），点开带 ring 参数直达振铃；普通聊天带 chatSession + 所属用户参数，确保冷启动与热跳转多用户隔离
+    const defaultChatUrl = callSessionId
+      ? `/?chatSession=${encodeURIComponent(callSessionId)}${scopeQuery}`
+      : "/";
+    const rawNotifyUrl = payload.notify?.url || "/";
     const targetUrl = deliverAsCall && callSessionId
-      ? `/?ring=${encodeURIComponent(callSessionId)}&rt=${Date.now()}`
-      : (payload.notify?.url || "/");
+      ? `/?ring=${encodeURIComponent(callSessionId)}&rt=${Date.now()}${scopeQuery}`
+      : (rawNotifyUrl === "/" ? defaultChatUrl : rawNotifyUrl);
     let parts = deliverAsCall
       ? ["来电话了…"]
       : splitResponseForPushPreview(rawText).slice(0, 6);
@@ -1184,7 +1191,10 @@ Deno.serve(async (req: Request) => {
         body: partBody,
         tag: `${job.id}-${index}`,
         url: targetUrl,
-        ...(deliverAsCall ? { sessionId: callSessionId, callTs: Date.now() } : {}),
+        ...(callSessionId ? { sessionId: callSessionId } : {}),
+        ...(ownerUserId ? { ownerUserId } : {}),
+        ...(chatAccountId ? { chatAccountId } : {}),
+        ...(deliverAsCall ? { callTs: Date.now() } : {}),
       });
       if (vapid) {
         for (const sub of webSubs) {

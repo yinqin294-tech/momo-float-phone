@@ -293,15 +293,28 @@ export function ApiSettings() {
             )}
 
             {editingId && (
-                <div className="modal-overlay modal-overlay-bottom">
-                    <div className="modal-sheet" data-ui="modal-sheet">
+                <div
+                    className="modal-overlay modal-overlay-bottom"
+                    data-ui="modal"
+                    onClick={() => { setIsNewConfig(false); setEditingId(null); }}
+                >
+                    <div
+                        className="modal-sheet"
+                        data-ui="modal-sheet"
+                        style={{ maxHeight: "92dvh" }}
+                        onClick={(event) => event.stopPropagation()}
+                    >
                         <div className="modal-header" data-ui="modal-header">
                             <button onClick={() => { if (isNewConfig && editingId) removeConfig(editingId); setIsNewConfig(false); setEditingId(null); }} className="modal-header-btn modal-header-btn-muted"><X size={18} /></button>
                             <span className="modal-header-title">{isNewConfig ? "添加配置" : "编辑配置"}</span>
                             <button onClick={() => { setIsNewConfig(false); setEditingId(null); }} className="modal-header-btn modal-header-btn-action"><Check size={18} /></button>
                         </div>
 
-                        <div className="modal-body hide-scrollbar flex flex-col gap-4 pb-10" data-ui="modal-body">
+                        <div
+                            className="modal-body hide-scrollbar flex flex-col gap-4"
+                            data-ui="modal-body"
+                            style={{ overscrollBehavior: "contain", paddingBottom: "calc(40px + env(safe-area-inset-bottom, 0px))" }}
+                        >
                             {(() => {
                                 const config = configs.find(c => c.id === editingId);
                                 if (!config) return null;

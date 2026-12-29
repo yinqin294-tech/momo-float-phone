@@ -28,6 +28,8 @@ self.addEventListener("push", (event) => {
           visible.forEach(client => client.postMessage({
             type: "incoming_call_push",
             sessionId: meta.sessionId || "",
+            ownerUserId: meta.ownerUserId || "",
+            chatAccountId: meta.chatAccountId || "",
             callTs: meta.callTs || 0,
           }));
         }
@@ -44,6 +46,8 @@ self.addEventListener("push", (event) => {
         url: (declarative && declarative.navigate) || meta.url || "/",
         type: meta.type || "",
         sessionId: meta.sessionId || "",
+        ownerUserId: meta.ownerUserId || "",
+        chatAccountId: meta.chatAccountId || "",
         callTs: meta.callTs || 0,
       },
     });
@@ -70,7 +74,16 @@ self.addEventListener("notificationclick", (event) => {
         client.postMessage({
           type: "incoming_call_push",
           sessionId: data.sessionId || "",
+          ownerUserId: data.ownerUserId || "",
+          chatAccountId: data.chatAccountId || "",
           callTs: data.callTs || 0,
+        });
+      } else if (data.sessionId) {
+        client.postMessage({
+          type: "open_chat_session",
+          sessionId: data.sessionId,
+          ownerUserId: data.ownerUserId || "",
+          chatAccountId: data.chatAccountId || "",
         });
       }
       client.postMessage({ type: "push_outbox_ready" });

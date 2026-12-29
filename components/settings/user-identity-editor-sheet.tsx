@@ -1,5 +1,6 @@
 "use client";
 
+import type { ReactNode } from "react";
 import { Camera, Check, Link, User, X } from "lucide-react";
 import { Input } from "@/components/ui/form";
 
@@ -55,16 +56,18 @@ export function UserIdentityEditorSheet({
     onChange,
     onCancel,
     onConfirm,
+    footerAction,
 }: {
     identity: UserIdentity;
     title: string;
     onChange: (updates: Partial<UserIdentity>) => void;
     onCancel: () => void;
     onConfirm: () => void;
+    footerAction?: ReactNode;
 }) {
     return (
-        <div className="modal-overlay modal-overlay-bottom">
-            <div className="modal-sheet" data-ui="modal-sheet">
+        <div className="modal-overlay modal-overlay-bottom" data-ui="modal" onClick={onCancel}>
+            <div className="modal-sheet" data-ui="modal-sheet" onClick={(event) => event.stopPropagation()}>
                 <div className="modal-header" data-ui="modal-header">
                     <button type="button" onClick={onCancel} className="modal-header-btn modal-header-btn-muted" aria-label="取消">
                         <X size={18} />
@@ -75,7 +78,11 @@ export function UserIdentityEditorSheet({
                     </button>
                 </div>
 
-                <div className="modal-body hide-scrollbar flex flex-col gap-4 pb-10" data-ui="modal-body">
+                <div
+                    className="modal-body hide-scrollbar flex flex-col gap-4"
+                    data-ui="modal-body"
+                    style={{ overscrollBehavior: "contain", paddingBottom: "calc(40px + env(safe-area-inset-bottom, 0px))" }}
+                >
                     <div className="flex flex-col items-center gap-2">
                         <button
                             type="button"
@@ -163,6 +170,7 @@ export function UserIdentityEditorSheet({
                         <label className="menu-desc ml-1">自定义设定 (Custom Settings)</label>
                         <textarea value={identity.customSettings} onChange={(event) => onChange({ customSettings: event.target.value })} placeholder="更深度的性格爱好描述，对话的特殊要求等..." rows={4} className="ui-textarea" />
                     </div>
+                    {footerAction}
                 </div>
             </div>
         </div>

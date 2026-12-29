@@ -37,6 +37,7 @@ import {
   listAllRelationsForWorld,
   loadCharacterWorldGroups,
   moveCharacterToWorld,
+  removeUserIdentityFromCharacterWorld,
   renameCharacterWorldGroup,
   updateCharacterWorldDescription,
   updateCharacterWorldDisplayName,
@@ -573,12 +574,13 @@ function CharListView({
   const memberCounts = new Map(worldGroups.map(g => [g.id, g.memberIds.length]));
   const nameById = new Map(characters.map(c => [c.id, c.name || "未命名"]));
   const visibleUserIdentities = (() => {
+    const hiddenSet = new Set(currentGroup?.hiddenUserIdentityIds ?? []);
     const ids = new Set<string>([
       ...Object.keys(currentGroup?.userNodes ?? {}),
       ...(currentGroup?.userIdentityIds ?? []),
       ...worldCharacters.map(character => resolveUserIdentity(character.id)?.id).filter((id): id is string => Boolean(id)),
-    ]);
-    if (ids.size === 0) {
+    ].filter(id => !hiddenSet.has(id)));
+    if (ids.size === 0 && hiddenSet.size === 0) {
       const fallbackId = resolveUserIdentity()?.id;
       if (fallbackId) ids.add(fallbackId);
     }
@@ -852,7 +854,7 @@ function CharListView({
     try { kvSet(worldPanKey(currentWorldId), JSON.stringify(next)); } catch { }
     onNotice("已恢复视角");
   }
-  const [deleteConfirm, setDeleteConfirm] = useState<{ id: string, type: 'char' | 'bg' } | null>(null);
+  const [deleteConfirm, setDeleteConfirm] = useState<{ id: string; type: 'char' | 'bg' | 'user'; label?: string } | null>(null);
   const [deleteConfirmReady, setDeleteConfirmReady] = useState(false);
   const [deleteBusy, setDeleteBusy] = useState(false);
   const [isAnyDragging, setIsAnyDragging] = useState(false);
@@ -1463,6 +1465,8 @@ function CharListView({
                   onDragEnd={handleDragEndUserNode}
                   onClick={isEditing ? undefined : () => openEditIdentity(identity)}
                   onEditTap={handleCharEditTap}
+                  onDeleteIntent={() => setDeleteConfirm({ id: identity.id, type: 'user', label: userName })}
+                  trashBinRef={trashBinRef}
                   className={`char-polaroid char-polaroid-board-item char-user-identity-card ratio-portrait ${linkFromId === nodeId ? "wt-link-source" : ""}`}
                   w={122}
                   isEditing={isEditing}
@@ -1476,6 +1480,18 @@ function CharListView({
                   <div className="char-user-identity-badge">USER</div>
                   <div className="char-polaroid-img-wrapper">
                     {identity.avatarUrl ? <img src={identity.avatarUrl} alt={userName} className="char-polaroid-img" draggable={false} /> : <CharAvatarFallback name={userName} size="100%" />}
+                    <button
+                      type="button"
+                      className="char-polaroid-menu-btn absolute top-1 right-1 w-6 h-6 bg-black/25 text-white rounded-full flex items-center justify-center cursor-pointer hover:bg-black/45 transition-colors z-10"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setDeleteConfirm({ id: identity.id, type: 'user', label: userName });
+                      }}
+                      aria-label="移出此世界（仅从看板移除，不会删除用户档案）"
+                      title="移出此世界（仅从看板移除，不会删除用户档案）"
+                    >
+                      <X size={13} strokeWidth={2.5} />
+                    </button>
                   </div>
                   <div className="char-polaroid-text">{userName}</div>
                   <div className="char-user-identity-summary">{identity.occupation || identity.bio || "当前用户身份"}</div>
@@ -1680,10 +1696,12 @@ function CharListView({
           }}
         >
           <div className="char-punched-hole-note" onClick={(e) => e.stopPropagation()}>
-            <h3>销毁确认</h3>
-            <p>{deleteConfirm.type === "char"
-              ? "角色档案、联系人及与该角色的单聊记录将一并删除；角色会从群聊成员中移除，但群聊和群聊历史会保留。此操作无法恢复。"
-              : "您确定要丢弃该物件吗？此操作将永远无法恢复。"}</p>
+            <h3>{deleteConfirm.type === "user" ? "移出此世界" : "销毁确认"}</h3>
+            <p>{deleteConfirm.type === "user"
+              ? `确定将「${deleteConfirm.label || "该用户"}」移出当前世界吗？仅从看板移除（并清理本画布上与该节点的悬空连线），不会删除用户档案、小号、聊天记录、记忆或任何状态，之后可随时重新加入。`
+              : deleteConfirm.type === "char"
+                ? "角色档案、联系人及与该角色的单聊记录将一并删除；角色会从群聊成员中移除，但群聊和群聊历史会保留。此操作无法恢复。"
+                : "您确定要丢弃该物件吗？此操作将永远无法恢复。"}</p>
             <div className="char-punched-hole-btn-group">
               <button
                 className="char-punched-hole-btn"
@@ -1691,13 +1709,22 @@ function CharListView({
                 onClick={() => {
                   if (deleteConfirmReady && !deleteBusy) setDeleteConfirm(null);
                 }}
-              >驳回申请</button>
+              >{deleteConfirm.type === "user" ? "取消" : "驳回申请"}</button>
               <button className="char-punched-hole-btn danger" disabled={!deleteConfirmReady || deleteBusy} onClick={async () => {
                 if (!deleteConfirmReady || deleteBusy) return;
                 const target = deleteConfirm;
                 setDeleteBusy(true);
                 try {
-                  if (target.type === 'char') {
+                  if (target.type === 'user') {
+                    if (currentGroup) {
+                      removeUserIdentityFromCharacterWorld(currentGroup.id, target.id);
+                    }
+                    const removedNodeId = getCharacterWorldUserNodeId(target.id);
+                    if (linkFromId === removedNodeId) setLinkFromId(null);
+                    if (linkTo && (linkTo.fromId === removedNodeId || linkTo.toId === removedNodeId)) setLinkTo(null);
+                    if (pairSheet && (pairSheet.aId === removedNodeId || pairSheet.bId === removedNodeId)) setPairSheet(null);
+                    onNotice?.("已从当前世界看板移出（未删除用户档案）");
+                  } else if (target.type === 'char') {
                     await removeCharacterChatReferences(target.id);
                     clearCharacterVersions(target.id);
                     onUpdateChars(characters.filter(c => c.id !== target.id));
@@ -1710,9 +1737,9 @@ function CharListView({
                 } catch (error) {
                   console.error("[Character] delete failed:", error);
                   setDeleteBusy(false);
-                  onNotice?.("删除失败，请重试");
+                  onNotice?.(target.type === "user" ? "移出失败，请重试" : "删除失败，请重试");
                 }
-              }}>{deleteBusy ? "销毁中…" : "批准销毁"}</button>
+              }}>{deleteConfirm.type === "user" ? (deleteBusy ? "移出中…" : "移出此世界") : (deleteBusy ? "销毁中…" : "批准销毁")}</button>
             </div>
           </div>
         </div>
@@ -2064,6 +2091,20 @@ function CharListView({
           onChange={(updates) => setIdentityDraft(current => current ? { ...current, ...updates } : current)}
           onCancel={() => setIdentityDraft(null)}
           onConfirm={finishIdentityEditor}
+          footerAction={identityEditorMode === "edit" && currentGroup ? (
+            <button
+              type="button"
+              className="ui-btn ui-btn-soft-danger mt-2 w-full"
+              onClick={() => {
+                const targetId = identityDraft.id;
+                const targetName = identityDraft.name?.trim() || "该用户";
+                setIdentityDraft(null);
+                setDeleteConfirm({ id: targetId, type: "user", label: targetName });
+              }}
+            >
+              移出此世界（仅从看板移除，不会删除用户档案）
+            </button>
+          ) : undefined}
         />
       )}
 
@@ -2217,7 +2258,7 @@ function DraggableNode({
       return;
     }
     if (!isEditing) return;
-    if ((e.target as HTMLElement).tagName.toLowerCase() === 'button') return;
+    if ((e.target as HTMLElement).closest('button')) return;
     e.stopPropagation();
     e.currentTarget.setPointerCapture(e.pointerId);
     dragStart.current = { cx: e.clientX, cy: e.clientY, startX: pos.x, startY: pos.y, moved: false };

@@ -29,7 +29,7 @@ import {
 } from "./idle-reconnect-storage";
 import { loadCharacters } from "./character-storage";
 import { getActiveUserEntityId, resolveDefaultUserIdForCharacter } from "./chat-scope-storage";
-import { resolveSessionOwnership } from "./data-access";
+import { resolveSessionOwnership, resolveSessionTargetScope } from "./data-access";
 import { makeUserEntityId } from "./entity-id";
 import { getProactiveScheduleBlock } from "./life-engine-storage";
 import type { RegexConfig } from "./settings-types";
@@ -96,6 +96,26 @@ function bailoutEnabled(): boolean {
     return typeof window !== "undefined" && isPersonalPushCloudActive();
 }
 
+/** 解析会话所属主用户与小号，生成携带完整隔离参数的离线推送落地 URL。 */
+function resolvePushSessionRouting(sessionId: string): {
+    ownerUserId: string | null;
+    chatAccountId: string | null;
+    notifyUrl: string;
+} {
+    const session = loadChatSessions().find(s => s.id === sessionId);
+    const scope = session ? resolveSessionTargetScope(session) : { ownerUserId: null, chatAccountId: null };
+    const params = new URLSearchParams();
+    if (sessionId) params.set("chatSession", sessionId);
+    if (scope.ownerUserId) params.set("ownerUserId", scope.ownerUserId);
+    if (scope.chatAccountId) params.set("chatAccountId", scope.chatAccountId);
+    const query = params.toString();
+    return {
+        ownerUserId: scope.ownerUserId,
+        chatAccountId: scope.chatAccountId,
+        notifyUrl: query ? `/?${query}` : "/",
+    };
+}
+
 function resolveTimedWakeElapsedMinutes(schedule: TimedWakeSchedule, history: ChatMessage[]): number {
     if (schedule.source === "user") {
         const lastUser = [...history].reverse().find(message => message.role === "user");
@@ -141,6 +161,7 @@ export async function armReplyBailout(params: {
 
     const triggerKey = `reply:${params.sessionId}`;
     const armAt = new Date().toISOString();
+    const routing = resolvePushSessionRouting(params.sessionId);
     const response = await pushJobsFetch({
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -155,9 +176,11 @@ export async function armReplyBailout(params: {
                     body: params.request.body,
                     providerKind: params.request.providerKind,
                 },
-                notify: { title: params.characterName, url: "/" },
+                notify: { title: params.characterName, url: routing.notifyUrl },
                 merge: {
                     sessionId: params.sessionId,
+                    ownerUserId: routing.ownerUserId,
+                    chatAccountId: routing.chatAccountId,
                     prevCount: 0,
                     regexes: params.regexes,
                     characterName: params.characterName,
@@ -297,6 +320,7 @@ export async function armFollowUpBailout(
         const latestSchedule = loadFollowUpSchedule(sessionId);
         if (!latestSchedule || latestSchedule.count !== prevCount || Math.abs(latestSchedule.fireAt - fireAt) > 1000) return;
 
+        const routing = resolvePushSessionRouting(sessionId);
         await pushJobsFetch({
             method: "POST",
             headers: { "Content-Type": "application/json" },
@@ -311,10 +335,12 @@ export async function armFollowUpBailout(
                         body: request.body,
                         providerKind: request.providerKind,
                     },
-                    notify: { title: character.name, url: "/" },
+                    notify: { title: character.name, url: routing.notifyUrl },
                     ...(shortcutContinuation ? { shortcutContinuation } : {}),
                     merge: {
                         sessionId,
+                        ownerUserId: routing.ownerUserId,
+                        chatAccountId: routing.chatAccountId,
                         followUpIndex: count,
                         prevCount,
                         regexes,
@@ -344,6 +370,17 @@ async function postBailoutJob(input: {
     weixinBotId?: string;
     shortcutContinuation?: OfflineShortcutContinuation | null;
 }): Promise<boolean> {
+    const mergeSessionId = typeof input.merge.sessionId === "string" ? input.merge.sessionId : "";
+    const routing = mergeSessionId
+        ? resolvePushSessionRouting(mergeSessionId)
+        : { ownerUserId: null, chatAccountId: null, notifyUrl: "/" };
+    const enrichedMerge = mergeSessionId
+        ? {
+            ownerUserId: routing.ownerUserId,
+            chatAccountId: routing.chatAccountId,
+            ...input.merge,
+        }
+        : input.merge;
     const response = await pushJobsFetch({
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -358,10 +395,10 @@ async function postBailoutJob(input: {
                     body: input.request.body,
                     providerKind: input.request.providerKind,
                 },
-                notify: { title: input.notifyTitle, url: "/" },
+                notify: { title: input.notifyTitle, url: routing.notifyUrl },
                 ...(input.weixinBotId ? { weixin: { botId: input.weixinBotId } } : {}),
                 ...(input.shortcutContinuation ? { shortcutContinuation: input.shortcutContinuation } : {}),
-                merge: input.merge,
+                merge: enrichedMerge,
             },
         }),
     }).catch(() => null);

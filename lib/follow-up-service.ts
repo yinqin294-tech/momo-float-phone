@@ -54,7 +54,7 @@ import { acceptUnifiedTx, declineUnifiedTx, resolvePendingTxByFallback, validate
 import { earn as earnRealAccount } from "./account-settlement";
 import { resolveEffectiveUserAccountId } from "./account-storage";
 import { getCharAccountId, USER_ACCOUNT_ID } from "./account-types";
-import { resolveSessionOwnership } from "./data-access";
+import { resolveSessionOwnership, resolveSessionTargetScope } from "./data-access";
 import { getActiveUserEntityId, resolveDefaultUserIdForCharacter } from "./chat-scope-storage";
 import { getChatLivingRelationState, resolveLivingRelationScopeId } from "./chat-living-state";
 import { makeUserEntityId } from "./entity-id";
@@ -1668,6 +1668,7 @@ export async function parseAndSaveResponse(
         const partBody = (part: ParsedMessagePart) => bodyPrefix + ((part.content || "").trim()
             || (part.mediaType === "image" && part.mediaData?.label ? `发了一张照片: ${part.mediaData.label}` : "发来一条消息"));
         const { sendBrowserNotification } = await import("./browser-notification");
+        const noticeScope = sess ? resolveSessionTargetScope(sess) : { ownerUserId: null, chatAccountId: null };
         filteredParts.forEach((part, index) => {
             bgSetTimeout(() => {
                 dispatchChatMessageNotice({
@@ -1675,9 +1676,17 @@ export async function parseAndSaveResponse(
                     senderName: charName,
                     body: partBody(part).slice(0, 80),
                     avatar,
+                    ownerUserId: noticeScope.ownerUserId,
+                    chatAccountId: noticeScope.chatAccountId,
                     ...(isGroup ? { isGroup: true } : {}),
                 });
-                sendBrowserNotification(charName, { body: partBody(part).slice(0, 60), icon: avatar || undefined });
+                sendBrowserNotification(charName, {
+                    body: partBody(part).slice(0, 60),
+                    icon: avatar || undefined,
+                    sessionId,
+                    ownerUserId: noticeScope.ownerUserId,
+                    chatAccountId: noticeScope.chatAccountId,
+                });
             }, index * BACKGROUND_MESSAGE_STAGGER_MS);
         });
     }

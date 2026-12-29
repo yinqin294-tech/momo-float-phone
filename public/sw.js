@@ -107,6 +107,8 @@ self.addEventListener("push", (event) => {
         visible.forEach((client) => client.postMessage({
           type: "incoming_call_push",
           sessionId: notificationData.sessionId || "",
+          ownerUserId: notificationData.ownerUserId || "",
+          chatAccountId: notificationData.chatAccountId || "",
           callTs: notificationData.callTs || 0,
         }));
         visible.forEach((client) => client.postMessage({ type: "push_outbox_ready" }));
@@ -123,6 +125,8 @@ self.addEventListener("push", (event) => {
         type: notificationData.type || "",
         commandId: notificationData.commandId || "",
         sessionId: notificationData.sessionId || "",
+        ownerUserId: notificationData.ownerUserId || "",
+        chatAccountId: notificationData.chatAccountId || "",
         callTs: notificationData.callTs || 0,
       },
     });
@@ -164,9 +168,19 @@ self.addEventListener("notificationclick", (event) => {
             client.postMessage({
               type: "incoming_call_push",
               sessionId: notificationData.sessionId || "",
+              ownerUserId: notificationData.ownerUserId || "",
+              chatAccountId: notificationData.chatAccountId || "",
               callTs: notificationData.callTs || 0,
             });
             client.postMessage({ type: "push_outbox_ready" });
+          } else if (notificationData.sessionId) {
+            // 聊天消息/离线推送点击：有活窗口时不整页跳转，通知页面对齐归属用户并打开目标聊天室
+            client.postMessage({
+              type: "open_chat_session",
+              sessionId: notificationData.sessionId,
+              ownerUserId: notificationData.ownerUserId || "",
+              chatAccountId: notificationData.chatAccountId || "",
+            });
           }
           return client.focus();
         }
