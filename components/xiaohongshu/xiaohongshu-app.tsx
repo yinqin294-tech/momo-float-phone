@@ -8,6 +8,7 @@ import {
   Bookmark,
   ChevronDown,
   ChevronLeft,
+  Globe2,
   Heart,
   Home,
   ImagePlus,
@@ -23,6 +24,7 @@ import {
   Sparkles,
   Trash2,
   UserRound,
+  Users,
 } from "lucide-react";
 
 import { getChatImageFromIndexedDB, saveChatImageToIndexedDB } from "@/lib/chat-asset-storage";
@@ -73,6 +75,24 @@ import {
 import { resolveCharacterXiaohongshuDisplayName } from "@/lib/xiaohongshu-character-profile";
 import type { ChatSharePayload } from "@/lib/chat-share";
 import { CheckPhoneDebugErrorCard } from "@/components/checkphone/checkphone-debug-error-card";
+import { ACTIVE_USER_UPDATED_EVENT } from "@/lib/chat-scope-storage";
+import { generateCharacterXhsProfileOnDemand } from "@/lib/xiaohongshu-v2-engine";
+import {
+  XHS_V2_UPDATED_EVENT,
+  getActiveXhsUserAccount,
+  listXhsUserAccounts,
+  loadXhsAccountsBucket,
+  loadXhsCoreBucket,
+  resolveCurrentXhsOwnerUserId,
+  setXhsDebugRevealMasks,
+  updateXhsUserAccountProfile,
+} from "@/lib/xiaohongshu-v2-storage";
+import type { XhsAccountProfile, XhsAccountsBucket, XhsCoreBucket, XhsNoteV2 } from "@/lib/xiaohongshu-v2-types";
+import { XhsOnboardingView } from "./xhs-onboarding-view";
+import { XhsWorldviewModal } from "./xhs-worldview-modal";
+import { XhsAccountSwitcherModal } from "./xhs-account-switcher-modal";
+import { XhsCharacterCircleModal } from "./xhs-character-circle-modal";
+import { XhsAccountProfileSheet } from "./xhs-account-profile-sheet";
 import {
   DEFAULT_XIAOHONGSHU_SETTINGS,
   type ParsedXiaohongshuCharacterActivity,
@@ -728,6 +748,9 @@ function CommentList({
 }
 
 export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBusyChange }: XiaohongshuAppProps) {
+  const [ownerUserId, setOwnerUserId] = useState<string>(() => resolveCurrentXhsOwnerUserId());
+  const [coreBucket, setCoreBucket] = useState<XhsCoreBucket>(() => loadXhsCoreBucket());
+  const [accountsBucket, setAccountsBucket] = useState<XhsAccountsBucket>(() => loadXhsAccountsBucket());
   const [state, setState] = useState<XiaohongshuState>(() => loadXiaohongshuState());
   const [characters, setCharacters] = useState<Character[]>([]);
   const [selectedTab, setSelectedTab] = useState<XiaohongshuTabId>("home");
@@ -735,6 +758,12 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [profileOpen, setProfileOpen] = useState(false);
   const [composeOpen, setComposeOpen] = useState(false);
+  const [worldviewOpen, setWorldviewOpen] = useState(false);
+  const [accountSwitcherOpen, setAccountSwitcherOpen] = useState(false);
+  const [characterCircleOpen, setCharacterCircleOpen] = useState(false);
+  const [viewingAccountId, setViewingAccountId] = useState<string | null>(null);
+  const [regeneratingCharId, setRegeneratingCharId] = useState<string | null>(null);
+  const [advancedDebugOpen, setAdvancedDebugOpen] = useState(false);
   const [selectedNoteId, setSelectedNoteId] = useState<string | null>(null);
   const [busy, setBusy] = useState<BusyState>("idle");
   const [error, setError] = useState("");
@@ -887,8 +916,20 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
         pointerEvents: "none",
       }
     : null;
-  const userIdentity = useMemo(() => resolveUserIdentity(undefined, "xiaohongshu") ?? resolveUserIdentity(), []);
-  const userAvatar = userIdentity?.avatarUrl || pickDefaultAvatar(`user:${userIdentity?.id || state.profile.nickname}`);
+  const userIdentity = useMemo(() => resolveUserIdentity(undefined, "xiaohongshu") ?? resolveUserIdentity(), [ownerUserId]);
+  const activeUserAccount = useMemo(
+    () => getActiveXhsUserAccount(ownerUserId),
+    [ownerUserId, coreBucket, accountsBucket],
+  );
+  const userAccounts = useMemo(
+    () => listXhsUserAccounts(ownerUserId),
+    [ownerUserId, coreBucket, accountsBucket],
+  );
+  const viewingAccount = useMemo(
+    () => (viewingAccountId ? accountsBucket.accounts[viewingAccountId] ?? null : null),
+    [accountsBucket, viewingAccountId],
+  );
+  const userAvatar = activeUserAccount?.avatar || userIdentity?.avatarUrl || pickDefaultAvatar(`user:${ownerUserId || state.profile.nickname}`);
   const profileCoverImage = state.profile.coverImageAssetId ? imageMap[state.profile.coverImageAssetId] : "";
   const profileCoverStyle: CSSProperties | undefined = profileCoverImage
     ? { backgroundImage: `linear-gradient(180deg, rgba(0,0,0,0.34), rgba(0,0,0,0.54)), url(${profileCoverImage})` }
@@ -959,7 +1000,113 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
   }
 
   function getNoteAvatar(note: XiaohongshuNote): string {
+    const v2Note = note as XhsNoteV2;
+    if (v2Note.authorAccountId && accountsBucket.accounts[v2Note.authorAccountId]?.avatar) {
+      return accountsBucket.accounts[v2Note.authorAccountId].avatar;
+    }
     return resolveAuthorAvatar(note.source, note.authorId, note.authorName, note.id);
+  }
+
+  function resolveNoteV2Account(note: XiaohongshuNote): XhsAccountProfile | null {
+    const v2Note = note as XhsNoteV2;
+    if (v2Note.authorAccountId && accountsBucket.accounts[v2Note.authorAccountId]) {
+      return accountsBucket.accounts[v2Note.authorAccountId];
+    }
+    if (note.source === "character") {
+      const charAccId = `char_${note.authorId}_main`;
+      if (accountsBucket.accounts[charAccId]) return accountsBucket.accounts[charAccId];
+    }
+    return null;
+  }
+
+  function syncV2BucketsFromStorage(targetOwnerId?: string) {
+    const uid = targetOwnerId || resolveCurrentXhsOwnerUserId();
+    setOwnerUserId(uid);
+    const nextCore = loadXhsCoreBucket(uid);
+    const nextAccounts = loadXhsAccountsBucket(uid);
+    const nextState = loadXiaohongshuState(uid);
+    setCoreBucket(nextCore);
+    setAccountsBucket(nextAccounts);
+    setState(nextState);
+    setProfileDraft(nextState.profile);
+    setSettingsDraft(nextState.settings);
+  }
+
+  function isFollowingXhsAccountProfile(account: XhsAccountProfile): boolean {
+    const targetType: XiaohongshuAuthorType =
+      account.kind === "character_main" ? "character" : "npc";
+    const targetId =
+      account.kind === "character_main" && account.linkedCharacterId
+        ? account.linkedCharacterId
+        : account.id;
+    return state.socialGraph.following.some(
+      item =>
+        (item.type === targetType && item.id === targetId)
+        || item.id === account.id,
+    );
+  }
+
+  function handleToggleFollowXhsAccount(account: XhsAccountProfile) {
+    const targetType: XiaohongshuAuthorType =
+      account.kind === "character_main" ? "character" : "npc";
+    const targetId =
+      account.kind === "character_main" && account.linkedCharacterId
+        ? account.linkedCharacterId
+        : account.id;
+    const exists = isFollowingXhsAccountProfile(account);
+    const nextFollowing = exists
+      ? state.socialGraph.following.filter(
+          item =>
+            !(item.type === targetType && item.id === targetId)
+            && item.id !== account.id,
+        )
+      : [
+          {
+            type: targetType,
+            id: targetId,
+            name: account.nickname,
+            avatar: account.avatar,
+            followedAt: new Date().toISOString(),
+          },
+          ...state.socialGraph.following,
+        ];
+    const next = saveXiaohongshuState({
+      ...state,
+      socialGraph: {
+        ...state.socialGraph,
+        following: nextFollowing,
+      },
+      profile: {
+        ...state.profile,
+        followingCount: nextFollowing.length,
+      },
+    });
+    setState(next);
+    onNotice?.(exists ? `已取消关注 ${account.nickname}` : `已关注 ${account.nickname}`);
+  }
+
+  async function handleRegenerateCharacterAccount(characterId: string) {
+    if (regeneratingCharId) return;
+    setRegeneratingCharId(characterId);
+    try {
+      const result = await generateCharacterXhsProfileOnDemand({
+        characterId,
+        ownerUserId,
+        forceRegenerate: true,
+      });
+      syncV2BucketsFromStorage(ownerUserId);
+      if (result.publicAccount) {
+        setViewingAccountId(result.publicAccount.id);
+        onNotice?.("已按当前世界观与预设重新生成角色主页");
+      } else {
+        setViewingAccountId(null);
+        onNotice?.("TA 这次选择了不公开小红书大号，也许正披着马甲在信息流里冲浪");
+      }
+    } catch (err) {
+      handleGenerationError(err, "重新生成角色小红书档案失败");
+    } finally {
+      setRegeneratingCharId(null);
+    }
   }
 
   function getCommentAvatar(comment: XiaohongshuComment): string {
@@ -1258,11 +1405,27 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
 
   useEffect(() => {
     const handleExternalUpdate = () => {
-      setState(loadXiaohongshuState());
+      syncV2BucketsFromStorage();
+      setImageMap({});
+    };
+    const handleActiveUserChange = () => {
+      const nextUid = resolveCurrentXhsOwnerUserId();
+      syncV2BucketsFromStorage(nextUid);
+      setSelectedNoteId(null);
+      setViewingAccountId(null);
+      setCharacterCircleOpen(false);
+      setAccountSwitcherOpen(false);
+      setWorldviewOpen(false);
       setImageMap({});
     };
     window.addEventListener("xiaohongshu-updated", handleExternalUpdate);
-    return () => window.removeEventListener("xiaohongshu-updated", handleExternalUpdate);
+    window.addEventListener(XHS_V2_UPDATED_EVENT, handleExternalUpdate);
+    window.addEventListener(ACTIVE_USER_UPDATED_EVENT, handleActiveUserChange);
+    return () => {
+      window.removeEventListener("xiaohongshu-updated", handleExternalUpdate);
+      window.removeEventListener(XHS_V2_UPDATED_EVENT, handleExternalUpdate);
+      window.removeEventListener(ACTIVE_USER_UPDATED_EVENT, handleActiveUserChange);
+    };
   }, []);
 
   useEffect(() => {
@@ -1496,6 +1659,23 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
   }
 
   function handleSaveProfile() {
+    if (coreBucket.activeUserAccountId) {
+      const res = updateXhsUserAccountProfile(ownerUserId, coreBucket.activeUserAccountId, {
+        nickname: profileDraft.nickname,
+        xhsId: profileDraft.handle,
+        ipLocation: profileDraft.ipLocation,
+        bio: profileDraft.signature,
+        gender: profileDraft.gender,
+        coverImageAssetId: profileDraft.coverImageAssetId,
+      });
+      if (!res.ok) {
+        onNotice?.(res.error || "保存资料失败");
+        return;
+      }
+      syncV2BucketsFromStorage(ownerUserId);
+      setProfileOpen(false);
+      return;
+    }
     persist({
       ...state,
       profile: {
@@ -2474,6 +2654,17 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
     );
   }
 
+  if (!coreBucket.registered) {
+    return (
+      <XhsOnboardingView
+        ownerUserId={ownerUserId}
+        onClose={requestClose}
+        onRegistered={() => syncV2BucketsFromStorage(ownerUserId)}
+        onNotice={onNotice}
+      />
+    );
+  }
+
   return (
     <section className="xhs-app cp-xhs-module">
       {selectedTab !== "profile" && !selectedNote && !selectedDmThread ? (
@@ -2513,6 +2704,24 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
             )}
           </div>
           {!isMessageSubpage ? <div className="cp-appbar-actions">
+            <button
+              type="button"
+              className="cp-float-refresh xhs-icon-action"
+              onClick={() => setCharacterCircleOpen(true)}
+              aria-label="搜小红书号与发现角色"
+              title="搜小红书号 / 发现角色"
+            >
+              <Search size={17} strokeWidth={1.9} />
+            </button>
+            <button
+              type="button"
+              className={`cp-float-refresh xhs-icon-action ${coreBucket.worldview.mode === "custom" ? "is-worldview-custom" : ""}`}
+              onClick={() => setWorldviewOpen(true)}
+              aria-label="小红书世界观配置"
+              title={coreBucket.worldview.mode === "custom" ? `世界观：${coreBucket.worldview.customWorld.name}` : "小红书世界观（默认）"}
+            >
+              <Globe2 size={17} strokeWidth={1.85} />
+            </button>
             <button
               type="button"
               className="cp-float-refresh xhs-icon-action xhs-icon-action--refresh"
@@ -2757,10 +2966,17 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
               <button type="button" className="cp-xhs-detail-back" onClick={() => setSelectedNoteId(null)} aria-label="返回">
                 <ChevronLeft size={24} strokeWidth={2.1} />
               </button>
-              <div className="cp-xhs-detail-author-info">
+              <button
+                type="button"
+                className="cp-xhs-detail-author-info xhs-detail-author-trigger"
+                onClick={() => {
+                  const target = resolveNoteV2Account(selectedNote);
+                  if (target) setViewingAccountId(target.id);
+                }}
+              >
                 <XhsAvatar className="cp-xhs-detail-avatar" src={getNoteAvatar(selectedNote)} name={selectedNote.authorName} />
                 <span className="cp-xhs-detail-name">{selectedNote.authorName}</span>
-              </div>
+              </button>
               {selectedAuthorAccount ? (
                 <button
                   type="button"
@@ -3019,7 +3235,17 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
                     <XhsAvatar className="cp-xhs-profile-avatar" src={userAvatar} name={state.profile.nickname} />
                   </div>
                   <div className="cp-xhs-profile-meta">
-                    <h3>{state.profile.nickname}<ChevronDown size={16} strokeWidth={2.3} /></h3>
+                    <button
+                      type="button"
+                      className="xhs-profile-switcher-trigger"
+                      onClick={() => setAccountSwitcherOpen(true)}
+                      aria-label="切换账号或创建小号"
+                    >
+                      <h3>{state.profile.nickname}<ChevronDown size={16} strokeWidth={2.3} /></h3>
+                      {activeUserAccount?.kind === "user_alt" ? (
+                        <em className="xhs-profile-alt-tag">小号</em>
+                      ) : null}
+                    </button>
                     <span>小红书号：{state.profile.handle}</span>
                     <span>IP 属地：{state.profile.ipLocation}</span>
                   </div>
@@ -3040,9 +3266,18 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
                   </button>
                 </div>
                 <div className="cp-xhs-profile-tools">
-                  <div><strong>创作灵感</strong><span>学创作找灵感</span></div>
-                  <div><strong>RED 创作大赛</strong><span>为新生代好作品助力</span></div>
-                  <div><strong>浏览记录</strong><span>看过的笔记</span></div>
+                  <button type="button" className="xhs-profile-tool-btn" onClick={() => setAccountSwitcherOpen(true)}>
+                    <strong>多号切换</strong>
+                    <span>{userAccounts.length} 个账号</span>
+                  </button>
+                  <button type="button" className="xhs-profile-tool-btn" onClick={() => setWorldviewOpen(true)}>
+                    <strong>世界观生态</strong>
+                    <span>{coreBucket.worldview.mode === "custom" ? coreBucket.worldview.customWorld.name : "默认现实"}</span>
+                  </button>
+                  <button type="button" className="xhs-profile-tool-btn" onClick={() => setCharacterCircleOpen(true)}>
+                    <strong>搜号 / 角色圈</strong>
+                    <span>按需探索 TA</span>
+                  </button>
                 </div>
               </div>
               <div className="cp-xhs-profile-content">
@@ -3335,6 +3570,64 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
                   );
                 })}
               </div>
+
+              <div className="xhs-profile-edit-field">
+                <span className="xhs-profile-edit-section-title">WORLDVIEW & ACCOUNTS <em>生态与账号</em></span>
+                <div className="xhs-v2-settings-quick-row">
+                  <button
+                    type="button"
+                    className="xhs-v2-ghost-btn"
+                    onClick={() => {
+                      setSettingsOpen(false);
+                      setWorldviewOpen(true);
+                    }}
+                  >
+                    <Globe2 size={14} />
+                    世界观：{coreBucket.worldview.mode === "custom" ? coreBucket.worldview.customWorld.name : "默认"}
+                  </button>
+                  <button
+                    type="button"
+                    className="xhs-v2-ghost-btn"
+                    onClick={() => {
+                      setSettingsOpen(false);
+                      setAccountSwitcherOpen(true);
+                    }}
+                  >
+                    <Users size={14} />
+                    切换/管理小号
+                  </button>
+                </div>
+              </div>
+
+              <div className="xhs-profile-edit-field">
+                <div className={`xhs-settings-edit-prompt${advancedDebugOpen ? " is-open" : ""}`}>
+                  <button
+                    type="button"
+                    className="xhs-settings-edit-prompt-head"
+                    onClick={() => setAdvancedDebugOpen(prev => !prev)}
+                  >
+                    <span>高级 / 调试选项</span>
+                    <ChevronDown size={15} strokeWidth={2} />
+                  </button>
+                  {advancedDebugOpen ? (
+                    <div className="xhs-v2-debug-settings-box">
+                      <div className="xhs-settings-toggle-row">
+                        <div>
+                          <strong>显示角色隐藏马甲标记（调试用）</strong>
+                          <span>默认关闭，开启后仅在角色圈与主页透视隐藏马甲归属</span>
+                        </div>
+                        <Toggle
+                          checked={coreBucket.debug.revealHiddenMasksInDebug}
+                          onChange={(checked) => {
+                            const updated = setXhsDebugRevealMasks(ownerUserId, checked);
+                            setCoreBucket(updated);
+                          }}
+                        />
+                      </div>
+                    </div>
+                  ) : null}
+                </div>
+              </div>
             </div>
 
             <footer className="xhs-profile-edit-footer">
@@ -3498,6 +3791,61 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
             </div>
           </section>
         </div>
+      ) : null}
+
+      {worldviewOpen ? (
+        <XhsWorldviewModal
+          ownerUserId={ownerUserId}
+          worldview={coreBucket.worldview}
+          onChange={(nextWorldview) => setCoreBucket(prev => ({ ...prev, worldview: nextWorldview }))}
+          onClose={() => setWorldviewOpen(false)}
+          onNotice={onNotice}
+        />
+      ) : null}
+
+      {accountSwitcherOpen ? (
+        <XhsAccountSwitcherModal
+          ownerUserId={ownerUserId}
+          userAccounts={userAccounts}
+          activeAccountId={coreBucket.activeUserAccountId}
+          onUpdated={() => syncV2BucketsFromStorage(ownerUserId)}
+          onClose={() => setAccountSwitcherOpen(false)}
+          onNotice={onNotice}
+        />
+      ) : null}
+
+      {characterCircleOpen ? (
+        <XhsCharacterCircleModal
+          ownerUserId={ownerUserId}
+          characters={characters}
+          accountsBucket={accountsBucket}
+          debugRevealMasks={coreBucket.debug.revealHiddenMasksInDebug}
+          onOpenAccountProfile={(account) => {
+            setCharacterCircleOpen(false);
+            setViewingAccountId(account.id);
+          }}
+          onDataChanged={() => syncV2BucketsFromStorage(ownerUserId)}
+          onClose={() => setCharacterCircleOpen(false)}
+          onNotice={onNotice}
+        />
+      ) : null}
+
+      {viewingAccount ? (
+        <XhsAccountProfileSheet
+          ownerUserId={ownerUserId}
+          account={viewingAccount}
+          characters={characters}
+          isFollowing={isFollowingXhsAccountProfile(viewingAccount)}
+          isOwnAccount={viewingAccount.kind === "user_main" || viewingAccount.kind === "user_alt"}
+          debugRevealMasks={coreBucket.debug.revealHiddenMasksInDebug}
+          regenerating={Boolean(regeneratingCharId && viewingAccount.linkedCharacterId === regeneratingCharId)}
+          onToggleFollow={handleToggleFollowXhsAccount}
+          onOpenNote={(noteId) => openNote(noteId)}
+          onRegenerateCharacter={(charId) => void handleRegenerateCharacterAccount(charId)}
+          onAccountUpdated={() => syncV2BucketsFromStorage(ownerUserId)}
+          onClose={() => setViewingAccountId(null)}
+          onNotice={onNotice}
+        />
       ) : null}
     </section>
   );

@@ -1,0 +1,279 @@
+import type {
+  XiaohongshuNote,
+  XiaohongshuNotification,
+  XiaohongshuSettings,
+  XiaohongshuSocialGraph,
+  XiaohongshuUserInteractions,
+} from "./xiaohongshu-types";
+
+export const XHS_V2_DEFAULT_AVATARS = [
+  "/xiaohongshu/avatars/default-01.png",
+  "/xiaohongshu/avatars/default-02.png",
+  "/xiaohongshu/avatars/default-03.png",
+  "/xiaohongshu/avatars/default-04.png",
+  "/xiaohongshu/avatars/default-05.png",
+  "/xiaohongshu/avatars/default-06.png",
+] as const;
+
+export type XhsWorldviewMode = "default" | "custom";
+
+export type XhsCustomWorldview = {
+  name: string;
+  keywords: string[];
+  eraAndSetting: string;
+  platformCulture: string;
+  npcArchetypes: string;
+  tabooOrRules?: string;
+  generatedBy: "manual" | "ai";
+  updatedAt: string;
+};
+
+export type XhsSavedWorldview = {
+  id: string;
+  name: string;
+  customWorld: XhsCustomWorldview;
+};
+
+export type XhsWorldviewConfig = {
+  mode: XhsWorldviewMode;
+  activeSavedId?: string;
+  customWorld: XhsCustomWorldview;
+  savedWorlds: XhsSavedWorldview[];
+};
+
+export const DEFAULT_XHS_CUSTOM_WORLDVIEW: XhsCustomWorldview = {
+  name: "未命名专属世界观",
+  keywords: [],
+  eraAndSetting: "与当下相近的都市日常背景，城市节奏鲜活，各行业与圈层交织。",
+  platformCulture: "碎片化分享、探店吐槽、行业吃瓜、情感树洞与热梗传播。",
+  npcArchetypes: "打工人、学生党、自由职业者、领域博主、热心路人、吃瓜网友与毒舌杠精。",
+  tabooOrRules: "保持真实互联网社区口吻，不打破次元壁。",
+  generatedBy: "manual",
+  updatedAt: "",
+};
+
+export const DEFAULT_XHS_WORLDVIEW_CONFIG: XhsWorldviewConfig = {
+  mode: "default",
+  customWorld: { ...DEFAULT_XHS_CUSTOM_WORLDVIEW },
+  savedWorlds: [],
+};
+
+export type XhsAccountKind =
+  | "user_main"
+  | "user_alt"
+  | "character_main"
+  | "character_alt"
+  | "npc";
+
+/**
+ * 角色自主身份策略：
+ * - public_only: 只开公开大号
+ * - public_and_hidden_alt: 有公开大号 + 私下另养隐藏马甲小号
+ * - hidden_mask_only: 不公开大号，仅以隐藏马甲冲浪
+ */
+export type XhsCharacterIdentityStrategy =
+  | "public_only"
+  | "public_and_hidden_alt"
+  | "hidden_mask_only";
+
+export type XhsIdentityMask = {
+  isHidden: boolean;
+  /** 内部一致性原因，前端正常态严禁展示 */
+  maskReason?: string;
+  exposedToUser: boolean;
+  exposedAt?: string;
+  exposedClue?: string;
+};
+
+export type XhsAccountProfile = {
+  id: string;
+  /** 全站唯一可精确搜索的小红书号 */
+  xhsId: string;
+  kind: XhsAccountKind;
+  ownerUserId: string;
+  /** 仅 character_main / character_alt 绑定真实角色卡 ID */
+  linkedCharacterId?: string;
+  nickname: string;
+  avatar: string;
+  coverImageAssetId?: string;
+  bio: string;
+  gender: string;
+  ipLocation: string;
+  verifiedTitle?: string;
+  tags: string[];
+  followerCount: number;
+  followingCount: number;
+  likedAndSavedCount: number;
+  /** 观众财富等级 Lv.1 ~ Lv.60 */
+  wealthLevel: number;
+  identityMask?: XhsIdentityMask;
+  generationState: "manual" | "generated" | "pending";
+  generatedWorldviewHash?: string;
+  identityStrategy?: XhsCharacterIdentityStrategy;
+  syncedFromChatIdentity?: boolean;
+  hasAltAccount?: boolean;
+  altAccountIds?: string[];
+  createdAt: string;
+  updatedAt: string;
+};
+
+export type XhsCharacterRosterEntry = {
+  characterId: string;
+  generated: boolean;
+  generatedAt?: string;
+  strategy?: XhsCharacterIdentityStrategy;
+  /** 方案 A 公开入口可见账号：公开大号，或已掉马账号；纯隐身未掉马时为 null */
+  publicAccount: XhsAccountProfile | null;
+  /** 仍处于隐身态的隐藏马甲列表（仅调试开关开启或内部逻辑使用，常规 UI 严禁剧透） */
+  hiddenAccounts: XhsAccountProfile[];
+  /** 已掉马翻转的马甲小号 */
+  exposedAltAccounts: XhsAccountProfile[];
+};
+
+export type XhsSearchAccountHit = {
+  account: XhsAccountProfile;
+  matchedBy: "xhsId_exact" | "xhsId_partial" | "nickname" | "tag";
+};
+
+export type XhsTextVideoScene = {
+  id: string;
+  atSec: number;
+  visualDesc: string;
+  subtitle: string;
+  stickerNote?: string;
+};
+
+export type XhsTextVideoScript = {
+  durationSec: number;
+  bgmTitle: string;
+  aspectMood: string;
+  scenes: XhsTextVideoScene[];
+};
+
+export type XhsNoteV2 = XiaohongshuNote & {
+  authorAccountId?: string;
+  authorXhsId?: string;
+  /** 仅用于隐藏马甲发帖后的内部事件归属，前端常规视图严禁透底 */
+  hiddenCharacterId?: string;
+  videoScript?: XhsTextVideoScript;
+};
+
+export type XhsHotTrend = {
+  id: string;
+  rank: number;
+  keyword: string;
+  badge?: "爆" | "热" | "新" | "沸";
+  heatValue: number;
+  category: "world" | "character" | "user_viral" | "live_clip" | "internet_meme";
+  summary: string;
+  relatedAccountIds?: string[];
+  relatedNoteIds: string[];
+  updatedAt: string;
+};
+
+export type XhsDmMessageV2 = {
+  id: string;
+  senderAccountId: string;
+  text: string;
+  cardType?: "text" | "note_share" | "live_invite" | "fan_group_invite";
+  cardRefId?: string;
+  createdAt: string;
+  read: boolean;
+};
+
+export type XhsDmThreadV2 = {
+  id: string;
+  ownerAccountId: string;
+  peerAccountId: string;
+  peerHasReplied: boolean;
+  userSentBeforeReplyCount: number;
+  messages: XhsDmMessageV2[];
+  unreadCount: number;
+  updatedAt: string;
+};
+
+export type XhsFanGroupV2 = {
+  id: string;
+  ownerAccountId: string;
+  name: string;
+  announcement: string;
+  avatar: string;
+  joinRule: "open" | "follow_required" | "wealth_level_min";
+  minWealthLevel?: number;
+  memberAccountIds: string[];
+  messages: Array<{
+    id: string;
+    senderAccountId: string;
+    senderName: string;
+    text: string;
+    createdAt: string;
+  }>;
+  joined: boolean;
+  updatedAt: string;
+};
+
+export type XhsLiveRoomRecord = Record<string, unknown>;
+
+export type XhsEconomyLedgerItem = {
+  id: string;
+  kind: "recharge" | "gift_out" | "gift_in" | "withdraw";
+  coins: number;
+  cnyAmount?: number;
+  channel?: "wallet" | "bank_card";
+  note: string;
+  createdAt: string;
+};
+
+export type XhsCoreBucket = {
+  version: 2;
+  ownerUserId: string;
+  registered: boolean;
+  activeUserAccountId: string | null;
+  userAccountIds: string[];
+  worldview: XhsWorldviewConfig;
+  settings: XiaohongshuSettings;
+  debug: {
+    revealHiddenMasksInDebug: boolean;
+  };
+  migratedFromLegacyV1?: boolean;
+  updatedAt: string;
+};
+
+export type XhsAccountsBucket = {
+  accounts: Record<string, XhsAccountProfile>;
+  xhsIdIndex: Record<string, string>;
+  characterAccountIds: Record<string, string[]>;
+  characterGeneratedAt: Record<string, string>;
+  updatedAt: string;
+};
+
+export type XhsContentBucket = {
+  notes: XhsNoteV2[];
+  feedHiddenNoteIds: string[];
+  notifications: XiaohongshuNotification[];
+  userInteractions: XiaohongshuUserInteractions;
+  hotTrends: XhsHotTrend[];
+  updatedAt: string;
+};
+
+export type XhsSocialBucket = {
+  socialGraph: XiaohongshuSocialGraph;
+  dmThreads: XhsDmThreadV2[];
+  fanGroups: XhsFanGroupV2[];
+  updatedAt: string;
+};
+
+export type XhsLiveBucket = {
+  activeRoomId: string | null;
+  rooms: XhsLiveRoomRecord[];
+  updatedAt: string;
+};
+
+export type XhsEconomyBucket = {
+  coins: number;
+  withdrawableBeans: number;
+  totalSpentCoins: number;
+  wealthLevel: number;
+  ledger: XhsEconomyLedgerItem[];
+  updatedAt: string;
+};

@@ -857,13 +857,30 @@ function* assembleNativeTimeline(
         }
     }
 
-    // ── Xiaohongshu projections ──
+    // ── Xiaohongshu projections (严格按多用户隔离闸门过滤) ──
     if (isSourceAllowed("xiaohongshu")) {
         const xiaohongshuEntries = loadXiaohongshuProjectionEntries(characterId, {
             afterTimestamp: options?.afterTimestamp,
         });
         for (const xiaohongshuEntry of xiaohongshuEntries) {
             if (++processedMessages % 500 === 0) yield;
+            if (hasUserIsolationFilter && xiaohongshuEntry.ownerUserId) {
+                const guard = filterPromptCandidatesByOwnership([{
+                    id: xiaohongshuEntry.id,
+                    kind: "memory_entry",
+                    payload: xiaohongshuEntry.id,
+                    characterId,
+                    ownerUserIds: [xiaohongshuEntry.ownerUserId],
+                    participantIds: xiaohongshuEntry.participantIds,
+                    summaryLabel: "xiaohongshu_projection",
+                }], {
+                    characterId,
+                    targetUserId: targetUserEntity,
+                    allowedUserIds: allowedUserEntities,
+                    sourceLabel: `short_term:xiaohongshu:${options?.appId || "timeline"}`,
+                });
+                if (guard.allowed.length === 0) continue;
+            }
             entries.push({
                 id: xiaohongshuEntry.id,
                 sourceApp: "xiaohongshu",
@@ -876,6 +893,8 @@ function* assembleNativeTimeline(
                     timeAware,
                     timestampOptions,
                 }),
+                ...(xiaohongshuEntry.ownerUserId ? { ownerUserId: xiaohongshuEntry.ownerUserId } : {}),
+                ...(xiaohongshuEntry.participantIds ? { participantIds: xiaohongshuEntry.participantIds } : {}),
             });
         }
     }

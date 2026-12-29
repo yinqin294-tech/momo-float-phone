@@ -1,5 +1,16 @@
-import { kvGet, kvSet, registerKvMigration } from "./kv-db";
+import { registerKvMigration } from "./kv-db";
 import { resolveUserIdentity } from "./settings-storage";
+import {
+  getActiveXhsUserAccount,
+  loadXhsContentBucket,
+  loadXhsCoreBucket,
+  loadXhsSocialBucket,
+  resolveCurrentXhsOwnerUserId,
+  saveXhsContentBucket,
+  saveXhsCoreBucket,
+  saveXhsSocialBucket,
+  updateXhsUserAccountProfile,
+} from "./xiaohongshu-v2-storage";
 import {
   DEFAULT_XIAOHONGSHU_PROFILE,
   DEFAULT_XIAOHONGSHU_SETTINGS,
@@ -338,56 +349,112 @@ export function createDefaultXiaohongshuState(): XiaohongshuState {
   };
 }
 
-export function loadXiaohongshuState(): XiaohongshuState {
+export function loadXiaohongshuState(ownerUserId?: string): XiaohongshuState {
   if (typeof window === "undefined") return createDefaultXiaohongshuState();
   try {
-    const raw = kvGet(XHS_STATE_KEY);
-    if (!raw) return createDefaultXiaohongshuState();
-    const parsed = JSON.parse(raw) as Record<string, unknown>;
-    const notes = Array.isArray(parsed.notes)
-      ? parsed.notes.map(normalizeXiaohongshuNote).filter((note): note is XiaohongshuNote => Boolean(note))
-      : [];
+    const uid = ownerUserId || resolveCurrentXhsOwnerUserId();
+    const core = loadXhsCoreBucket(uid);
+    const content = loadXhsContentBucket(uid);
+    const social = loadXhsSocialBucket(uid);
+    const activeAccount = getActiveXhsUserAccount(uid);
+
+    const notes = content.notes
+      .map((note) => {
+        const normalized = normalizeXiaohongshuNote(note);
+        if (!normalized) return null;
+        return {
+          ...normalized,
+          ...(note.authorAccountId ? { authorAccountId: note.authorAccountId } : {}),
+          ...(note.authorXhsId ? { authorXhsId: note.authorXhsId } : {}),
+          ...(note.hiddenCharacterId ? { hiddenCharacterId: note.hiddenCharacterId } : {}),
+          ...(note.videoScript ? { videoScript: note.videoScript } : {}),
+        };
+      })
+      .filter((note): note is XiaohongshuNote => Boolean(note));
+
     const noteSourceById = new Map(notes.map(note => [note.id, note.source]));
-    const notifications = Array.isArray(parsed.notifications)
-      ? parsed.notifications
-        .map(normalizeNotification)
-        .filter((notice): notice is XiaohongshuNotification => Boolean(notice))
-        .filter((notice) => {
-          if (!notice.noteId) return true;
-          const source = noteSourceById.get(notice.noteId);
-          return !source || source === "user";
-        })
-      : [];
-    const rawInteractions = parsed.userInteractions ?? parsed.user_interactions;
-    const userInteractions = normalizeXiaohongshuUserInteractions(rawInteractions);
-    if (!rawInteractions) {
-      userInteractions.likedNoteIds = notes.filter(note => note.liked).map(note => note.id);
-      userInteractions.savedNoteIds = notes.filter(note => note.saved).map(note => note.id);
-      userInteractions.commentedNoteIds = notes.filter(note => note.comments.some(comment => comment.authorType === "user")).map(note => note.id);
-    }
+    const notifications = content.notifications
+      .map(normalizeNotification)
+      .filter((notice): notice is XiaohongshuNotification => Boolean(notice))
+      .filter((notice) => {
+        if (!notice.noteId) return true;
+        const source = noteSourceById.get(notice.noteId);
+        return !source || source === "user";
+      });
+
+    const userInteractions = normalizeXiaohongshuUserInteractions(content.userInteractions);
+    const socialGraph = normalizeXiaohongshuSocialGraph(social.socialGraph);
+    const profile: XiaohongshuUserProfile = activeAccount
+      ? {
+          nickname: activeAccount.nickname,
+          handle: activeAccount.xhsId,
+          ipLocation: activeAccount.ipLocation,
+          signature: activeAccount.bio,
+          gender: activeAccount.gender || "♀",
+          followingCount: socialGraph.following.length,
+          followerCount: socialGraph.followers.length,
+          likedAndSavedCount: notes
+            .filter(note => note.source === "user")
+            .reduce((sum, note) => sum + note.likeCount + note.saveCount, 0),
+          coverImageAssetId: activeAccount.coverImageAssetId,
+        }
+      : getDefaultXiaohongshuProfile();
+
     return {
-      profile: normalizeXiaohongshuProfile(parsed.profile),
-      settings: normalizeXiaohongshuSettings(parsed.settings),
+      profile,
+      settings: normalizeXiaohongshuSettings(core.settings),
       notes,
-      feedHiddenNoteIds: normalizeIdList(parsed.feedHiddenNoteIds ?? parsed.feed_hidden_note_ids),
+      feedHiddenNoteIds: normalizeIdList(content.feedHiddenNoteIds),
       notifications,
       userInteractions,
-      socialGraph: normalizeXiaohongshuSocialGraph(parsed.socialGraph ?? parsed.social_graph),
-      updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : new Date().toISOString(),
+      socialGraph,
+      updatedAt: content.updatedAt || core.updatedAt || new Date().toISOString(),
     };
   } catch {
     return createDefaultXiaohongshuState();
   }
 }
 
-export function saveXiaohongshuState(state: XiaohongshuState): XiaohongshuState {
+export function saveXiaohongshuState(state: XiaohongshuState, ownerUserId?: string): XiaohongshuState {
   const next = { ...state, updatedAt: new Date().toISOString() };
-  kvSet(XHS_STATE_KEY, JSON.stringify(next));
+  if (typeof window === "undefined") return next;
+  const uid = ownerUserId || resolveCurrentXhsOwnerUserId();
+  const core = loadXhsCoreBucket(uid);
+  const content = loadXhsContentBucket(uid);
+  const social = loadXhsSocialBucket(uid);
+
+  saveXhsCoreBucket(uid, {
+    ...core,
+    settings: normalizeXiaohongshuSettings(next.settings),
+  });
+  saveXhsContentBucket(uid, {
+    ...content,
+    notes: next.notes,
+    feedHiddenNoteIds: next.feedHiddenNoteIds,
+    notifications: next.notifications,
+    userInteractions: next.userInteractions,
+  });
+  saveXhsSocialBucket(uid, {
+    ...social,
+    socialGraph: next.socialGraph,
+  });
+
+  if (core.activeUserAccountId) {
+    updateXhsUserAccountProfile(uid, core.activeUserAccountId, {
+      nickname: next.profile.nickname,
+      xhsId: next.profile.handle,
+      ipLocation: next.profile.ipLocation,
+      bio: next.profile.signature,
+      gender: next.profile.gender,
+      coverImageAssetId: next.profile.coverImageAssetId,
+    });
+  }
   return next;
 }
 
 export function createUserXiaohongshuNote(input: XiaohongshuUserPostInput, profile: XiaohongshuUserProfile): XiaohongshuNote {
   const now = new Date().toISOString();
+  const activeAccount = typeof window !== "undefined" ? getActiveXhsUserAccount() : null;
   const imageAssetIds = (input.images && input.images.length > 0)
     ? input.images.map(img => img.assetId).filter((id): id is string => Boolean(id))
     : (input.image?.assetId ? [input.image.assetId] : undefined);
@@ -396,8 +463,9 @@ export function createUserXiaohongshuNote(input: XiaohongshuUserPostInput, profi
     id: makeId("xhs_user_note"),
     type: "post",
     source: "user",
-    authorId: "user",
-    authorName: profile.nickname || "我",
+    authorId: activeAccount?.id || "user",
+    ...(activeAccount ? { authorAccountId: activeAccount.id, authorXhsId: activeAccount.xhsId } : {}),
+    authorName: activeAccount?.nickname || profile.nickname || "我",
     title: cleanText(input.title, 80) || cleanMultiline(input.body, 120).slice(0, 24) || "新的笔记",
     body: cleanMultiline(input.body, 3000),
     coverIcon: (imageAssetIds && imageAssetIds.length > 0) || input.image?.assetId ? "▧" : "✎",

@@ -13,6 +13,7 @@ import {
   loadBindingConfig,
   loadPresets,
   loadRegexes,
+  loadUserIdentities,
   loadWorldBooks,
   resolveBinding,
   resolveUserIdentity,
@@ -47,7 +48,15 @@ import {
   type XiaohongshuNoteType,
   type XiaohongshuSettings,
 } from "./xiaohongshu-types";
+import { getActiveChatActor } from "./chat-scope-storage";
+import { makeUserEntityId } from "./entity-id";
 import { resolveCharacterXiaohongshuDisplayName } from "./xiaohongshu-character-profile";
+import { formatXhsWorldviewContext } from "./xiaohongshu-v2-engine";
+import {
+  collectAllXhsAccountDisplayNames,
+  loadXhsCoreBucket,
+  resolveCurrentXhsOwnerUserId,
+} from "./xiaohongshu-v2-storage";
 
 type ParsedBlock = {
   title: string;
@@ -102,6 +111,14 @@ function collectXiaohongshuReservedNames(context: XiaohongshuNpcMacroContext = {
     add(resolveCharacterXiaohongshuDisplayName(character));
   });
 
+  if (typeof window !== "undefined") {
+    try {
+      collectAllXhsAccountDisplayNames().forEach(add);
+    } catch {
+      // ignore if v2 storage not hydrated yet
+    }
+  }
+
   add(resolveUserIdentity()?.name);
   add(resolveUserIdentity(undefined, "xiaohongshu")?.name);
   add(context.userName);
@@ -137,7 +154,16 @@ function buildXiaohongshuNpcPrompt(
   const guardTemplate = (settings.npcIdentityGuardPrompt ?? "").trim() || DEFAULT_XIAOHONGSHU_NPC_IDENTITY_GUARD_PROMPT;
   const guard = expandXiaohongshuNpcMacros(guardTemplate, context).trim();
   const body = expandXiaohongshuNpcMacros(prompt, context).trim();
-  return [guard, body].filter(Boolean).join("\n\n");
+  let worldviewBlock = "";
+  if (typeof window !== "undefined") {
+    try {
+      const core = loadXhsCoreBucket();
+      worldviewBlock = formatXhsWorldviewContext(core.worldview);
+    } catch {
+      worldviewBlock = "";
+    }
+  }
+  return [worldviewBlock, guard, body].filter(Boolean).join("\n\n");
 }
 
 // 解析层剪枝：保留名单守卫只是提示词约束，模型不听话时仍会产出冒用
@@ -1078,13 +1104,25 @@ async function resolveCharacterAssemblerInput(
   const regexes = (activeSlot.regexIds || [])
     .map(id => loadRegexes().find(regex => regex.id === id))
     .filter(Boolean) as RegexConfig[];
-  const userIdentity = resolveUserIdentity(characterId, "chat");
-  const prepared = prepareShortTermContext(characterId, "xiaohongshu");
+  const ownerUserId = resolveCurrentXhsOwnerUserId();
+  const core = loadXhsCoreBucket(ownerUserId);
+  const worldviewBlock = formatXhsWorldviewContext(core.worldview);
+  const userIdentity =
+    loadUserIdentities().find(item => item.id === ownerUserId)
+    ?? getActiveChatActor().ownerIdentity
+    ?? resolveUserIdentity(characterId, "chat");
+  const targetUserEntityId = userIdentity?.id ? makeUserEntityId(userIdentity.id) : null;
+  const prepared = prepareShortTermContext(characterId, "xiaohongshu", {
+    targetUserId: targetUserEntityId,
+    allowedUserIds: targetUserEntityId ? [targetUserEntityId] : undefined,
+  });
+  const wbActivationContext = [prepared.wbActivationContext, worldviewBlock].filter(Boolean).join("\n\n");
   const memConfig = loadMemoryConfig();
   const [memories, coreMemories] = await Promise.all([
-    retrieveMemoriesForPrompt(characterId, prepared.wbActivationContext, memConfig).catch(() => []),
+    retrieveMemoriesForPrompt(characterId, wbActivationContext, memConfig).catch(() => []),
     retrieveCoreMemoriesForPrompt(characterId, memConfig).catch(() => []),
   ]);
+  const prependWorldview = (text?: string) => (text ? [worldviewBlock, text].filter(Boolean).join("\n\n") : "");
   const input: AssemblerInput = {
     character,
     history: [],
@@ -1092,18 +1130,20 @@ async function resolveCharacterAssemblerInput(
     worldBooks,
     regexes,
     userIdentity,
+    targetUserId: targetUserEntityId,
+    allowedUserIds: targetUserEntityId ? [targetUserEntityId] : undefined,
     appId: "xiaohongshu",
     appTags,
     longTermMemories: formatLongTermMemories(memories),
     coreMemories: formatCoreMemories(coreMemories),
-    worldBookActivationContext: prepared.wbActivationContext,
+    worldBookActivationContext: wbActivationContext,
     recentBlocks: prepared.recentBlocks,
     unifiedRecentItems: prepared.unifiedRecentItems,
     xiaohongshuBilingualInstruction: buildXiaohongshuBilingualInstruction(settings),
-    xiaohongshuFeedContext: context.feedContext ?? "",
-    xiaohongshuUserPostContext: context.userPostContext ?? "",
-    xiaohongshuCommentContext: context.commentContext ?? "",
-    xiaohongshuMentionContext: context.mentionContext ?? "",
+    xiaohongshuFeedContext: prependWorldview(context.feedContext),
+    xiaohongshuUserPostContext: prependWorldview(context.userPostContext),
+    xiaohongshuCommentContext: prependWorldview(context.commentContext),
+    xiaohongshuMentionContext: prependWorldview(context.mentionContext),
   };
   return { character, apiConfig, preset, regexes, input };
 }

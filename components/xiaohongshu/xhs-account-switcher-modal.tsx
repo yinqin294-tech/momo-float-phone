@@ -1,0 +1,229 @@
+"use client";
+
+import { useMemo, useState } from "react";
+import { Check, Plus, Trash2 } from "lucide-react";
+import {
+  createXhsUserAltAccount,
+  deleteXhsUserAltAccount,
+  isValidXhsId,
+  loadXhsAccountsBucket,
+  normalizeXhsIdInput,
+  switchActiveXhsUserAccount,
+} from "@/lib/xiaohongshu-v2-storage";
+import { XHS_V2_DEFAULT_AVATARS, type XhsAccountProfile } from "@/lib/xiaohongshu-v2-types";
+
+type XhsAccountSwitcherModalProps = {
+  ownerUserId: string;
+  userAccounts: XhsAccountProfile[];
+  activeAccountId: string | null;
+  onUpdated: () => void;
+  onClose: () => void;
+  onNotice?: (message: string) => void;
+};
+
+export function XhsAccountSwitcherModal({
+  ownerUserId,
+  userAccounts,
+  activeAccountId,
+  onUpdated,
+  onClose,
+  onNotice,
+}: XhsAccountSwitcherModalProps) {
+  const [creating, setCreating] = useState(false);
+  const [nickname, setNickname] = useState("");
+  const [xhsIdInput, setXhsIdInput] = useState("");
+  const [bio, setBio] = useState("");
+  const [ipLocation, setIpLocation] = useState("上海");
+  const [gender, setGender] = useState("♀");
+  const [avatar, setAvatar] = useState<string>(XHS_V2_DEFAULT_AVATARS[1]);
+  const [errMsg, setErrMsg] = useState("");
+
+  const xhsIdHint = useMemo(() => {
+    const trimmed = xhsIdInput.trim();
+    if (!trimmed) return { ok: true, text: "留空自动生成全站唯一小红书号" };
+    const normalized = normalizeXhsIdInput(trimmed);
+    if (!isValidXhsId(normalized)) return { ok: false, text: "需为 4~24 位字母、数字或下划线" };
+    const bucket = loadXhsAccountsBucket(ownerUserId);
+    if (bucket.xhsIdIndex[normalized.toLowerCase()]) {
+      return { ok: false, text: `「${normalized}」已被占用` };
+    }
+    return { ok: true, text: `可用：${normalized}` };
+  }, [ownerUserId, xhsIdInput]);
+
+  function handleSwitch(account: XhsAccountProfile) {
+    if (account.id === activeAccountId) {
+      onClose();
+      return;
+    }
+    switchActiveXhsUserAccount(ownerUserId, account.id);
+    onUpdated();
+    onNotice?.(`已切换至「${account.nickname}」`);
+    onClose();
+  }
+
+  function handleCreateAlt() {
+    const cleanNick = nickname.trim();
+    if (!cleanNick) {
+      setErrMsg("请填写小号昵称");
+      return;
+    }
+    if (!xhsIdHint.ok) {
+      setErrMsg(xhsIdHint.text);
+      return;
+    }
+    setErrMsg("");
+    const { account } = createXhsUserAltAccount(ownerUserId, {
+      nickname: cleanNick,
+      xhsId: xhsIdInput.trim() ? normalizeXhsIdInput(xhsIdInput) : undefined,
+      avatar,
+      bio: bio.trim() || "小号随便发点日常。",
+      gender,
+      ipLocation: ipLocation.trim() || "未知",
+      switchImmediately: true,
+    });
+    onUpdated();
+    onNotice?.(`已创建并切换到小号「${account.nickname}」（小红书号：${account.xhsId}）`);
+    onClose();
+  }
+
+  function handleDeleteAlt(account: XhsAccountProfile) {
+    const res = deleteXhsUserAltAccount(ownerUserId, account.id);
+    if (!res.ok) {
+      onNotice?.(res.error || "删除小号失败");
+      return;
+    }
+    onUpdated();
+    onNotice?.(`已注销小号「${account.nickname}」`);
+  }
+
+  return (
+    <div className="xhs-modal-backdrop" onClick={onClose}>
+      <section
+        className="xhs-profile-edit-sheet xhs-v2-sheet"
+        onClick={event => event.stopPropagation()}
+        role="dialog"
+        aria-modal="true"
+        aria-label="切换账号与管理小号"
+      >
+        <header className="xhs-profile-edit-header">
+          <strong>切换账号 / 小号管理</strong>
+          <button type="button" className="xhs-sheet-close-btn" onClick={onClose} aria-label="关闭">×</button>
+        </header>
+
+        <div className="xhs-profile-edit-body">
+          <div className="xhs-v2-account-list">
+            {userAccounts.map((acc) => {
+              const isActive = acc.id === activeAccountId;
+              return (
+                <div key={acc.id} className={`xhs-v2-account-row ${isActive ? "is-active" : ""}`}>
+                  <button
+                    type="button"
+                    className="xhs-v2-account-pick"
+                    onClick={() => handleSwitch(acc)}
+                  >
+                    <img src={acc.avatar} alt="" className="xhs-v2-account-avatar" />
+                    <div className="xhs-v2-account-meta">
+                      <div>
+                        <strong>{acc.nickname}</strong>
+                        <span className="xhs-v2-kind-pill">
+                          {acc.kind === "user_main" ? "主号" : "小号"}
+                        </span>
+                      </div>
+                      <em>小红书号：{acc.xhsId} · IP {acc.ipLocation}</em>
+                    </div>
+                    {isActive ? <Check size={16} className="xhs-v2-active-check" /> : null}
+                  </button>
+                  {acc.kind === "user_alt" ? (
+                    <button
+                      type="button"
+                      className="xhs-v2-saved-del"
+                      onClick={() => handleDeleteAlt(acc)}
+                      aria-label="删除小号"
+                    >
+                      <Trash2 size={14} />
+                    </button>
+                  ) : null}
+                </div>
+              );
+            })}
+          </div>
+
+          {!creating ? (
+            <button
+              type="button"
+              className="xhs-v2-ghost-btn"
+              onClick={() => setCreating(true)}
+            >
+              <Plus size={15} />
+              创建一个新的小红书小号
+            </button>
+          ) : (
+            <div className="xhs-v2-ai-box">
+              <span className="xhs-profile-edit-section-title">NEW ALT <em>新建小号</em></span>
+              <div className="xhs-onboarding-avatar-presets">
+                <div>
+                  {XHS_V2_DEFAULT_AVATARS.map((src) => (
+                    <button
+                      key={src}
+                      type="button"
+                      className={avatar === src ? "is-selected" : ""}
+                      onClick={() => setAvatar(src)}
+                    >
+                      <img src={src} alt="" />
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <input
+                className="xhs-profile-edit-pill"
+                value={nickname}
+                onChange={e => setNickname(e.target.value)}
+                placeholder="小号昵称（如：momo_熬夜冠军）"
+                maxLength={40}
+              />
+              <input
+                className="xhs-profile-edit-pill"
+                value={xhsIdInput}
+                onChange={e => setXhsIdInput(e.target.value)}
+                placeholder="自定义小红书号（留空自动分配）"
+                maxLength={24}
+              />
+              <em className={`xhs-id-hint ${xhsIdHint.ok ? "is-auto" : "is-invalid"}`}>
+                {xhsIdHint.text}
+              </em>
+              <div className="xhs-profile-edit-row-2">
+                <div className="xhs-profile-edit-gender">
+                  <button type="button" className={gender === "♀" ? "is-active" : ""} onClick={() => setGender("♀")}>♀</button>
+                  <button type="button" className={gender === "♂" ? "is-active" : ""} onClick={() => setGender("♂")}>♂</button>
+                </div>
+                <input
+                  className="xhs-profile-edit-pill"
+                  value={ipLocation}
+                  onChange={e => setIpLocation(e.target.value)}
+                  placeholder="IP属地"
+                  maxLength={24}
+                />
+              </div>
+              <input
+                className="xhs-profile-edit-pill"
+                value={bio}
+                onChange={e => setBio(e.target.value)}
+                placeholder="小号签名（可选）"
+                maxLength={160}
+              />
+              {errMsg ? <div className="xhs-onboarding-error">{errMsg}</div> : null}
+              <div className="xhs-v2-inline-actions">
+                <button type="button" className="xhs-profile-edit-footer-cancel" onClick={() => setCreating(false)}>
+                  取消
+                </button>
+                <button type="button" className="xhs-profile-edit-footer-save" onClick={handleCreateAlt}>
+                  创建并切换
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      </section>
+    </div>
+  );
+}

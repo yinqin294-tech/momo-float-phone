@@ -1,3 +1,5 @@
+import { getActiveUserEntityId } from "./chat-scope-storage";
+import { dedupeEntityIds, makeCharEntityId, makeUserEntityId } from "./entity-id";
 import { kvGet, kvKeysWithPrefix, kvRemove, kvSet, registerDynamicPrefix } from "./kv-db";
 import { formatChatTimestamp } from "./llm-prompt-assembler";
 import { preserveXiaohongshuEventsToShortTermMemory } from "./short-term-memory-preserve";
@@ -14,7 +16,25 @@ export type XiaohongshuProjectionEntry = {
   content: string;
   noteId?: string;
   commentId?: string;
+  /** 严格多用户隔离字段：绑定 "user:<id>" */
+  ownerUserId?: string;
+  /** 全部参与方规范实体 ID（如 ["char:c1", "user:u1"]） */
+  participantIds?: string[];
 };
+
+function resolveOwnershipForXhsMemory(characterId: string, explicitOwnerUserId?: string): {
+  ownerUserId?: string;
+  participantIds: string[];
+} {
+  const ownerEntity = explicitOwnerUserId
+    ? makeUserEntityId(explicitOwnerUserId)
+    : (typeof window !== "undefined" ? getActiveUserEntityId() || undefined : undefined);
+  const participantIds = dedupeEntityIds([makeCharEntityId(characterId), ownerEntity]);
+  return {
+    ...(ownerEntity ? { ownerUserId: ownerEntity } : {}),
+    participantIds,
+  };
+}
 
 type RecordXiaohongshuPostEventInput = {
   characterId: string;
@@ -140,6 +160,7 @@ export function recordXiaohongshuPostEvent(input: RecordXiaohongshuPostEventInpu
     id: `xiaohongshu_post_${input.note.id}`,
     noteId: input.note.id,
     timestamp,
+    ...resolveOwnershipForXhsMemory(input.characterId),
     content: `[小红书 ${time}] ${characterName}在小红书发布了一篇笔记，标题：“${title}”。正文：“${body}”。图片：“${image}”。`,
   });
 }
@@ -158,6 +179,7 @@ export function recordXiaohongshuCommentEvent(input: RecordXiaohongshuCommentEve
     noteId: input.note.id,
     commentId: input.comment.id,
     timestamp,
+    ...resolveOwnershipForXhsMemory(input.characterId),
     content: `[小红书 ${time}] ${characterName}在小红书评论了${authorLabel}的笔记《${title}》，评论：“${body}”。点赞：${input.liked ? "是" : "否"}，收藏：${input.saved ? "是" : "否"}。`,
   });
 }
@@ -179,6 +201,7 @@ export function recordXiaohongshuReplyEvent(input: RecordXiaohongshuReplyEventIn
     noteId: input.note.id,
     commentId: input.comment.id,
     timestamp,
+    ...resolveOwnershipForXhsMemory(input.characterId),
     content: `[小红书 ${time}] ${characterName}在小红书回复了${targetLabel}在笔记《${title}》下的评论${targetBody ? `，${targetLabel}评论：“${targetBody}”` : ""}，回复：“${body}”。`,
   });
 }
@@ -192,7 +215,30 @@ export function recordXiaohongshuFollowUserEvent(input: RecordXiaohongshuFollowU
   upsertEvent(input.characterId, {
     id: "xiaohongshu_follow_user",
     timestamp,
+    ...resolveOwnershipForXhsMemory(input.characterId),
     content: `[小红书 ${time}] ${characterName}关注了“${userDisplayName}”（用户的小红书账号）。`,
+  });
+}
+
+export function recordXiaohongshuMaskExposedEvent(input: {
+  characterId: string;
+  characterName: string;
+  maskNickname: string;
+  clue?: string;
+  ownerUserId?: string;
+  timestamp?: string;
+}): void {
+  const timestamp = input.timestamp || new Date().toISOString();
+  const time = formatChatTimestamp(timestamp);
+  const characterName = cleanEventText(input.characterName, 80) || "角色";
+  const maskName = cleanEventText(input.maskNickname, 60) || "小号";
+  const clue = cleanEventText(input.clue, 180);
+
+  upsertEvent(input.characterId, {
+    id: `xiaohongshu_mask_exposed_${Date.now()}`,
+    timestamp,
+    ...resolveOwnershipForXhsMemory(input.characterId, input.ownerUserId),
+    content: `[小红书 ${time}] ${characterName}在小红书披着马甲“${maskName}”冲浪的身份已经被用户识破掉马${clue ? `（经过：${clue}）` : ""}。`,
   });
 }
 
