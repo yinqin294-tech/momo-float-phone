@@ -135,6 +135,20 @@ export type XhsSearchAccountHit = {
   matchedBy: "xhsId_exact" | "xhsId_partial" | "nickname" | "tag";
 };
 
+export type XhsSearchTopicHit = {
+  tag: string;
+  noteCount: number;
+  totalLikes: number;
+  trend?: XhsHotTrend;
+};
+
+export type XhsComprehensiveSearchResult = {
+  query: string;
+  accounts: XhsSearchAccountHit[];
+  notes: XhsNoteV2[];
+  topics: XhsSearchTopicHit[];
+};
+
 export type XhsTextVideoScene = {
   id: string;
   atSec: number;
@@ -253,6 +267,7 @@ export type XhsContentBucket = {
   notifications: XiaohongshuNotification[];
   userInteractions: XiaohongshuUserInteractions;
   hotTrends: XhsHotTrend[];
+  searchHistory?: string[];
   updatedAt: string;
 };
 

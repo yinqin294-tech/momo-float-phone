@@ -34,8 +34,11 @@ import {
   type XhsEconomyBucket,
   type XhsLiveBucket,
   type XhsNoteV2,
+  type XhsComprehensiveSearchResult,
+  type XhsHotTrend,
   type XhsSavedWorldview,
   type XhsSearchAccountHit,
+  type XhsSearchTopicHit,
   type XhsSocialBucket,
   type XhsWorldviewConfig,
 } from "./xiaohongshu-v2-types";
@@ -211,6 +214,7 @@ export function createDefaultXhsContentBucket(): XhsContentBucket {
       commentedNoteIds: [],
     },
     hotTrends: [],
+    searchHistory: [],
     updatedAt: new Date().toISOString(),
   };
 }
@@ -548,6 +552,9 @@ export function loadXhsContentBucket(ownerUserId = resolveCurrentXhsOwnerUserId(
         commentedNoteIds: Array.isArray(parsed.userInteractions?.commentedNoteIds) ? parsed.userInteractions.commentedNoteIds.map(String) : [],
       },
       hotTrends: Array.isArray(parsed.hotTrends) ? parsed.hotTrends : [],
+      searchHistory: Array.isArray(parsed.searchHistory)
+        ? Array.from(new Set(parsed.searchHistory.map(item => cleanText(item, 48)).filter(Boolean))).slice(0, 16)
+        : [],
       updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : new Date().toISOString(),
     };
   } catch {
@@ -1147,4 +1154,173 @@ export function getXhsAccountKindLabel(kind: XhsAccountKind): string {
   if (kind === "character_main") return "小红书博主";
   if (kind === "character_alt") return "小红书用户";
   return "小红书网友";
+}
+
+// ── Phase 2：热搜榜、搜索历史与全站综合搜索 ──────────────────────────────────
+
+export function saveXhsHotTrends(
+  ownerUserId: string,
+  trends: XhsHotTrend[],
+): XhsContentBucket {
+  const content = loadXhsContentBucket(ownerUserId);
+  return saveXhsContentBucket(ownerUserId, {
+    ...content,
+    hotTrends: trends.slice(0, 20),
+  });
+}
+
+export function appendNotesToXhsHotTrend(
+  ownerUserId: string,
+  trendId: string,
+  newNotes: XhsNoteV2[],
+): { content: XhsContentBucket; trend: XhsHotTrend | null } {
+  const content = loadXhsContentBucket(ownerUserId);
+  const existingIds = new Set(content.notes.map(n => n.id));
+  const uniqueNew = newNotes.filter(n => !existingIds.has(n.id));
+  const addedIds = uniqueNew.map(n => n.id);
+  let matchedTrend: XhsHotTrend | null = null;
+  const nextTrends = content.hotTrends.map((trend) => {
+    if (trend.id !== trendId) return trend;
+    matchedTrend = {
+      ...trend,
+      relatedNoteIds: Array.from(new Set([...addedIds, ...trend.relatedNoteIds])),
+      updatedAt: new Date().toISOString(),
+    };
+    return matchedTrend;
+  });
+  const saved = saveXhsContentBucket(ownerUserId, {
+    ...content,
+    notes: [...uniqueNew, ...content.notes],
+    hotTrends: nextTrends,
+  });
+  return { content: saved, trend: matchedTrend };
+}
+
+export function addXhsSearchHistory(ownerUserId: string, query: string): string[] {
+  const cleaned = cleanText(query, 48);
+  const content = loadXhsContentBucket(ownerUserId);
+  if (!cleaned) return content.searchHistory ?? [];
+  const next = [cleaned, ...(content.searchHistory ?? []).filter(item => item !== cleaned)].slice(0, 16);
+  saveXhsContentBucket(ownerUserId, {
+    ...content,
+    searchHistory: next,
+  });
+  return next;
+}
+
+export function removeXhsSearchHistory(ownerUserId: string, query: string): string[] {
+  const content = loadXhsContentBucket(ownerUserId);
+  const next = (content.searchHistory ?? []).filter(item => item !== query);
+  saveXhsContentBucket(ownerUserId, {
+    ...content,
+    searchHistory: next,
+  });
+  return next;
+}
+
+export function clearXhsSearchHistory(ownerUserId: string): string[] {
+  const content = loadXhsContentBucket(ownerUserId);
+  saveXhsContentBucket(ownerUserId, {
+    ...content,
+    searchHistory: [],
+  });
+  return [];
+}
+
+/**
+ * 综合搜索：全站唯一小红书号、账号（严格延续隐藏马甲防剧透）、笔记与话题
+ */
+export function searchXhsComprehensive(
+  ownerUserId: string,
+  rawQuery: string,
+): XhsComprehensiveSearchResult {
+  const query = cleanText(rawQuery, 48);
+  if (!query) {
+    return { query: "", accounts: [], notes: [], topics: [] };
+  }
+  const lower = query.toLowerCase();
+  const cleanTagQuery = lower.replace(/^#+/, "");
+  const accounts = searchXhsAccounts(ownerUserId, query);
+  const content = loadXhsContentBucket(ownerUserId);
+
+  const notes = content.notes
+    .filter((note) => {
+      if (note.title.toLowerCase().includes(lower)) return true;
+      if (note.body.toLowerCase().includes(lower)) return true;
+      if (note.authorName.toLowerCase().includes(lower)) return true;
+      if (note.authorXhsId?.toLowerCase().includes(lower)) return true;
+      if (note.tags.some(tag => tag.toLowerCase().includes(cleanTagQuery))) return true;
+      return false;
+    })
+    .sort((a, b) => (b.likeCount + b.saveCount * 2) - (a.likeCount + a.saveCount * 2));
+
+  const topicMap = new Map<string, XhsSearchTopicHit>();
+  for (const trend of content.hotTrends) {
+    if (
+      trend.keyword.toLowerCase().includes(cleanTagQuery)
+      || trend.summary.toLowerCase().includes(lower)
+    ) {
+      topicMap.set(trend.keyword.toLowerCase(), {
+        tag: trend.keyword,
+        noteCount: trend.relatedNoteIds.length,
+        totalLikes: trend.heatValue,
+        trend,
+      });
+    }
+  }
+  for (const note of content.notes) {
+    for (const tag of note.tags) {
+      const tagLower = tag.toLowerCase();
+      if (!tagLower.includes(cleanTagQuery)) continue;
+      const existing = topicMap.get(tagLower);
+      if (existing) {
+        existing.noteCount += 1;
+        existing.totalLikes += note.likeCount;
+      } else {
+        topicMap.set(tagLower, {
+          tag,
+          noteCount: 1,
+          totalLikes: note.likeCount,
+        });
+      }
+    }
+  }
+
+  const topics = Array.from(topicMap.values())
+    .sort((a, b) => {
+      if (a.trend && !b.trend) return -1;
+      if (!a.trend && b.trend) return 1;
+      return b.noteCount - a.noteCount || b.totalLikes - a.totalLikes;
+    })
+    .slice(0, 12);
+
+  return { query, accounts, notes, topics };
+}
+
+export function listNotesForHotTrend(ownerUserId: string, trend: XhsHotTrend): XhsNoteV2[] {
+  const content = loadXhsContentBucket(ownerUserId);
+  const idSet = new Set(trend.relatedNoteIds);
+  const cleanKw = trend.keyword.replace(/^#+/, "").toLowerCase();
+  const matched = content.notes.filter((note) => {
+    if (idSet.has(note.id)) return true;
+    if (!cleanKw) return false;
+    if (note.tags.some(t => t.toLowerCase().includes(cleanKw) || cleanKw.includes(t.toLowerCase()))) return true;
+    if (note.title.toLowerCase().includes(cleanKw) || note.body.toLowerCase().includes(cleanKw)) return true;
+    return false;
+  });
+  return matched.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+}
+
+export function listNotesForTopicTag(ownerUserId: string, tag: string): XhsNoteV2[] {
+  const content = loadXhsContentBucket(ownerUserId);
+  const cleanTag = tag.replace(/^#+/, "").toLowerCase();
+  if (!cleanTag) return [];
+  return content.notes
+    .filter(
+      note =>
+        note.tags.some(t => t.toLowerCase().includes(cleanTag))
+        || note.title.toLowerCase().includes(cleanTag)
+        || note.body.toLowerCase().includes(cleanTag),
+    )
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
 }

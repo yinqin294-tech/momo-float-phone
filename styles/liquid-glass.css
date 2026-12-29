@@ -31,7 +31,16 @@
 .novel-card,
 .cp-roster-card,
 .favorites-entity-card,
-.favorites-card {
+.favorites-card,
+.xhs-app .cp-xhs-note-card,
+.xhs-app .cp-xhs-comment-card,
+.xhs-search-note-card,
+.xhs-hot-trends-card,
+.xhs-hot-trend-row,
+.xhs-v2-roster-card,
+.xhs-v2-account-row,
+.xhs-v2-mini-note-card,
+.xhs-live-placeholder-card {
   backdrop-filter: none;
   -webkit-backdrop-filter: none;
 }
@@ -60,7 +69,12 @@
 .novel-reader-body,
 .novel-sheet-scroll,
 .cp-history-body,
-.freq-list {
+.freq-list,
+.xhs-app .cp-xhs-scroll,
+.xhs-search-scroll,
+.xhs-onboarding-scroll,
+.xhs-tvp-script-scroll,
+.xhs-video-comment-list {
   overscroll-behavior-y: contain;
 }
 
@@ -2163,4 +2177,261 @@
 .phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .ui-btn-primary:not(:where(.chat-room-layer, .chat-room-layer *, .chat-room-wrapper, .chat-room-wrapper *)) {
   background: var(--lg-accent);
   color: #0b1322;
+}
+
+/* ───────────────────────────────────────────────────────────────────────────
+   Part 11 · 小红书 APP（轻液态玻璃冰透银白 / 柔光珍珠雾 / 黑曜琉璃 + 安全区 + 悬空胶囊底栏）
+   性能红线：瀑布流卡片、评论列表、热搜列表严格零 backdrop-filter；
+             滚动容器不加 contain: layout 避免截断 fixed 弹窗与抽屉。
+   ─────────────────────────────────────────────────────────────────────────── */
+
+.phone-shell[data-ui-style="liquid-glass"] .xhs-app {
+  background: var(--lg-page-bg);
+  color: var(--lg-ink);
+  --cp-appbar-safe-top: var(--lg-safe-top);
+  --cp-appbar-safe-top-tight: var(--lg-safe-top);
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .xhs-app::before {
+  background: var(--lg-header-grad);
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .xhs-appbar,
+.phone-shell[data-ui-style="liquid-glass"] .xhs-search-header,
+.phone-shell[data-ui-style="liquid-glass"] .xhs-app .cp-xhs-note-detail-header {
+  background: var(--lg-float-bg);
+  border-bottom: 0.5px solid var(--lg-divider);
+  backdrop-filter: blur(var(--lg-blur-float)) saturate(var(--lg-sat-float));
+  -webkit-backdrop-filter: blur(var(--lg-blur-float)) saturate(var(--lg-sat-float));
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .xhs-app .cp-xhs-header-title {
+  color: var(--lg-ink-sub);
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .xhs-app .cp-xhs-header-title.is-active {
+  color: var(--lg-ink);
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .xhs-app .cp-float-back,
+.phone-shell[data-ui-style="liquid-glass"] .xhs-app .xhs-icon-action,
+.phone-shell[data-ui-style="liquid-glass"] .xhs-app .xhs-icon-action--refresh,
+.phone-shell[data-ui-style="liquid-glass"] .xhs-search-back-btn {
+  color: var(--lg-ink) !important;
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .xhs-app .xhs-icon-action--clear,
+.phone-shell[data-ui-style="liquid-glass"] .xhs-app .xhs-icon-action.is-worldview-custom {
+  color: #ff2442 !important;
+}
+
+/* 瀑布流卡片、搜索卡片、热搜卡片、直播占位卡：严格零 backdrop-filter + 立体白边 */
+.phone-shell[data-ui-style="liquid-glass"] .xhs-app .cp-xhs-note-card,
+.phone-shell[data-ui-style="liquid-glass"] .xhs-search-note-card,
+.phone-shell[data-ui-style="liquid-glass"] .xhs-hot-trends-card,
+.phone-shell[data-ui-style="liquid-glass"] .xhs-topic-hero,
+.phone-shell[data-ui-style="liquid-glass"] .xhs-live-placeholder-card,
+.phone-shell[data-ui-style="liquid-glass"] .xhs-search-topic-row,
+.phone-shell[data-ui-style="liquid-glass"] .xhs-discover-hot-pill,
+.phone-shell[data-ui-style="liquid-glass"] .xhs-discover-circle-pill,
+.phone-shell[data-ui-style="liquid-glass"] .xhs-history-chip {
+  background: var(--lg-card-bg);
+  border: 0.5px solid var(--lg-edge);
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  box-shadow:
+    inset 0 1px 0 var(--lg-hi-top),
+    var(--lg-shadow-card);
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .xhs-search-page {
+  background: var(--lg-page-bg);
+  color: var(--lg-ink);
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .xhs-search-input-pill {
+  background: var(--lg-input-bg);
+  border: 0.5px solid var(--lg-edge-soft);
+  color: var(--lg-ink-muted);
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .xhs-search-input-pill input {
+  color: var(--lg-ink);
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .xhs-app .cp-xhs-note-body strong,
+.phone-shell[data-ui-style="liquid-glass"] .xhs-search-note-body strong,
+.phone-shell[data-ui-style="liquid-glass"] .xhs-hot-trends-title strong,
+.phone-shell[data-ui-style="liquid-glass"] .xhs-hot-trend-line strong,
+.phone-shell[data-ui-style="liquid-glass"] .xhs-topic-hero-title h2,
+.phone-shell[data-ui-style="liquid-glass"] .xhs-search-block-head strong,
+.phone-shell[data-ui-style="liquid-glass"] .xhs-search-topic-row strong,
+.phone-shell[data-ui-style="liquid-glass"] .xhs-search-circle-banner strong,
+.phone-shell[data-ui-style="liquid-glass"] .xhs-live-placeholder-card h3,
+.phone-shell[data-ui-style="liquid-glass"] .xhs-discover-circle-pill,
+.phone-shell[data-ui-style="liquid-glass"] .xhs-history-chip button {
+  color: var(--lg-ink);
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .xhs-app .cp-xhs-note-body p,
+.phone-shell[data-ui-style="liquid-glass"] .xhs-app .cp-xhs-note-author span,
+.phone-shell[data-ui-style="liquid-glass"] .xhs-app .cp-xhs-note-foot em,
+.phone-shell[data-ui-style="liquid-glass"] .xhs-discover-hot-pill span,
+.phone-shell[data-ui-style="liquid-glass"] .xhs-hot-trend-copy p,
+.phone-shell[data-ui-style="liquid-glass"] .xhs-hot-trend-right em,
+.phone-shell[data-ui-style="liquid-glass"] .xhs-topic-summary,
+.phone-shell[data-ui-style="liquid-glass"] .xhs-search-topic-row span,
+.phone-shell[data-ui-style="liquid-glass"] .xhs-search-circle-banner span,
+.phone-shell[data-ui-style="liquid-glass"] .xhs-search-note-author span,
+.phone-shell[data-ui-style="liquid-glass"] .xhs-search-note-foot em,
+.phone-shell[data-ui-style="liquid-glass"] .xhs-live-placeholder-card p {
+  color: var(--lg-ink-sub);
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .xhs-hot-trend-row {
+  border-bottom-color: var(--lg-divider);
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .xhs-hot-refresh-btn,
+.phone-shell[data-ui-style="liquid-glass"] .xhs-topic-ghost-btn,
+.phone-shell[data-ui-style="liquid-glass"] .xhs-live-placeholder-pills span,
+.phone-shell[data-ui-style="liquid-glass"] .xhs-search-tabs button:not(.is-active) {
+  background: var(--lg-input-bg);
+  border: 0.5px solid var(--lg-edge-soft);
+  color: var(--lg-ink-sub);
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .xhs-search-circle-banner {
+  background: var(--lg-card-bg);
+  border: 0.5px solid var(--lg-edge);
+}
+
+/* 悬空 52px 胶囊底栏（严格沿用 --lg-safe-bottom 安全区公式） */
+.phone-shell[data-ui-style="liquid-glass"] .xhs-app .cp-xhs-scroll {
+  padding-bottom: calc(var(--lg-nav-height) + var(--lg-safe-bottom) + var(--lg-nav-gap-bottom) + 20px);
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .xhs-tabbar {
+  position: absolute;
+  left: var(--lg-nav-inset-x);
+  right: var(--lg-nav-inset-x);
+  bottom: calc(var(--lg-safe-bottom) + var(--lg-nav-gap-bottom));
+  height: var(--lg-nav-height);
+  min-height: var(--lg-nav-height);
+  padding: 4px 8px;
+  border-radius: var(--lg-nav-radius);
+  border: 0.5px solid var(--lg-edge);
+  background: var(--lg-float-bg);
+  backdrop-filter: blur(var(--lg-blur-float)) saturate(var(--lg-sat-float));
+  -webkit-backdrop-filter: blur(var(--lg-blur-float)) saturate(var(--lg-sat-float));
+  box-shadow:
+    inset 0 1px 0 var(--lg-hi-top),
+    inset 1px 0 0 var(--lg-hi-left),
+    inset 0 -1px 0 var(--lg-hi-bottom),
+    var(--lg-shadow-float);
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .xhs-tabbar .cp-xhs-tab {
+  color: var(--lg-ink-sub);
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .xhs-tabbar .cp-xhs-tab.is-active {
+  color: var(--lg-ink);
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .xhs-tabbar .cp-xhs-tab-publish-inner {
+  width: 38px;
+  height: 30px;
+  border-radius: 12px;
+}
+
+/* 弹窗 / 抽屉统一使用分级玻璃材质 */
+.phone-shell[data-ui-style="liquid-glass"] .xhs-profile-edit-sheet,
+.phone-shell[data-ui-style="liquid-glass"] .xhs-publish-sheet,
+.phone-shell[data-ui-style="liquid-glass"] .xhs-confirm-sheet {
+  background: var(--lg-sheet-bg);
+  border: 0.5px solid var(--lg-edge);
+  color: var(--lg-ink);
+  backdrop-filter: blur(var(--lg-blur-sheet)) saturate(var(--lg-sat-float));
+  -webkit-backdrop-filter: blur(var(--lg-blur-sheet)) saturate(var(--lg-sat-float));
+}
+
+/* Obsidian 黑曜琉璃高对比度专项精修 */
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-app .cp-xhs-note-detail-card,
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-app .xhs-detail-comment-section,
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-app .xhs-detail-bottom-bar,
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-app .xhs-message-page,
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-app .cp-xhs-profile-content {
+  background: var(--lg-page-bg-solid);
+  color: var(--lg-ink);
+}
+
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-app .cp-xhs-detail-name,
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-app .cp-xhs-note-detail-card h3,
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-app .cp-xhs-note-detail-body,
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-app .cp-xhs-comment-content strong,
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-app .cp-xhs-comment-content p,
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-app .cp-xhs-thread-name,
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-profile-edit-header strong,
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-v2-section-bar strong {
+  color: var(--lg-ink);
+}
+
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-detail-tag-btn {
+  color: #93c5fd;
+}
+
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-detail-input-box,
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-profile-edit-pill,
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-settings-toggle-row,
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-settings-edit-prompt-head,
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-v2-info-card,
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-v2-ghost-btn,
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-v2-search-bar {
+  background: rgba(255, 255, 255, 0.08);
+  border-color: rgba(255, 255, 255, 0.14);
+  color: var(--lg-ink);
+}
+
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-detail-input-box textarea,
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-v2-search-bar input {
+  color: var(--lg-ink);
+}
+
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-search-note-cover-copy {
+  color: rgba(248, 250, 252, 0.88);
+}
+
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-v2-segment {
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-v2-segment button.is-active {
+  background: rgba(255, 255, 255, 0.16);
+  color: #ff6b81;
+}
+
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-v2-ai-box {
+  background: rgba(255, 36, 66, 0.12);
+  border-color: rgba(255, 36, 66, 0.28);
+}
+
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-trend-badge.is-爆 {
+  background: #ef4444;
+  color: #ffffff;
+}
+
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-trend-badge.is-热 {
+  background: #fb923c;
+  color: #111827;
+}
+
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-trend-badge.is-新 {
+  background: #60a5fa;
+  color: #0b1220;
+}
+
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-trend-badge.is-沸 {
+  background: #c084fc;
+  color: #0b1220;
 }

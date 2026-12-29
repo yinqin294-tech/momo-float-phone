@@ -30,12 +30,16 @@ import { DEFAULT_XIAOHONGSHU_BILINGUAL_PROMPT, resolveBilingualPrompt } from "./
 import { makeXiaohongshuComment, makeXiaohongshuNpcId } from "./xiaohongshu-storage";
 import type { XiaohongshuSettings, XiaohongshuTone } from "./xiaohongshu-types";
 import {
+  appendNotesToXhsHotTrend,
+  collectAllXhsAccountDisplayNames,
   computeXhsWorldviewHash,
   generateUniqueXhsId,
   loadXhsAccountsBucket,
+  loadXhsContentBucket,
   loadXhsCoreBucket,
   pickXhsDefaultAvatar,
   resolveCurrentXhsOwnerUserId,
+  saveXhsHotTrends,
   upsertGeneratedCharacterXhsBundle,
 } from "./xiaohongshu-v2-storage";
 import {
@@ -43,7 +47,10 @@ import {
   type XhsAccountProfile,
   type XhsCharacterIdentityStrategy,
   type XhsCustomWorldview,
+  type XhsHotTrend,
   type XhsNoteV2,
+  type XhsTextVideoScene,
+  type XhsTextVideoScript,
   type XhsWorldviewConfig,
 } from "./xiaohongshu-v2-types";
 
@@ -728,4 +735,445 @@ export async function generateCharacterXhsProfileOnDemand(params: {
     hiddenAccounts,
     generatedNotesCount: createdNotes.length,
   };
+}
+
+// ── 4. Phase 2：9:16 沉浸式文字版视频分镜合成器 ──────────────────────────────
+
+const BGM_MOOD_POOL = [
+  { mood: "warm_film", bgm: "原声 · 晚风胶片电台 (Lo-Fi)" },
+  { mood: "neon", bgm: "原声 · 城市霓虹夜行 · 轻节奏" },
+  { mood: "mist_minimal", bgm: "原声 · 白噪音与手冲咖啡" },
+  { mood: "noir_velvet", bgm: "原声 · 午夜爵士小调" },
+] as const;
+
+function splitSentencesSmart(text: string): string[] {
+  const normalized = cleanMultiline(text, 2000);
+  if (!normalized) return [];
+  const rawParts = normalized
+    .split(/(?<=[。！？!?；;\n])\s*/)
+    .map(part => part.replace(/\s+/g, " ").trim())
+    .filter(part => part.length >= 2);
+  if (rawParts.length >= 2) return rawParts;
+  // 按逗号/顿号兜底切分，保证至少有多镜画面节奏
+  const commaParts = normalized
+    .split(/[，,、]+/)
+    .map(part => part.trim())
+    .filter(part => part.length >= 2);
+  return commaParts.length > 0 ? commaParts : [normalized];
+}
+
+function hashTextSimple(input: string): number {
+  let h = 2166136261 >>> 0;
+  for (let i = 0; i < input.length; i += 1) {
+    h ^= input.charCodeAt(i);
+    h = Math.imul(h, 16777619) >>> 0;
+  }
+  return h >>> 0;
+}
+
+/**
+ * 把任意视频笔记转换为完整的 9:16 分镜文字版视频脚本（每镜 3.5~5 秒）：
+ * - 如果笔记已携带 AI 生成的 videoScript，做兜底规范化后直接返回；
+ * - 否则基于 videoDescription + body + title + tags 零开销合成 4~6 个自然分镜。
+ */
+export function synthesizeTextVideoScript(note: XhsNoteV2): XhsTextVideoScript {
+  if (note.videoScript && Array.isArray(note.videoScript.scenes) && note.videoScript.scenes.length > 0) {
+    const scenes = note.videoScript.scenes.map((scene, idx) => ({
+      id: scene.id || `${note.id}_sc_${idx + 1}`,
+      atSec: Number.isFinite(scene.atSec) ? Math.max(0, scene.atSec) : idx * 4,
+      visualDesc: cleanMultiline(scene.visualDesc, 260) || note.videoDescription || note.title,
+      subtitle: cleanText(scene.subtitle, 160) || note.title,
+      stickerNote: scene.stickerNote ? cleanText(scene.stickerNote, 36) : undefined,
+    }));
+    const lastStart = scenes[scenes.length - 1]?.atSec ?? 0;
+    const durationSec = Math.max(lastStart + 4, Math.round(note.videoScript.durationSec || scenes.length * 4.2));
+    return {
+      durationSec,
+      bgmTitle: cleanText(note.videoScript.bgmTitle, 64) || `原声 - ${note.authorName}`,
+      aspectMood: cleanText(note.videoScript.aspectMood, 24) || "warm_film",
+      scenes,
+    };
+  }
+
+  const seed = hashTextSimple(`${note.id}:${note.title}`);
+  const preset = BGM_MOOD_POOL[seed % BGM_MOOD_POOL.length];
+  const visualChunks = splitSentencesSmart(note.videoDescription || note.imageDescription || "");
+  const subtitleChunks = splitSentencesSmart(note.body || note.title);
+  const sceneCount = Math.max(3, Math.min(6, Math.max(visualChunks.length, subtitleChunks.length, 4)));
+
+  const cameraHints = [
+    "【开场特写】镜头轻晃切入，画面自带随手拍的颗粒与呼吸感：",
+    "【中景推进】镜头慢慢扫过现场细节，光影落在画面一角：",
+    "【特写停顿】画面微微放大对准主角小动作，节奏顿了一下：",
+    "【切镜跟拍】视角顺着动作自然转动，背景里隐约有人声与环境音：",
+    "【情绪定格】画面放慢半拍，停留在最有氛围感的这一幕：",
+    "【尾声淡出】镜头轻轻移开，字幕收尾，留下一句耐人寻味的余韵：",
+  ];
+
+  const scenes: XhsTextVideoScene[] = [];
+  let cursorSec = 0;
+  for (let i = 0; i < sceneCount; i += 1) {
+    const rawVisual = visualChunks[i % Math.max(1, visualChunks.length)] || "";
+    const rawSub = subtitleChunks[i % Math.max(1, subtitleChunks.length)] || note.title;
+    const visualDesc = rawVisual
+      ? (rawVisual.startsWith("【") ? rawVisual : `${cameraHints[i % cameraHints.length]}${rawVisual}`)
+      : `${cameraHints[i % cameraHints.length]}${note.title}（${rawSub.slice(0, 36)}）`;
+    const subtitle = i === 0 && rawSub === note.title ? note.title : rawSub;
+    const stickerNote =
+      i === 0 && note.tags[0]
+        ? `#${note.tags[0]}`
+        : i === sceneCount - 1 && note.tags[1]
+          ? `#${note.tags[1]}`
+          : undefined;
+
+    scenes.push({
+      id: `${note.id}_sc_${i + 1}`,
+      atSec: Number(cursorSec.toFixed(1)),
+      visualDesc,
+      subtitle,
+      stickerNote,
+    });
+    // 每镜 3.8 ~ 4.8 秒自然节奏
+    const stepSec = 3.8 + ((seed + i * 17) % 11) * 0.1;
+    cursorSec += stepSec;
+  }
+
+  return {
+    durationSec: Math.max(14, Math.round(cursorSec)),
+    bgmTitle: note.tags[0] ? `原声 - ${note.authorName} · #${note.tags[0]}` : preset.bgm,
+    aspectMood: note.tone === "graphite" ? "noir_velvet" : note.tone === "blush" ? "warm_film" : note.tone === "mist" ? "mist_minimal" : preset.mood,
+    scenes,
+  };
+}
+
+// ── 5. Phase 2：小红书实时热搜榜 & 话题讨论流按需补全 ──────────────────────────
+
+function collectReservedNamesForTrend(ownerUserId: string): string[] {
+  const names = new Set<string>();
+  collectAllXhsAccountDisplayNames(ownerUserId).forEach(n => names.add(n));
+  loadCharacters().forEach(c => names.add(c.name));
+  const actor = getActiveChatActor();
+  if (actor.ownerIdentity?.name) names.add(actor.ownerIdentity.name);
+  return Array.from(names).filter(Boolean);
+}
+
+/**
+ * 融合当前生效的 <xhs_worldview>、角色公开动态、用户爆款笔记与真实互联网热梗，生成 8~10 条实时热搜
+ */
+export async function generateXhsHotTrendsWithAI(
+  ownerUserId = resolveCurrentXhsOwnerUserId(),
+): Promise<XhsHotTrend[]> {
+  const apiConfig = resolveGlobalApiConfig();
+  if (!apiConfig) {
+    throw new ChatEngineError("未配置可用 LLM API，请先前往「设置 → API 设置」配置。");
+  }
+
+  const core = loadXhsCoreBucket(ownerUserId);
+  const content = loadXhsContentBucket(ownerUserId);
+  const worldviewBlock = formatXhsWorldviewContext(core.worldview);
+
+  // 仅收集公开角色笔记（隐藏马甲发帖仅作为普通热门帖子不暴露其真实角色名）
+  const publicCharHighlights = content.notes
+    .filter(n => n.source === "character" && !n.hiddenCharacterId)
+    .slice(0, 6)
+    .map(n => `- ${n.authorName}：《${n.title}》（赞 ${n.likeCount}）`);
+
+  const userViralHighlights = content.notes
+    .filter(n => n.source === "user")
+    .sort((a, b) => (b.likeCount + b.saveCount) - (a.likeCount + a.saveCount))
+    .slice(0, 4)
+    .map(n => `- 用户账号 ${n.authorName}：《${n.title}》（赞 ${n.likeCount} / 藏 ${n.saveCount}）`);
+
+  const recentFeedTags = Array.from(
+    new Set(content.notes.slice(0, 20).flatMap(n => n.tags)),
+  ).slice(0, 12);
+
+  const systemPrompt = [
+    "你是虚拟手机「小红书」APP 的实时热搜榜编排引擎。",
+    worldviewBlock,
+    "",
+    "请生成 9 条真实、有网感、有讨论度的小红书实时热搜词条。",
+    "构成比例建议：",
+    "- 3~4 条紧扣当前 <xhs_worldview> 的世界观事件/行业吃瓜/圈层热议；",
+    "- 1~2 条承接下方近期角色公开动态或用户爆款笔记（若列表不为空，不要硬造不存在的私生活）；",
+    "- 3~4 条鲜活的互联网生活热梗、争议提问、实用避雷或情绪共鸣话题。",
+    "严禁写官话、新闻通稿腔，每条词条要像真正让人忍不住点进去吃瓜或吐槽的小红书热搜。",
+    "",
+    "只输出严格 JSON 对象，不要输出 Markdown 代码块或任何解释：",
+    "{",
+    '  "trends": [',
+    '    {',
+    '      "keyword": "热搜短词条（6~20字，不要带#号）",',
+    '      "badge": "爆 或 热 或 新 或 沸 或 空字符串",',
+    '      "heatValue": 6842000,',
+    '      "category": "world | character | user_viral | live_clip | internet_meme",',
+    '      "summary": "一句话导语，概括网友正在吵什么或玩什么梗（20~55字）"',
+    "    }",
+    "  ]",
+    "}",
+  ].join("\n");
+
+  const userPrompt = [
+    publicCharHighlights.length > 0 ? `近期角色公开动态：\n${publicCharHighlights.join("\n")}` : "近期角色公开动态：暂无",
+    userViralHighlights.length > 0 ? `用户高互动笔记：\n${userViralHighlights.join("\n")}` : "用户高互动笔记：暂无",
+    recentFeedTags.length > 0 ? `近期信息流高频标签：${recentFeedTags.join("、")}` : "",
+    "请直接输出严格 JSON。",
+  ].filter(Boolean).join("\n\n");
+
+  const raw = await sendLLMRequest(
+    apiConfig,
+    null,
+    [
+      { role: "system", content: systemPrompt, _debugMeta: { marker: "xhs_hot_trends_sys" } },
+      { role: "user", content: userPrompt, _debugMeta: { marker: "xhs_hot_trends_user" } },
+    ],
+    [],
+    { characterName: "小红书实时热搜引擎" },
+    { appId: "xiaohongshu", appTags: ["xiaohongshu", "hot_trends"], skipOutputRegex: true },
+  );
+
+  const parsed = parseLooseJsonObject(raw);
+  const rawList = Array.isArray(parsed.trends) ? parsed.trends : [];
+  if (rawList.length === 0) {
+    throw new Error("未解析到有效的小红书热搜数据");
+  }
+
+  const now = new Date().toISOString();
+  const trends: XhsHotTrend[] = rawList
+    .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object"))
+    .slice(0, 10)
+    .map((item, idx) => {
+      const keyword = cleanText(item.keyword, 32).replace(/^#+|#+$/g, "") || `热门话题 ${idx + 1}`;
+      const rawBadge = cleanText(item.badge, 4);
+      const badge: XhsHotTrend["badge"] =
+        rawBadge === "爆" || rawBadge === "热" || rawBadge === "新" || rawBadge === "沸"
+          ? rawBadge
+          : idx === 0
+            ? "爆"
+            : idx <= 2
+              ? "热"
+              : idx === 4
+                ? "新"
+                : undefined;
+      const rawCat = cleanText(item.category, 20);
+      const category: XhsHotTrend["category"] =
+        rawCat === "world" || rawCat === "character" || rawCat === "user_viral" || rawCat === "live_clip" || rawCat === "internet_meme"
+          ? rawCat
+          : "internet_meme";
+      const heatValue = Math.max(
+        180_000,
+        parseNonNegativeInt(item.heatValue, Math.max(420_000, 9_200_000 - idx * 820_000)),
+      );
+      const lowerKw = keyword.toLowerCase();
+      const relatedNoteIds = content.notes
+        .filter(
+          n =>
+            n.title.toLowerCase().includes(lowerKw)
+            || n.body.toLowerCase().includes(lowerKw)
+            || n.tags.some(t => lowerKw.includes(t.toLowerCase()) || t.toLowerCase().includes(lowerKw)),
+        )
+        .slice(0, 8)
+        .map(n => n.id);
+
+      return {
+        id: makeId("xhs_trend"),
+        rank: idx + 1,
+        keyword,
+        badge,
+        heatValue,
+        category,
+        summary: cleanText(item.summary, 110) || `网友围绕「${keyword}」展开热议`,
+        relatedNoteIds,
+        updatedAt: now,
+      };
+    });
+
+  saveXhsHotTrends(ownerUserId, trends);
+  return trends;
+}
+
+/**
+ * 点击热搜词条后，若该话题下笔记不足，按需补全 3~4 篇高活人感话题讨论笔记（含文字版视频分镜）
+ */
+export async function generateXhsTrendTopicNotesWithAI(
+  trend: XhsHotTrend,
+  ownerUserId = resolveCurrentXhsOwnerUserId(),
+): Promise<XhsNoteV2[]> {
+  const apiConfig = resolveGlobalApiConfig();
+  if (!apiConfig) {
+    throw new ChatEngineError("未配置可用 LLM API，请先前往「设置 → API 设置」配置。");
+  }
+
+  const core = loadXhsCoreBucket(ownerUserId);
+  const worldviewBlock = formatXhsWorldviewContext(core.worldview);
+  const reserved = collectReservedNamesForTrend(ownerUserId);
+  const reservedSet = new Set(reserved.map(n => n.toLowerCase()));
+
+  const systemPrompt = [
+    "你是虚拟手机「小红书」话题广场的内容生成引擎。",
+    worldviewBlock,
+    "<xiaohongshu_npc_identity_guard>",
+    "以下名字属于真实用户或角色，NPC 路人作者与评论者严禁冒用：",
+    reserved.length > 0 ? reserved.map(n => `- ${n}`).join("\n") : "- 暂无",
+    "</xiaohongshu_npc_identity_guard>",
+    "",
+    `请围绕热搜话题「${trend.keyword}」（导语：${trend.summary}）生成 3 条图文笔记 + 1 条带分镜脚本的 9:16 文字版视频笔记。`,
+    "活人感要求：",
+    "- 视角多元（当事人/吃瓜路人/业内爆料/反向吐槽/玩梗整活），禁止千篇一律和说教；",
+    "- 每条附带 3~5 条真实楼中楼评论（尖锐/玩梗/看戏/抬杠/蹲后续并存）；",
+    "- 视频笔记必须包含 bgmTitle 与 4 个 scenes（每个 scene 含 visualDesc 画面描写 + subtitle 字幕台词）。",
+    "",
+    "只输出严格 JSON 对象，不要输出 Markdown 代码块或任何解释：",
+    "{",
+    '  "notes": [',
+    "    {",
+    '      "type": "post 或 video",',
+    '      "authorName": "自创路人网名",',
+    '      "title": "吸引人的小红书标题",',
+    '      "body": "口语化正文",',
+    '      "coverIcon": "单个emoji",',
+    '      "imageDescription": "图文配图画面描写",',
+    '      "videoDescription": "视频总画面氛围（video必填）",',
+    '      "bgmTitle": "背景音乐名（video必填）",',
+    '      "aspectMood": "warm_film | neon | mist_minimal | noir_velvet",',
+    '      "scenes": [{"visualDesc": "分镜画面", "subtitle": "字幕台词", "stickerNote": "可选花字"}],',
+    '      "tags": ["话题标签1", "标签2"],',
+    '      "likeCount": 820,',
+    '      "saveCount": 240,',
+    '      "commentCount": 95,',
+    '      "comments": [{"authorName": "路人A", "text": "评论内容", "replyToIndex": -1}]',
+    "    }",
+    "  ]",
+    "}",
+  ].join("\n");
+
+  const raw = await sendLLMRequest(
+    apiConfig,
+    null,
+    [
+      { role: "system", content: systemPrompt, _debugMeta: { marker: "xhs_trend_topic_sys" } },
+      { role: "user", content: `请为热搜词条「${trend.keyword}」生成 4 条话题讨论内容 JSON。`, _debugMeta: { marker: "xhs_trend_topic_user" } },
+    ],
+    [],
+    { characterName: `小红书话题:${trend.keyword}` },
+    { appId: "xiaohongshu", appTags: ["xiaohongshu", "trend_topic"], skipOutputRegex: true },
+  );
+
+  const parsed = parseLooseJsonObject(raw);
+  const rawNotes = Array.isArray(parsed.notes) ? parsed.notes : [];
+  if (rawNotes.length === 0) {
+    throw new Error("未能生成该话题下的讨论内容");
+  }
+
+  const tones: XiaohongshuTone[] = ["ivory", "mist", "blush", "graphite"];
+  const generatedNotes: XhsNoteV2[] = [];
+
+  rawNotes
+    .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object"))
+    .slice(0, 4)
+    .forEach((item, idx) => {
+      const type: "post" | "video" = item.type === "video" ? "video" : "post";
+      let authorName = cleanText(item.authorName, 40) || `热心吃瓜薯_${idx + 1}`;
+      if (reservedSet.has(authorName.toLowerCase())) {
+        authorName = `路人薯_${Math.floor(100 + Math.random() * 899)}`;
+      }
+      const title = cleanText(item.title, 80);
+      const body = cleanMultiline(item.body, 2200);
+      if (!title && !body) return;
+      const noteId = makeId(type === "video" ? "xhs_trend_v" : "xhs_trend_n");
+      const createdAt = new Date(Date.now() - idx * 1000 * 60 * 14).toISOString();
+      const rawComments = Array.isArray(item.comments) ? item.comments : [];
+      const comments = rawComments
+        .filter((c): c is Record<string, unknown> => Boolean(c && typeof c === "object"))
+        .map((c, cIdx) => {
+          let cAuthor = cleanText(c.authorName ?? c.author, 40) || `吃瓜网友_${cIdx + 1}`;
+          if (reservedSet.has(cAuthor.toLowerCase())) {
+            cAuthor = `围观薯_${cIdx + 1}`;
+          }
+          const cText = cleanMultiline(c.text ?? c.content, 400);
+          if (!cText) return null;
+          const replyIdx = typeof c.replyToIndex === "number" ? c.replyToIndex : -1;
+          return {
+            ...makeXiaohongshuComment({
+              noteId,
+              authorType: "npc",
+              authorId: makeXiaohongshuNpcId(cAuthor),
+              authorName: cAuthor,
+              text: cText,
+              replyToCommentId: replyIdx >= 0 && replyIdx < cIdx ? `${noteId}_comment_${replyIdx + 1}` : undefined,
+              unread: false,
+            }),
+            id: `${noteId}_comment_${cIdx + 1}`,
+          };
+        })
+        .filter((c): c is NonNullable<typeof c> => Boolean(c))
+        .slice(0, 6);
+
+      const rawTags = Array.isArray(item.tags)
+        ? item.tags.map(t => cleanText(t, 20).replace(/^#+/, "")).filter(Boolean)
+        : [];
+      const tags = Array.from(new Set([trend.keyword.slice(0, 18), ...rawTags])).slice(0, 5);
+      const likeCount = parseNonNegativeInt(item.likeCount, 120 + idx * 80);
+      const saveCount = parseNonNegativeInt(item.saveCount, Math.round(likeCount * 0.35));
+      const commentCount = Math.max(comments.length, parseNonNegativeInt(item.commentCount, comments.length * 4));
+
+      let videoScript: XhsTextVideoScript | undefined;
+      if (type === "video" && Array.isArray(item.scenes) && item.scenes.length > 0) {
+        let cursor = 0;
+        const scenes: XhsTextVideoScene[] = item.scenes
+          .filter((s): s is Record<string, unknown> => Boolean(s && typeof s === "object"))
+          .slice(0, 6)
+          .map((s, sIdx) => {
+            const atSec = Number(cursor.toFixed(1));
+            cursor += 4.2;
+            return {
+              id: `${noteId}_sc_${sIdx + 1}`,
+              atSec,
+              visualDesc: cleanMultiline(s.visualDesc, 260) || title,
+              subtitle: cleanText(s.subtitle, 160) || body.slice(0, 60),
+              stickerNote: cleanText(s.stickerNote, 36) || undefined,
+            };
+          });
+        if (scenes.length > 0) {
+          videoScript = {
+            durationSec: Math.max(14, Math.round(cursor)),
+            bgmTitle: cleanText(item.bgmTitle, 64) || `原声 - ${authorName}`,
+            aspectMood: cleanText(item.aspectMood, 24) || "warm_film",
+            scenes,
+          };
+        }
+      }
+
+      generatedNotes.push({
+        id: noteId,
+        type,
+        feedScope: "discover",
+        source: "npc",
+        authorId: makeXiaohongshuNpcId(authorName),
+        authorName,
+        title: title || body.slice(0, 22),
+        body: body || title,
+        coverIcon: cleanText(item.coverIcon, 6) || (type === "video" ? "▶" : "✦"),
+        tone: tones[idx % tones.length],
+        tags,
+        likeCount,
+        saveCount,
+        commentCount,
+        liked: false,
+        saved: false,
+        recentLikeNames: comments.slice(0, 2).map(c => c.authorName),
+        recentSaveNames: comments.slice(0, 1).map(c => c.authorName),
+        comments,
+        imageDescription: type === "post" ? (cleanMultiline(item.imageDescription, 400) || undefined) : undefined,
+        videoDescription: type === "video" ? (cleanMultiline(item.videoDescription, 400) || undefined) : undefined,
+        videoScript,
+        createdAt,
+        updatedAt: createdAt,
+      });
+    });
+
+  if (generatedNotes.length > 0) {
+    appendNotesToXhsHotTrend(ownerUserId, trend.id, generatedNotes);
+  }
+  return generatedNotes;
 }

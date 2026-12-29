@@ -8,6 +8,7 @@ import {
   Bookmark,
   ChevronDown,
   ChevronLeft,
+  Flame,
   Globe2,
   Heart,
   Home,
@@ -17,6 +18,7 @@ import {
   MessageCircle,
   MoreHorizontal,
   Plus,
+  Radio,
   RotateCw,
   Search,
   Send,
@@ -82,17 +84,27 @@ import {
   getActiveXhsUserAccount,
   listXhsUserAccounts,
   loadXhsAccountsBucket,
+  loadXhsContentBucket,
   loadXhsCoreBucket,
   resolveCurrentXhsOwnerUserId,
   setXhsDebugRevealMasks,
   updateXhsUserAccountProfile,
 } from "@/lib/xiaohongshu-v2-storage";
-import type { XhsAccountProfile, XhsAccountsBucket, XhsCoreBucket, XhsNoteV2 } from "@/lib/xiaohongshu-v2-types";
+import type {
+  XhsAccountProfile,
+  XhsAccountsBucket,
+  XhsContentBucket,
+  XhsCoreBucket,
+  XhsHotTrend,
+  XhsNoteV2,
+} from "@/lib/xiaohongshu-v2-types";
 import { XhsOnboardingView } from "./xhs-onboarding-view";
 import { XhsWorldviewModal } from "./xhs-worldview-modal";
 import { XhsAccountSwitcherModal } from "./xhs-account-switcher-modal";
 import { XhsCharacterCircleModal } from "./xhs-character-circle-modal";
 import { XhsAccountProfileSheet } from "./xhs-account-profile-sheet";
+import { XhsSearchPage } from "./xhs-search-page";
+import { XhsTextVideoPlayer } from "./xhs-text-video-player";
 import {
   DEFAULT_XIAOHONGSHU_SETTINGS,
   type ParsedXiaohongshuCharacterActivity,
@@ -118,7 +130,7 @@ type XiaohongshuAppProps = {
 type BusyState = "idle" | "npc-feed" | "character-activity" | "publish" | "npc-reaction" | "character-reaction" | "comment-reply" | "mention-reply" | "more-comments" | "dm-reply";
 type XiaohongshuProfileTab = "notes" | "comments" | "saved" | "liked";
 type XiaohongshuMessagePanel = "engagement" | "follow" | "comment";
-type XiaohongshuHomeFeedTab = "follow" | "discover" | "video";
+type XiaohongshuHomeFeedTab = "follow" | "discover" | "video" | "live";
 type XiaohongshuNoteCardVariant = "compact" | "regular" | "tall";
 type XiaohongshuDmThread = {
   id: string;
@@ -151,6 +163,7 @@ const HOME_FEED_TABS: Array<{ id: XiaohongshuHomeFeedTab; label: string }> = [
   { id: "follow", label: "关注" },
   { id: "discover", label: "发现" },
   { id: "video", label: "视频" },
+  { id: "live", label: "直播" },
 ];
 
 const DEFAULT_XHS_AVATARS = [
@@ -677,6 +690,7 @@ function CommentList({
   onReply,
   onDeleteComment,
   onVoteComment,
+  onOpenAuthor,
   collapseBilingualTranslation,
 }: {
   comments: XiaohongshuComment[];
@@ -684,6 +698,7 @@ function CommentList({
   onReply: (comment: XiaohongshuComment) => void;
   onDeleteComment: (comment: XiaohongshuComment) => void;
   onVoteComment: (comment: XiaohongshuComment, vote: "like" | "dislike") => void;
+  onOpenAuthor?: (comment: XiaohongshuComment) => void;
   collapseBilingualTranslation: boolean;
 }) {
   if (comments.length === 0) return <div className="cp-xhs-mini-empty">还没有评论</div>;
@@ -698,10 +713,23 @@ function CommentList({
         const depth = parentComment || (!comment.replyToCommentId && comment.replyTo) ? 1 : 0;
         return (
           <div key={comment.id} className={`cp-xhs-comment-card cp-xhs-comment-card--depth-${depth}`}>
-            <XhsAvatar className="cp-xhs-comment-avatar" src={getAvatar(comment)} name={comment.authorName} />
+            <button
+              type="button"
+              className="xhs-comment-author-trigger"
+              onClick={() => onOpenAuthor?.(comment)}
+              aria-label={`查看 ${comment.authorName} 主页`}
+            >
+              <XhsAvatar className="cp-xhs-comment-avatar" src={getAvatar(comment)} name={comment.authorName} />
+            </button>
             <div className="cp-xhs-comment-content">
               <strong>
-                {comment.authorName}
+                <button
+                  type="button"
+                  className="xhs-comment-author-name-btn"
+                  onClick={() => onOpenAuthor?.(comment)}
+                >
+                  {comment.authorName}
+                </button>
                 {targetName ? <><span className="cp-xhs-comment-reply-label">回复</span>{targetName}</> : null}
               </strong>
               <p>
@@ -751,6 +779,7 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
   const [ownerUserId, setOwnerUserId] = useState<string>(() => resolveCurrentXhsOwnerUserId());
   const [coreBucket, setCoreBucket] = useState<XhsCoreBucket>(() => loadXhsCoreBucket());
   const [accountsBucket, setAccountsBucket] = useState<XhsAccountsBucket>(() => loadXhsAccountsBucket());
+  const [contentBucket, setContentBucket] = useState<XhsContentBucket>(() => loadXhsContentBucket());
   const [state, setState] = useState<XiaohongshuState>(() => loadXiaohongshuState());
   const [characters, setCharacters] = useState<Character[]>([]);
   const [selectedTab, setSelectedTab] = useState<XiaohongshuTabId>("home");
@@ -761,6 +790,10 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
   const [worldviewOpen, setWorldviewOpen] = useState(false);
   const [accountSwitcherOpen, setAccountSwitcherOpen] = useState(false);
   const [characterCircleOpen, setCharacterCircleOpen] = useState(false);
+  const [searchPageOpen, setSearchPageOpen] = useState(false);
+  const [searchInitialQuery, setSearchInitialQuery] = useState("");
+  const [searchInitialTrend, setSearchInitialTrend] = useState<XhsHotTrend | null>(null);
+  const [searchInitialTopicTag, setSearchInitialTopicTag] = useState<string | null>(null);
   const [viewingAccountId, setViewingAccountId] = useState<string | null>(null);
   const [regeneratingCharId, setRegeneratingCharId] = useState<string | null>(null);
   const [advancedDebugOpen, setAdvancedDebugOpen] = useState(false);
@@ -1024,12 +1057,47 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
     setOwnerUserId(uid);
     const nextCore = loadXhsCoreBucket(uid);
     const nextAccounts = loadXhsAccountsBucket(uid);
+    const nextContent = loadXhsContentBucket(uid);
     const nextState = loadXiaohongshuState(uid);
     setCoreBucket(nextCore);
     setAccountsBucket(nextAccounts);
+    setContentBucket(nextContent);
     setState(nextState);
     setProfileDraft(nextState.profile);
     setSettingsDraft(nextState.settings);
+  }
+
+  function openSearchOverlay(options?: { query?: string; trend?: XhsHotTrend | null; topicTag?: string | null }) {
+    setSearchInitialQuery(options?.query ?? "");
+    setSearchInitialTrend(options?.trend ?? null);
+    setSearchInitialTopicTag(options?.topicTag ?? null);
+    setSearchPageOpen(true);
+  }
+
+  function handleOpenCommentAuthor(comment: XiaohongshuComment) {
+    if (comment.authorType === "user" && activeUserAccount) {
+      setViewingAccountId(activeUserAccount.id);
+      return;
+    }
+    const direct = accountsBucket.accounts[comment.authorId];
+    if (direct) {
+      setViewingAccountId(direct.id);
+      return;
+    }
+    if (comment.authorType === "character") {
+      const charAcc = accountsBucket.accounts[`char_${comment.authorId}_main`];
+      if (charAcc) {
+        setViewingAccountId(charAcc.id);
+        return;
+      }
+    }
+    const byNick = Object.values(accountsBucket.accounts).find(acc => acc.nickname === comment.authorName);
+    if (byNick) {
+      setViewingAccountId(byNick.id);
+      return;
+    }
+    // Phase 3 将在此处接入任意路人 NPC 懒加载持久化主页
+    onNotice?.(`「${comment.authorName}」尚未生成个人主页（Phase 3 将支持点击任意路人懒加载主页）`);
   }
 
   function isFollowingXhsAccountProfile(account: XhsAccountProfile): boolean {
@@ -1416,6 +1484,7 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
       setCharacterCircleOpen(false);
       setAccountSwitcherOpen(false);
       setWorldviewOpen(false);
+      setSearchPageOpen(false);
       setImageMap({});
     };
     window.addEventListener("xiaohongshu-updated", handleExternalUpdate);
@@ -2707,9 +2776,9 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
             <button
               type="button"
               className="cp-float-refresh xhs-icon-action"
-              onClick={() => setCharacterCircleOpen(true)}
-              aria-label="搜小红书号与发现角色"
-              title="搜小红书号 / 发现角色"
+              onClick={() => openSearchOverlay()}
+              aria-label="搜索小红书号、笔记与热搜"
+              title="综合搜索 / 实时热搜"
             >
               <Search size={17} strokeWidth={1.9} />
             </button>
@@ -2859,52 +2928,42 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
             </div>
           </div>
         ) : selectedNote ? selectedNote.type === "video" ? (
-          <div
-            className={`cp-xhs-video-detail-screen xhs-video-detail-screen${videoCommentsOpen ? " is-comments-open" : ""}`}
-            onWheel={handleVideoWheel}
-            onTouchStart={handleVideoTouchStart}
-            onTouchMove={handleVideoTouchMove}
-            onTouchEnd={handleVideoTouchEnd}
-            onTouchCancel={handleVideoTouchEnd}
-          >
-            <header className="cp-xhs-video-detail-topbar">
-              <button type="button" onClick={() => setSelectedNoteId(null)} aria-label="返回">
-                <ChevronLeft size={26} strokeWidth={2} />
-              </button>
-              <button type="button" aria-label="更多视频">
-                <span className="cp-xhs-video-stack-icon" aria-hidden="true" />
-              </button>
-              <div className="cp-xhs-video-topbar-spacer" />
-              <button type="button" aria-label="搜索">
-                <Search size={22} strokeWidth={2.2} />
-              </button>
-              <button type="button" aria-label="分享" onClick={() => handleShareNote(selectedNote)}>
-                <ShareFat size={23} weight="regular" />
-              </button>
-            </header>
-
-            {videoPreviewNote && videoPreviewStyle ? renderVideoMovingLayer(videoPreviewNote, videoPreviewStyle, true) : null}
-            {renderVideoMovingLayer(selectedNote, videoMovableStyle)}
-
-            <footer className="cp-xhs-video-actions xhs-video-actions">
-              <button type="button" className="cp-xhs-video-input xhs-video-input-button" onClick={() => setVideoCommentsOpen(true)}>
-                说点什么...
-              </button>
-              <button type="button" className={`cp-xhs-video-action ${selectedNote.liked ? "is-active" : ""}`} onClick={() => handleToggleLike(selectedNote)} aria-label="点赞">
-                <Heart size={24} strokeWidth={2.1} fill={selectedNote.liked ? "currentColor" : "none"} />
-                <span>{formatCount(selectedNote.likeCount)}</span>
-              </button>
-              <button type="button" className={`cp-xhs-video-action ${selectedNote.saved ? "is-active" : ""}`} onClick={() => handleToggleSave(selectedNote)} aria-label="收藏">
-                <Bookmark size={24} strokeWidth={2.1} fill={selectedNote.saved ? "currentColor" : "none"} />
-                <span>{formatCount(selectedNote.saveCount)}</span>
-              </button>
-              <button type="button" className="cp-xhs-video-action" onClick={() => setVideoCommentsOpen(true)} aria-label="评论">
-                <MessageCircle size={24} strokeWidth={2.1} />
-                <span>{formatCount(selectedNote.commentCount)}</span>
-              </button>
-            </footer>
-
-            {videoCommentsOpen ? (
+          <XhsTextVideoPlayer
+            note={selectedNote as XhsNoteV2}
+            hasPrevious={activeVideoNoteIndex > 0}
+            hasNext={activeVideoNoteIndex >= 0 && activeVideoNoteIndex + 1 < videoNotes.length}
+            avatarSrc={getNoteAvatar(selectedNote)}
+            coverImageUrl={selectedNote.imageAssetId ? imageMap[selectedNote.imageAssetId] : undefined}
+            isFollowing={selectedAuthorFollowing}
+            showFollowButton={Boolean(selectedAuthorAccount)}
+            collapseBilingualTranslation={state.settings.collapseBilingualTranslation}
+            commentsOpen={videoCommentsOpen}
+            commentCount={selectedNote.commentCount}
+            commentBusy={busy === "comment-reply" || busy === "mention-reply" || busy === "more-comments"}
+            onSetCommentsOpen={setVideoCommentsOpen}
+            onBack={() => setSelectedNoteId(null)}
+            onSwitchVideo={(direction) => {
+              const sibling = getSiblingVideo(direction);
+              if (sibling) setSelectedNoteId(sibling.id);
+            }}
+            onToggleLike={() => handleToggleLike(selectedNote)}
+            onToggleSave={() => handleToggleSave(selectedNote)}
+            onToggleFollow={() => handleToggleFollowAuthor(selectedNote)}
+            onShare={() => handleShareNote(selectedNote)}
+            onDelete={() => requestDeleteNote(selectedNote)}
+            onOpenAuthor={() => {
+              const target = resolveNoteV2Account(selectedNote);
+              if (target) {
+                setViewingAccountId(target.id);
+              } else {
+                onNotice?.(`「${selectedNote.authorName}」尚未生成个人主页（Phase 3 将支持点击任意路人懒加载主页）`);
+              }
+            }}
+            onClickTag={(tag) => {
+              setSelectedNoteId(null);
+              openSearchOverlay({ topicTag: tag });
+            }}
+            commentsSlot={
               <div className="cp-xhs-video-comments-backdrop" onClick={() => setVideoCommentsOpen(false)}>
                 <section className="cp-xhs-video-comments-sheet xhs-video-comments-sheet" onClick={event => event.stopPropagation()}>
                   <div className="cp-xhs-video-comments-handle" aria-hidden="true" />
@@ -2919,6 +2978,7 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
                       onReply={comment => setReplyTarget(comment)}
                       onDeleteComment={requestDeleteComment}
                       onVoteComment={handleVoteComment}
+                      onOpenAuthor={handleOpenCommentAuthor}
                       collapseBilingualTranslation={state.settings.collapseBilingualTranslation}
                     />
                     <button
@@ -2958,8 +3018,8 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
                   </div>
                 </section>
               </div>
-            ) : null}
-          </div>
+            }
+          />
         ) : (
           <div ref={detailScrollRef} className="cp-xhs-scroll cp-xhs-scroll--detail xhs-detail-page">
             <div className="cp-xhs-note-detail-header">
@@ -3016,7 +3076,19 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
                 </p>
                 {selectedNote.tags.length ? (
                   <div className="cp-xhs-note-detail-tags">
-                    {selectedNote.tags.map(tag => <em key={tag}>#{tag}</em>)}
+                    {selectedNote.tags.map(tag => (
+                      <button
+                        key={tag}
+                        type="button"
+                        className="xhs-detail-tag-btn"
+                        onClick={() => {
+                          setSelectedNoteId(null);
+                          openSearchOverlay({ topicTag: tag });
+                        }}
+                      >
+                        #{tag}
+                      </button>
+                    ))}
                   </div>
                 ) : null}
                 <div className="xhs-note-detail-meta-row">
@@ -3041,6 +3113,7 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
                     onReply={comment => setReplyTarget(comment)}
                     onDeleteComment={requestDeleteComment}
                     onVoteComment={handleVoteComment}
+                    onOpenAuthor={handleOpenCommentAuthor}
                     collapseBilingualTranslation={state.settings.collapseBilingualTranslation}
                   />
                   <button
@@ -3100,7 +3173,60 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
         ) : (
         <div ref={mainScrollRef} className={`cp-xhs-scroll ${selectedTab === "profile" ? "cp-xhs-scroll--profile" : ""}`} onScroll={handleMainScroll}>
           {selectedTab === "home" ? (
-            <section className="cp-xhs-home">{renderWaterfall(homeColumns, { showGenerateButton: true, hideCharacterTextImages: true })}</section>
+            homeFeedTab === "live" ? (
+              <section className="xhs-live-placeholder-page">
+                <div className="xhs-live-placeholder-card">
+                  <div className="xhs-live-placeholder-badge">
+                    <Radio size={15} />
+                    <span>LIVE · 即将开放</span>
+                  </div>
+                  <h3>小红书实时直播广场</h3>
+                  <p>
+                    Phase 4 将正式开放：支持自己当主播赚钱（实时弹幕接梗、连麦 PK 血条偷塔、随机抽粉丝/披马甲角色上麦、发福袋拉人气），以及看角色/NPC 实时直播，并与钱包/金融 APP 真金白银打通薯币充值与提现。
+                  </p>
+                  <div className="xhs-live-placeholder-pills">
+                    <span>自己开播</span>
+                    <span>连麦 PK</span>
+                    <span>抽麦位整活</span>
+                    <span>财富等级 Lv.1~60</span>
+                    <span>钱包/银行卡互通</span>
+                  </div>
+                </div>
+              </section>
+            ) : (
+              <section className="cp-xhs-home">
+                {homeFeedTab === "discover" ? (
+                  <div className="xhs-discover-ribbon">
+                    <button
+                      type="button"
+                      className="xhs-discover-hot-pill"
+                      onClick={() =>
+                        contentBucket.hotTrends[0]
+                          ? openSearchOverlay({ trend: contentBucket.hotTrends[0] })
+                          : openSearchOverlay()
+                      }
+                    >
+                      <Flame size={13} />
+                      <strong>热搜</strong>
+                      <span>
+                        {contentBucket.hotTrends[0]
+                          ? contentBucket.hotTrends[0].keyword
+                          : "查看当前世界观实时热搜榜"}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      className="xhs-discover-circle-pill"
+                      onClick={() => setCharacterCircleOpen(true)}
+                    >
+                      <Users size={13} />
+                      <span>角色圈</span>
+                    </button>
+                  </div>
+                ) : null}
+                {renderWaterfall(homeColumns, { showGenerateButton: true, hideCharacterTextImages: true })}
+              </section>
+            )
           ) : null}
 
           {selectedTab === "video" ? (
@@ -3292,7 +3418,14 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
                       {tab.label}
                     </button>
                   ))}
-                  <Search size={20} strokeWidth={1.55} />
+                  <button
+                    type="button"
+                    className="xhs-profile-tab-search-btn"
+                    onClick={() => openSearchOverlay()}
+                    aria-label="搜索小红书内容"
+                  >
+                    <Search size={19} strokeWidth={1.7} />
+                  </button>
                 </div>
                 {renderWaterfall(profileColumns)}
               </div>
@@ -3826,6 +3959,37 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
           }}
           onDataChanged={() => syncV2BucketsFromStorage(ownerUserId)}
           onClose={() => setCharacterCircleOpen(false)}
+          onNotice={onNotice}
+        />
+      ) : null}
+
+      {searchPageOpen ? (
+        <XhsSearchPage
+          ownerUserId={ownerUserId}
+          contentBucket={contentBucket}
+          initialQuery={searchInitialQuery}
+          initialTrend={searchInitialTrend}
+          initialTopicTag={searchInitialTopicTag}
+          getNoteAvatar={note => getNoteAvatar(note)}
+          imageMap={imageMap}
+          onOpenNote={(noteId) => {
+            setSearchPageOpen(false);
+            openNote(noteId);
+          }}
+          onOpenAccount={(account) => {
+            setViewingAccountId(account.id);
+          }}
+          onOpenCharacterCircle={() => {
+            setSearchPageOpen(false);
+            setCharacterCircleOpen(true);
+          }}
+          onOpenComposeWithTag={(tag) => {
+            setSearchPageOpen(false);
+            setTagInput(tag);
+            setComposeOpen(true);
+          }}
+          onDataChanged={() => syncV2BucketsFromStorage(ownerUserId)}
+          onClose={() => setSearchPageOpen(false)}
           onNotice={onNotice}
         />
       ) : null}
