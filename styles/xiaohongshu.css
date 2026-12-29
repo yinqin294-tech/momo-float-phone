@@ -159,8 +159,11 @@
 
 .xhs-app {
   position: relative;
+  display: flex;
+  flex-direction: column;
   width: 100%;
   height: 100%;
+  min-height: 0;
   background: #f5f5f5;
   color: #333333;
   overflow: hidden;
@@ -193,6 +196,182 @@
   padding-top: 1px;
   padding-bottom: 1px;
   margin-top: var(--cp-appbar-safe-top);
+}
+
+/* Bug 1 修复：顶栏改为标准 Flex 左右分布，严禁 absolute 居中与右侧图标撞车，4 Tab 强制单行横向不换行 */
+.xhs-app .cp-xhs-appbar {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding-left: 10px;
+  padding-right: 10px;
+  overflow: visible;
+  z-index: 20;
+}
+
+.xhs-app .cp-xhs-appbar .cp-float-back {
+  flex: 0 0 auto;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.xhs-app .cp-xhs-header-stack {
+  position: static;
+  left: auto;
+  transform: none;
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: center;
+  gap: 16px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.xhs-app .cp-xhs-header-stack::-webkit-scrollbar {
+  display: none;
+}
+
+.xhs-app .cp-xhs-header-title {
+  flex: 0 0 auto;
+  white-space: nowrap;
+  word-break: keep-all;
+  line-height: 1.2;
+  padding: 4px 2px;
+}
+
+.xhs-app .cp-xhs-header-title.is-active::after {
+  bottom: -4px;
+  width: 20px;
+}
+
+.xhs-app .cp-xhs-appbar .xhs-appbar-actions-compact {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 2px;
+  min-width: 66px;
+}
+
+.xhs-header-more-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.xhs-header-more-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+}
+
+.xhs-header-more-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 65;
+  min-width: 172px;
+  padding: 6px;
+  border-radius: 14px;
+  background: #ffffff;
+  border: 1px solid rgba(15, 23, 42, 0.08);
+  box-shadow: 0 12px 32px rgba(15, 23, 42, 0.16);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.xhs-header-more-menu button {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 10px;
+  border: 0;
+  border-radius: 9px;
+  background: transparent;
+  color: #1f2329;
+  font-size: calc(13px * var(--app-text-scale, 1));
+  font-weight: 550;
+  text-align: left;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.xhs-header-more-menu button:active {
+  background: rgba(15, 23, 42, 0.05);
+}
+
+.xhs-header-more-menu button:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+}
+
+.xhs-header-more-menu button em {
+  margin-left: auto;
+  max-width: 68px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-style: normal;
+  font-size: calc(11px * var(--app-text-scale, 1));
+  color: #8a909a;
+}
+
+.xhs-header-more-menu button.is-danger {
+  color: #ff2442;
+}
+
+/* Bug 2 修复：锁死主滚动区弹性收缩与底栏固定高度，避免「我的」页长内容压扁底部导航 */
+.xhs-app .cp-xhs-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.xhs-app .cp-xhs-scroll,
+.xhs-app .cp-xhs-scroll--profile {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior-y: contain;
+}
+
+.xhs-app .cp-xhs-tabbar.xhs-tabbar {
+  flex: 0 0 auto;
+  flex-shrink: 0;
+  box-sizing: border-box;
+  height: calc(52px + max(var(--safe-area-bottom, 0px), env(safe-area-inset-bottom, 0px)));
+  min-height: calc(52px + max(var(--safe-area-bottom, 0px), env(safe-area-inset-bottom, 0px)));
+  padding: 0 6px max(var(--safe-area-bottom, 0px), env(safe-area-inset-bottom, 0px));
+  align-items: center;
+}
+
+.xhs-app .cp-xhs-tabbar.xhs-tabbar .cp-xhs-tab,
+.xhs-app .cp-xhs-tabbar.xhs-tabbar .cp-xhs-tab-publish {
+  height: 52px;
+  min-height: 52px;
+  padding: 0;
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.xhs-app .cp-xhs-tabbar.xhs-tabbar .cp-xhs-tab-publish-inner {
+  width: 42px;
+  height: 30px;
+  flex: 0 0 auto;
 }
 
 .xhs-app .cp-xhs-note-detail-header {

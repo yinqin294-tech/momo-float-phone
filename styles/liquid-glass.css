@@ -2306,19 +2306,26 @@
   border: 0.5px solid var(--lg-edge);
 }
 
-/* 悬空 52px 胶囊底栏（严格沿用 --lg-safe-bottom 安全区公式） */
-.phone-shell[data-ui-style="liquid-glass"] .xhs-app .cp-xhs-scroll {
+/* 悬空 52px 胶囊底栏（严格沿用 --lg-safe-bottom 安全区公式，所有主 Tab 下高度与居中 100% 锁死不变形） */
+.phone-shell[data-ui-style="liquid-glass"] .xhs-app .cp-xhs-scroll,
+.phone-shell[data-ui-style="liquid-glass"] .xhs-app .cp-xhs-scroll--profile {
   padding-bottom: calc(var(--lg-nav-height) + var(--lg-safe-bottom) + var(--lg-nav-gap-bottom) + 20px);
 }
 
-.phone-shell[data-ui-style="liquid-glass"] .xhs-tabbar {
+.phone-shell[data-ui-style="liquid-glass"] .xhs-app .cp-xhs-tabbar.xhs-tabbar {
   position: absolute;
   left: var(--lg-nav-inset-x);
   right: var(--lg-nav-inset-x);
   bottom: calc(var(--lg-safe-bottom) + var(--lg-nav-gap-bottom));
+  z-index: 30;
+  flex: 0 0 auto;
+  flex-shrink: 0;
+  box-sizing: border-box;
   height: var(--lg-nav-height);
   min-height: var(--lg-nav-height);
-  padding: 4px 8px;
+  max-height: var(--lg-nav-height);
+  padding: 0 8px;
+  align-items: center;
   border-radius: var(--lg-nav-radius);
   border: 0.5px solid var(--lg-edge);
   background: var(--lg-float-bg);
@@ -2331,18 +2338,52 @@
     var(--lg-shadow-float);
 }
 
-.phone-shell[data-ui-style="liquid-glass"] .xhs-tabbar .cp-xhs-tab {
+.phone-shell[data-ui-style="liquid-glass"] .xhs-app .cp-xhs-tabbar.xhs-tabbar .cp-xhs-tab,
+.phone-shell[data-ui-style="liquid-glass"] .xhs-app .cp-xhs-tabbar.xhs-tabbar .cp-xhs-tab-publish {
+  height: 100%;
+  min-height: 0;
+  padding: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .xhs-app .cp-xhs-tabbar.xhs-tabbar .cp-xhs-tab {
   color: var(--lg-ink-sub);
 }
 
-.phone-shell[data-ui-style="liquid-glass"] .xhs-tabbar .cp-xhs-tab.is-active {
+.phone-shell[data-ui-style="liquid-glass"] .xhs-app .cp-xhs-tabbar.xhs-tabbar .cp-xhs-tab.is-active {
   color: var(--lg-ink);
 }
 
-.phone-shell[data-ui-style="liquid-glass"] .xhs-tabbar .cp-xhs-tab-publish-inner {
+.phone-shell[data-ui-style="liquid-glass"] .xhs-app .cp-xhs-tabbar.xhs-tabbar .cp-xhs-tab-publish-inner {
   width: 38px;
   height: 30px;
   border-radius: 12px;
+  flex: 0 0 auto;
+}
+
+/* 顶栏「更多 ⋯」玻璃下拉菜单（适配 ice / pearl / obsidian） */
+.phone-shell[data-ui-style="liquid-glass"] .xhs-header-more-menu {
+  background: var(--lg-sheet-bg);
+  border: 0.5px solid var(--lg-edge);
+  backdrop-filter: blur(var(--lg-blur-sheet)) saturate(var(--lg-sat-float));
+  -webkit-backdrop-filter: blur(var(--lg-blur-sheet)) saturate(var(--lg-sat-float));
+  box-shadow:
+    inset 0 1px 0 var(--lg-hi-top),
+    var(--lg-shadow-float);
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .xhs-header-more-menu button {
+  color: var(--lg-ink);
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .xhs-header-more-menu button em {
+  color: var(--lg-ink-sub);
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .xhs-header-more-menu button.is-danger {
+  color: #ff4d67;
 }
 
 /* 弹窗 / 抽屉统一使用分级玻璃材质 */

@@ -822,6 +822,7 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
   const [pendingCommentSticker, setPendingCommentSticker] = useState<{ name: string; url?: string; emoji?: string } | null>(null);
   const [regeneratingCharId, setRegeneratingCharId] = useState<string | null>(null);
   const [advancedDebugOpen, setAdvancedDebugOpen] = useState(false);
+  const [headerMoreOpen, setHeaderMoreOpen] = useState(false);
   const [selectedNoteId, setSelectedNoteId] = useState<string | null>(null);
   const [busy, setBusy] = useState<BusyState>("idle");
   const [error, setError] = useState("");
@@ -1609,6 +1610,7 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
 
   useEffect(() => {
     setProfileTopbarVisible(false);
+    setHeaderMoreOpen(false);
     if (selectedTab !== "messages") {
       setMessagePanel(null);
       setSelectedDmThreadId(null);
@@ -2901,44 +2903,80 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
               </div>
             )}
           </div>
-          {!isMessageSubpage ? <div className="cp-appbar-actions">
+          {!isMessageSubpage ? <div className="cp-appbar-actions xhs-appbar-actions-compact">
             <button
               type="button"
               className="cp-float-refresh xhs-icon-action"
-              onClick={() => openSearchOverlay()}
+              onClick={() => {
+                setHeaderMoreOpen(false);
+                openSearchOverlay();
+              }}
               aria-label="搜索小红书号、笔记与热搜"
               title="综合搜索 / 实时热搜"
             >
-              <Search size={17} strokeWidth={1.9} />
+              <Search size={18} strokeWidth={1.95} />
             </button>
-            <button
-              type="button"
-              className={`cp-float-refresh xhs-icon-action ${coreBucket.worldview.mode === "custom" ? "is-worldview-custom" : ""}`}
-              onClick={() => setWorldviewOpen(true)}
-              aria-label="小红书世界观配置"
-              title={coreBucket.worldview.mode === "custom" ? `世界观：${coreBucket.worldview.customWorld.name}` : "小红书世界观（默认）"}
-            >
-              <Globe2 size={17} strokeWidth={1.85} />
-            </button>
-            <button
-              type="button"
-              className="cp-float-refresh xhs-icon-action xhs-icon-action--refresh"
-              onClick={() => requestFeedAction("refresh")}
-              disabled={busy !== "idle"}
-              aria-label="刷新小红书内容"
-            >
-              <RotateCw size={18} strokeWidth={1.75} />
-            </button>
-            <button
-              type="button"
-              className="cp-float-refresh xhs-icon-action xhs-icon-action--clear"
-              onClick={() => requestFeedAction("clear")}
-              disabled={busy !== "idle" || state.notes.length === 0}
-              aria-label="清空小红书内容"
-            >
-              <Trash2 size={17} strokeWidth={1.8} />
-            </button>
-          </div> : <div className="cp-appbar-actions" />}
+            <div className="xhs-header-more-wrap">
+              <button
+                type="button"
+                className={`cp-float-refresh xhs-icon-action ${coreBucket.worldview.mode === "custom" ? "is-worldview-custom" : ""}`}
+                onClick={() => setHeaderMoreOpen(prev => !prev)}
+                aria-label="更多操作"
+                aria-expanded={headerMoreOpen}
+                title="世界观、刷新与清空"
+              >
+                <MoreHorizontal size={19} strokeWidth={2} />
+              </button>
+              {headerMoreOpen ? (
+                <>
+                  <div
+                    className="xhs-header-more-backdrop"
+                    onClick={() => setHeaderMoreOpen(false)}
+                    aria-hidden="true"
+                  />
+                  <div className="xhs-header-more-menu" role="menu">
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setHeaderMoreOpen(false);
+                        setWorldviewOpen(true);
+                      }}
+                    >
+                      <Globe2 size={15} />
+                      <span>世界观生态</span>
+                      <em>{coreBucket.worldview.mode === "custom" ? coreBucket.worldview.customWorld.name : "默认"}</em>
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setHeaderMoreOpen(false);
+                        requestFeedAction("refresh");
+                      }}
+                      disabled={busy !== "idle"}
+                    >
+                      <RotateCw size={15} />
+                      <span>刷新信息流</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="is-danger"
+                      onClick={() => {
+                        setHeaderMoreOpen(false);
+                        requestFeedAction("clear");
+                      }}
+                      disabled={busy !== "idle" || state.notes.length === 0}
+                    >
+                      <Trash2 size={15} />
+                      <span>清空内容</span>
+                    </button>
+                  </div>
+                </>
+              ) : null}
+            </div>
+          </div> : <div className="cp-appbar-actions xhs-appbar-actions-compact" />}
         </header>
       ) : null}
 
