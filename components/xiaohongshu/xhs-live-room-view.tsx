@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import {
   ChevronRight,
   Coins,
@@ -14,6 +14,7 @@ import {
   Play,
   Power,
   Send,
+  SlidersHorizontal,
   Sparkles,
   Swords,
   Trophy,
@@ -25,9 +26,12 @@ import type { Character } from "@/lib/character-types";
 import { recordXiaohongshuLiveHighlightEvent } from "@/lib/xiaohongshu-memory";
 import { makeXiaohongshuNpcId } from "@/lib/xiaohongshu-storage";
 import {
+  XHS_GIFT_CATEGORIES,
+  XHS_GIFT_COMBO_PRESETS,
   XHS_LIVE_GIFTS,
   computeWithdrawableCny,
   findXhsGiftById,
+  getEffectiveXhsGifts,
   getWealthBadgeTier,
   spendUserCoinsForLiveGift,
 } from "@/lib/xiaohongshu-economy";
@@ -38,6 +42,7 @@ import {
   generateWatchRoomHostResponseWithAI,
 } from "@/lib/xiaohongshu-live-engine";
 import {
+  XHS_V2_UPDATED_EVENT,
   appendLiveHighlightAsHotTrendV2,
   getCharacterXhsRosterEntry,
   loadXhsAccountsBucket,
@@ -52,11 +57,13 @@ import type {
   XhsAccountProfile,
   XhsAccountsBucket,
   XhsEconomyBucket,
+  XhsGiftCategory,
   XhsGiftDefinition,
   XhsLiveDanmakuItem,
   XhsLiveRoomV2,
   XhsLiveSummaryReport,
 } from "@/lib/xiaohongshu-v2-types";
+import { XhsGiftWorkshopModal, useXhsGiftImageMap } from "./xhs-gift-workshop-modal";
 
 type ActorOpenInput = {
   accountId?: string;
@@ -86,7 +93,19 @@ type BannerEffect = {
   title: string;
   subtitle: string;
   icon?: string;
+  imageAssetId?: string;
   tier?: string;
+  accentColor?: string;
+};
+
+type SmallGiftStrip = {
+  id: string;
+  senderName: string;
+  giftName: string;
+  giftIcon: string;
+  imageAssetId?: string;
+  count: number;
+  coins: number;
   accentColor?: string;
 };
 
@@ -151,6 +170,8 @@ export function XhsLiveRoomView({
   const [micLoading, setMicLoading] = useState(false);
 
   const [giftSheetOpen, setGiftSheetOpen] = useState(false);
+  const [giftWorkshopOpen, setGiftWorkshopOpen] = useState(false);
+  const [giftCategory, setGiftCategory] = useState<XhsGiftCategory>("casual");
   const [selectedGiftId, setSelectedGiftId] = useState<string>(XHS_LIVE_GIFTS[0].id);
   const [giftCount, setGiftCount] = useState<number>(1);
   const [rankSheetOpen, setRankSheetOpen] = useState(false);
@@ -162,6 +183,7 @@ export function XhsLiveRoomView({
   const [bagKeywordInput, setBagKeywordInput] = useState("主播越来越火");
   const [bagCondition, setBagCondition] = useState<"comment" | "follow">("comment");
   const [activeEffect, setActiveEffect] = useState<BannerEffect | null>(null);
+  const [smallGiftStrip, setSmallGiftStrip] = useState<SmallGiftStrip | null>(null);
   const [pkSecondsLeft, setPkSecondsLeft] = useState<number>(0);
   const [summaryReport, setSummaryReport] = useState<XhsLiveSummaryReport | null>(
     initialRoom.status === "ended" ? initialRoom.summaryReport ?? null : null,
@@ -170,6 +192,8 @@ export function XhsLiveRoomView({
   // Refs 用于节拍器、后台停拉防烧 Token、与最新房间状态
   const roomRef = useRef<XhsLiveRoomV2>(initialRoom);
   roomRef.current = room;
+  const economyRef = useRef<XhsEconomyBucket>(economy);
+  economyRef.current = economy;
   const danmakuScrollRef = useRef<HTMLDivElement | null>(null);
   const pendingQueueRef = useRef<XhsLiveDanmakuItem[]>([]);
   const involvedCharIdsRef = useRef<Set<string>>(
@@ -180,8 +204,29 @@ export function XhsLiveRoomView({
   const lastBatchAtRef = useRef<number>(0);
   const pkClimaxTriggeredRef = useRef<boolean>(false);
   const effectTimerRef = useRef<number | null>(null);
+  const stripTimerRef = useRef<number | null>(null);
   const playbackTimerRef = useRef<number | null>(null);
   const mountedRef = useRef<boolean>(true);
+
+  // 读取当前用户生效（未下架）礼物表 + 同步解析自定义礼物图片
+  const activeGifts = useMemo(
+    () => getEffectiveXhsGifts(ownerUserId, { includeHidden: false, economy }),
+    [ownerUserId, economy],
+  );
+  const giftsInCategory = useMemo(
+    () => activeGifts.filter(g => g.category === giftCategory),
+    [activeGifts, giftCategory],
+  );
+  const giftImageAssetSources = useMemo<Array<XhsGiftDefinition | string | undefined>>(
+    () => [
+      ...activeGifts,
+      ...room.danmaku.map(d => d.giftImageAssetId),
+      activeEffect?.imageAssetId,
+      smallGiftStrip?.imageAssetId,
+    ],
+    [activeGifts, room.danmaku, activeEffect?.imageAssetId, smallGiftStrip?.imageAssetId],
+  );
+  const giftImageMap = useXhsGiftImageMap(giftImageAssetSources);
 
   const isHost = room.mode === "user_host";
   const isLiveRunning =
@@ -213,6 +258,34 @@ export function XhsLiveRoomView({
     setEconomy(loadXhsEconomyBucket(ownerUserId));
   }, [ownerUserId]);
 
+  // 监听同用户的经济桶更新（钱包充值/礼物工坊改动实时生效）
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onV2Updated = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ ownerUserId?: string; bucket?: string }>).detail;
+      if (detail?.ownerUserId && detail.ownerUserId !== ownerUserId) return;
+      if (detail?.bucket && detail.bucket !== "economy") return;
+      setEconomy(loadXhsEconomyBucket(ownerUserId));
+    };
+    window.addEventListener(XHS_V2_UPDATED_EVENT, onV2Updated);
+    return () => window.removeEventListener(XHS_V2_UPDATED_EVENT, onV2Updated);
+  }, [ownerUserId]);
+
+  // 当礼物上下架或分组切换导致当前选中失效时自动回落到有效档位
+  useEffect(() => {
+    if (giftsInCategory.length > 0) {
+      if (!giftsInCategory.some(g => g.id === selectedGiftId)) {
+        setSelectedGiftId(giftsInCategory[0].id);
+      }
+      return;
+    }
+    if (activeGifts.length > 0 && !activeGifts.some(g => g.id === selectedGiftId)) {
+      setSelectedGiftId(activeGifts[0].id);
+      setGiftCategory(activeGifts[0].category);
+    }
+  }, [activeGifts, giftsInCategory, selectedGiftId]);
+
+  // 分级飘屏动效（大额/神豪约 2.5s 高端流光飘屏，绝不遮挡画面中央主播脸部）
   const showBannerEffect = useCallback((fx: BannerEffect) => {
     setActiveEffect(fx);
     if (effectTimerRef.current !== null) {
@@ -220,7 +293,18 @@ export function XhsLiveRoomView({
     }
     effectTimerRef.current = window.setTimeout(() => {
       setActiveEffect(curr => (curr?.id === fx.id ? null : curr));
-    }, fx.kind === "gift_fullscreen" ? 3400 : 2800);
+    }, fx.kind === "gift_fullscreen" ? 2550 : 2400);
+  }, []);
+
+  // 小额礼物：左下角弹幕上方的细长流光横幅
+  const showSmallGiftStrip = useCallback((strip: SmallGiftStrip) => {
+    setSmallGiftStrip(strip);
+    if (stripTimerRef.current !== null) {
+      window.clearTimeout(stripTimerRef.current);
+    }
+    stripTimerRef.current = window.setTimeout(() => {
+      setSmallGiftStrip(curr => (curr?.id === strip.id ? null : curr));
+    }, 2200);
   }, []);
 
   // 自动滚到底部（保持自然跟屏）
@@ -256,6 +340,7 @@ export function XhsLiveRoomView({
       document.removeEventListener("visibilitychange", handleVisibility);
       if (playbackTimerRef.current !== null) window.clearTimeout(playbackTimerRef.current);
       if (effectTimerRef.current !== null) window.clearTimeout(effectTimerRef.current);
+      if (stripTimerRef.current !== null) window.clearTimeout(stripTimerRef.current);
     };
   }, []);
 
@@ -397,14 +482,27 @@ export function XhsLiveRoomView({
               tier: tier.tier,
             });
           } else if (nextItem.kind === "gift" && nextItem.giftId) {
-            const giftDef = findXhsGiftById(nextItem.giftId);
+            const giftDef = findXhsGiftById(nextItem.giftId, ownerUserId, { economy: economyRef.current });
+            const resolvedAssetId = nextItem.giftImageAssetId || giftDef.imageAssetId;
             if (giftDef.effectTier === "fullscreen" || giftDef.effectTier === "banner") {
               showBannerEffect({
                 id: nextItem.id,
                 kind: giftDef.effectTier === "fullscreen" ? "gift_fullscreen" : "gift_banner",
                 title: `${nextItem.senderName} 送出 ${giftDef.name}${nextItem.giftCount && nextItem.giftCount > 1 ? ` ×${nextItem.giftCount}` : ""}`,
-                subtitle: `价值 ${nextItem.giftCoins ?? giftDef.coins} 薯币`,
+                subtitle: `价值 ${(nextItem.giftCoins ?? giftDef.coins).toLocaleString()} 薯币`,
                 icon: giftDef.icon,
+                imageAssetId: resolvedAssetId,
+                accentColor: giftDef.accentColor,
+              });
+            } else {
+              showSmallGiftStrip({
+                id: nextItem.id,
+                senderName: nextItem.senderName,
+                giftName: nextItem.giftName || giftDef.name,
+                giftIcon: nextItem.giftIcon || giftDef.icon,
+                imageAssetId: resolvedAssetId,
+                count: nextItem.giftCount ?? 1,
+                coins: nextItem.giftCoins ?? giftDef.coins,
                 accentColor: giftDef.accentColor,
               });
             }
@@ -432,7 +530,7 @@ export function XhsLiveRoomView({
         playbackTimerRef.current = null;
       }
     };
-  }, [commitRoom, isLiveRunning, requestDanmakuBatch, showBannerEffect]);
+  }, [commitRoom, isLiveRunning, ownerUserId, requestDanmakuBatch, showBannerEffect, showSmallGiftStrip]);
 
   // 连麦 PK 倒计时 & 末段大哥偷塔反杀播报
   useEffect(() => {
@@ -642,12 +740,16 @@ export function XhsLiveRoomView({
 
   // ── 观众刷礼物冲榜（真实扣薯币 + 升财富等级） ─────────────────────────────────
 
-  const selectedGift: XhsGiftDefinition = useMemo(
-    () => findXhsGiftById(selectedGiftId),
-    [selectedGiftId],
+  const selectedGift: XhsGiftDefinition | null = useMemo(
+    () => activeGifts.find(g => g.id === selectedGiftId) ?? activeGifts[0] ?? null,
+    [activeGifts, selectedGiftId],
   );
 
   const handleSendUserGift = async () => {
+    if (!selectedGift) {
+      onNotice?.("当前暂无已上架礼物，请先在「管理礼物档位」中上架礼物。");
+      return;
+    }
     const res = spendUserCoinsForLiveGift({
       ownerUserId,
       gift: selectedGift,
@@ -694,6 +796,7 @@ export function XhsLiveRoomView({
           giftId: selectedGift.id,
           giftName: selectedGift.name,
           giftIcon: selectedGift.icon,
+          ...(selectedGift.imageAssetId ? { giftImageAssetId: selectedGift.imageAssetId } : {}),
           giftCoins: totalCoins,
           giftCount,
           createdAt: now,
@@ -708,10 +811,23 @@ export function XhsLiveRoomView({
         title: `${userName} 豪刷 ${selectedGift.name} ×${giftCount}`,
         subtitle: `价值 ${totalCoins.toLocaleString()} 薯币${res.leveledUp ? ` · 晋升 Lv.${res.newLevel}！` : ""}`,
         icon: selectedGift.icon,
+        imageAssetId: selectedGift.imageAssetId,
         accentColor: selectedGift.accentColor,
       });
-    } else if (res.leveledUp) {
-      onNotice?.(`恭喜财富等级晋升至 Lv.${res.newLevel}！`);
+    } else {
+      showSmallGiftStrip({
+        id: makeId("fx_strip"),
+        senderName: userName,
+        giftName: selectedGift.name,
+        giftIcon: selectedGift.icon,
+        imageAssetId: selectedGift.imageAssetId,
+        count: giftCount,
+        coins: totalCoins,
+        accentColor: selectedGift.accentColor,
+      });
+      if (res.leveledUp) {
+        onNotice?.(`恭喜财富等级晋升至 Lv.${res.newLevel}！`);
+      }
     }
 
     setGiftSheetOpen(false);
@@ -1361,14 +1477,27 @@ export function XhsLiveRoomView({
         </div>
       ) : null}
 
-      {/* 高等级大佬进场横幅 / 礼物全屏飘屏特效层 */}
+      {/* 高等级大佬进场横幅 / 大额与神豪克制流光飘屏（固定上区，绝不遮挡画面中央主播脸部） */}
       {activeEffect ? (
-        <div className={`xhs-live-fx-banner is-${activeEffect.kind} ${activeEffect.tier ? `is-tier-${activeEffect.tier}` : ""}`}>
-          <span className="xhs-live-fx-icon">{activeEffect.icon || "👑"}</span>
+        <div
+          key={activeEffect.id}
+          className={`xhs-live-fx-banner is-${activeEffect.kind} ${activeEffect.tier ? `is-tier-${activeEffect.tier}` : ""}`}
+          style={activeEffect.accentColor ? ({ "--xhs-fx-accent": activeEffect.accentColor } as CSSProperties) : undefined}
+        >
+          <span className="xhs-live-fx-icon">
+            {activeEffect.imageAssetId && giftImageMap[activeEffect.imageAssetId] ? (
+              <img src={giftImageMap[activeEffect.imageAssetId]} alt="" className="xhs-gift-custom-img" />
+            ) : (
+              activeEffect.icon || "👑"
+            )}
+          </span>
           <div className="xhs-live-fx-copy">
             <strong>{activeEffect.title}</strong>
             <span>{activeEffect.subtitle}</span>
           </div>
+          {activeEffect.kind === "gift_fullscreen" ? (
+            <span className="xhs-live-fx-badge">至尊礼遇</span>
+          ) : null}
         </div>
       ) : null}
 
@@ -1389,11 +1518,36 @@ export function XhsLiveRoomView({
         <p>{room.themePrompt}</p>
       </div>
 
+      {/* 小额礼物细长流光横幅（紧贴左下角弹幕区上方，克制不糊脸） */}
+      {smallGiftStrip ? (
+        <div className="xhs-live-fx-strip-slot">
+          <div
+            key={smallGiftStrip.id}
+            className="xhs-live-fx-strip"
+            style={smallGiftStrip.accentColor ? ({ "--xhs-fx-accent": smallGiftStrip.accentColor } as CSSProperties) : undefined}
+          >
+            <span className="xhs-live-fx-strip-icon">
+              {smallGiftStrip.imageAssetId && giftImageMap[smallGiftStrip.imageAssetId] ? (
+                <img src={giftImageMap[smallGiftStrip.imageAssetId]} alt={smallGiftStrip.giftName} />
+              ) : (
+                smallGiftStrip.giftIcon
+              )}
+            </span>
+            <div className="xhs-live-fx-strip-copy">
+              <strong>{smallGiftStrip.senderName}</strong>
+              <span>送出 {smallGiftStrip.giftName}</span>
+            </div>
+            <em className="xhs-live-fx-strip-combo">×{smallGiftStrip.count}</em>
+          </div>
+        </div>
+      ) : null}
+
       {/* 实时滚动弹幕区（严格零 backdrop-filter + overscroll-behavior-y: contain） */}
       <div ref={danmakuScrollRef} className="xhs-live-danmaku-scroll">
         {room.danmaku.map((item) => {
           const badgeTier = item.wealthLevel ? getWealthBadgeTier(item.wealthLevel) : null;
           const clickable = Boolean(item.senderAccountId) && item.kind !== "system" && item.kind !== "pk_notice";
+          const inlineGiftImg = item.giftImageAssetId ? giftImageMap[item.giftImageAssetId] : undefined;
           return (
             <div key={item.id} className={`xhs-live-dmk-row is-${item.kind}`}>
               {item.wealthLevel && item.kind !== "host_speech" && item.kind !== "host_action" && item.kind !== "system" ? (
@@ -1424,6 +1578,9 @@ export function XhsLiveRoomView({
               <span className="xhs-live-dmk-text">
                 {item.kind === "host_speech" ? `：${item.text}` : item.kind === "host_action" ? ` ${item.text}` : `：${item.text}`}
               </span>
+              {inlineGiftImg ? (
+                <img src={inlineGiftImg} alt={item.giftName || "礼物"} className="xhs-live-dmk-gift-thumb" />
+              ) : null}
             </div>
           );
         })}
@@ -1538,51 +1695,109 @@ export function XhsLiveRoomView({
         </div>
       </footer>
 
-      {/* 观众送礼物面板 */}
+      {/* 观众送礼物面板（4 大分组横切 + ×1/×10/×66/×99/×520 连击 + 礼物工坊入口） */}
       {giftSheetOpen ? (
         <div className="xhs-modal-backdrop" onClick={() => setGiftSheetOpen(false)}>
           <section
-            className="xhs-live-sheet"
+            className="xhs-live-sheet xhs-live-gift-sheet"
             onClick={e => e.stopPropagation()}
             role="dialog"
             aria-modal="true"
             aria-label="选择礼物打赏"
           >
             <header className="xhs-live-sheet-head">
-              <div>
-                <strong>礼物打赏 · 冲贡献榜</strong>
+              <div className="xhs-live-gift-head-left">
+                <div className="xhs-v2-sheet-title-wrap xhs-live-gift-title-wrap">
+                  <Gift size={16} />
+                  <strong>礼物打赏</strong>
+                </div>
                 <span>余额 {economy.coins.toLocaleString()} 薯币 · Lv.{economy.wealthLevel}</span>
               </div>
-              <button
-                type="button"
-                className="xhs-live-recharge-mini"
-                onClick={() => {
-                  setGiftSheetOpen(false);
-                  onOpenWallet("recharge");
-                }}
-              >
-                充值 <ChevronRight size={13} />
-              </button>
+              <div className="xhs-live-gift-head-actions">
+                <button
+                  type="button"
+                  className="xhs-live-manage-mini"
+                  onClick={() => setGiftWorkshopOpen(true)}
+                >
+                  <SlidersHorizontal size={12} />
+                  <span>管理礼物档位</span>
+                </button>
+                <button
+                  type="button"
+                  className="xhs-live-recharge-mini"
+                  onClick={() => {
+                    setGiftSheetOpen(false);
+                    onOpenWallet("recharge");
+                  }}
+                >
+                  <span>充值</span>
+                  <ChevronRight size={13} />
+                </button>
+              </div>
             </header>
 
+            <div className="xhs-live-gift-tabs" role="tablist" aria-label="礼物分组">
+              {XHS_GIFT_CATEGORIES.map((cat) => {
+                const count = activeGifts.filter(g => g.category === cat.id).length;
+                const isActive = giftCategory === cat.id;
+                return (
+                  <button
+                    key={cat.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={isActive}
+                    className={`xhs-live-gift-tab ${isActive ? "is-active" : ""}`}
+                    onClick={() => {
+                      setGiftCategory(cat.id);
+                      const first = activeGifts.find(g => g.category === cat.id);
+                      if (first) setSelectedGiftId(first.id);
+                    }}
+                  >
+                    <span>{cat.label}</span>
+                    <em>{count}</em>
+                  </button>
+                );
+              })}
+            </div>
+
             <div className="xhs-live-gift-grid">
-              {XHS_LIVE_GIFTS.map(gift => (
-                <button
-                  key={gift.id}
-                  type="button"
-                  className={`xhs-live-gift-item ${selectedGiftId === gift.id ? "is-selected" : ""}`}
-                  onClick={() => setSelectedGiftId(gift.id)}
-                >
-                  <span className="xhs-live-gift-emoji">{gift.icon}</span>
-                  <strong>{gift.name}</strong>
-                  <em>{gift.coins.toLocaleString()} 币</em>
-                </button>
-              ))}
+              {giftsInCategory.length === 0 ? (
+                <div className="xhs-live-gift-empty">
+                  该分组暂无已上架礼物，点击右上角「管理礼物档位」即可新增或上架
+                </div>
+              ) : giftsInCategory.map((gift) => {
+                const imgUrl = gift.imageAssetId ? giftImageMap[gift.imageAssetId] : undefined;
+                const isSelected = selectedGift?.id === gift.id;
+                return (
+                  <button
+                    key={gift.id}
+                    type="button"
+                    className={`xhs-live-gift-item is-tier-${gift.effectTier} ${isSelected ? "is-selected" : ""}`}
+                    style={isSelected ? ({ "--xhs-gift-accent": gift.accentColor } as CSSProperties) : undefined}
+                    onClick={() => setSelectedGiftId(gift.id)}
+                  >
+                    {gift.effectTier === "fullscreen" ? (
+                      <i className="xhs-live-gift-tier-pill is-supreme">至尊</i>
+                    ) : gift.effectTier === "banner" ? (
+                      <i className="xhs-live-gift-tier-pill">飘屏</i>
+                    ) : null}
+                    <span className="xhs-live-gift-emoji">
+                      {imgUrl ? (
+                        <img src={imgUrl} alt={gift.name} className="xhs-gift-custom-img" />
+                      ) : (
+                        gift.icon
+                      )}
+                    </span>
+                    <strong>{gift.name}</strong>
+                    <em>{gift.coins.toLocaleString()} 币</em>
+                  </button>
+                );
+              })}
             </div>
 
             <footer className="xhs-live-gift-footer">
-              <div className="xhs-live-gift-count-row">
-                {[1, 5, 10, 52].map(cnt => (
+              <div className="xhs-live-gift-count-row" aria-label="快捷连击数">
+                {XHS_GIFT_COMBO_PRESETS.map(cnt => (
                   <button
                     key={cnt}
                     type="button"
@@ -1595,14 +1810,33 @@ export function XhsLiveRoomView({
               </div>
               <button
                 type="button"
-                className="xhs-live-gift-send-btn"
+                className="xhs-v2-primary-btn xhs-live-gift-send-btn"
                 onClick={() => void handleSendUserGift()}
+                disabled={!selectedGift}
               >
-                打赏 {(selectedGift.coins * giftCount).toLocaleString()} 薯币
+                <Gift size={14} />
+                <span>
+                  {selectedGift
+                    ? `打赏 ${(selectedGift.coins * giftCount).toLocaleString()} 薯币`
+                    : "暂无礼物"}
+                </span>
               </button>
             </footer>
           </section>
         </div>
+      ) : null}
+
+      {/* 直播间内直达自定义礼物工坊 */}
+      {giftWorkshopOpen ? (
+        <XhsGiftWorkshopModal
+          ownerUserId={ownerUserId}
+          onClose={() => setGiftWorkshopOpen(false)}
+          onUpdated={(nextEco) => {
+            setEconomy(nextEco);
+            onDataChanged();
+          }}
+          onNotice={onNotice}
+        />
       ) : null}
 
       {/* 实时贡献榜弹窗（点击任意大佬跳转真实主页） */}

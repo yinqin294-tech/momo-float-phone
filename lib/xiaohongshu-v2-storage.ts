@@ -679,6 +679,101 @@ export function saveXhsLiveBucket(ownerUserId: string, bucket: XhsLiveBucket): X
   return next;
 }
 
+function normalizeGiftCatalogOverrides(raw: unknown): XhsEconomyBucket["giftCatalogOverrides"] {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const rec = raw as Record<string, unknown>;
+  const validCategories = new Set(["casual", "romantic", "luxury", "supreme"]);
+  const validTiers = new Set(["normal", "banner", "fullscreen"]);
+
+  let patchedBuiltins: Record<string, Partial<Omit<import("./xiaohongshu-v2-types").XhsGiftDefinition, "id" | "isCustom">>> | undefined;
+  if (rec.patchedBuiltins && typeof rec.patchedBuiltins === "object" && !Array.isArray(rec.patchedBuiltins)) {
+    const nextPatched: Record<string, Partial<Omit<import("./xiaohongshu-v2-types").XhsGiftDefinition, "id" | "isCustom">>> = {};
+    for (const [giftId, rawPatch] of Object.entries(rec.patchedBuiltins as Record<string, unknown>)) {
+      const cleanId = cleanText(giftId, 64);
+      if (!cleanId || !rawPatch || typeof rawPatch !== "object" || Array.isArray(rawPatch)) continue;
+      const p = rawPatch as Record<string, unknown>;
+      const patch: Partial<Omit<import("./xiaohongshu-v2-types").XhsGiftDefinition, "id" | "isCustom">> = {};
+      if (typeof p.name === "string" && cleanText(p.name, 20)) patch.name = cleanText(p.name, 20);
+      if (typeof p.icon === "string" && cleanText(p.icon, 16)) patch.icon = cleanText(p.icon, 16);
+      if (typeof p.coins === "number" && Number.isFinite(p.coins) && p.coins >= 1) {
+        patch.coins = Math.max(1, Math.min(999999, Math.round(p.coins)));
+      }
+      if (typeof p.category === "string" && validCategories.has(p.category)) {
+        patch.category = p.category as import("./xiaohongshu-v2-types").XhsGiftCategory;
+      }
+      if (typeof p.effectTier === "string" && validTiers.has(p.effectTier)) {
+        patch.effectTier = p.effectTier as import("./xiaohongshu-v2-types").XhsGiftEffectTier;
+      }
+      if (typeof p.accentColor === "string" && cleanText(p.accentColor, 24)) {
+        patch.accentColor = cleanText(p.accentColor, 24);
+      }
+      if (typeof p.imageAssetId === "string") {
+        patch.imageAssetId = cleanText(p.imageAssetId, 160) || undefined;
+      }
+      if (typeof p.hidden === "boolean") {
+        patch.hidden = p.hidden;
+      }
+      if (Object.keys(patch).length > 0) {
+        nextPatched[cleanId] = patch;
+      }
+    }
+    if (Object.keys(nextPatched).length > 0) patchedBuiltins = nextPatched;
+  }
+
+  let customGifts: import("./xiaohongshu-v2-types").XhsGiftDefinition[] | undefined;
+  if (Array.isArray(rec.customGifts)) {
+    const seen = new Set<string>();
+    const list: import("./xiaohongshu-v2-types").XhsGiftDefinition[] = [];
+    for (const rawItem of rec.customGifts) {
+      if (!rawItem || typeof rawItem !== "object" || Array.isArray(rawItem)) continue;
+      const g = rawItem as Record<string, unknown>;
+      const id = cleanText(g.id, 64);
+      const name = cleanText(g.name, 20);
+      if (!id || !name || seen.has(id)) continue;
+      seen.add(id);
+      const rawCoins = Number(g.coins);
+      const coins = Number.isFinite(rawCoins) ? Math.max(1, Math.min(999999, Math.round(rawCoins))) : 10;
+      const category = typeof g.category === "string" && validCategories.has(g.category)
+        ? (g.category as import("./xiaohongshu-v2-types").XhsGiftCategory)
+        : coins >= 18888
+          ? "supreme"
+          : coins >= 1888
+            ? "luxury"
+            : coins >= 199
+              ? "romantic"
+              : "casual";
+      const effectTier = typeof g.effectTier === "string" && validTiers.has(g.effectTier)
+        ? (g.effectTier as import("./xiaohongshu-v2-types").XhsGiftEffectTier)
+        : coins >= 1888
+          ? "fullscreen"
+          : coins >= 199
+            ? "banner"
+            : "normal";
+      list.push({
+        id,
+        name,
+        icon: cleanText(g.icon, 16) || "🎁",
+        coins,
+        category,
+        effectTier,
+        accentColor: cleanText(g.accentColor, 24) || "#ff2442",
+        ...(typeof g.imageAssetId === "string" && cleanText(g.imageAssetId, 160)
+          ? { imageAssetId: cleanText(g.imageAssetId, 160) }
+          : {}),
+        isCustom: true,
+        ...(g.hidden === true ? { hidden: true } : {}),
+      });
+    }
+    if (list.length > 0) customGifts = list.slice(0, 80);
+  }
+
+  if (!patchedBuiltins && !customGifts) return undefined;
+  return {
+    ...(patchedBuiltins ? { patchedBuiltins } : {}),
+    ...(customGifts ? { customGifts } : {}),
+  };
+}
+
 export function loadXhsEconomyBucket(ownerUserId = resolveCurrentXhsOwnerUserId()): XhsEconomyBucket {
   if (typeof window === "undefined") return createDefaultXhsEconomyBucket();
   ensureXhsV2InitializedForOwner(ownerUserId);
@@ -686,12 +781,14 @@ export function loadXhsEconomyBucket(ownerUserId = resolveCurrentXhsOwnerUserId(
     const raw = kvGet(bucketKey(ownerUserId, "economy"));
     if (!raw) return createDefaultXhsEconomyBucket();
     const parsed = JSON.parse(raw) as Partial<XhsEconomyBucket>;
+    const giftCatalogOverrides = normalizeGiftCatalogOverrides(parsed.giftCatalogOverrides);
     return {
       coins: Math.max(0, Math.round(Number(parsed.coins) || 0)),
       withdrawableBeans: Math.max(0, Math.round(Number(parsed.withdrawableBeans) || 0)),
       totalSpentCoins: Math.max(0, Math.round(Number(parsed.totalSpentCoins) || 0)),
       wealthLevel: Math.max(1, Math.min(60, Math.round(Number(parsed.wealthLevel) || 1))),
       ledger: Array.isArray(parsed.ledger) ? parsed.ledger : [],
+      ...(giftCatalogOverrides ? { giftCatalogOverrides } : {}),
       updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : new Date().toISOString(),
     };
   } catch {

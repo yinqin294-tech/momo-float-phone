@@ -246,6 +246,8 @@ export type XhsFanGroupV2 = {
   updatedAt: string;
 };
 
+export type XhsGiftCategory = "casual" | "romantic" | "luxury" | "supreme";
+
 export type XhsGiftEffectTier = "normal" | "banner" | "fullscreen";
 
 export type XhsGiftDefinition = {
@@ -253,8 +255,20 @@ export type XhsGiftDefinition = {
   name: string;
   icon: string;
   coins: number;
+  category: XhsGiftCategory;
   effectTier: XhsGiftEffectTier;
   accentColor: string;
+  /** 本地上传的自定义礼物图片资产 ID（存于 IndexedDB，存在时优先渲染图片） */
+  imageAssetId?: string;
+  /** 是否为用户新增的自定义礼物 */
+  isCustom?: boolean;
+  /** 是否已下架隐藏（送礼面板与角色刷礼自动过滤） */
+  hidden?: boolean;
+};
+
+export type XhsGiftCatalogOverrides = {
+  patchedBuiltins?: Record<string, Partial<Omit<XhsGiftDefinition, "id" | "isCustom">>>;
+  customGifts?: XhsGiftDefinition[];
 };
 
 export type XhsLiveDanmakuKind =
@@ -278,6 +292,7 @@ export type XhsLiveDanmakuItem = {
   giftId?: string;
   giftName?: string;
   giftIcon?: string;
+  giftImageAssetId?: string;
   giftCoins?: number;
   giftCount?: number;
   createdAt: string;
@@ -435,5 +450,7 @@ export type XhsEconomyBucket = {
   totalSpentCoins: number;
   wealthLevel: number;
   ledger: XhsEconomyLedgerItem[];
+  /** 用户自定义礼物工坊配置（按 ownerUserId 严格隔离） */
+  giftCatalogOverrides?: XhsGiftCatalogOverrides;
   updatedAt: string;
 };

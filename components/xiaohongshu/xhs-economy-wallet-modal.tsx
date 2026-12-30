@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   ArrowDownToLine,
   Coins,
@@ -8,6 +8,7 @@ import {
   Crown,
   Gift,
   History,
+  SlidersHorizontal,
   Sparkles,
   Wallet,
   X,
@@ -16,9 +17,10 @@ import {
 import { ACCOUNT_UPDATED_EVENT } from "@/lib/account-storage";
 import {
   XHS_COINS_PER_CNY,
+  XHS_GIFT_CATEGORIES,
   XHS_HOST_SHARE_RATIO,
-  XHS_LIVE_GIFTS,
   computeWithdrawableCny,
+  getEffectiveXhsGifts,
   getUserRealFundingSnapshot,
   getWealthBadgeTier,
   getWealthLevelProgress,
@@ -30,7 +32,8 @@ import {
   XHS_V2_UPDATED_EVENT,
   loadXhsEconomyBucket,
 } from "@/lib/xiaohongshu-v2-storage";
-import type { XhsEconomyBucket } from "@/lib/xiaohongshu-v2-types";
+import type { XhsEconomyBucket, XhsGiftCategory } from "@/lib/xiaohongshu-v2-types";
+import { XhsGiftWorkshopModal, useXhsGiftImageMap } from "./xhs-gift-workshop-modal";
 
 type Props = {
   ownerUserId: string;
@@ -88,6 +91,18 @@ export function XhsEconomyWalletModal({
 
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
+  const [giftCategoryFilter, setGiftCategoryFilter] = useState<"all" | XhsGiftCategory>("all");
+  const [workshopOpen, setWorkshopOpen] = useState(false);
+
+  const effectiveGifts = useMemo(
+    () => getEffectiveXhsGifts(ownerUserId, { includeHidden: false, economy }),
+    [ownerUserId, economy],
+  );
+  const giftImageMap = useXhsGiftImageMap(effectiveGifts);
+  const displayedGifts = useMemo(
+    () => (giftCategoryFilter === "all" ? effectiveGifts : effectiveGifts.filter(g => g.category === giftCategoryFilter)),
+    [effectiveGifts, giftCategoryFilter],
+  );
 
   const refreshSnapshots = useCallback(() => {
     try {
@@ -98,6 +113,7 @@ export function XhsEconomyWalletModal({
         totalSpentCoins: Number.isFinite(Number(nextEco?.totalSpentCoins)) ? Math.max(0, Math.round(Number(nextEco.totalSpentCoins))) : 0,
         wealthLevel: Number.isFinite(Number(nextEco?.wealthLevel)) ? Math.max(1, Math.min(60, Math.round(Number(nextEco.wealthLevel)))) : 1,
         ledger: Array.isArray(nextEco?.ledger) ? nextEco.ledger : [],
+        ...(nextEco?.giftCatalogOverrides ? { giftCatalogOverrides: nextEco.giftCatalogOverrides } : {}),
         updatedAt: nextEco?.updatedAt || new Date().toISOString(),
       });
     } catch {
@@ -505,24 +521,69 @@ export function XhsEconomyWalletModal({
 
           {tab === "ledger" ? (
             <div className="xhs-eco-panel">
-              <div className="xhs-v2-section-bar">
-                <strong><Gift size={14} style={{ display: "inline", verticalAlign: "-2px", marginRight: 4 }} />直播间礼物图鉴（{XHS_LIVE_GIFTS.length} 档）</strong>
-                <span>刷礼累计财富经验</span>
+              <div className="xhs-v2-section-bar xhs-eco-gift-head-bar">
+                <strong>
+                  <Gift size={14} style={{ display: "inline", verticalAlign: "-2px", marginRight: 4 }} />
+                  直播间礼物图鉴（{effectiveGifts.length} 档）
+                </strong>
+                <button
+                  type="button"
+                  className="xhs-v2-ghost-btn xhs-eco-manage-gifts-btn"
+                  onClick={() => setWorkshopOpen(true)}
+                >
+                  <SlidersHorizontal size={12} />
+                  <span>管理礼物档位</span>
+                </button>
               </div>
-              <div className="xhs-eco-gift-catalog">
-                {XHS_LIVE_GIFTS.map(gift => (
-                  <div key={gift.id} className={`xhs-eco-gift-tile is-tier-${gift.effectTier}`}>
-                    <span className="xhs-eco-gift-icon">{gift.icon}</span>
-                    <strong>{gift.name}</strong>
-                    <em>{gift.coins.toLocaleString()} 币</em>
-                    {gift.effectTier === "fullscreen" ? (
-                      <i className="xhs-eco-gift-fx">全屏特效</i>
-                    ) : gift.effectTier === "banner" ? (
-                      <i className="xhs-eco-gift-fx">飘屏横幅</i>
-                    ) : null}
-                  </div>
-                ))}
+              <div className="xhs-gift-ws-filter-bar is-compact">
+                <button
+                  type="button"
+                  className={giftCategoryFilter === "all" ? "is-active" : ""}
+                  onClick={() => setGiftCategoryFilter("all")}
+                >
+                  全部 ({effectiveGifts.length})
+                </button>
+                {XHS_GIFT_CATEGORIES.map(cat => {
+                  const cnt = effectiveGifts.filter(g => g.category === cat.id).length;
+                  return (
+                    <button
+                      key={cat.id}
+                      type="button"
+                      className={giftCategoryFilter === cat.id ? "is-active" : ""}
+                      onClick={() => setGiftCategoryFilter(cat.id)}
+                    >
+                      {cat.label} ({cnt})
+                    </button>
+                  );
+                })}
               </div>
+              {displayedGifts.length === 0 ? (
+                <div className="xhs-v2-empty-hint">该分组暂无已上架礼物，可在「管理礼物档位」中新增或重新上架</div>
+              ) : (
+                <div className="xhs-eco-gift-catalog">
+                  {displayedGifts.map((gift) => {
+                    const imgUrl = gift.imageAssetId ? giftImageMap[gift.imageAssetId] : undefined;
+                    return (
+                      <div key={gift.id} className={`xhs-eco-gift-tile is-tier-${gift.effectTier}`}>
+                        <span className="xhs-eco-gift-icon">
+                          {imgUrl ? (
+                            <img src={imgUrl} alt={gift.name} className="xhs-gift-custom-img" />
+                          ) : (
+                            gift.icon
+                          )}
+                        </span>
+                        <strong>{gift.name}</strong>
+                        <em>{gift.coins.toLocaleString()} 币</em>
+                        {gift.effectTier === "fullscreen" ? (
+                          <i className="xhs-eco-gift-fx is-supreme">神豪流光</i>
+                        ) : gift.effectTier === "banner" ? (
+                          <i className="xhs-eco-gift-fx">飘屏横幅</i>
+                        ) : null}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
 
               <div className="xhs-v2-section-bar" style={{ marginTop: 12 }}>
                 <strong><History size={14} style={{ display: "inline", verticalAlign: "-2px", marginRight: 4 }} />近期账本流水</strong>
@@ -559,6 +620,18 @@ export function XhsEconomyWalletModal({
           ) : null}
         </div>
       </section>
+
+      {workshopOpen ? (
+        <XhsGiftWorkshopModal
+          ownerUserId={ownerUserId}
+          onClose={() => setWorkshopOpen(false)}
+          onUpdated={(nextEco) => {
+            refreshSnapshots();
+            onUpdated?.(nextEco);
+          }}
+          onNotice={onNotice}
+        />
+      ) : null}
     </div>
   );
 }

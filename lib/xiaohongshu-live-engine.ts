@@ -18,10 +18,9 @@ import {
   DEFAULT_XIAOHONGSHU_NPC_LIVE_PLAZA_PROMPT,
 } from "./xiaohongshu-types";
 import {
-  XHS_LIVE_GIFTS,
   chargeCharacterRealAccountForLiveGift,
   creditHostBeansForLiveGift,
-  findXhsGiftById,
+  getEffectiveXhsGifts,
 } from "./xiaohongshu-economy";
 import {
   assembleXhsCharacterTaskPayload,
@@ -313,6 +312,7 @@ export type XhsLiveDanmakuBatchResult = {
     giftId: string;
     giftName: string;
     giftIcon: string;
+    giftImageAssetId?: string;
     coins: number;
     characterId?: string;
     isHiddenMask?: boolean;
@@ -352,7 +352,10 @@ export async function generateLiveDanmakuBatchWithAI(params: {
     ? `直播间正在发福袋（${params.room.luckyBag.totalCoins} 薯币，口令：${params.room.luckyBag.keyword || "参与福袋"}），不少路人在刷口令抢福袋！`
     : "";
 
-  const giftListStr = XHS_LIVE_GIFTS.map(g => `${g.id}:${g.name}(${g.coins}币)`).join("、");
+  const activeGifts = getEffectiveXhsGifts(ownerUserId, { includeHidden: false });
+  const giftListStr = activeGifts.length > 0
+    ? activeGifts.map(g => `${g.id}:${g.name}(${g.coins}币)`).join("、")
+    : "（当前暂无上架礼物，本次不要触发送礼）";
 
   const liveDanmakuPrompt = (core.settings.npcLiveDanmakuPrompt || "").trim() || DEFAULT_XIAOHONGSHU_NPC_LIVE_DANMAKU_PROMPT;
   const systemPrompt = [
@@ -426,7 +429,9 @@ export async function generateLiveDanmakuBatchWithAI(params: {
     const fanBadge = cleanText(rec.fanBadge, 10) || undefined;
 
     if (kindRaw === "gift") {
-      const gift = findXhsGiftById(cleanText(rec.giftId, 32));
+      if (activeGifts.length === 0) continue;
+      const rawGiftId = cleanText(rec.giftId, 64);
+      const gift = activeGifts.find(g => g.id === rawGiftId) ?? activeGifts[0];
       const giftCoins = gift.coins;
       const text = cleanText(rec.text, 80) || `送出了 ${gift.icon} ${gift.name}`;
       items.push({
@@ -440,6 +445,7 @@ export async function generateLiveDanmakuBatchWithAI(params: {
         giftId: gift.id,
         giftName: gift.name,
         giftIcon: gift.icon,
+        ...(gift.imageAssetId ? { giftImageAssetId: gift.imageAssetId } : {}),
         giftCoins,
         giftCount: 1,
         createdAt: now,
@@ -452,6 +458,7 @@ export async function generateLiveDanmakuBatchWithAI(params: {
         giftId: gift.id,
         giftName: gift.name,
         giftIcon: gift.icon,
+        ...(gift.imageAssetId ? { giftImageAssetId: gift.imageAssetId } : {}),
         coins: giftCoins,
       });
       if (params.room.pkState?.status === "active") pkMyDelta += giftCoins;
@@ -559,11 +566,12 @@ export async function generateLiveDanmakuBatchWithAI(params: {
           });
         }
 
-        // 角色打赏严格走真实 char:<id> 扣款与财力上限校验！
+        // 角色打赏严格走真实 char:<id> 扣款、已上架过滤与财力上限校验！
         if (charParsed.sendGift === true) {
           const chargeRes = chargeCharacterRealAccountForLiveGift({
+            ownerUserId,
             characterId: chosenChar.id,
-            desiredGiftId: cleanText(charParsed.giftId, 32),
+            desiredGiftId: cleanText(charParsed.giftId, 64),
             hostNickname: params.room.hostNickname,
           });
           if (chargeRes.ok && chargeRes.gift) {
@@ -578,6 +586,7 @@ export async function generateLiveDanmakuBatchWithAI(params: {
               giftId: g.id,
               giftName: g.name,
               giftIcon: g.icon,
+              ...(g.imageAssetId ? { giftImageAssetId: g.imageAssetId } : {}),
               giftCoins: g.coins,
               giftCount: 1,
               createdAt: now,
@@ -590,6 +599,7 @@ export async function generateLiveDanmakuBatchWithAI(params: {
               giftId: g.id,
               giftName: g.name,
               giftIcon: g.icon,
+              ...(g.imageAssetId ? { giftImageAssetId: g.imageAssetId } : {}),
               coins: g.coins,
               characterId: chosenChar.id,
               isHiddenMask: charLiveId.isHiddenMask,
