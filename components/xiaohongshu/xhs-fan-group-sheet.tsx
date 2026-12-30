@@ -18,7 +18,11 @@ import {
   type GroupActivityActorInfo,
   type GroupActivityAvatarResolver,
 } from "@/components/shared/group-activity-ui";
-import { generateXhsFanGroupRepliesV2 } from "@/lib/xiaohongshu-v2-engine";
+import {
+  startXhsFanGroupReplyTask,
+  useXhsBgTask,
+  xhsBgFanGroupKey,
+} from "@/lib/xiaohongshu-bg-tasks";
 import {
   XHS_USER_FAN_GROUP_MIN_FOLLOWERS,
   appendFanGroupMessagesV2,
@@ -84,14 +88,23 @@ export function XhsFanGroupSheet({
   const [pickerOpen, setPickerOpen] = useState(false);
   const [plusOpen, setPlusOpen] = useState(false);
   const [activityModal, setActivityModal] = useState<"chain" | "poll" | null>(null);
-  const [generating, setGenerating] = useState(false);
   const [selectedMsgIdForRecall, setSelectedMsgIdForRecall] = useState<string | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const activeGroup = useMemo(
     () => (activeGroupId ? socialBucket.fanGroups.find(g => g.id === activeGroupId) ?? null : null),
     [activeGroupId, socialBucket.fanGroups],
   );
+  const fanGroupTask = useXhsBgTask(activeGroup ? xhsBgFanGroupKey(ownerUserId, activeGroup.id) : null);
+  const generating = fanGroupTask?.status === "running";
 
   const activeUserResolvedAvatar = useMemo(
     () => resolveXhsAccountAvatar(activeUserAccount, characters, { imageMap, chatUserAvatarUrl }),
@@ -196,17 +209,21 @@ export function XhsFanGroupSheet({
 
   async function handleTriggerGroupChat() {
     if (!activeGroup || generating) return;
-    setGenerating(true);
     setPickerOpen(false);
     setPlusOpen(false);
     try {
-      const res = await generateXhsFanGroupRepliesV2({ ownerUserId, groupId: activeGroup.id });
+      const res = await startXhsFanGroupReplyTask({
+        ownerUserId,
+        activeUserAccountId: activeUserAccount.id,
+        groupId: activeGroup.id,
+        groupName: activeGroup.name,
+      });
+      if (!mountedRef.current) return;
       onDataChanged();
       if (res.addedCount === 0) onNotice?.("群里暂时安静了一下");
     } catch (err) {
+      if (!mountedRef.current) return;
       onNotice?.(err instanceof Error ? err.message : "生成粉丝群互动失败");
-    } finally {
-      setGenerating(false);
     }
   }
 

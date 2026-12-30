@@ -8779,3 +8779,102 @@ textarea.xhs-profile-edit-pill.xhs-profile-edit-bio {
 .xhs-fsp-tab-body {
   padding: 12px;
 }
+
+/* ===== Xiaohongshu Background Task Pill (Non-blocking, Classic + 3 Liquid Glass Tones) ===== */
+
+.xhs-bg-pill-dock {
+  position: absolute;
+  top: calc(56px + max(var(--safe-area-top, 0px), env(safe-area-inset-top, 0px)));
+  left: 0;
+  right: 0;
+  z-index: 42;
+  display: flex;
+  justify-content: center;
+  padding: 0 16px;
+  pointer-events: none;
+}
+
+.xhs-bg-pill {
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: min(86%, 320px);
+  height: 30px;
+  padding: 0 12px;
+  border-radius: 999px;
+  border: 1px solid rgba(15, 23, 42, 0.08);
+  background: rgba(255, 255, 255, 0.94);
+  color: #1f2329;
+  font-size: calc(12px * var(--app-text-scale, 1));
+  font-weight: 560;
+  line-height: 1;
+  box-shadow: 0 6px 18px rgba(15, 23, 42, 0.09);
+  transition: transform 0.16s ease, opacity 0.18s ease;
+}
+
+button.xhs-bg-pill {
+  cursor: pointer;
+}
+
+button.xhs-bg-pill:active {
+  transform: scale(0.97);
+}
+
+.xhs-bg-pill.is-running svg {
+  color: #ff2442;
+  flex-shrink: 0;
+}
+
+.xhs-bg-pill-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.xhs-bg-pill-count {
+  flex-shrink: 0;
+  font-style: normal;
+  font-size: calc(10.5px * var(--app-text-scale, 1));
+  font-weight: 700;
+  padding: 2px 6px;
+  border-radius: 999px;
+  background: rgba(255, 36, 66, 0.11);
+  color: #ff2442;
+}
+
+.xhs-bg-pill-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: #10b981;
+}
+
+.xhs-bg-pill.is-error {
+  border-color: rgba(239, 68, 68, 0.24);
+  color: #b91c1c;
+}
+
+.xhs-bg-pill.is-error .xhs-bg-pill-dot {
+  background: #ef4444;
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .xhs-bg-pill {
+  background: var(--lg-card-bg, rgba(255, 255, 255, 0.88));
+  border-color: var(--lg-edge-soft, rgba(255, 255, 255, 0.4));
+  color: var(--lg-ink, #1f2329);
+}
+
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-bg-pill {
+  background: rgba(26, 29, 38, 0.94);
+  border-color: rgba(255, 255, 255, 0.14);
+  color: rgba(244, 246, 252, 0.95);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.38);
+}
+
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-bg-pill.is-error {
+  border-color: rgba(248, 113, 113, 0.38);
+  color: #fca5a5;
+}

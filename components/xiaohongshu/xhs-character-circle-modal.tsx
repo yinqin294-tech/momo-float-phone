@@ -1,9 +1,13 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Compass, Eye, Loader2, RefreshCw, Search, Shield, Sparkles, UserRound } from "lucide-react";
 import type { Character } from "@/lib/character-types";
-import { generateCharacterXhsProfileOnDemand } from "@/lib/xiaohongshu-v2-engine";
+import {
+  startXhsCharProfileTask,
+  useXhsBgStore,
+  xhsBgCharProfileKey,
+} from "@/lib/xiaohongshu-bg-tasks";
 import {
   getCharacterXhsRosterEntry,
   loadXhsAccountsBucket,
@@ -44,8 +48,16 @@ export function XhsCharacterCircleModal({
   onNotice,
 }: XhsCharacterCircleModalProps) {
   const [searchQuery, setSearchQuery] = useState("");
-  const [loadingCharId, setLoadingCharId] = useState<string | null>(null);
   const [localError, setLocalError] = useState("");
+  const mountedRef = useRef(true);
+  const bgSnapshot = useXhsBgStore();
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const searchHits = useMemo(() => {
     const q = searchQuery.trim();
@@ -54,7 +66,8 @@ export function XhsCharacterCircleModal({
   }, [ownerUserId, searchQuery, accountsBucket]);
 
   async function handleExploreCharacter(character: Character, forceRegenerate = false) {
-    if (loadingCharId) return;
+    const taskKey = xhsBgCharProfileKey(ownerUserId, character.id);
+    if (bgSnapshot.tasksByKey[taskKey]?.status === "running") return;
     const roster = getCharacterXhsRosterEntry(ownerUserId, character.id, accountsBucket);
     if (!forceRegenerate && roster.generated) {
       if (roster.publicAccount) {
@@ -65,14 +78,16 @@ export function XhsCharacterCircleModal({
       return;
     }
 
-    setLoadingCharId(character.id);
     setLocalError("");
     try {
-      const result = await generateCharacterXhsProfileOnDemand({
+      const result = await startXhsCharProfileTask({
         characterId: character.id,
+        characterName: character.name,
         ownerUserId,
         forceRegenerate,
       });
+      // 若用户已关闭本弹窗，静默落盘不强行抢焦点跳屏
+      if (!mountedRef.current) return;
       onDataChanged();
 
       if (result.publicAccount) {
@@ -89,11 +104,10 @@ export function XhsCharacterCircleModal({
         onNotice?.(`${character.name}似乎没有公开小红书大号，也许正披着马甲在信息流里冲浪`);
       }
     } catch (err) {
+      if (!mountedRef.current) return;
       const msg = err instanceof Error ? err.message : "生成角色小红书档案失败";
       setLocalError(msg);
       onNotice?.(msg);
-    } finally {
-      setLoadingCharId(null);
     }
   }
 
@@ -173,14 +187,14 @@ export function XhsCharacterCircleModal({
               <div className="xhs-v2-roster-list">
                 {characters.map((character) => {
                   const roster = getCharacterXhsRosterEntry(ownerUserId, character.id, accountsBucket);
-                  const isBusy = loadingCharId === character.id;
+                  const isBusy = bgSnapshot.tasksByKey[xhsBgCharProfileKey(ownerUserId, character.id)]?.status === "running";
                   return (
                     <div key={character.id} className="xhs-v2-roster-card">
                       <button
                         type="button"
                         className="xhs-v2-roster-main"
                         onClick={() => void handleExploreCharacter(character, false)}
-                        disabled={Boolean(loadingCharId)}
+                        disabled={isBusy}
                       >
                         <div className="xhs-v2-roster-avatar">
                           {character.avatar ? (
@@ -232,7 +246,7 @@ export function XhsCharacterCircleModal({
                           title="按当前世界观与预设重新生成"
                           aria-label={`重新生成${character.name}的小红书`}
                           onClick={() => void handleExploreCharacter(character, true)}
-                          disabled={Boolean(loadingCharId)}
+                          disabled={isBusy}
                         >
                           <RefreshCw size={13} />
                         </button>

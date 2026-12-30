@@ -1465,6 +1465,7 @@ export type XhsDmReplyResult = {
 export async function generateXhsDmReplyV2(params: {
   ownerUserId?: string;
   threadId: string;
+  shouldMarkUnread?: () => boolean;
 }): Promise<XhsDmReplyResult> {
   const ownerUserId = params.ownerUserId || resolveCurrentXhsOwnerUserId();
   const social = loadXhsSocialBucket(ownerUserId);
@@ -1590,6 +1591,7 @@ export async function generateXhsDmReplyV2(params: {
     throw new Error("未解析到对方私信回复内容");
   }
 
+  const shouldMarkUnread = Boolean(params.shouldMarkUnread?.());
   let updatedThread: XhsDmThreadV2 | null = thread;
   let lastMsgId = "";
   for (const text of rawMsgs) {
@@ -1597,7 +1599,7 @@ export async function generateXhsDmReplyV2(params: {
       senderAccountId: peer.id,
       isFromUser: false,
       text,
-      markUnread: false,
+      markUnread: shouldMarkUnread,
     });
     if (res.thread) updatedThread = res.thread;
     if (res.message) lastMsgId = res.message.id;
@@ -1615,7 +1617,7 @@ export async function generateXhsDmReplyV2(params: {
           senderAccountId: peer.id,
           isFromUser: false,
           text: afterText,
-          markUnread: false,
+          markUnread: shouldMarkUnread,
         });
         if (followUp.thread) updatedThread = followUp.thread;
       }

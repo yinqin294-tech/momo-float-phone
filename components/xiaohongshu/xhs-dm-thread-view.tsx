@@ -3,7 +3,12 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ChevronLeft, Loader2, Lock, RotateCcw, Send, ShieldBan, Smile, Sparkles } from "lucide-react";
 import type { Character } from "@/lib/character-types";
-import { generateXhsDmReplyV2 } from "@/lib/xiaohongshu-v2-engine";
+import {
+  registerOpenXhsDmV2Thread,
+  startXhsDmV2ReplyTask,
+  useXhsBgTask,
+  xhsBgDmV2Key,
+} from "@/lib/xiaohongshu-bg-tasks";
 import {
   appendDmMessageV2,
   canRecallMessageWithinWindow,
@@ -64,13 +69,21 @@ export function XhsDmThreadView({
   );
   const [draft, setDraft] = useState("");
   const [pickerOpen, setPickerOpen] = useState(false);
-  const [generating, setGenerating] = useState(false);
   const [selectedMsgIdForRecall, setSelectedMsgIdForRecall] = useState<string | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
+  const mountedRef = useRef(true);
+  const dmTask = useXhsBgTask(xhsBgDmV2Key(ownerUserId, thread.id));
+  const generating = dmTask?.status === "running";
 
   useEffect(() => {
+    mountedRef.current = true;
+    const unregister = registerOpenXhsDmV2Thread(ownerUserId, thread.id);
     markDmThreadReadV2(ownerUserId, thread.id);
     onDataChanged();
+    return () => {
+      mountedRef.current = false;
+      unregister();
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [ownerUserId, thread.id]);
 
@@ -114,10 +127,15 @@ export function XhsDmThreadView({
       onNotice?.("你已拉黑对方，无法接收回复");
       return;
     }
-    setGenerating(true);
     setPickerOpen(false);
     try {
-      const res = await generateXhsDmReplyV2({ ownerUserId, threadId: thread.id });
+      const res = await startXhsDmV2ReplyTask({
+        ownerUserId,
+        activeUserAccountId: userAccount.id,
+        threadId: thread.id,
+        peerNickname: peerAccount.nickname,
+      });
+      if (!mountedRef.current) return;
       onDataChanged();
       if (res.maskExposed) {
         onNotice?.("对方的小红书马甲已被你识破掉马！");
@@ -125,9 +143,8 @@ export function XhsDmThreadView({
         onNotice?.(`${peerAccount.nickname} 回关了你，已解锁畅聊`);
       }
     } catch (err) {
+      if (!mountedRef.current) return;
       onNotice?.(err instanceof Error ? err.message : "生成私信回复失败");
-    } finally {
-      setGenerating(false);
     }
   }
 

@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ChevronLeft,
   Compass,
@@ -16,9 +16,12 @@ import {
   X,
 } from "lucide-react";
 import {
-  generateXhsHotTrendsWithAI,
-  generateXhsTrendTopicNotesWithAI,
-} from "@/lib/xiaohongshu-v2-engine";
+  startXhsHotTrendsTask,
+  startXhsTrendNotesTask,
+  useXhsBgTask,
+  xhsBgHotTrendsKey,
+  xhsBgTrendNotesKey,
+} from "@/lib/xiaohongshu-bg-tasks";
 import type { Character } from "@/lib/character-types";
 import {
   addXhsSearchHistory,
@@ -104,9 +107,15 @@ export function XhsSearchPage({
   const [activeTab, setActiveTab] = useState<XhsSearchSubTab>("all");
   const [activeTrend, setActiveTrend] = useState<XhsHotTrend | null>(initialTrend);
   const [activeTopicTag, setActiveTopicTag] = useState<string | null>(initialTopicTag);
-  const [loadingTrends, setLoadingTrends] = useState(false);
-  const [loadingTopicNotes, setLoadingTopicNotes] = useState(false);
   const [errorText, setErrorText] = useState("");
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const hotTrends = contentBucket.hotTrends ?? [];
   const searchHistory = contentBucket.searchHistory ?? [];
@@ -116,6 +125,13 @@ export function XhsSearchPage({
     if (!activeTrend) return null;
     return hotTrends.find(t => t.id === activeTrend.id) ?? activeTrend;
   }, [activeTrend, hotTrends]);
+
+  const trendsTask = useXhsBgTask(xhsBgHotTrendsKey(ownerUserId));
+  const topicNotesTask = useXhsBgTask(
+    syncedActiveTrend ? xhsBgTrendNotesKey(ownerUserId, syncedActiveTrend.id) : null,
+  );
+  const loadingTrends = trendsTask?.status === "running";
+  const loadingTopicNotes = topicNotesTask?.status === "running";
 
   const searchResult = useMemo(() => {
     if (!submittedQuery) return null;
@@ -128,32 +144,27 @@ export function XhsSearchPage({
     return [];
   }, [ownerUserId, syncedActiveTrend, activeTopicTag, contentBucket.updatedAt]);
 
-  // 打开某热搜词条时，若该词条下匹配笔记不足 3 篇，自动按需补全讨论流
+  // 打开某热搜词条时，若该词条下匹配笔记不足 3 篇，自动按需补全讨论流（后台静默闭环，退出搜索页也不中断）
   useEffect(() => {
     if (!syncedActiveTrend) return;
     const currentNotes = listNotesForHotTrend(ownerUserId, syncedActiveTrend);
     if (currentNotes.length >= 3 || loadingTopicNotes) return;
-    let cancelled = false;
-    setLoadingTopicNotes(true);
     setErrorText("");
-    generateXhsTrendTopicNotesWithAI(syncedActiveTrend, ownerUserId)
+    startXhsTrendNotesTask({
+      ownerUserId,
+      trend: syncedActiveTrend,
+    })
       .then((added) => {
-        if (cancelled) return;
+        if (!mountedRef.current) return;
         if (added.length > 0) {
           onDataChanged();
         }
       })
       .catch((err) => {
-        if (cancelled) return;
+        if (!mountedRef.current) return;
         const msg = err instanceof Error ? err.message : "补全热搜讨论失败";
         setErrorText(msg);
-      })
-      .finally(() => {
-        if (!cancelled) setLoadingTopicNotes(false);
       });
-    return () => {
-      cancelled = true;
-    };
     // 仅在切换具体 trend.id 时触发自动按需补全
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [syncedActiveTrend?.id, ownerUserId]);
@@ -173,37 +184,38 @@ export function XhsSearchPage({
 
   async function handleRefreshHotTrends() {
     if (loadingTrends) return;
-    setLoadingTrends(true);
     setErrorText("");
     try {
-      const next = await generateXhsHotTrendsWithAI(ownerUserId);
+      const next = await startXhsHotTrendsTask({ ownerUserId });
+      if (!mountedRef.current) return;
       onDataChanged();
       onNotice?.(`已刷新 ${next.length} 条小红书实时热搜`);
     } catch (err) {
+      if (!mountedRef.current) return;
       const msg = err instanceof Error ? err.message : "刷新热搜失败";
       setErrorText(msg);
       onNotice?.(msg);
-    } finally {
-      setLoadingTrends(false);
     }
   }
 
   async function handleFillMoreTopicNotes() {
     if (!syncedActiveTrend || loadingTopicNotes) return;
-    setLoadingTopicNotes(true);
     setErrorText("");
     try {
-      const added = await generateXhsTrendTopicNotesWithAI(syncedActiveTrend, ownerUserId);
+      const added = await startXhsTrendNotesTask({
+        ownerUserId,
+        trend: syncedActiveTrend,
+      });
+      if (!mountedRef.current) return;
       onDataChanged();
       if (added.length > 0) {
         onNotice?.(`已为「${syncedActiveTrend.keyword}」补全 ${added.length} 篇讨论`);
       }
     } catch (err) {
+      if (!mountedRef.current) return;
       const msg = err instanceof Error ? err.message : "补全话题内容失败";
       setErrorText(msg);
       onNotice?.(msg);
-    } finally {
-      setLoadingTopicNotes(false);
     }
   }
 

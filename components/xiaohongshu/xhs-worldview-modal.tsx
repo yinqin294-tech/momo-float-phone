@@ -1,8 +1,13 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Check, Globe2, Loader2, Save, Sparkles, Trash2 } from "lucide-react";
-import { generateXhsWorldviewWithAI } from "@/lib/xiaohongshu-v2-engine";
+import {
+  markXhsBgTaskConsumed,
+  startXhsWorldviewGenTask,
+  useXhsBgTask,
+  xhsBgWorldviewGenKey,
+} from "@/lib/xiaohongshu-bg-tasks";
 import { saveCustomWorldviewPreset, updateXhsWorldviewConfig } from "@/lib/xiaohongshu-v2-storage";
 import type { XhsCustomWorldview, XhsWorldviewConfig } from "@/lib/xiaohongshu-v2-types";
 
@@ -25,8 +30,35 @@ export function XhsWorldviewModal({
   const [draft, setDraft] = useState<XhsCustomWorldview>({ ...worldview.customWorld });
   const [keywordsText, setKeywordsText] = useState(worldview.customWorld.keywords.join(" "));
   const [seedIdea, setSeedIdea] = useState("");
-  const [generating, setGenerating] = useState(false);
   const [genError, setGenError] = useState("");
+  const mountedRef = useRef(true);
+  const taskKey = xhsBgWorldviewGenKey(ownerUserId);
+  const worldviewTask = useXhsBgTask<XhsCustomWorldview>(taskKey);
+  const generating = worldviewTask?.status === "running";
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  // 后台生成完毕后（含关闭弹窗后再次重开），自动回填未消费的世界观草稿
+  useEffect(() => {
+    if (worldviewTask?.status === "success" && worldviewTask.result && !worldviewTask.consumed) {
+      const generated = worldviewTask.result;
+      setDraft(generated);
+      setKeywordsText(generated.keywords.join(" "));
+      setMode("custom");
+      setGenError("");
+      markXhsBgTaskConsumed(taskKey);
+      onNotice?.(`已载入后台生成的世界观「${generated.name}」，可微调后应用`);
+    } else if (worldviewTask?.status === "error" && worldviewTask.errorMessage && !worldviewTask.consumed) {
+      setGenError(worldviewTask.errorMessage);
+      markXhsBgTaskConsumed(taskKey);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [worldviewTask?.status, worldviewTask?.finishedAt, worldviewTask?.consumed, taskKey]);
 
   function parseKeywords(raw: string): string[] {
     return Array.from(
@@ -46,23 +78,18 @@ export function XhsWorldviewModal({
       setGenError("请先输入至少 1 个关键词或补充背景想法");
       return;
     }
-    setGenerating(true);
     setGenError("");
     try {
-      const generated = await generateXhsWorldviewWithAI({
+      await startXhsWorldviewGenTask({
+        ownerUserId,
         keywords,
         seedDescription: seedIdea.trim(),
       });
-      setDraft(generated);
-      setKeywordsText(generated.keywords.join(" "));
-      setMode("custom");
-      onNotice?.(`已生成世界观「${generated.name}」，可继续微调后保存生效`);
     } catch (err) {
+      if (!mountedRef.current) return;
       const msg = err instanceof Error ? err.message : "AI 生成世界观失败";
       setGenError(msg);
       onNotice?.(msg);
-    } finally {
-      setGenerating(false);
     }
   }
 

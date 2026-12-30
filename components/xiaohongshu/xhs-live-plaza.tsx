@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Coins,
   Crown,
@@ -20,7 +20,11 @@ import {
   getWealthBadgeTier,
 } from "@/lib/xiaohongshu-economy";
 import type { Character } from "@/lib/character-types";
-import { generateLivePlazaRoomsWithAI } from "@/lib/xiaohongshu-live-engine";
+import {
+  startXhsLivePlazaRefreshTask,
+  useXhsBgTask,
+  xhsBgLivePlazaKey,
+} from "@/lib/xiaohongshu-bg-tasks";
 import {
   createUserHostLiveRoomV2,
   loadXhsAccountsBucket,
@@ -88,7 +92,15 @@ export function XhsLivePlaza({
     () => accountsBucket ?? loadXhsAccountsBucket(ownerUserId),
     [accountsBucket, ownerUserId],
   );
-  const [refreshing, setRefreshing] = useState(false);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+  const plazaTask = useXhsBgTask(xhsBgLivePlazaKey(ownerUserId));
+  const refreshing = plazaTask?.status === "running";
   const [setupOpen, setSetupOpen] = useState(false);
   const [title, setTitle] = useState("");
   const [category, setCategory] = useState(LIVE_CATEGORIES[0]);
@@ -116,15 +128,17 @@ export function XhsLivePlaza({
 
   const handleRefreshPlaza = async () => {
     if (refreshing) return;
-    setRefreshing(true);
     try {
-      const rooms = await generateLivePlazaRoomsWithAI(ownerUserId);
+      const rooms = await startXhsLivePlazaRefreshTask({
+        ownerUserId,
+        activeUserAccountId: activeUserAccount?.id ?? null,
+      });
+      if (!mountedRef.current) return;
       onDataChanged();
       onNotice?.(`已刷新 ${rooms.length} 个正在热播的直播间`);
     } catch (err) {
+      if (!mountedRef.current) return;
       onNotice?.(err instanceof Error ? err.message : "刷新直播广场失败，请检查 LLM API 配置。");
-    } finally {
-      setRefreshing(false);
     }
   };
 
