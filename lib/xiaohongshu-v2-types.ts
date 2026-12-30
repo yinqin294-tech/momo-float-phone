@@ -95,6 +95,8 @@ export type XhsAccountProfile = {
   linkedCharacterId?: string;
   nickname: string;
   avatar: string;
+  /** 用户本地上传头像持久化到 IndexedDB 的资产 ID（避免 KV 存大体积 base64） */
+  avatarAssetId?: string;
   coverImageAssetId?: string;
   bio: string;
   gender: string;
@@ -106,6 +108,8 @@ export type XhsAccountProfile = {
   likedAndSavedCount: number;
   /** 观众财富等级 Lv.1 ~ Lv.60 */
   wealthLevel: number;
+  /** 角色 / NPC 是否满足粉丝量级(≥1000)且人设本身有营业意愿开设粉丝群 */
+  hasFanGroup?: boolean;
   identityMask?: XhsIdentityMask;
   generationState: "manual" | "generated" | "pending";
   generatedWorldviewHash?: string;

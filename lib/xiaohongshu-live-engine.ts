@@ -14,6 +14,10 @@ import type { ApiConfig } from "./settings-types";
 import { cleanStreamText } from "./stream-preview";
 import { makeXiaohongshuNpcId } from "./xiaohongshu-storage";
 import {
+  DEFAULT_XIAOHONGSHU_NPC_LIVE_DANMAKU_PROMPT,
+  DEFAULT_XIAOHONGSHU_NPC_LIVE_PLAZA_PROMPT,
+} from "./xiaohongshu-types";
+import {
   XHS_LIVE_GIFTS,
   chargeCharacterRealAccountForLiveGift,
   creditHostBeansForLiveGift,
@@ -151,8 +155,9 @@ export async function generateLivePlazaRoomsWithAI(
     item => `- characterId: ${item.char.id}，公开昵称: ${item.roster.publicAccount!.nickname}，标签: ${item.roster.publicAccount!.tags.join("、") || "日常"}`,
   );
 
+  const livePlazaPrompt = (core.settings.npcLivePlazaPrompt || "").trim() || DEFAULT_XIAOHONGSHU_NPC_LIVE_PLAZA_PROMPT;
   const systemPrompt = [
-    "你是虚拟手机「小红书」实时直播广场的节目编排导演。",
+    livePlazaPrompt,
     worldviewBlock,
     "<xiaohongshu_npc_identity_guard>",
     "以下名字属于真实用户或角色，普通 NPC 主播严禁冒用：",
@@ -349,8 +354,9 @@ export async function generateLiveDanmakuBatchWithAI(params: {
 
   const giftListStr = XHS_LIVE_GIFTS.map(g => `${g.id}:${g.name}(${g.coins}币)`).join("、");
 
+  const liveDanmakuPrompt = (core.settings.npcLiveDanmakuPrompt || "").trim() || DEFAULT_XIAOHONGSHU_NPC_LIVE_DANMAKU_PROMPT;
   const systemPrompt = [
-    "你是虚拟手机「小红书」实时直播间的弹幕与气氛导演。",
+    liveDanmakuPrompt,
     worldviewBlock,
     "<xiaohongshu_npc_identity_guard>",
     "以下名字为真实用户或角色，普通路人观众严禁冒用：",
@@ -512,6 +518,7 @@ export async function generateLiveDanmakuBatchWithAI(params: {
           taskIdentifier: "xhs_v2_live_dropin",
           taskName: "▸ 小红书 v2 · 角色空降直播间",
           taskTags: ["xiaohongshu", "xhs_live_dropin"],
+          builtinRuleIdentifier: "xiaohongshu_v2_live_interaction",
           taskInstruction: charTask,
           extraWorldBookContext: `小红书直播 ${params.room.title} ${params.hostRecentLine || ""}`,
         });
@@ -669,6 +676,7 @@ export async function generateWatchRoomHostResponseWithAI(params: {
       taskIdentifier: "xhs_v2_watch_host_reply",
       taskName: "▸ 小红书 v2 · 角色主播互动",
       taskTags: ["xiaohongshu", "xhs_live_host"],
+      builtinRuleIdentifier: "xiaohongshu_v2_live_interaction",
       taskInstruction,
       extraWorldBookContext: `小红书直播 ${params.room.title} ${params.userDanmaku || params.userGift?.name || ""}`,
     });
@@ -773,6 +781,7 @@ export async function generateLiveMicGuestWithAI(params: {
       taskIdentifier: "xhs_v2_live_mic_guest",
       taskName: "▸ 小红书 v2 · 直播间连麦上麦",
       taskTags: ["xiaohongshu", "xhs_live_mic"],
+      builtinRuleIdentifier: "xiaohongshu_v2_live_interaction",
       taskInstruction: task,
       extraWorldBookContext: `小红书直播连麦 ${params.room.title}`,
     });

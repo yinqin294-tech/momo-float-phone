@@ -12,7 +12,7 @@ import {
 } from "./account-storage";
 import { getCharAccountId, type WealthTierTag } from "./account-types";
 import { creditBankCardForTransfer } from "./finance-bank-engine";
-import { listSpendableBankCards } from "./finance-storage";
+import { listSpendableBankCards, loadAccountFinanceHot } from "./finance-storage";
 import {
   getActiveXhsUserAccount,
   loadXhsAccountsBucket,
@@ -118,18 +118,39 @@ export function getUserRealFundingSnapshot(ownerUserId = resolveCurrentXhsOwnerU
   walletCash: number;
   bankCards: RealFundingBankCardSummary[];
 } {
-  const accountId = resolveEffectiveUserAccountId(ownerUserId);
-  const hot = settleAccountLazily(accountId);
-  const cards = listSpendableBankCards(accountId).map(c => ({
-    id: c.id,
-    bankName: c.bankName,
-    cardLabel: c.cardLabel,
-    tail: c.cardNumber.slice(-4),
-    demandBalance: Math.max(0, Math.round(c.demandBalance)),
-  }));
+  let accountId = "user";
+  try {
+    accountId = resolveEffectiveUserAccountId(ownerUserId) || "user";
+  } catch {
+    accountId = "user";
+  }
+  let walletCash = 0;
+  try {
+    const hot = settleAccountLazily(accountId);
+    const rawCash = Number(hot?.cash);
+    walletCash = Number.isFinite(rawCash) ? Math.max(0, Math.round(rawCash)) : 0;
+  } catch {
+    walletCash = 0;
+  }
+  let cards: RealFundingBankCardSummary[] = [];
+  try {
+    const fin = loadAccountFinanceHot(accountId);
+    const spendable = fin && Array.isArray(fin.bankCards) ? listSpendableBankCards(fin) : [];
+    cards = spendable
+      .filter((c): c is NonNullable<typeof c> => Boolean(c && c.id))
+      .map(c => ({
+        id: String(c.id),
+        bankName: String(c.bankName || "银行"),
+        cardLabel: String(c.cardLabel || "储蓄卡"),
+        tail: String(c.cardNumber || "0000").slice(-4),
+        demandBalance: Math.max(0, Math.round(Number(c.demandBalance) || 0)),
+      }));
+  } catch {
+    cards = [];
+  }
   return {
     accountId,
-    walletCash: Math.max(0, Math.round(hot.cash)),
+    walletCash,
     bankCards: cards,
   };
 }
@@ -377,11 +398,25 @@ export function chargeCharacterRealAccountForLiveGift(params: {
   characterTier: WealthTierTag;
 } {
   const charAcctId = getCharAccountId(params.characterId);
-  const hot = settleAccountLazily(charAcctId);
-  const bankCards = listSpendableBankCards(charAcctId);
-  const bankTotal = bankCards.reduce((sum, c) => sum + Math.max(0, c.demandBalance), 0);
-  const totalLiquidCny = Math.max(0, hot.cash) + bankTotal;
-  const tierMaxCoins = TIER_MAX_SINGLE_GIFT_COINS[hot.tierTag] ?? 520;
+  let hotCash = 0;
+  let tierTag: WealthTierTag = "modest";
+  try {
+    const hot = settleAccountLazily(charAcctId);
+    hotCash = Math.max(0, Number(hot?.cash) || 0);
+    if (hot?.tierTag) tierTag = hot.tierTag;
+  } catch {
+    return { ok: false, coins: 0, cnyCost: 0, characterTier: tierTag };
+  }
+  let bankTotal = 0;
+  try {
+    const fin = loadAccountFinanceHot(charAcctId);
+    const bankCards = fin && Array.isArray(fin.bankCards) ? listSpendableBankCards(fin) : [];
+    bankTotal = bankCards.reduce((sum, c) => sum + Math.max(0, Number(c?.demandBalance) || 0), 0);
+  } catch {
+    bankTotal = 0;
+  }
+  const totalLiquidCny = hotCash + bankTotal;
+  const tierMaxCoins = TIER_MAX_SINGLE_GIFT_COINS[tierTag] ?? 520;
 
   // 严格按角色财务阶层与真实流动资金夹取可负担礼物（绝不超过当前流动资产的 25%）
   const maxAffordableCoins = Math.min(tierMaxCoins, Math.floor(totalLiquidCny * 0.25 * XHS_COINS_PER_CNY));
@@ -395,7 +430,7 @@ export function chargeCharacterRealAccountForLiveGift(params: {
     chosen = eligible[eligible.length - 1];
   }
   if (!chosen) {
-    return { ok: false, coins: 0, cnyCost: 0, characterTier: hot.tierTag };
+    return { ok: false, coins: 0, cnyCost: 0, characterTier: tierTag };
   }
 
   const cnyCost = Math.max(1, Math.ceil(chosen.coins / XHS_COINS_PER_CNY));
@@ -409,7 +444,7 @@ export function chargeCharacterRealAccountForLiveGift(params: {
   });
 
   if (!payRes.ok) {
-    return { ok: false, coins: 0, cnyCost: 0, characterTier: hot.tierTag };
+    return { ok: false, coins: 0, cnyCost: 0, characterTier: tierTag };
   }
 
   emitAccountUpdated(charAcctId);
@@ -418,6 +453,6 @@ export function chargeCharacterRealAccountForLiveGift(params: {
     gift: chosen,
     coins: chosen.coins,
     cnyCost,
-    characterTier: hot.tierTag,
+    characterTier: tierTag,
   };
 }

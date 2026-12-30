@@ -28,7 +28,15 @@ import { prepareShortTermContext } from "./short-term-assembler";
 import { cleanStreamText } from "./stream-preview";
 import { DEFAULT_XIAOHONGSHU_BILINGUAL_PROMPT, resolveBilingualPrompt } from "./bilingual-prompt-defaults";
 import { makeXiaohongshuComment, makeXiaohongshuNpcId } from "./xiaohongshu-storage";
-import type { XiaohongshuSettings, XiaohongshuTone } from "./xiaohongshu-types";
+import {
+  DEFAULT_XIAOHONGSHU_NPC_DM_REPLY_PROMPT,
+  DEFAULT_XIAOHONGSHU_NPC_FAN_GROUP_PROMPT,
+  DEFAULT_XIAOHONGSHU_NPC_HOT_TRENDS_PROMPT,
+  DEFAULT_XIAOHONGSHU_NPC_PROFILE_GEN_PROMPT,
+  DEFAULT_XIAOHONGSHU_NPC_TREND_NOTES_PROMPT,
+  type XiaohongshuSettings,
+  type XiaohongshuTone,
+} from "./xiaohongshu-types";
 import {
   recordXiaohongshuDmEvent,
   recordXiaohongshuFanGroupEvent,
@@ -262,6 +270,9 @@ export async function assembleXhsCharacterTaskPayload(params: {
   taskName: string;
   taskTags: string[];
   taskInstruction: string;
+  /** 若对应默认预设里存在可编辑/可开关条目，自定义预设缺省时自动兜底补入；默认预设中用户手动关闭则尊重关闭 */
+  builtinRuleIdentifier?: string;
+  fallbackRuleText?: string;
   extraWorldBookContext?: string;
 }): Promise<{
   character: Character;
@@ -291,11 +302,23 @@ export async function assembleXhsCharacterTaskPayload(params: {
   let preset = activeSlot.presetId ? presets.find(item => item.id === activeSlot.presetId) ?? null : null;
   if (!preset) preset = presets.find(item => item.builtIn) ?? null;
 
+  // 检查当前激活预设是否已包含对应的默认预设规则条目：
+  // - 若存在（默认预设或已导入条目），完全由预设自身的 enabled 开关与用户编辑内容控制；
+  // - 若不存在（用户切换到不含新条目的自定义预设），自动兜底补入规则，避免功能失效。
+  const hasBuiltinRuleInPreset = Boolean(
+    params.builtinRuleIdentifier
+    && preset?.prompts?.some(p => p.identifier === params.builtinRuleIdentifier),
+  );
+  const finalTaskInstruction =
+    !hasBuiltinRuleInPreset && params.fallbackRuleText
+      ? `${params.fallbackRuleText}\n\n${params.taskInstruction}`
+      : params.taskInstruction;
+
   const runtimePreset = attachRuntimeTaskPromptToPreset(
     preset,
     params.taskIdentifier,
     params.taskName,
-    params.taskInstruction,
+    finalTaskInstruction,
     params.taskTags,
   );
 
@@ -384,6 +407,7 @@ type ParsedGeneratedAccountSpec = {
   followingCount: number;
   likedAndSavedCount: number;
   wealthLevel: number;
+  hasFanGroup: boolean;
   maskReason?: string;
   notes: Array<{
     type: "post" | "video";
@@ -458,6 +482,7 @@ function normalizeGeneratedAccountSpec(raw: unknown, fallbackNickname: string): 
     followingCount: parseNonNegativeInt(rec.followingCount, 24),
     likedAndSavedCount,
     wealthLevel: Math.max(1, Math.min(60, parseNonNegativeInt(rec.wealthLevel, 6))),
+    hasFanGroup: Boolean(rec.hasFanGroup === true && followerCount >= 1000),
     maskReason: cleanText(rec.maskReason, 160) || undefined,
     notes,
   };
@@ -560,8 +585,9 @@ export async function generateCharacterXhsProfileOnDemand(params: {
     "2. 隐藏马甲防剧透要求：",
     "   - 凡是隐藏马甲（hiddenAlt 或 hidden_mask_only 的账号），网名与简介必须像真实陌生小红书网友，严禁直接包含 {{char}} 的真名或暴露“这是XX的小号”；",
     "   - 可以通过说话语气、IP 属地、兴趣癖好、细微生活线索留出暗线，让细心的人自己察觉。",
-    "3. 真实粉丝量级与财富等级：",
+    "3. 真实粉丝量级、粉丝群真实化门槛与财富等级：",
     "   - 粉丝数/关注数/获赞数必须贴合 {{char}} 的现实身份（普通人几十到几百，专业圈小博主几千到几万，明星/顶流/网红几十万到数百万，禁止胡乱填不合人设的数字）；",
+    "   - hasFanGroup（布尔值）：只有当该账号粉丝数 ≥ 1000 且 {{char}} 本身具备博主/主播/KOL 营业意愿时才设为 true；低粉、普通人设、或高冷非营业人设一律填 false；",
     "   - wealthLevel（1~60）体现 {{char}} 在直播间打赏消费的潜在阔绰度（手头紧/节俭 1~8，普通 6~18，宽裕 18~35，极富/阔绰 35~58）。",
     "4. 初始笔记（每个账号生成 2~3 条）：",
     "   - 碎片化、活人感、口语化，贴合 {{char}} 近期生活、记忆与当前小红书世界观，每条带 2~4 条自然路人评论（禁止路人知道 {{char}} 隐私，除非是公众人物）。",
@@ -582,6 +608,7 @@ export async function generateCharacterXhsProfileOnDemand(params: {
     '    "followingCount": 64,',
     '    "likedAndSavedCount": 8900,',
     '    "wealthLevel": 18,',
+    '    "hasFanGroup": false,',
     '    "notes": [',
     '      {',
     '        "type": "post",',
@@ -623,6 +650,7 @@ export async function generateCharacterXhsProfileOnDemand(params: {
     taskIdentifier: "xhs_v2_character_profile_init",
     taskName: "▸ 小红书 v2 · 角色档案初始化",
     taskTags: ["xiaohongshu", "xhs_profile_init"],
+    builtinRuleIdentifier: "xiaohongshu_v2_character_profile",
     taskInstruction,
     extraWorldBookContext: "小红书 账号 马甲 社交平台 主页",
   });
@@ -679,6 +707,7 @@ export async function generateCharacterXhsProfileOnDemand(params: {
       followingCount: pubSpec.followingCount,
       likedAndSavedCount: pubSpec.likedAndSavedCount,
       wealthLevel: pubSpec.wealthLevel,
+      hasFanGroup: pubSpec.hasFanGroup,
       identityMask: {
         isHidden: false,
         exposedToUser: true,
@@ -716,6 +745,7 @@ export async function generateCharacterXhsProfileOnDemand(params: {
       followingCount: maskSpec.followingCount,
       likedAndSavedCount: maskSpec.likedAndSavedCount,
       wealthLevel: maskSpec.wealthLevel,
+      hasFanGroup: maskSpec.hasFanGroup,
       identityMask: {
         isHidden: true,
         maskReason: maskSpec.maskReason || cleanText(parsed.strategyReason, 160) || "不想被熟人直接认出",
@@ -906,8 +936,9 @@ export async function generateXhsHotTrendsWithAI(
     new Set(content.notes.slice(0, 20).flatMap(n => n.tags)),
   ).slice(0, 12);
 
+  const hotTrendsPrompt = (core.settings.npcHotTrendsPrompt || "").trim() || DEFAULT_XIAOHONGSHU_NPC_HOT_TRENDS_PROMPT;
   const systemPrompt = [
-    "你是虚拟手机「小红书」APP 的实时热搜榜编排引擎。",
+    hotTrendsPrompt,
     worldviewBlock,
     "",
     "请生成 9 条真实、有网感、有讨论度的小红书实时热搜词条。",
@@ -1027,9 +1058,12 @@ export async function generateXhsTrendTopicNotesWithAI(
   const reserved = collectReservedNamesForTrend(ownerUserId);
   const reservedSet = new Set(reserved.map(n => n.toLowerCase()));
 
+  const trendNotesPrompt = (core.settings.npcTrendNotesPrompt || "").trim() || DEFAULT_XIAOHONGSHU_NPC_TREND_NOTES_PROMPT;
+  const stickerHintForTrend = buildXhsStickerPromptHint();
   const systemPrompt = [
-    "你是虚拟手机「小红书」话题广场的内容生成引擎。",
+    trendNotesPrompt,
     worldviewBlock,
+    stickerHintForTrend,
     "<xiaohongshu_npc_identity_guard>",
     "以下名字属于真实用户或角色，NPC 路人作者与评论者严禁冒用：",
     reserved.length > 0 ? reserved.map(n => `- ${n}`).join("\n") : "- 暂无",
@@ -1250,14 +1284,16 @@ export async function ensureNpcAccountProfileOnDemand(params: {
   }
 
   const stickerHint = buildXhsStickerPromptHint();
+  const npcProfilePrompt = (core.settings.npcProfileGenPrompt || "").trim() || DEFAULT_XIAOHONGSHU_NPC_PROFILE_GEN_PROMPT;
   const systemPrompt = [
-    "你是虚拟手机「小红书」的真实路人主页生成引擎。",
+    npcProfilePrompt,
     worldviewBlock,
     stickerHint,
     "",
     `现在用户点击了小红书路人「${cleanNick}」的头像/昵称。请为这位网友补全一个真实、鲜活、不脸谱化的个人主页和 2~3 篇过往笔记。`,
     "要求：",
     "- 简介、IP 属地、粉丝量级、财富等级（1~60）与过往笔记必须高度贴合其历史发言风格和当前世界观；",
+    "- 粉丝群真实门槛：仅当 followerCount >= 1000 且人设有博主/主播/KOL 营业意愿时设 hasFanGroup: true，普通路人一律 false；",
     "- 严禁使用机械模板，绝不暴露 AI/NPC 概念，笔记带 2~3 条路人评论；",
     "- 只输出严格 JSON 对象，不要 Markdown 代码块或任何解释：",
     "{",
@@ -1271,6 +1307,7 @@ export async function ensureNpcAccountProfileOnDemand(params: {
     '  "followingCount": 86,',
     '  "likedAndSavedCount": 1480,',
     '  "wealthLevel": 8,',
+    '  "hasFanGroup": false,',
     '  "notes": [',
     '    {"type": "post", "title": "标题", "body": "正文", "imageDescription": "配图画面", "coverIcon": "🧋", "tags": ["日常"], "likeCount": 42, "saveCount": 11, "commentCount": 8, "comments": [{"authorName": "路人名", "text": "评论"}]}',
     "  ]",
@@ -1317,6 +1354,7 @@ export async function ensureNpcAccountProfileOnDemand(params: {
     followingCount: spec.followingCount,
     likedAndSavedCount: spec.likedAndSavedCount,
     wealthLevel: spec.wealthLevel,
+    hasFanGroup: spec.hasFanGroup,
     generationState: "generated",
     generatedWorldviewHash: worldviewHash,
     createdAt: existing?.createdAt || now,
@@ -1460,6 +1498,7 @@ export async function generateXhsDmReplyV2(params: {
       taskIdentifier: "xhs_v2_dm_reply",
       taskName: "▸ 小红书 v2 · 私信回复",
       taskTags: ["xiaohongshu", "xhs_dm_v2"],
+      builtinRuleIdentifier: "xiaohongshu_v2_dm_reply",
       taskInstruction,
       extraWorldBookContext: `小红书私信 ${peer.nickname} ${latestUserText}`,
     });
@@ -1475,8 +1514,9 @@ export async function generateXhsDmReplyV2(params: {
   } else {
     const apiConfig = resolveGlobalApiConfig();
     if (!apiConfig) throw new ChatEngineError("未配置可用 LLM API。");
+    const npcDmBasePrompt = (core.settings.npcDmReplyPrompt || "").trim() || DEFAULT_XIAOHONGSHU_NPC_DM_REPLY_PROMPT;
     const sysPrompt = [
-      "你正在扮演小红书站内的一位真实网友回复私信。",
+      npcDmBasePrompt,
       worldviewBlock,
       stickerHint,
       `你的资料：昵称「${peer.nickname}」，小红书号 ${peer.xhsId}，IP ${peer.ipLocation}，简介「${peer.bio}」，标签：${peer.tags.join("、") || "日常"}。`,
@@ -1624,8 +1664,9 @@ export async function generateXhsFanGroupRepliesV2(params: {
   const apiConfig = resolveGlobalApiConfig();
   if (!apiConfig) throw new ChatEngineError("未配置可用 LLM API。");
 
+  const npcFanGroupPrompt = (core.settings.npcFanGroupPrompt || "").trim() || DEFAULT_XIAOHONGSHU_NPC_FAN_GROUP_PROMPT;
   const fanSysPrompt = [
-    "你是虚拟手机「小红书」粉丝群的活人群聊导演。",
+    npcFanGroupPrompt,
     worldviewBlock,
     stickerHint,
     "<xiaohongshu_npc_identity_guard>",
@@ -1718,6 +1759,7 @@ export async function generateXhsFanGroupRepliesV2(params: {
           taskIdentifier: "xhs_v2_fan_group_speak",
           taskName: "▸ 小红书 v2 · 粉丝群发言",
           taskTags: ["xiaohongshu", "xhs_fan_group"],
+          builtinRuleIdentifier: "xiaohongshu_v2_fan_group",
           taskInstruction: charTask,
           extraWorldBookContext: `小红书粉丝群 ${group.name}`,
         });

@@ -3,6 +3,7 @@
 import { useMemo, useRef, useState, type ChangeEvent } from "react";
 import { Check, ChevronLeft, ImagePlus, Sparkles, UserCheck } from "lucide-react";
 import { getActiveChatActor } from "@/lib/chat-scope-storage";
+import { compressAndSaveXhsImage } from "@/lib/xiaohongshu-media";
 import {
   buildChatIdentityRegistrationDraft,
   isValidXhsId,
@@ -18,30 +19,6 @@ type XhsOnboardingViewProps = {
   onRegistered: (account: XhsAccountProfile) => void;
   onNotice?: (message: string) => void;
 };
-
-function readAvatarFileAsDataUrl(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => {
-      const img = new Image();
-      img.onload = () => {
-        const maxSize = 320;
-        const scale = Math.min(maxSize / img.width, maxSize / img.height, 1);
-        const canvas = document.createElement("canvas");
-        canvas.width = Math.max(1, Math.round(img.width * scale));
-        canvas.height = Math.max(1, Math.round(img.height * scale));
-        const ctx = canvas.getContext("2d");
-        if (!ctx) return reject(new Error("头像处理失败"));
-        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-        resolve(canvas.toDataURL("image/webp", 0.82));
-      };
-      img.onerror = () => reject(new Error("图片加载失败"));
-      img.src = String(reader.result || "");
-    };
-    reader.onerror = () => reject(new Error("读取文件失败"));
-    reader.readAsDataURL(file);
-  });
-}
 
 export function XhsOnboardingView({
   ownerUserId,
@@ -59,6 +36,7 @@ export function XhsOnboardingView({
   const [nickname, setNickname] = useState(chatDraft.nickname);
   const [xhsIdInput, setXhsIdInput] = useState("");
   const [avatar, setAvatar] = useState(chatDraft.avatar);
+  const [avatarAssetId, setAvatarAssetId] = useState<string | undefined>(undefined);
   const [bio, setBio] = useState(chatDraft.bio);
   const [gender, setGender] = useState(chatDraft.gender);
   const [ipLocation, setIpLocation] = useState(chatDraft.ipLocation);
@@ -84,8 +62,9 @@ export function XhsOnboardingView({
     event.target.value = "";
     if (!file) return;
     try {
-      const dataUrl = await readAvatarFileAsDataUrl(file);
-      setAvatar(dataUrl);
+      const saved = await compressAndSaveXhsImage(file, { maxWidth: 400, maxHeight: 400, quality: 0.85 });
+      setAvatar(saved.previewUrl);
+      setAvatarAssetId(saved.assetId);
     } catch (err) {
       onNotice?.(err instanceof Error ? err.message : "上传头像失败");
     }
@@ -118,7 +97,8 @@ export function XhsOnboardingView({
     const { account } = registerXhsMainAccount(ownerUserId, {
       nickname: cleanNick,
       xhsId: xhsIdInput.trim() ? normalizeXhsIdInput(xhsIdInput) : undefined,
-      avatar,
+      avatar: avatarAssetId ? XHS_V2_DEFAULT_AVATARS[0] : avatar,
+      avatarAssetId,
       bio: bio.trim() || "记录一点日常。",
       gender,
       ipLocation: ipLocation.trim() || "上海",
@@ -221,7 +201,10 @@ export function XhsOnboardingView({
                       key={src}
                       type="button"
                       className={avatar === src ? "is-selected" : ""}
-                      onClick={() => setAvatar(src)}
+                      onClick={() => {
+                        setAvatar(src);
+                        setAvatarAssetId(undefined);
+                      }}
                     >
                       <img src={src} alt="" />
                     </button>

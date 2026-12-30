@@ -323,6 +323,12 @@ function normalizeSettings(raw: unknown): XiaohongshuSettings {
     npcCommentReplyPrompt: cleanMultiline(rec.npcCommentReplyPrompt, 8000) || DEFAULT_XIAOHONGSHU_SETTINGS.npcCommentReplyPrompt,
     npcMoreCommentsPrompt: cleanMultiline(rec.npcMoreCommentsPrompt, 8000) || DEFAULT_XIAOHONGSHU_SETTINGS.npcMoreCommentsPrompt,
     npcDmReplyPrompt: cleanMultiline(rec.npcDmReplyPrompt, 8000) || DEFAULT_XIAOHONGSHU_SETTINGS.npcDmReplyPrompt,
+    npcHotTrendsPrompt: cleanMultiline(rec.npcHotTrendsPrompt, 8000) || DEFAULT_XIAOHONGSHU_SETTINGS.npcHotTrendsPrompt,
+    npcTrendNotesPrompt: cleanMultiline(rec.npcTrendNotesPrompt, 8000) || DEFAULT_XIAOHONGSHU_SETTINGS.npcTrendNotesPrompt,
+    npcProfileGenPrompt: cleanMultiline(rec.npcProfileGenPrompt, 8000) || DEFAULT_XIAOHONGSHU_SETTINGS.npcProfileGenPrompt,
+    npcFanGroupPrompt: cleanMultiline(rec.npcFanGroupPrompt, 8000) || DEFAULT_XIAOHONGSHU_SETTINGS.npcFanGroupPrompt,
+    npcLivePlazaPrompt: cleanMultiline(rec.npcLivePlazaPrompt, 8000) || DEFAULT_XIAOHONGSHU_SETTINGS.npcLivePlazaPrompt,
+    npcLiveDanmakuPrompt: cleanMultiline(rec.npcLiveDanmakuPrompt, 8000) || DEFAULT_XIAOHONGSHU_SETTINGS.npcLiveDanmakuPrompt,
     participantCharacterIds,
     sendToCharacterProbability: prob,
   };
@@ -716,6 +722,7 @@ export function registerXhsMainAccount(
     nickname: string;
     xhsId?: string;
     avatar?: string;
+    avatarAssetId?: string;
     bio?: string;
     gender?: string;
     ipLocation?: string;
@@ -733,7 +740,8 @@ export function registerXhsMainAccount(
     kind: "user_main",
     ownerUserId,
     nickname: cleanText(input.nickname, 40) || "小红薯用户",
-    avatar: cleanText(input.avatar, 500) || pickXhsDefaultAvatar(`user:${ownerUserId}`),
+    avatar: sanitizeAvatarSrc(input.avatar) || pickXhsDefaultAvatar(`user:${ownerUserId}`),
+    ...(input.avatarAssetId ? { avatarAssetId: cleanText(input.avatarAssetId, 160) } : {}),
     bio: cleanMultiline(input.bio, 160) || "记录一点日常。",
     gender: cleanText(input.gender, 16) || "♀",
     ipLocation: cleanText(input.ipLocation, 30) || "上海",
@@ -784,6 +792,7 @@ export function createXhsUserAltAccount(
     nickname: string;
     xhsId?: string;
     avatar?: string;
+    avatarAssetId?: string;
     bio?: string;
     gender?: string;
     ipLocation?: string;
@@ -801,7 +810,8 @@ export function createXhsUserAltAccount(
     kind: "user_alt",
     ownerUserId,
     nickname: cleanText(input.nickname, 40) || "神秘小号",
-    avatar: cleanText(input.avatar, 500) || pickXhsDefaultAvatar(id),
+    avatar: sanitizeAvatarSrc(input.avatar) || pickXhsDefaultAvatar(id),
+    ...(input.avatarAssetId ? { avatarAssetId: cleanText(input.avatarAssetId, 160) } : {}),
     bio: cleanMultiline(input.bio, 160) || "小号随便发点碎碎念。",
     gender: cleanText(input.gender, 16) || "♀",
     ipLocation: cleanText(input.ipLocation, 30) || "未知",
@@ -856,7 +866,7 @@ export function deleteXhsUserAltAccount(ownerUserId: string, accountId: string):
 export function updateXhsUserAccountProfile(
   ownerUserId: string,
   accountId: string,
-  patch: Partial<Pick<XhsAccountProfile, "nickname" | "xhsId" | "avatar" | "coverImageAssetId" | "bio" | "gender" | "ipLocation">>,
+  patch: Partial<Pick<XhsAccountProfile, "nickname" | "xhsId" | "avatar" | "avatarAssetId" | "coverImageAssetId" | "bio" | "gender" | "ipLocation">>,
 ): { ok: boolean; account?: XhsAccountProfile; error?: string } {
   const accounts = loadXhsAccountsBucket(ownerUserId);
   const current = accounts.accounts[accountId];
@@ -875,11 +885,18 @@ export function updateXhsUserAccountProfile(
     nextXhsId = cleaned;
   }
 
+  const nextAvatar = patch.avatar !== undefined ? (sanitizeAvatarSrc(patch.avatar) || current.avatar) : current.avatar;
+  const nextAvatarAssetId =
+    patch.avatarAssetId !== undefined
+      ? (cleanText(patch.avatarAssetId, 160) || undefined)
+      : current.avatarAssetId;
+
   const updated: XhsAccountProfile = {
     ...current,
     nickname: patch.nickname !== undefined ? (cleanText(patch.nickname, 40) || current.nickname) : current.nickname,
     xhsId: nextXhsId,
-    avatar: patch.avatar !== undefined ? (cleanText(patch.avatar, 500) || current.avatar) : current.avatar,
+    avatar: nextAvatar,
+    avatarAssetId: nextAvatarAssetId,
     coverImageAssetId: patch.coverImageAssetId !== undefined ? (cleanText(patch.coverImageAssetId, 160) || undefined) : current.coverImageAssetId,
     bio: patch.bio !== undefined ? cleanMultiline(patch.bio, 160) : current.bio,
     gender: patch.gender !== undefined ? (cleanText(patch.gender, 16) || current.gender) : current.gender,
@@ -2178,4 +2195,162 @@ export function appendLiveHighlightAsHotTrendV2(
     hotTrends: deduped,
   });
   return newTrend;
+}
+
+// ── 统一头像解析与粉丝群真实化门槛 ─────────────────────────────────────────────
+
+export const XHS_USER_FAN_GROUP_MIN_FOLLOWERS = 500;
+export const XHS_CREATOR_FAN_GROUP_MIN_FOLLOWERS = 1000;
+
+/** 校验并清洗头像地址：过滤被旧逻辑 500 字截断的坏 data URL，绝不返回导致空白圆的残缺字符串 */
+export function sanitizeAvatarSrc(raw: unknown): string {
+  const value = String(raw ?? "").replace(/\u0000/g, "").trim();
+  if (!value) return "";
+  if (value.startsWith("data:image/")) {
+    // 历史 cleanText(..., 500) 截断的残缺 data URL 长度正好在 500 左右且缺少完整 base64 尾，丢弃回退
+    if (value.length <= 512 && !value.includes("svg+xml")) return "";
+    return value;
+  }
+  if (
+    value.startsWith("/")
+    || value.startsWith("http://")
+    || value.startsWith("https://")
+    || value.startsWith("blob:")
+  ) {
+    return value;
+  }
+  return "";
+}
+
+/**
+ * 全站统一小红书账号头像解析：
+ * - 已公开或已掉马的角色账号：实时优先跟随最新角色卡头像（characters），再回退 account.avatar；
+ * - 未掉马隐藏马甲账号：严格只用独立伪装头像（绝不读取 character.avatar，零剧透）；
+ * - 用户大小号：优先已上传 IndexedDB 资产（imageMap[avatarAssetId]）→ 合法 account.avatar → 主号聊天头像 → 默认图；
+ * - 永不返回空字符串或坏 data URL，彻底消灭空白圆与假图回退。
+ */
+export function resolveXhsAccountAvatar(
+  account: XhsAccountProfile | null | undefined,
+  characters: Array<{ id: string; name?: string; avatar?: string }>,
+  options?: {
+    imageMap?: Record<string, string>;
+    chatUserAvatarUrl?: string;
+    fallbackSeed?: string;
+  },
+): string {
+  const imageMap = options?.imageMap;
+  if (!account) {
+    return pickXhsDefaultAvatar(options?.fallbackSeed || "xhs_fallback");
+  }
+
+  // 1. 用户大小号
+  if (account.kind === "user_main" || account.kind === "user_alt") {
+    if (account.avatarAssetId && imageMap?.[account.avatarAssetId]) {
+      return imageMap[account.avatarAssetId];
+    }
+    const cleanAccAvatar = sanitizeAvatarSrc(account.avatar);
+    const isDefaultStatic = (XHS_V2_DEFAULT_AVATARS as readonly string[]).includes(cleanAccAvatar);
+    if (cleanAccAvatar && !isDefaultStatic) {
+      return cleanAccAvatar;
+    }
+    if (account.kind === "user_main") {
+      const chatAv = sanitizeAvatarSrc(options?.chatUserAvatarUrl);
+      if (chatAv) return chatAv;
+    }
+    return cleanAccAvatar || pickXhsDefaultAvatar(`user:${account.id}`);
+  }
+
+  // 2. 角色账号（区分隐藏马甲 vs 公开/已掉马）
+  if (account.linkedCharacterId) {
+    const hiddenMask = isXhsAccountHiddenMask(account);
+    if (!hiddenMask) {
+      const linkedChar = characters.find(c => c.id === account.linkedCharacterId);
+      const charAv = sanitizeAvatarSrc(linkedChar?.avatar);
+      if (charAv) return charAv;
+    }
+    const cleanAccAvatar = sanitizeAvatarSrc(account.avatar);
+    if (cleanAccAvatar) return cleanAccAvatar;
+    return pickXhsDefaultAvatar(hiddenMask ? `mask:${account.id}` : `char:${account.linkedCharacterId}`);
+  }
+
+  // 3. 普通 NPC 账号
+  if (account.avatarAssetId && imageMap?.[account.avatarAssetId]) {
+    return imageMap[account.avatarAssetId];
+  }
+  const cleanNpcAv = sanitizeAvatarSrc(account.avatar);
+  return cleanNpcAv || pickXhsDefaultAvatar(`npc:${account.nickname || account.id}`);
+}
+
+/**
+ * 为关注列表、粉丝列表、黑名单、私信、评论、粉丝群、直播弹幕等任意条目解析真实最新头像
+ */
+export function resolveXhsActorAvatar(
+  actor: {
+    type?: string;
+    id?: string;
+    accountId?: string;
+    name?: string;
+    avatar?: string;
+  },
+  accountsBucket: XhsAccountsBucket,
+  characters: Array<{ id: string; name?: string; avatar?: string }>,
+  options?: {
+    imageMap?: Record<string, string>;
+    chatUserAvatarUrl?: string;
+  },
+): string {
+  // 优先精确命中账号表
+  const directAccount =
+    (actor.accountId ? accountsBucket.accounts[actor.accountId] : undefined)
+    ?? (actor.id ? accountsBucket.accounts[actor.id] : undefined)
+    ?? (actor.type === "character" && actor.id ? accountsBucket.accounts[`char_${actor.id}_main`] : undefined)
+    ?? (actor.name
+      ? Object.values(accountsBucket.accounts).find(
+          a => a.nickname === actor.name && !isXhsAccountHiddenMask(a),
+        )
+      : undefined);
+
+  if (directAccount) {
+    return resolveXhsAccountAvatar(directAccount, characters, {
+      ...options,
+      fallbackSeed: actor.id || actor.name,
+    });
+  }
+
+  // 若是尚未建小红书档案的角色关注条目，直接实时跟随角色卡最新头像
+  if (actor.type === "character" && actor.id) {
+    const matchedChar = characters.find(c => c.id === actor.id);
+    const charAv = sanitizeAvatarSrc(matchedChar?.avatar);
+    if (charAv) return charAv;
+  }
+  if (actor.name) {
+    const byNameChar = characters.find(c => c.name === actor.name);
+    if (byNameChar && actor.type !== "npc") {
+      const charAv = sanitizeAvatarSrc(byNameChar.avatar);
+      if (charAv) return charAv;
+    }
+  }
+
+  const cleanProvided = sanitizeAvatarSrc(actor.avatar);
+  if (cleanProvided) return cleanProvided;
+  return pickXhsDefaultAvatar(`actor:${actor.id || actor.name || "default"}`);
+}
+
+export function canUserCreateFanGroup(followerCount: number): boolean {
+  return Math.max(0, Math.round(Number(followerCount) || 0)) >= XHS_USER_FAN_GROUP_MIN_FOLLOWERS;
+}
+
+/** 角色 / NPC 账号是否具备粉丝群（必须满足粉丝量级 ≥ 1000 且人设有营业意愿 hasFanGroup === true，或已存在粉丝群） */
+export function canAccountHaveFanGroup(
+  account: XhsAccountProfile | null | undefined,
+  hasExistingGroup: boolean,
+): boolean {
+  if (hasExistingGroup) return true;
+  if (!account) return false;
+  if (account.kind === "user_main" || account.kind === "user_alt") {
+    return canUserCreateFanGroup(account.followerCount);
+  }
+  return Boolean(
+    account.hasFanGroup === true && account.followerCount >= XHS_CREATOR_FAN_GROUP_MIN_FOLLOWERS,
+  );
 }

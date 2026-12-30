@@ -1,13 +1,15 @@
 "use client";
 
-import { useMemo, useState } from "react";
-import { Check, Plus, Trash2 } from "lucide-react";
+import { useMemo, useRef, useState, type ChangeEvent } from "react";
+import { Check, ImagePlus, Plus, Trash2 } from "lucide-react";
+import { compressAndSaveXhsImage } from "@/lib/xiaohongshu-media";
 import {
   createXhsUserAltAccount,
   deleteXhsUserAltAccount,
   isValidXhsId,
   loadXhsAccountsBucket,
   normalizeXhsIdInput,
+  resolveXhsAccountAvatar,
   switchActiveXhsUserAccount,
 } from "@/lib/xiaohongshu-v2-storage";
 import { XHS_V2_DEFAULT_AVATARS, type XhsAccountProfile } from "@/lib/xiaohongshu-v2-types";
@@ -16,6 +18,9 @@ type XhsAccountSwitcherModalProps = {
   ownerUserId: string;
   userAccounts: XhsAccountProfile[];
   activeAccountId: string | null;
+  imageMap?: Record<string, string>;
+  chatUserAvatarUrl?: string;
+  onAvatarAssetCreated?: (assetId: string, previewUrl: string) => void;
   onUpdated: () => void;
   onClose: () => void;
   onNotice?: (message: string) => void;
@@ -25,6 +30,9 @@ export function XhsAccountSwitcherModal({
   ownerUserId,
   userAccounts,
   activeAccountId,
+  imageMap,
+  chatUserAvatarUrl,
+  onAvatarAssetCreated,
   onUpdated,
   onClose,
   onNotice,
@@ -36,7 +44,23 @@ export function XhsAccountSwitcherModal({
   const [ipLocation, setIpLocation] = useState("上海");
   const [gender, setGender] = useState("♀");
   const [avatar, setAvatar] = useState<string>(XHS_V2_DEFAULT_AVATARS[1]);
+  const [avatarAssetId, setAvatarAssetId] = useState<string | undefined>(undefined);
   const [errMsg, setErrMsg] = useState("");
+  const altAvatarFileRef = useRef<HTMLInputElement | null>(null);
+
+  async function handleAltAvatarUpload(event: ChangeEvent<HTMLInputElement>) {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (!file) return;
+    try {
+      const saved = await compressAndSaveXhsImage(file, { maxWidth: 400, maxHeight: 400, quality: 0.85 });
+      setAvatar(saved.previewUrl);
+      setAvatarAssetId(saved.assetId);
+      onAvatarAssetCreated?.(saved.assetId, saved.previewUrl);
+    } catch (err) {
+      onNotice?.(err instanceof Error ? err.message : "上传小号头像失败");
+    }
+  }
 
   const xhsIdHint = useMemo(() => {
     const trimmed = xhsIdInput.trim();
@@ -75,7 +99,8 @@ export function XhsAccountSwitcherModal({
     const { account } = createXhsUserAltAccount(ownerUserId, {
       nickname: cleanNick,
       xhsId: xhsIdInput.trim() ? normalizeXhsIdInput(xhsIdInput) : undefined,
-      avatar,
+      avatar: avatarAssetId ? XHS_V2_DEFAULT_AVATARS[1] : avatar,
+      avatarAssetId,
       bio: bio.trim() || "小号随便发点日常。",
       gender,
       ipLocation: ipLocation.trim() || "未知",
@@ -121,7 +146,11 @@ export function XhsAccountSwitcherModal({
                     className="xhs-v2-account-pick"
                     onClick={() => handleSwitch(acc)}
                   >
-                    <img src={acc.avatar} alt="" className="xhs-v2-account-avatar" />
+                    <img
+                      src={resolveXhsAccountAvatar(acc, [], { imageMap, chatUserAvatarUrl })}
+                      alt=""
+                      className="xhs-v2-account-avatar"
+                    />
                     <div className="xhs-v2-account-meta">
                       <div>
                         <strong>{acc.nickname}</strong>
@@ -160,18 +189,42 @@ export function XhsAccountSwitcherModal({
           ) : (
             <div className="xhs-v2-ai-box">
               <span className="xhs-profile-edit-section-title">NEW ALT <em>新建小号</em></span>
-              <div className="xhs-onboarding-avatar-presets">
-                <div>
-                  {XHS_V2_DEFAULT_AVATARS.map((src) => (
-                    <button
-                      key={src}
-                      type="button"
-                      className={avatar === src ? "is-selected" : ""}
-                      onClick={() => setAvatar(src)}
-                    >
-                      <img src={src} alt="" />
-                    </button>
-                  ))}
+              <div className="xhs-onboarding-avatar-row">
+                <button
+                  type="button"
+                  className="xhs-onboarding-avatar-btn"
+                  onClick={() => altAvatarFileRef.current?.click()}
+                  aria-label="上传小号自定义头像"
+                >
+                  <img src={avatar} alt="" />
+                  <span className="xhs-onboarding-avatar-badge">
+                    <ImagePlus size={13} />
+                  </span>
+                </button>
+                <input
+                  ref={altAvatarFileRef}
+                  type="file"
+                  accept="image/*"
+                  hidden
+                  onChange={handleAltAvatarUpload}
+                />
+                <div className="xhs-onboarding-avatar-presets">
+                  <span>点击头像从相册上传，或选默认头像</span>
+                  <div>
+                    {XHS_V2_DEFAULT_AVATARS.map((src) => (
+                      <button
+                        key={src}
+                        type="button"
+                        className={!avatarAssetId && avatar === src ? "is-selected" : ""}
+                        onClick={() => {
+                          setAvatar(src);
+                          setAvatarAssetId(undefined);
+                        }}
+                      >
+                        <img src={src} alt="" />
+                      </button>
+                    ))}
+                  </div>
                 </div>
               </div>
               <input

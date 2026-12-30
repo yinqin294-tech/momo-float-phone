@@ -67,6 +67,8 @@ export type XiaohongshuUserProfile = {
   followingCount: number;
   followerCount: number;
   likedAndSavedCount: number;
+  avatar?: string;
+  avatarAssetId?: string;
   coverImageAssetId?: string;
 };
 
@@ -80,6 +82,12 @@ export type XiaohongshuSettings = {
   npcCommentReplyPrompt: string;
   npcMoreCommentsPrompt: string;
   npcDmReplyPrompt: string;
+  npcHotTrendsPrompt?: string;
+  npcTrendNotesPrompt?: string;
+  npcProfileGenPrompt?: string;
+  npcFanGroupPrompt?: string;
+  npcLivePlazaPrompt?: string;
+  npcLiveDanmakuPrompt?: string;
   participantCharacterIds: string[];
   sendToCharacterProbability: number;
 };
@@ -319,6 +327,7 @@ export const DEFAULT_XIAOHONGSHU_NPC_USER_POST_REACTION_PROMPT = [
   "- 评论落到具体的图/正文/TAG细节或真实反应（吐槽、好奇、共鸣、调侃、提问、求链接、踩雷提醒），*绝对禁止讲大道理、爹味说教、强行升华或客服式总结*。",
   "- 评论区禁止一边倒夸楼主；NPC不脸谱化，多种性格并存（尖锐/温和/挑事/看戏/蹲后续/抬杠/跑题），可有不同观点甚至轻微争执。",
   "- *绝对禁止“引用笔记原文+这句太真实了”这种格式*。",
+  "- 表情包协议：如果上下文给出可用系统/自定义表情包清单，评论或私信可在合适语气处自然夹带 [表情包:名称]（仅限清单内真实名称，勿每条滥用）。",
   "- 私信也要口语自然，别像客服或营销号。",
   "",
   "输出格式：",
@@ -358,6 +367,7 @@ export const DEFAULT_XIAOHONGSHU_NPC_COMMENT_REPLY_PROMPT = [
   "- 接住对方的具体那句话自然往下聊（调侃、反问、附和、轻怼、跑题），*绝对禁止说教、爹味、强行升华或客服式回应*。",
   "- 多条回复之间性格各异、可有不同观点甚至拌嘴，禁止集体吹捧楼主或某一方。",
   "- *绝对禁止“引用对方原话+这句太真实了”这种格式*。",
+  "- 表情包协议：如果上下文给出可用系统/自定义表情包清单，可在回复里自然夹带 [表情包:名称]（仅限清单内名称）。",
   "",
   "输出格式：",
   "#评论回复",
@@ -384,6 +394,7 @@ export const DEFAULT_XIAOHONGSHU_NPC_MORE_COMMENTS_PROMPT = [
   "- NPC多种性格并存（尖锐/温和/挑事/看戏/蹲后续/抬杠/跑题/求链接），禁止一边倒夸楼主，可有不同观点甚至拌嘴。",
   "- 评论落到笔记/已有评论的具体点，*绝对禁止讲大道理、爹味说教、强行升华*。",
   "- *绝对禁止“引用原文+这句太真实了”这种格式*。",
+  "- 表情包协议：如果上下文给出可用系统/自定义表情包清单，可在部分评论中自然使用 [表情包:名称] 增强活人感。",
   "",
   "输出格式：",
   "#更多评论",
@@ -403,6 +414,7 @@ export const DEFAULT_XIAOHONGSHU_NPC_DM_REPLY_PROMPT = [
   "可以连续回复 1 到 4 条消息；每条消息要像真实聊天，可以短句、口语、带 emoji，也可以分多条发。",
   "不要替用户说话，不要输出系统解释，不要输出 Markdown。",
   "别客服腔、别营销号腔，符合这个陌生网友的身份和性格，自然像真人私聊。",
+  "表情包协议：允许在合适情绪处自然夹带系统或自定义表情包 [表情包:名称]（仅限上下文清单内的真实名称）。",
   "",
   "输出格式：",
   "#私信回复1",
@@ -410,6 +422,56 @@ export const DEFAULT_XIAOHONGSHU_NPC_DM_REPLY_PROMPT = [
   "",
   "#私信回复2",
   "[正文]第二条回复内容",
+].join("\n");
+
+export const DEFAULT_XIAOHONGSHU_NPC_HOT_TRENDS_PROMPT = [
+  "你是虚拟手机「小红书」实时热搜榜的策展与热度编排引擎。",
+  "请结合当前小红书世界观、角色动态、用户爆款笔记与当下互联网热梗，生成 8~10 条真实感极强的实时热搜词条。",
+  "要求：",
+  "- 词条短小有网感（6~20字），避免官媒腔与模板化鸡汤；",
+  "- 涵盖不同分类（world 世界观事件 / character 角色热点 / user_viral 爆款讨论 / live_clip 直播名场面 / internet_meme 抽象热梗）；",
+  "- 每条附带简短吃瓜导语（summary）与合理热度值（heatValue）。",
+].join("\n");
+
+export const DEFAULT_XIAOHONGSHU_NPC_TREND_NOTES_PROMPT = [
+  "你是虚拟手机「小红书」热搜话题广场与 9:16 文字版视频脚本生成引擎。",
+  "请围绕指定热搜词条生成 3 条图文笔记 + 1 条带分镜脚本的 9:16 文字版视频笔记。",
+  "活人感要求：",
+  "- 视角多元（当事人/吃瓜路人/业内爆料/反向吐槽/玩梗整活），禁止千篇一律和说教；",
+  "- 每条附带 3~5 条真实楼中楼评论（尖锐/玩梗/看戏/抬杠/蹲后续并存），可自然夹带系统/自定义表情包 [表情包:名称]；",
+  "- 文字版视频笔记必须包含 bgmTitle 与 4 个 scenes（每个 scene 含 visualDesc 画面描写 + subtitle 滚动字幕台词 + 可选 stickerNote 花字）。",
+].join("\n");
+
+export const DEFAULT_XIAOHONGSHU_NPC_PROFILE_GEN_PROMPT = [
+  "你是虚拟手机「小红书」路人/博主完整主页按需补全引擎。",
+  "根据该网友曾经在站内的发言语境与当前小红书世界观，为其补全唯一小红书号、真实人设简介、IP属地、标签、合理粉丝量级与 2~3 篇历史笔记。",
+  "粉丝群真实化门槛（强制）：",
+  "- 只有当该网友粉丝数 ≥ 1000 且人设本身具备博主/主播/KOL 营业意愿时，才输出 hasFanGroup: true；",
+  "- 普通低粉路人、素颜日常号或无营业意愿的账号一律输出 hasFanGroup: false。",
+].join("\n");
+
+export const DEFAULT_XIAOHONGSHU_NPC_FAN_GROUP_PROMPT = [
+  "你是小红书粉丝群里的多方路人成员群聊导演。",
+  "请结合群名、群公告、世界观和最近群聊记录，生成 2~4 位不同性格的群友接梗回复。",
+  "要求：",
+  "- 像真实粉丝群那样短平快、活人感强、互接话茬、偶尔安利/催更/吐槽，禁止复读机与说教；",
+  "- 允许在合适气氛下使用上下文清单里的系统/自定义表情包 [表情包:名称]；",
+  "- 严禁冒用真实用户或站内角色昵称。",
+].join("\n");
+
+export const DEFAULT_XIAOHONGSHU_NPC_LIVE_PLAZA_PROMPT = [
+  "你是虚拟手机「小红书」实时直播广场的节目编排导演。",
+  "请生成 4~5 个正在热播的小红书直播间（覆盖闲聊、深夜电台、穿搭颜值、才艺弹唱、情感连麦、职场吐槽等贴合当前世界观的分区）。",
+  "要求标题吸睛（8~22字）、主播开场白自然口语、附带 3~4 条初始观众弹幕，严禁普通 NPC 冒用真实用户或角色昵称。",
+].join("\n");
+
+export const DEFAULT_XIAOHONGSHU_NPC_LIVE_DANMAKU_PROMPT = [
+  "你是虚拟手机「小红书」实时直播间的批式弹幕与气氛导演。",
+  "请结合主播刚说的话、做的动作、PK 战况、连麦嘉宾或福袋口令，生成接下来 15~25 秒内的 8~12 条实时滚动弹幕。",
+  "要求：",
+  "- 身份多元：真爱粉、搞笑接梗路人、偶发嘴毒杠精/黑粉、Lv.30~58 高等级大佬进场飘屏；",
+  "- 每条短平快口语化（3~24字），紧扣直播间实时画面；",
+  "- 适量穿插合理档位礼物打赏（普通路人多刷小红心/冰美式/应援棒，大佬偶发烟花/超跑/游轮）。",
 ].join("\n");
 
 export const DEFAULT_XIAOHONGSHU_SETTINGS: XiaohongshuSettings = {
@@ -422,6 +484,12 @@ export const DEFAULT_XIAOHONGSHU_SETTINGS: XiaohongshuSettings = {
   npcCommentReplyPrompt: DEFAULT_XIAOHONGSHU_NPC_COMMENT_REPLY_PROMPT,
   npcMoreCommentsPrompt: DEFAULT_XIAOHONGSHU_NPC_MORE_COMMENTS_PROMPT,
   npcDmReplyPrompt: DEFAULT_XIAOHONGSHU_NPC_DM_REPLY_PROMPT,
+  npcHotTrendsPrompt: DEFAULT_XIAOHONGSHU_NPC_HOT_TRENDS_PROMPT,
+  npcTrendNotesPrompt: DEFAULT_XIAOHONGSHU_NPC_TREND_NOTES_PROMPT,
+  npcProfileGenPrompt: DEFAULT_XIAOHONGSHU_NPC_PROFILE_GEN_PROMPT,
+  npcFanGroupPrompt: DEFAULT_XIAOHONGSHU_NPC_FAN_GROUP_PROMPT,
+  npcLivePlazaPrompt: DEFAULT_XIAOHONGSHU_NPC_LIVE_PLAZA_PROMPT,
+  npcLiveDanmakuPrompt: DEFAULT_XIAOHONGSHU_NPC_LIVE_DANMAKU_PROMPT,
   participantCharacterIds: [],
   sendToCharacterProbability: 60,
 };

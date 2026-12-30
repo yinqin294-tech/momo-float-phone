@@ -202,6 +202,12 @@ function patchMissingBuiltinAccountEntries(existing: PresetConfig): { preset: Pr
         { id: "reading_novel_outline", afterId: "reading_novel_discover" },
         { id: "reading_novel_chapter", afterId: "reading_novel_outline" },
         { id: "reading_novel_comment_reply", afterId: "reading_novel_chapter" },
+        { id: "group_chat_chain_and_poll", afterId: "group_chat_optional_actions" },
+        { id: "xiaohongshu_sticker_protocol", afterId: "xiaohongshu_bilingual_text" },
+        { id: "xiaohongshu_v2_character_profile", afterId: "xiaohongshu_mention_reply" },
+        { id: "xiaohongshu_v2_dm_reply", afterId: "xiaohongshu_v2_character_profile" },
+        { id: "xiaohongshu_v2_fan_group", afterId: "xiaohongshu_v2_dm_reply" },
+        { id: "xiaohongshu_v2_live_interaction", afterId: "xiaohongshu_v2_fan_group" },
     ];
     let nextPrompts = [...(existing.prompts ?? [])];
     let nextOrder = [...(existing.prompt_order ?? [])];

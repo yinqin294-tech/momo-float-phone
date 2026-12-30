@@ -1,17 +1,33 @@
 "use client";
 
 import { useMemo, useState } from "react";
-import { Award, Check, Copy, Eye, Heart, Loader2, Mail, MoreHorizontal, RefreshCw, ShieldAlert, ShieldBan, Users } from "lucide-react";
+import {
+  Award,
+  Check,
+  ChevronLeft,
+  Copy,
+  Eye,
+  Heart,
+  Loader2,
+  Mail,
+  MoreHorizontal,
+  RefreshCw,
+  ShieldAlert,
+  ShieldBan,
+  Users,
+} from "lucide-react";
 import type { Character } from "@/lib/character-types";
 import { recordXiaohongshuMaskExposedEvent } from "@/lib/xiaohongshu-memory";
 import {
   blockXhsAccount,
+  canAccountHaveFanGroup,
   createFanGroupV2,
   isXhsAccountBlocked,
   isXhsAccountHiddenMask,
   listNotesByAccountId,
   loadXhsSocialBucket,
   markXhsAccountMaskExposed,
+  resolveXhsAccountAvatar,
   unblockXhsAccount,
 } from "@/lib/xiaohongshu-v2-storage";
 import type { XhsAccountProfile, XhsNoteV2 } from "@/lib/xiaohongshu-v2-types";
@@ -20,6 +36,8 @@ type XhsAccountProfileSheetProps = {
   ownerUserId: string;
   account: XhsAccountProfile;
   characters: Character[];
+  imageMap?: Record<string, string>;
+  chatUserAvatarUrl?: string;
   isFollowing: boolean;
   isOwnAccount: boolean;
   debugRevealMasks: boolean;
@@ -34,6 +52,8 @@ type XhsAccountProfileSheetProps = {
   onNotice?: (message: string) => void;
 };
 
+type ProfileSubTab = "notes" | "saved" | "liked";
+
 function formatCompact(value: number): string {
   if (value >= 10000) return `${(value / 10000).toFixed(value >= 100000 ? 0 : 1).replace(/\.0$/, "")}万`;
   if (value >= 1000) return `${(value / 1000).toFixed(1).replace(/\.0$/, "")}k`;
@@ -44,6 +64,8 @@ export function XhsAccountProfileSheet({
   ownerUserId,
   account,
   characters,
+  imageMap,
+  chatUserAvatarUrl,
   isFollowing,
   isOwnAccount,
   debugRevealMasks,
@@ -58,6 +80,7 @@ export function XhsAccountProfileSheet({
   onNotice,
 }: XhsAccountProfileSheetProps) {
   const [menuOpen, setMenuOpen] = useState(false);
+  const [activeTab, setActiveTab] = useState<ProfileSubTab>("notes");
   const hiddenMask = isXhsAccountHiddenMask(account);
   const isBlocked = isXhsAccountBlocked(ownerUserId, account.id);
   const ownedFanGroup = useMemo(() => {
@@ -71,6 +94,23 @@ export function XhsAccountProfileSheet({
   const accountNotes = useMemo<XhsNoteV2[]>(
     () => listNotesByAccountId(ownerUserId, account.id),
     [ownerUserId, account.id],
+  );
+
+  const resolvedAvatar = useMemo(
+    () => resolveXhsAccountAvatar(account, characters, { imageMap, chatUserAvatarUrl }),
+    [account, characters, imageMap, chatUserAvatarUrl],
+  );
+
+  const coverUrl = account.coverImageAssetId ? imageMap?.[account.coverImageAssetId] : undefined;
+
+  // 严禁对未掉马的隐藏马甲展示「重新生成」或真实角色归属，彻底杜绝穿帮剧透
+  const canShowRegenerate = Boolean(linkedCharacter && !hiddenMask && onRegenerateCharacter);
+  const canShowDebugExpose = Boolean(debugRevealMasks && hiddenMask && linkedCharacter);
+  const showFanGroupEntry = Boolean(
+    !isOwnAccount
+    && !isBlocked
+    && onOpenFanGroup
+    && canAccountHaveFanGroup(account, Boolean(ownedFanGroup)),
   );
 
   function handleToggleBlock() {
@@ -88,11 +128,6 @@ export function XhsAccountProfileSheet({
     }
     onAccountUpdated?.();
   }
-
-  // 严禁对未掉马的隐藏马甲展示「重新生成」或真实角色归属，彻底杜绝穿帮剧透
-  const canShowRegenerate = Boolean(
-    linkedCharacter && !hiddenMask && onRegenerateCharacter,
-  );
 
   async function handleCopyXhsId() {
     try {
@@ -119,213 +154,265 @@ export function XhsAccountProfileSheet({
     }
   }
 
+  const genderSymbol = /男|♂|male/i.test(account.gender || "") ? "♂" : "♀";
+
   return (
-    <div className="xhs-modal-backdrop" onClick={onClose}>
-      <section
-        className="xhs-profile-edit-sheet xhs-v2-sheet xhs-v2-profile-sheet"
-        onClick={event => event.stopPropagation()}
-        role="dialog"
-        aria-modal="true"
-        aria-label={`${account.nickname}的小红书主页`}
-      >
-        <header className="xhs-profile-edit-header">
-          <strong>TA 的主页</strong>
-          <div className="xhs-v2-sheet-head-actions">
-            {canShowRegenerate && linkedCharacter ? (
+    <section
+      className="xhs-fullscreen-profile"
+      role="dialog"
+      aria-modal="true"
+      aria-label={`${account.nickname}的小红书主页`}
+    >
+      {/* 顶部固定透明导航条：< 返回 + 右上角 ⋯ 菜单 */}
+      <header className="xhs-fsp-topbar">
+        <button type="button" className="xhs-fsp-nav-btn" onClick={onClose} aria-label="返回">
+          <ChevronLeft size={23} strokeWidth={2.3} />
+        </button>
+        <div className="xhs-fsp-topbar-right">
+          {!isOwnAccount || canShowRegenerate || canShowDebugExpose ? (
+            <div className="xhs-v3-more-wrap">
               <button
                 type="button"
-                className="xhs-v2-mini-icon-btn"
-                onClick={() => onRegenerateCharacter?.(linkedCharacter.id)}
-                disabled={regenerating}
-                title="重新按当前预设与世界观生成档案"
-                aria-label="重新生成档案"
+                className="xhs-fsp-nav-btn"
+                onClick={() => setMenuOpen(prev => !prev)}
+                aria-label="更多操作"
               >
-                {regenerating ? <Loader2 size={15} className="cp-spin" /> : <RefreshCw size={15} />}
+                <MoreHorizontal size={21} strokeWidth={2} />
               </button>
-            ) : null}
-            {!isOwnAccount ? (
-              <div className="xhs-v3-more-wrap">
-                <button
-                  type="button"
-                  className="xhs-v2-mini-icon-btn"
-                  onClick={() => setMenuOpen(prev => !prev)}
-                  aria-label="更多操作"
-                >
-                  <MoreHorizontal size={16} />
-                </button>
-                {menuOpen ? (
-                  <div className="xhs-v3-more-menu">
-                    <button
-                      type="button"
-                      className={isBlocked ? "" : "is-danger"}
-                      onClick={() => {
-                        setMenuOpen(false);
-                        handleToggleBlock();
-                      }}
-                    >
-                      <ShieldBan size={13} />
-                      {isBlocked ? "解除拉黑" : "拉黑该用户"}
-                    </button>
+              {menuOpen ? (
+                <>
+                  <div
+                    className="xhs-header-more-backdrop"
+                    onClick={() => setMenuOpen(false)}
+                    aria-hidden="true"
+                  />
+                  <div className="xhs-v3-more-menu xhs-fsp-more-menu">
+                    {canShowRegenerate && linkedCharacter ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setMenuOpen(false);
+                          onRegenerateCharacter?.(linkedCharacter.id);
+                        }}
+                        disabled={regenerating}
+                      >
+                        {regenerating ? <Loader2 size={13} className="cp-spin" /> : <RefreshCw size={13} />}
+                        重新生成档案
+                      </button>
+                    ) : null}
+                    {canShowDebugExpose && linkedCharacter ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setMenuOpen(false);
+                          handleDebugExposeMask();
+                        }}
+                      >
+                        <Eye size={13} />
+                        调试透视：{linkedCharacter.name}（触发掉马）
+                      </button>
+                    ) : null}
+                    {!isOwnAccount ? (
+                      <button
+                        type="button"
+                        className={isBlocked ? "" : "is-danger"}
+                        onClick={() => {
+                          setMenuOpen(false);
+                          handleToggleBlock();
+                        }}
+                      >
+                        <ShieldBan size={13} />
+                        {isBlocked ? "解除拉黑" : "拉黑该用户"}
+                      </button>
+                    ) : null}
                   </div>
-                ) : null}
-              </div>
-            ) : null}
-            <button type="button" className="xhs-sheet-close-btn" onClick={onClose} aria-label="关闭">×</button>
-          </div>
-        </header>
+                </>
+              ) : null}
+            </div>
+          ) : null}
+        </div>
+      </header>
 
-        <div className="xhs-profile-edit-body xhs-v2-profile-body">
-          {debugRevealMasks && hiddenMask && linkedCharacter ? (
-            <div className="xhs-v2-debug-banner">
-              <div className="xhs-v2-debug-banner-copy">
-                <ShieldAlert size={14} />
-                <span>
-                  [调试透视] 隐藏马甲 · 实际角色：<b>{linkedCharacter.name}</b>
-                  {account.identityMask?.maskReason ? `（${account.identityMask.maskReason}）` : ""}
-                </span>
-              </div>
-              <button type="button" onClick={handleDebugExposeMask}>
-                <Eye size={12} />
-                触发掉马
-              </button>
+      {/* 全屏可滚动主体（完全对齐「我的」页真实小红书结构） */}
+      <div className="xhs-fsp-scroll">
+        <div
+          className="xhs-fsp-hero"
+          style={
+            coverUrl
+              ? {
+                  backgroundImage: `linear-gradient(180deg, rgba(16,18,26,0.42), rgba(16,18,26,0.72)), url(${coverUrl})`,
+                  backgroundSize: "cover",
+                  backgroundPosition: "center",
+                }
+              : undefined
+          }
+        >
+          {canShowDebugExpose && linkedCharacter ? (
+            <div className="xhs-fsp-debug-pill">
+              <ShieldAlert size={12} />
+              <span>[调试透视] 隐藏马甲 · {linkedCharacter.name}</span>
             </div>
           ) : null}
 
-          <div className="xhs-v2-profile-hero">
-            <div className="xhs-v2-profile-top">
-              <img src={account.avatar} alt="" className="xhs-v2-profile-avatar" />
-              <div className="xhs-v2-profile-identity">
-                <div className="xhs-v2-profile-name-row">
-                  <h3>{account.nickname}</h3>
-                  <span className="xhs-v2-wealth-badge">Lv.{account.wealthLevel}</span>
-                </div>
-                {account.verifiedTitle && !hiddenMask ? (
-                  <div className="xhs-v2-verified-line">
-                    <Award size={12} />
-                    <span>{account.verifiedTitle}</span>
-                  </div>
-                ) : null}
-                <button type="button" className="xhs-v2-xhs-id-btn" onClick={() => void handleCopyXhsId()}>
-                  <span>小红书号：{account.xhsId}</span>
-                  <Copy size={11} />
-                </button>
-                <div className="xhs-v2-profile-sub">
-                  <span>{account.gender || "♀"}</span>
-                  <span>IP 属地：{account.ipLocation || "未知"}</span>
-                </div>
-              </div>
-            </div>
-
-            <p className="xhs-v2-profile-bio">{account.bio || "还没有填写简介"}</p>
-
-            {account.tags.length > 0 ? (
-              <div className="xhs-v2-profile-tags">
-                {account.tags.map(tag => (
-                  <span key={tag}>#{tag}</span>
-                ))}
-              </div>
-            ) : null}
-
-            <div className="xhs-v2-profile-stats-row">
-              <div className="xhs-v2-profile-stats">
-                <div><strong>{formatCompact(account.followingCount)}</strong><span>关注</span></div>
-                <div><strong>{formatCompact(account.followerCount)}</strong><span>粉丝</span></div>
-                <div><strong>{formatCompact(account.likedAndSavedCount)}</strong><span>获赞与收藏</span></div>
-              </div>
-              {!isOwnAccount ? (
-                <div className="xhs-v3-profile-action-btns">
-                  <button
-                    type="button"
-                    className={`xhs-v2-follow-btn ${isFollowing ? "is-following" : ""}`}
-                    onClick={() => onToggleFollow(account)}
-                    disabled={isBlocked}
-                  >
-                    {isBlocked ? "已拉黑" : isFollowing ? <><Check size={14} />已关注</> : "关注"}
-                  </button>
-                  {onStartDm && !isBlocked ? (
-                    <button
-                      type="button"
-                      className="xhs-v3-dm-pill-btn"
-                      onClick={() => {
-                        onClose();
-                        onStartDm(account);
-                      }}
-                    >
-                      <Mail size={14} />
-                      私信
-                    </button>
-                  ) : null}
+          <div className="xhs-fsp-main">
+            <img src={resolvedAvatar} alt={account.nickname} className="xhs-fsp-avatar" />
+            <div className="xhs-fsp-meta">
+              <h3>{account.nickname}</h3>
+              {account.verifiedTitle && !hiddenMask ? (
+                <div className="xhs-fsp-verified">
+                  <Award size={12} />
+                  <span>{account.verifiedTitle}</span>
                 </div>
               ) : null}
+              <button type="button" className="xhs-fsp-id-btn" onClick={() => void handleCopyXhsId()}>
+                <span>小红书号：{account.xhsId}</span>
+                <Copy size={11} />
+              </button>
+              <span className="xhs-fsp-ip">IP 属地：{account.ipLocation || "未知"}</span>
+            </div>
+          </div>
+
+          <div className="xhs-fsp-bio">
+            <p>{account.bio || "还没有填写简介"}</p>
+            <div className="xhs-fsp-chips-row">
+              <em className={`xhs-gender-pill ${genderSymbol === "♂" ? "is-male" : "is-female"}`}>
+                {genderSymbol}
+              </em>
+              {account.tags.slice(0, 4).map(tag => (
+                <span key={tag} className="xhs-fsp-tag-pill">#{tag}</span>
+              ))}
+            </div>
+          </div>
+
+          <div className="xhs-fsp-actions-row">
+            <div className="xhs-fsp-stats">
+              <div><strong>{formatCompact(account.followingCount)}</strong><span>关注</span></div>
+              <div><strong>{formatCompact(account.followerCount)}</strong><span>粉丝</span></div>
+              <div><strong>{formatCompact(account.likedAndSavedCount)}</strong><span>获赞与收藏</span></div>
             </div>
 
-            {!isOwnAccount && !isBlocked && (ownedFanGroup || account.followerCount >= 200) && onOpenFanGroup ? (
-              <button
-                type="button"
-                className="xhs-v3-profile-fg-entry"
-                onClick={() => {
-                  const targetGroup =
-                    ownedFanGroup
-                    ?? createFanGroupV2(ownerUserId, {
-                      ownerAccountId: account.id,
-                      name: `${account.nickname}的粉丝群`,
-                      announcement: `欢迎来到 ${account.nickname} 的小红书粉丝群，日常冒泡聊天～`,
-                      avatar: account.avatar,
-                      joinRule: account.followerCount >= 2000 ? "follow_required" : "open",
-                      joined: false,
-                    });
-                  onAccountUpdated?.();
-                  onClose();
-                  onOpenFanGroup(targetGroup.id);
-                }}
-              >
-                <Users size={14} />
-                <span>
-                  {ownedFanGroup
-                    ? `${ownedFanGroup.name}（${ownedFanGroup.memberAccountIds.length}人 · ${ownedFanGroup.joined ? "已加入" : "点击查看"}）`
-                    : `查看 ${account.nickname} 的粉丝群`}
-                </span>
-              </button>
+            {!isOwnAccount ? (
+              <div className="xhs-fsp-cta-group">
+                <button
+                  type="button"
+                  className={`xhs-fsp-follow-btn ${isFollowing ? "is-following" : ""}`}
+                  onClick={() => onToggleFollow(account)}
+                  disabled={isBlocked}
+                >
+                  {isBlocked ? "已拉黑" : isFollowing ? <><Check size={14} />已关注</> : "关注"}
+                </button>
+                {onStartDm && !isBlocked ? (
+                  <button
+                    type="button"
+                    className="xhs-fsp-dm-btn"
+                    onClick={() => {
+                      onClose();
+                      onStartDm(account);
+                    }}
+                  >
+                    <Mail size={14} />
+                    私信
+                  </button>
+                ) : null}
+              </div>
             ) : null}
           </div>
 
-          <div className="xhs-v2-profile-notes-section">
-            <div className="xhs-v2-section-bar">
-              <strong>笔记</strong>
-              <span>{accountNotes.length} 篇</span>
-            </div>
-            {accountNotes.length === 0 ? (
-              <div className="xhs-v2-empty-hint">TA 还没有公开发布过笔记</div>
-            ) : (
-              <div className="xhs-v2-profile-notes-grid">
-                {accountNotes.map((note) => (
-                  <button
-                    key={note.id}
-                    type="button"
-                    className="xhs-v2-mini-note-card"
-                    onClick={() => {
-                      onClose();
-                      onOpenNote(note.id);
-                    }}
-                  >
-                    <div className={`xhs-v2-mini-note-cover cp-xhs-cover--${note.tone}`}>
-                      <span>{note.coverIcon || (note.type === "video" ? "▶" : "✦")}</span>
-                      {note.type === "video" ? <em>视频</em> : null}
-                    </div>
-                    <div className="xhs-v2-mini-note-meta">
-                      <strong>{note.title}</strong>
-                      <div>
-                        <span>{note.body.slice(0, 26)}</span>
-                        <em><Heart size={11} />{formatCompact(note.likeCount)}</em>
+          {showFanGroupEntry ? (
+            <button
+              type="button"
+              className="xhs-fsp-fg-entry"
+              onClick={() => {
+                const targetGroup =
+                  ownedFanGroup
+                  ?? createFanGroupV2(ownerUserId, {
+                    ownerAccountId: account.id,
+                    name: `${account.nickname}的粉丝群`,
+                    announcement: `欢迎来到 ${account.nickname} 的小红书粉丝群，日常冒泡聊天～`,
+                    avatar: resolvedAvatar,
+                    joinRule: account.followerCount >= 2000 ? "follow_required" : "open",
+                    joined: false,
+                  });
+                onAccountUpdated?.();
+                onClose();
+                onOpenFanGroup?.(targetGroup.id);
+              }}
+            >
+              <Users size={14} />
+              <span>
+                {ownedFanGroup
+                  ? `${ownedFanGroup.name}（${ownedFanGroup.memberAccountIds.length}人 · ${ownedFanGroup.joined ? "已加入" : "点击查看"}）`
+                  : `加入 ${account.nickname} 的粉丝群`}
+              </span>
+            </button>
+          ) : null}
+        </div>
+
+        {/* 下方白色圆角内容区：笔记 / 收藏 / 赞过 */}
+        <div className="xhs-fsp-content">
+          <div className="xhs-fsp-tabs">
+            <button
+              type="button"
+              className={activeTab === "notes" ? "is-active" : ""}
+              onClick={() => setActiveTab("notes")}
+            >
+              笔记 {accountNotes.length > 0 ? accountNotes.length : ""}
+            </button>
+            <button
+              type="button"
+              className={activeTab === "saved" ? "is-active" : ""}
+              onClick={() => setActiveTab("saved")}
+            >
+              收藏
+            </button>
+            <button
+              type="button"
+              className={activeTab === "liked" ? "is-active" : ""}
+              onClick={() => setActiveTab("liked")}
+            >
+              赞过
+            </button>
+          </div>
+
+          <div className="xhs-fsp-tab-body">
+            {activeTab === "notes" ? (
+              accountNotes.length === 0 ? (
+                <div className="xhs-v2-empty-hint">TA 还没有公开发布过笔记</div>
+              ) : (
+                <div className="xhs-v2-profile-notes-grid">
+                  {accountNotes.map((note) => (
+                    <button
+                      key={note.id}
+                      type="button"
+                      className="xhs-v2-mini-note-card"
+                      onClick={() => {
+                        onClose();
+                        onOpenNote(note.id);
+                      }}
+                    >
+                      <div className={`xhs-v2-mini-note-cover cp-xhs-cover--${note.tone}`}>
+                        <span>{note.coverIcon || (note.type === "video" ? "▶" : "✦")}</span>
+                        {note.type === "video" ? <em>视频</em> : null}
                       </div>
-                    </div>
-                  </button>
-                ))}
+                      <div className="xhs-v2-mini-note-meta">
+                        <strong>{note.title}</strong>
+                        <div>
+                          <span>{note.body.slice(0, 26)}</span>
+                          <em><Heart size={11} />{formatCompact(note.likeCount)}</em>
+                        </div>
+                      </div>
+                    </button>
+                  ))}
+                </div>
+              )
+            ) : (
+              <div className="xhs-v2-empty-hint">
+                {activeTab === "saved" ? "TA 的收藏列表已设为私密" : "TA 的赞过列表已设为私密"}
               </div>
             )}
           </div>
         </div>
-      </section>
-    </div>
+      </div>
+    </section>
   );
 }

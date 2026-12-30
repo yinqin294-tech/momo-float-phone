@@ -2,8 +2,11 @@
 
 import { useMemo, useState } from "react";
 import { ShieldBan, UserCheck } from "lucide-react";
+import type { Character } from "@/lib/character-types";
 import {
   listBlockedXhsAccounts,
+  resolveXhsAccountAvatar,
+  resolveXhsActorAvatar,
   unblockXhsAccount,
 } from "@/lib/xiaohongshu-v2-storage";
 import type { XhsAccountProfile, XhsAccountsBucket, XhsSocialBucket } from "@/lib/xiaohongshu-v2-types";
@@ -13,6 +16,9 @@ type XhsSocialGraphModalProps = {
   initialTab: "following" | "followers" | "mutual" | "blocked";
   socialBucket: XhsSocialBucket;
   accountsBucket: XhsAccountsBucket;
+  characters: Character[];
+  imageMap?: Record<string, string>;
+  chatUserAvatarUrl?: string;
   onOpenAccountProfile: (account: XhsAccountProfile) => void;
   onOpenNpcByName: (name: string, accountId?: string) => void;
   onDataChanged: () => void;
@@ -25,6 +31,9 @@ export function XhsSocialGraphModal({
   initialTab,
   socialBucket,
   accountsBucket,
+  characters,
+  imageMap,
+  chatUserAvatarUrl,
   onOpenAccountProfile,
   onOpenNpcByName,
   onDataChanged,
@@ -104,7 +113,11 @@ export function XhsSocialGraphModal({
               <div className="xhs-v2-account-list">
                 {blockedList.map(({ account }) => (
                   <div key={account.id} className="xhs-v2-account-row">
-                    <img src={account.avatar} alt="" className="xhs-v2-account-avatar" />
+                    <img
+                      src={resolveXhsAccountAvatar(account, characters, { imageMap, chatUserAvatarUrl })}
+                      alt=""
+                      className="xhs-v2-account-avatar"
+                    />
                     <div className="xhs-v2-account-meta">
                       <strong>{account.nickname}</strong>
                       <em>小红书号：{account.xhsId}</em>
@@ -136,7 +149,12 @@ export function XhsSocialGraphModal({
                   onClick={() => resolveAndOpen(entry)}
                 >
                   <img
-                    src={entry.avatar || "/xiaohongshu/avatars/default-01.png"}
+                    src={resolveXhsActorAvatar(
+                      { type: entry.type, id: entry.id, name: entry.name, avatar: entry.avatar },
+                      accountsBucket,
+                      characters,
+                      { imageMap, chatUserAvatarUrl },
+                    )}
                     alt=""
                     className="xhs-v2-account-avatar"
                   />

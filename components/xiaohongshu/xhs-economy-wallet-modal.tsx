@@ -60,7 +60,20 @@ export function XhsEconomyWalletModal({
   onNotice,
 }: Props) {
   const [tab, setTab] = useState<"recharge" | "withdraw" | "ledger">(initialTab);
-  const [economy, setEconomy] = useState<XhsEconomyBucket>(() => loadXhsEconomyBucket(ownerUserId));
+  const [economy, setEconomy] = useState<XhsEconomyBucket>(() => {
+    try {
+      return loadXhsEconomyBucket(ownerUserId);
+    } catch {
+      return {
+        coins: 0,
+        withdrawableBeans: 0,
+        totalSpentCoins: 0,
+        wealthLevel: 1,
+        ledger: [],
+        updatedAt: new Date().toISOString(),
+      };
+    }
+  });
   const [walletCash, setWalletCash] = useState<number>(0);
   const [bankCards, setBankCards] = useState<RealFundingBankCardSummary[]>([]);
 
@@ -77,19 +90,38 @@ export function XhsEconomyWalletModal({
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
 
   const refreshSnapshots = useCallback(() => {
-    const nextEco = loadXhsEconomyBucket(ownerUserId);
-    const funding = getUserRealFundingSnapshot(ownerUserId);
-    setEconomy(nextEco);
-    setWalletCash(funding.walletCash);
-    setBankCards(funding.bankCards);
-    if (funding.bankCards.length > 0) {
-      setSelectedRechargeCardId(prev =>
-        funding.bankCards.some(c => c.id === prev) ? prev : funding.bankCards[0].id,
-      );
-      setSelectedWithdrawCardId(prev =>
-        funding.bankCards.some(c => c.id === prev) ? prev : funding.bankCards[0].id,
-      );
-    } else {
+    try {
+      const nextEco = loadXhsEconomyBucket(ownerUserId);
+      setEconomy({
+        coins: Number.isFinite(Number(nextEco?.coins)) ? Math.max(0, Math.round(Number(nextEco.coins))) : 0,
+        withdrawableBeans: Number.isFinite(Number(nextEco?.withdrawableBeans)) ? Math.max(0, Math.round(Number(nextEco.withdrawableBeans))) : 0,
+        totalSpentCoins: Number.isFinite(Number(nextEco?.totalSpentCoins)) ? Math.max(0, Math.round(Number(nextEco.totalSpentCoins))) : 0,
+        wealthLevel: Number.isFinite(Number(nextEco?.wealthLevel)) ? Math.max(1, Math.min(60, Math.round(Number(nextEco.wealthLevel)))) : 1,
+        ledger: Array.isArray(nextEco?.ledger) ? nextEco.ledger : [],
+        updatedAt: nextEco?.updatedAt || new Date().toISOString(),
+      });
+    } catch {
+      // keep safe default state
+    }
+    try {
+      const funding = getUserRealFundingSnapshot(ownerUserId);
+      const safeCards = Array.isArray(funding?.bankCards) ? funding.bankCards : [];
+      setWalletCash(Number.isFinite(Number(funding?.walletCash)) ? Math.max(0, Math.round(Number(funding.walletCash))) : 0);
+      setBankCards(safeCards);
+      if (safeCards.length > 0) {
+        setSelectedRechargeCardId(prev =>
+          safeCards.some(c => c.id === prev) ? prev : safeCards[0].id,
+        );
+        setSelectedWithdrawCardId(prev =>
+          safeCards.some(c => c.id === prev) ? prev : safeCards[0].id,
+        );
+      } else {
+        setSelectedRechargeCardId("");
+        setSelectedWithdrawCardId("");
+      }
+    } catch {
+      setWalletCash(0);
+      setBankCards([]);
       setSelectedRechargeCardId("");
       setSelectedWithdrawCardId("");
     }
