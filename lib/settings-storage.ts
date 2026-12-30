@@ -208,6 +208,7 @@ function patchMissingBuiltinAccountEntries(existing: PresetConfig): { preset: Pr
         { id: "xiaohongshu_v2_dm_reply", afterId: "xiaohongshu_v2_character_profile" },
         { id: "xiaohongshu_v2_fan_group", afterId: "xiaohongshu_v2_dm_reply" },
         { id: "xiaohongshu_v2_live_interaction", afterId: "xiaohongshu_v2_fan_group" },
+        { id: "xiaohongshu_v2_live_director_and_stage", afterId: "xiaohongshu_v2_live_interaction" },
     ];
     let nextPrompts = [...(existing.prompts ?? [])];
     let nextOrder = [...(existing.prompt_order ?? [])];

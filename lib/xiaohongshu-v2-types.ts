@@ -85,6 +85,17 @@ export type XhsIdentityMask = {
   exposedClue?: string;
 };
 
+/** NPC 主播持久化人设（一次生成、全站跨直播/私信/主页复用，保持长相与性格前后一致） */
+export type XhsNpcLivePersona = {
+  personality: string;
+  /** 固定外貌描写（供视频直播生图锚定防换头） */
+  appearancePrompt: string;
+  voiceStyle: string;
+  catchphrase: string;
+  liveTags: string[];
+  generatedAt?: string;
+};
+
 export type XhsAccountProfile = {
   id: string;
   /** 全站唯一可精确搜索的小红书号 */
@@ -111,6 +122,8 @@ export type XhsAccountProfile = {
   /** 角色 / NPC 是否满足粉丝量级(≥1000)且人设本身有营业意愿开设粉丝群 */
   hasFanGroup?: boolean;
   identityMask?: XhsIdentityMask;
+  /** NPC 主播持久化直播人设 */
+  livePersona?: XhsNpcLivePersona;
   generationState: "manual" | "generated" | "pending";
   generatedWorldviewHash?: string;
   identityStrategy?: XhsCharacterIdentityStrategy;
@@ -356,9 +369,46 @@ export type XhsLiveSummaryReport = {
   endedAt: string;
 };
 
+export type XhsLiveBroadcastType = "video" | "audio";
+
+export type XhsLiveStageHistoryItem = {
+  id: string;
+  mediaRef: string;
+  caption?: string;
+  visualPrompt?: string;
+  trigger: "first_frame" | "manual" | "scene_change";
+  createdAt: string;
+};
+
+export type XhsLiveTriggerMode = "manual" | "interval";
+
+export type XhsLivePreferences = {
+  /** API 触发节奏：manual=仅互动/手动推进（默认）；interval=定时自动拉取 */
+  triggerMode: XhsLiveTriggerMode;
+  /** 定时自动调用间隔秒数（支持 15 / 30 / 60 / 120 或自定义 10~600 秒） */
+  intervalSec: number;
+  /** 视频直播进房/开播自动生成首张定妆图（默认开启；未配生图 API 时静默降级） */
+  autoFirstFrameImage: boolean;
+  /** 剧情/动作变化自动重绘（默认关闭，平时靠手动抓拍省费） */
+  autoSceneChangeImage: boolean;
+};
+
+export const XHS_LIVE_MIN_INTERVAL_SEC = 10;
+export const XHS_LIVE_MAX_INTERVAL_SEC = 600;
+export const XHS_LIVE_INTERVAL_PRESETS = [15, 30, 60, 120] as const;
+
+export const DEFAULT_XHS_LIVE_PREFERENCES: XhsLivePreferences = {
+  triggerMode: "manual",
+  intervalSec: 30,
+  autoFirstFrameImage: true,
+  autoSceneChangeImage: false,
+};
+
 export type XhsLiveRoomV2 = {
   id: string;
   mode: "user_host" | "watch_host";
+  /** 双模式直播：video=视频露脸直播（老存档缺省兼容视为 video）；audio=语音声控/电台直播 */
+  broadcastType?: XhsLiveBroadcastType;
   hostAccountId: string;
   hostNickname: string;
   hostAvatar: string;
@@ -378,6 +428,18 @@ export type XhsLiveRoomV2 = {
   pkState?: XhsLivePkState;
   micSlots: XhsLiveMicSlot[];
   luckyBag?: XhsLiveLuckyBag;
+  /** 用户自播上传的本地出镜图/封面图（chat-asset-storage IndexedDB assetId） */
+  stageImageAssetId?: string;
+  /** 视频直播最近一张生图 API 产图缓存引用（media-store://...） */
+  stageMediaRef?: string;
+  /** 视频直播抓拍/换镜头历史记录（最多保留 8 条） */
+  stageMediaHistory?: XhsLiveStageHistoryItem[];
+  /** 当前镜头/画面状态微字幕（不糊脸的极简状态描述） */
+  stageCaption?: string;
+  /** 本场触发剧情变化自动重绘次数 */
+  stageSceneChangedCount?: number;
+  /** 主播人设摘要（供直播间信息条与多轮对话复用） */
+  hostPersonaSummary?: string;
   summaryReport?: XhsLiveSummaryReport;
   startedAt: string;
   endedAt?: string;
@@ -441,6 +503,8 @@ export type XhsSocialBucket = {
 export type XhsLiveBucket = {
   activeRoomId: string | null;
   rooms: XhsLiveRoomRecord[];
+  /** 直播节奏与三级生图偏好（按 ownerUserId 严格隔离） */
+  preferences?: XhsLivePreferences;
   updatedAt: string;
 };
 

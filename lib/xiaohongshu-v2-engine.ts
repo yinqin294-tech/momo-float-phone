@@ -277,6 +277,17 @@ function attachRuntimeTaskPromptToPreset(
   };
 }
 
+export const DEFAULT_XHS_LIVE_DIRECTOR_RULE_TEXT = [
+  "<xiaohongshu_v2_live_director_and_stage>",
+  "你正在协同驱动小红书「视频露脸直播」与「语音声控/电台直播」双模式生态，须遵守以下导演与舞台规范：",
+  "1. 双模式氛围区分：",
+  "   - 视频直播（video）：可产出简短、有镜头感的画面微字幕 stageCaption（8~28字）；仅当画面发生明显视觉变化（换装、大幅凑近镜头、展示道具/宠物、PK 整活惩罚、灯光或场景切换）时才将 sceneChangeDetected 设为 true 并给出具体 sceneVisualPrompt，普通聊天绝不频繁触发 true。",
+  "   - 语音直播（audio）：专注声线、气口、环境白噪音、电台陪伴感与麦位互动化学反应，stageCaption 描述声音氛围，不强行描写露脸镜头，sceneChangeDetected 一律为 false。",
+  "2. 主播人设稳定性：若上下文已提供主播的持久化 livePersona（性格、固定外貌描写、声线风格、口头禅）或真实角色卡，所有回应、动作与视觉描述必须严格保持前后一致；严禁剧透未掉马的隐藏马甲，普通路人与 NPC 严禁冒用真实用户或角色姓名。",
+  "3. 弹幕节奏与活人感：每条弹幕短平快、口语化（3~24字），身份自然分层，紧扣主播刚刚的话、镜头动作、礼物或 PK 战况，拒绝客服腔与模板夸夸。",
+  "</xiaohongshu_v2_live_director_and_stage>",
+].join("\n");
+
 export async function assembleXhsCharacterTaskPayload(params: {
   characterId: string;
   ownerUserId?: string;
@@ -399,6 +410,169 @@ export async function assembleXhsCharacterTaskPayload(params: {
 
   return {
     character,
+    apiConfig,
+    preset,
+    regexes,
+    messages,
+    userName: userIdentity?.name || "用户",
+  };
+}
+
+/**
+ * 小红书全链路统一预设装配器（严禁升级 BUILTIN_PRESET_VERSION）：
+ * - 传入 characterId 且命中真实角色卡时：走完整角色卡 + 记忆 + 世界书 + 当前激活预设；
+ * - 无角色卡（直播广场 / 路人弹幕 / NPC 主播 / NPC 上麦 / PK 推演 / NPC 人设生成）：
+ *   同样统一走 assemblePromptPayload + 当前激活预设 + 世界书 + 小红书世界观 + NPC livePersona。
+ */
+export async function assembleXhsPresetTaskPayload(params: {
+  ownerUserId?: string;
+  characterId?: string;
+  virtualActorName?: string;
+  virtualActorPersona?: string;
+  virtualActorPersonality?: string;
+  taskIdentifier: string;
+  taskName: string;
+  taskTags: string[];
+  taskInstruction: string;
+  builtinRuleIdentifier?: string;
+  fallbackRuleText?: string;
+  extraWorldBookContext?: string;
+}): Promise<{
+  character: Character | null;
+  apiConfig: ApiConfig;
+  preset: PresetConfig | null;
+  regexes: RegexConfig[];
+  messages: LLMMessage[];
+  userName: string;
+}> {
+  const ownerUserId = params.ownerUserId || resolveCurrentXhsOwnerUserId();
+
+  if (params.characterId) {
+    const matched = loadCharacters().find(c => c.id === params.characterId);
+    if (matched) {
+      return assembleXhsCharacterTaskPayload({
+        characterId: matched.id,
+        ownerUserId,
+        taskIdentifier: params.taskIdentifier,
+        taskName: params.taskName,
+        taskTags: params.taskTags,
+        taskInstruction: params.taskInstruction,
+        builtinRuleIdentifier: params.builtinRuleIdentifier,
+        fallbackRuleText: params.fallbackRuleText,
+        extraWorldBookContext: params.extraWorldBookContext,
+      });
+    }
+  }
+
+  const bindings = loadBindingConfig();
+  const activeSlot = resolveBinding(bindings, undefined, "xiaohongshu");
+  const apiConfigs = loadApiConfigs();
+  const apiConfig =
+    (activeSlot.apiConfigId ? apiConfigs.find(c => c.id === activeSlot.apiConfigId) ?? null : null) ??
+    resolveGlobalApiConfig();
+  if (!apiConfig) {
+    throw new ChatEngineError("未配置可用 LLM API，请先在「设置 → API 设置」中配置。");
+  }
+
+  const presets = loadPresets();
+  let preset = activeSlot.presetId ? presets.find(item => item.id === activeSlot.presetId) ?? null : null;
+  if (!preset) preset = presets.find(item => item.builtIn) ?? null;
+
+  const hasBuiltinRuleInPreset = Boolean(
+    params.builtinRuleIdentifier
+    && preset?.prompts?.some(p => p.identifier === params.builtinRuleIdentifier),
+  );
+  const finalTaskInstruction =
+    !hasBuiltinRuleInPreset && params.fallbackRuleText
+      ? `${params.fallbackRuleText}\n\n${params.taskInstruction}`
+      : params.taskInstruction;
+
+  // 非角色虚拟主体（直播导演/NPC 主播/路人弹幕）不拉取无关角色的钱包账户、日程或核心记忆 marker
+  const VIRTUAL_SKIP_MARKERS = new Set([
+    "accountStatus",
+    "calendarSchedule",
+    "dwellingContext",
+    "characterRelations",
+    "memoryCore",
+    "memoryLongTerm",
+  ]);
+  const sanitizedPreset: PresetConfig | null = preset
+    ? {
+        ...preset,
+        prompt_order: (preset.prompt_order || []).map(entry =>
+          VIRTUAL_SKIP_MARKERS.has(entry.identifier) ? { ...entry, enabled: false } : entry,
+        ),
+      }
+    : null;
+
+  const runtimePreset = attachRuntimeTaskPromptToPreset(
+    sanitizedPreset,
+    params.taskIdentifier,
+    params.taskName,
+    finalTaskInstruction,
+    params.taskTags,
+  );
+
+  const worldBooks = (activeSlot.worldBookIds || [])
+    .map(id => loadWorldBooks().find(book => book.id === id))
+    .filter((book): book is NonNullable<typeof book> => Boolean(book));
+  const regexes = (activeSlot.regexIds || [])
+    .map(id => loadRegexes().find(regex => regex.id === id))
+    .filter((regex): regex is RegexConfig => Boolean(regex));
+
+  const userIdentity =
+    loadUserIdentities().find(u => u.id === ownerUserId) ??
+    getActiveChatActor().ownerIdentity ??
+    null;
+  const targetUserEntityId = userIdentity?.id ? makeUserEntityId(userIdentity.id) : null;
+  const core = loadXhsCoreBucket(ownerUserId);
+
+  const now = new Date().toISOString();
+  const virtualCharacter: Character = {
+    id: `xhs_virtual_${params.taskIdentifier}`,
+    name: cleanText(params.virtualActorName, 60) || "小红书直播导演",
+    avatar: null,
+    persona: cleanMultiline(params.virtualActorPersona, 2000) || "",
+    personality: cleanText(params.virtualActorPersonality, 400) || "",
+    createdAt: now,
+    updatedAt: now,
+  };
+
+  const activationText = [
+    formatXhsWorldviewContext(core.worldview),
+    params.virtualActorPersona || "",
+    params.extraWorldBookContext || "",
+  ].filter(Boolean).join("\n\n");
+
+  const input: AssemblerInput = {
+    character: virtualCharacter,
+    history: [],
+    preset: runtimePreset,
+    worldBooks,
+    regexes,
+    userIdentity,
+    userName: userIdentity?.name || "用户",
+    targetUserId: targetUserEntityId,
+    allowedUserIds: targetUserEntityId ? [targetUserEntityId] : undefined,
+    appId: "xiaohongshu",
+    appTags: params.taskTags,
+    worldBookActivationContext: activationText,
+    characterRelations: null,
+    dwellingContext: null,
+    xiaohongshuBilingualInstruction: buildBilingualInstruction(core.settings),
+  };
+
+  const messages = assemblePromptPayload(input);
+  if (!runtimePreset) {
+    messages.push({
+      role: "system",
+      content: finalTaskInstruction,
+      _debugMeta: { marker: params.taskIdentifier },
+    });
+  }
+
+  return {
+    character: null,
     apiConfig,
     preset,
     regexes,
@@ -1302,8 +1476,14 @@ export async function ensureNpcAccountProfileOnDemand(params: {
   const worldviewBlock = formatXhsWorldviewContext(core.worldview);
   const worldviewHash = computeXhsWorldviewHash(core.worldview);
 
-  // 收集该 NPC 在站内历史出镜记录（帖子/评论），让生成的人设与之前说的话完全自洽
+  // 收集该 NPC 在站内历史出镜记录（直播人设/帖子/评论），让生成的人设与之前说的话完全自洽
   const appearances: string[] = [];
+  if (existing?.livePersona) {
+    const lp = existing.livePersona;
+    appearances.push(
+      `已固定直播间人设（必须高度一致）：性格「${lp.personality}」，声线/风格「${lp.voiceStyle}」，口头禅「${lp.catchphrase}」，直播标签：${lp.liveTags.join("、") || "日常"}`,
+    );
+  }
   if (params.contextSnippet?.trim()) {
     appearances.push(`当前出镜语境：${params.contextSnippet.trim().slice(0, 260)}`);
   }
@@ -1392,6 +1572,7 @@ export async function ensureNpcAccountProfileOnDemand(params: {
     likedAndSavedCount: spec.likedAndSavedCount,
     wealthLevel: spec.wealthLevel,
     hasFanGroup: spec.hasFanGroup,
+    ...(existing?.livePersona ? { livePersona: existing.livePersona } : {}),
     generationState: "generated",
     generatedWorldviewHash: worldviewHash,
     createdAt: existing?.createdAt || now,
@@ -1553,11 +1734,15 @@ export async function generateXhsDmReplyV2(params: {
     const apiConfig = resolveGlobalApiConfig();
     if (!apiConfig) throw new ChatEngineError("未配置可用 LLM API。");
     const npcDmBasePrompt = (core.settings.npcDmReplyPrompt || "").trim() || DEFAULT_XIAOHONGSHU_NPC_DM_REPLY_PROMPT;
+    const livePersonaHint = peer.livePersona
+      ? `你的直播间持久化人设（下播私信必须保持同一性格与语气）：性格「${peer.livePersona.personality}」；声线与直播风格「${peer.livePersona.voiceStyle}」；口头禅「${peer.livePersona.catchphrase}」；标签：${peer.livePersona.liveTags.join("、") || "日常"}。`
+      : "";
     const sysPrompt = [
       npcDmBasePrompt,
       worldviewBlock,
       stickerHint,
       `你的资料：昵称「${peer.nickname}」，小红书号 ${peer.xhsId}，IP ${peer.ipLocation}，简介「${peer.bio}」，标签：${peer.tags.join("、") || "日常"}。`,
+      livePersonaHint,
       "要求：",
       "- 像真实陌生/刚认识的小红书网友一样回复 1~3 条短句，口语化、有个人性格，不客服腔不装熟；",
       "- 可自然使用清单里的 [表情包:名称]；",

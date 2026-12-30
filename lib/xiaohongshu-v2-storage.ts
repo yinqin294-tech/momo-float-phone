@@ -24,7 +24,10 @@ import {
 } from "./xiaohongshu-types";
 import {
   DEFAULT_XHS_CUSTOM_WORLDVIEW,
+  DEFAULT_XHS_LIVE_PREFERENCES,
   DEFAULT_XHS_WORLDVIEW_CONFIG,
+  XHS_LIVE_MAX_INTERVAL_SEC,
+  XHS_LIVE_MIN_INTERVAL_SEC,
   XHS_V2_DEFAULT_AVATARS,
   type XhsAccountKind,
   type XhsAccountProfile,
@@ -39,11 +42,15 @@ import {
   type XhsEconomyBucket,
   type XhsFanGroupMessageV2,
   type XhsFanGroupV2,
+  type XhsLiveBroadcastType,
   type XhsLiveBucket,
   type XhsLiveContributor,
   type XhsLiveDanmakuItem,
+  type XhsLivePreferences,
   type XhsLiveRoomV2,
+  type XhsLiveStageHistoryItem,
   type XhsNoteV2,
+  type XhsNpcLivePersona,
   type XhsComprehensiveSearchResult,
   type XhsHotTrend,
   type XhsSavedWorldview,
@@ -244,6 +251,7 @@ export function createDefaultXhsLiveBucket(): XhsLiveBucket {
   return {
     activeRoomId: null,
     rooms: [],
+    preferences: { ...DEFAULT_XHS_LIVE_PREFERENCES },
     updatedAt: new Date().toISOString(),
   };
 }
@@ -650,6 +658,54 @@ export function saveXhsSocialBucket(ownerUserId: string, bucket: XhsSocialBucket
   return next;
 }
 
+export function normalizeXhsLivePreferences(raw?: unknown): XhsLivePreferences {
+  const rec = raw && typeof raw === "object" && !Array.isArray(raw)
+    ? (raw as Record<string, unknown>)
+    : {};
+  const rawInterval = Number(rec.intervalSec);
+  const intervalSec = Number.isFinite(rawInterval)
+    ? Math.max(XHS_LIVE_MIN_INTERVAL_SEC, Math.min(XHS_LIVE_MAX_INTERVAL_SEC, Math.round(rawInterval)))
+    : DEFAULT_XHS_LIVE_PREFERENCES.intervalSec;
+  return {
+    triggerMode: rec.triggerMode === "interval" ? "interval" : "manual",
+    intervalSec,
+    autoFirstFrameImage:
+      rec.autoFirstFrameImage === undefined
+        ? DEFAULT_XHS_LIVE_PREFERENCES.autoFirstFrameImage
+        : Boolean(rec.autoFirstFrameImage),
+    autoSceneChangeImage: rec.autoSceneChangeImage === true,
+  };
+}
+
+function normalizeXhsLiveRoomV2(raw: XhsLiveRoomV2): XhsLiveRoomV2 {
+  const broadcastType: XhsLiveBroadcastType = raw.broadcastType === "audio" ? "audio" : "video";
+  const stageMediaHistory: XhsLiveStageHistoryItem[] | undefined = Array.isArray(raw.stageMediaHistory)
+    ? raw.stageMediaHistory
+        .filter((item): item is XhsLiveStageHistoryItem => Boolean(item && typeof item.mediaRef === "string" && item.mediaRef.trim()))
+        .slice(-8)
+    : undefined;
+  return {
+    ...raw,
+    broadcastType,
+    ...(typeof raw.stageImageAssetId === "string" && raw.stageImageAssetId.trim()
+      ? { stageImageAssetId: raw.stageImageAssetId.trim() }
+      : {}),
+    ...(typeof raw.stageMediaRef === "string" && raw.stageMediaRef.trim()
+      ? { stageMediaRef: raw.stageMediaRef.trim() }
+      : {}),
+    ...(stageMediaHistory && stageMediaHistory.length > 0 ? { stageMediaHistory } : {}),
+    ...(typeof raw.stageCaption === "string" && raw.stageCaption.trim()
+      ? { stageCaption: cleanText(raw.stageCaption, 120) }
+      : {}),
+    ...(typeof raw.stageSceneChangedCount === "number" && Number.isFinite(raw.stageSceneChangedCount)
+      ? { stageSceneChangedCount: Math.max(0, Math.round(raw.stageSceneChangedCount)) }
+      : {}),
+    ...(typeof raw.hostPersonaSummary === "string" && raw.hostPersonaSummary.trim()
+      ? { hostPersonaSummary: cleanText(raw.hostPersonaSummary, 160) }
+      : {}),
+  };
+}
+
 export function loadXhsLiveBucket(ownerUserId = resolveCurrentXhsOwnerUserId()): XhsLiveBucket {
   if (typeof window === "undefined") return createDefaultXhsLiveBucket();
   ensureXhsV2InitializedForOwner(ownerUserId);
@@ -657,9 +713,13 @@ export function loadXhsLiveBucket(ownerUserId = resolveCurrentXhsOwnerUserId()):
     const raw = kvGet(bucketKey(ownerUserId, "live"));
     if (!raw) return createDefaultXhsLiveBucket();
     const parsed = JSON.parse(raw) as Partial<XhsLiveBucket>;
+    const rooms = Array.isArray(parsed.rooms)
+      ? parsed.rooms.filter(Boolean).map(normalizeXhsLiveRoomV2)
+      : [];
     return {
       activeRoomId: typeof parsed.activeRoomId === "string" ? parsed.activeRoomId : null,
-      rooms: Array.isArray(parsed.rooms) ? parsed.rooms : [],
+      rooms,
+      preferences: normalizeXhsLivePreferences(parsed.preferences),
       updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : new Date().toISOString(),
     };
   } catch {
@@ -670,6 +730,8 @@ export function loadXhsLiveBucket(ownerUserId = resolveCurrentXhsOwnerUserId()):
 export function saveXhsLiveBucket(ownerUserId: string, bucket: XhsLiveBucket): XhsLiveBucket {
   const next: XhsLiveBucket = {
     ...bucket,
+    rooms: Array.isArray(bucket.rooms) ? bucket.rooms.map(normalizeXhsLiveRoomV2) : [],
+    preferences: normalizeXhsLivePreferences(bucket.preferences),
     updatedAt: new Date().toISOString(),
   };
   if (typeof window !== "undefined") {
@@ -677,6 +739,28 @@ export function saveXhsLiveBucket(ownerUserId: string, bucket: XhsLiveBucket): X
     emitXhsV2Updated(ownerUserId, "live");
   }
   return next;
+}
+
+export function loadXhsLivePreferences(
+  ownerUserId = resolveCurrentXhsOwnerUserId(),
+): XhsLivePreferences {
+  return normalizeXhsLivePreferences(loadXhsLiveBucket(ownerUserId).preferences);
+}
+
+export function saveXhsLivePreferences(
+  ownerUserId: string,
+  patch: Partial<XhsLivePreferences>,
+): XhsLivePreferences {
+  const bucket = loadXhsLiveBucket(ownerUserId);
+  const nextPrefs = normalizeXhsLivePreferences({
+    ...normalizeXhsLivePreferences(bucket.preferences),
+    ...patch,
+  });
+  saveXhsLiveBucket(ownerUserId, {
+    ...bucket,
+    preferences: nextPrefs,
+  });
+  return nextPrefs;
 }
 
 function normalizeGiftCatalogOverrides(raw: unknown): XhsEconomyBucket["giftCatalogOverrides"] {
@@ -2609,6 +2693,87 @@ export function recallFanGroupMessageV2(
 
 // ── Phase 4：实时直播间 CRUD、实时贡献榜合并与热搜名场面沉淀 ────────────────────
 
+/** 将 NPC 主播人设持久化写回 XhsAccountProfile（不覆盖真实角色账号，严格按 ownerUserId 隔离） */
+export function upsertNpcAccountLivePersona(
+  ownerUserId: string,
+  accountId: string,
+  livePersona: XhsNpcLivePersona,
+  meta?: {
+    nickname?: string;
+    avatar?: string;
+    bio?: string;
+    tags?: string[];
+  },
+): XhsAccountProfile | null {
+  const cleanAccId = cleanText(accountId, 120);
+  if (!cleanAccId) return null;
+  const normalizedPersona: XhsNpcLivePersona = {
+    personality: cleanText(livePersona.personality, 240) || "真实随和、爱接梗的站内主播",
+    appearancePrompt: cleanText(livePersona.appearancePrompt, 360) || "natural candid portrait, soft indoor warm lighting, casual stylish daily outfit",
+    voiceStyle: cleanText(livePersona.voiceStyle, 140) || "自然松弛的日常聊天声线",
+    catchphrase: cleanText(livePersona.catchphrase, 60) || "宝子们今天过得怎么样",
+    liveTags: Array.isArray(livePersona.liveTags)
+      ? Array.from(new Set(livePersona.liveTags.map(t => cleanText(t, 18)).filter(Boolean))).slice(0, 6)
+      : [],
+    generatedAt: livePersona.generatedAt || new Date().toISOString(),
+  };
+
+  const accountsBucket = loadXhsAccountsBucket(ownerUserId);
+  const existing = accountsBucket.accounts[cleanAccId];
+  const now = new Date().toISOString();
+
+  // 绝不把真实角色账号或用户账号改写成 NPC 直播人设
+  if (existing && existing.kind !== "npc") {
+    return existing;
+  }
+
+  let saved: XhsAccountProfile;
+  if (existing) {
+    saved = {
+      ...existing,
+      livePersona: normalizedPersona,
+      tags: existing.tags.length > 0 ? existing.tags : normalizedPersona.liveTags.slice(0, 4),
+      updatedAt: now,
+    };
+  } else {
+    const nickname = cleanText(meta?.nickname, 40) || "小红薯主播";
+    // 防同名克隆保护：若命中现有真实角色真名/公开账号，绝不新建 NPC 克隆号
+    const matchedChar = findMatchingCharacterForXhsActor(
+      ownerUserId,
+      { accountId: cleanAccId, authorType: "npc", authorName: nickname },
+      accountsBucket,
+    );
+    if (matchedChar) {
+      return matchedChar.publicAccount;
+    }
+    const xhsId = generateUniqueXhsId(accountsBucket, undefined, `npc_live:${cleanAccId}:${nickname}`, cleanAccId);
+    saved = {
+      id: cleanAccId,
+      xhsId,
+      kind: "npc",
+      ownerUserId,
+      nickname,
+      avatar: sanitizeAvatarSrc(meta?.avatar) || pickXhsDefaultAvatar(`npc:${nickname}`),
+      bio: cleanMultiline(meta?.bio, 160) || `${normalizedPersona.personality.slice(0, 60)}`,
+      gender: "♀",
+      ipLocation: "上海",
+      tags: (meta?.tags && meta.tags.length > 0 ? meta.tags : normalizedPersona.liveTags).slice(0, 4),
+      followerCount: 1200 + Math.floor(Math.random() * 4800),
+      followingCount: 40 + Math.floor(Math.random() * 120),
+      likedAndSavedCount: 3800 + Math.floor(Math.random() * 15000),
+      wealthLevel: 12 + Math.floor(Math.random() * 20),
+      livePersona: normalizedPersona,
+      generationState: "pending",
+      createdAt: now,
+      updatedAt: now,
+    };
+  }
+
+  accountsBucket.accounts[cleanAccId] = saved;
+  saveXhsAccountsBucket(ownerUserId, accountsBucket);
+  return saved;
+}
+
 export function createUserHostLiveRoomV2(
   ownerUserId: string,
   params: {
@@ -2616,6 +2781,9 @@ export function createUserHostLiveRoomV2(
     category: string;
     themePrompt: string;
     allowMic: boolean;
+    broadcastType?: XhsLiveBroadcastType;
+    stageImageAssetId?: string;
+    stageCaption?: string;
   },
 ): XhsLiveRoomV2 {
   const userAcc = getActiveXhsUserAccount(ownerUserId);
@@ -2626,10 +2794,18 @@ export function createUserHostLiveRoomV2(
   const title = cleanText(params.title, 44) || `${hostNickname}的实时直播间`;
   const category = cleanText(params.category, 14) || "闲聊";
   const themePrompt = cleanText(params.themePrompt, 160) || "轻松唠嗑互动";
+  const broadcastType: XhsLiveBroadcastType = params.broadcastType === "audio" ? "audio" : "video";
+  const stageImageAssetId = params.stageImageAssetId ? cleanText(params.stageImageAssetId, 160) : undefined;
+  const stageCaption = params.stageCaption
+    ? cleanText(params.stageCaption, 120)
+    : broadcastType === "audio"
+      ? "声控电台已开麦，调好收音等大家进房"
+      : "镜头已就位，暖光打在桌前准备开聊";
 
   const room: XhsLiveRoomV2 = {
     id: makeId("xhs_live"),
     mode: "user_host",
+    broadcastType,
     hostAccountId,
     hostNickname,
     hostAvatar,
@@ -2643,12 +2819,17 @@ export function createUserHostLiveRoomV2(
     likeCount: 0,
     earnedBeans: 0,
     newFollowersCount: 0,
+    ...(stageImageAssetId ? { stageImageAssetId } : {}),
+    stageCaption,
+    stageSceneChangedCount: 0,
     danmaku: [
       {
         id: makeId("dmk"),
         kind: "system",
         senderName: "直播助手",
-        text: `直播已开启！本场分区「${category}」，快说句开场白或做个动作热场吧～`,
+        text: broadcastType === "audio"
+          ? `语音电台已开播！本场分区「${category}」，开麦跟大家打个招呼吧～`
+          : `视频直播已开启！本场分区「${category}」，快对着镜头说句开场白热场吧～`,
         createdAt: now,
       },
     ],
