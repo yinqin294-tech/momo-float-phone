@@ -80,6 +80,7 @@ import type { ChatSharePayload } from "@/lib/chat-share";
 import { CheckPhoneDebugErrorCard } from "@/components/checkphone/checkphone-debug-error-card";
 import { ACTIVE_USER_UPDATED_EVENT } from "@/lib/chat-scope-storage";
 import { formatXhsStickerPlainPreview, resolveAllXhsStickerUrlMap } from "@/lib/xiaohongshu-stickers";
+import { compressAndSaveXhsImage } from "@/lib/xiaohongshu-media";
 import {
   ensureNpcAccountProfileOnDemand,
   generateCharacterXhsProfileOnDemand,
@@ -99,6 +100,8 @@ import {
   loadXhsLiveBucket,
   loadXhsSocialBucket,
   resolveCurrentXhsOwnerUserId,
+  resolveXhsAccountAvatar,
+  resolveXhsActorAvatar,
   setXhsDebugRevealMasks,
   updateXhsUserAccountProfile,
 } from "@/lib/xiaohongshu-v2-storage";
@@ -878,6 +881,7 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
   const [tagInput, setTagInput] = useState("");
   const fileRef = useRef<HTMLInputElement | null>(null);
   const profileCoverFileRef = useRef<HTMLInputElement | null>(null);
+  const profileAvatarFileRef = useRef<HTMLInputElement | null>(null);
   const mainScrollRef = useRef<HTMLDivElement | null>(null);
   const detailScrollRef = useRef<HTMLDivElement | null>(null);
   const mainScrollTopRef = useRef(0);
@@ -1022,7 +1026,11 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
     () => (activeLiveRoomId ? liveBucket.rooms.find(r => r.id === activeLiveRoomId) ?? null : null),
     [activeLiveRoomId, liveBucket.rooms],
   );
-  const userAvatar = activeUserAccount?.avatar || userIdentity?.avatarUrl || pickDefaultAvatar(`user:${ownerUserId || state.profile.nickname}`);
+  const userAvatar = resolveXhsAccountAvatar(activeUserAccount, characters, {
+    imageMap,
+    chatUserAvatarUrl: userIdentity?.avatarUrl,
+    fallbackSeed: `user:${ownerUserId || state.profile.nickname}`,
+  });
   const profileCoverImage = state.profile.coverImageAssetId ? imageMap[state.profile.coverImageAssetId] : "";
   const profileCoverStyle: CSSProperties | undefined = profileCoverImage
     ? { backgroundImage: `linear-gradient(180deg, rgba(0,0,0,0.34), rgba(0,0,0,0.54)), url(${profileCoverImage})` }
@@ -1088,14 +1096,22 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
 
   function resolveAuthorAvatar(source: XiaohongshuAuthorType, authorId: string, authorName: string, seed: string): string {
     if (source === "user") return userAvatar;
-    if (source === "character") return characterAvatarMap.get(authorId) || pickDefaultAvatar(`character:${authorId || authorName}`);
-    return pickDefaultAvatar(`npc:${authorName || authorId || seed}`);
+    return resolveXhsActorAvatar(
+      { type: source, id: authorId || seed, name: authorName },
+      accountsBucket,
+      characters,
+      { imageMap, chatUserAvatarUrl: userIdentity?.avatarUrl },
+    );
   }
 
   function getNoteAvatar(note: XiaohongshuNote): string {
     const v2Note = note as XhsNoteV2;
-    if (v2Note.authorAccountId && accountsBucket.accounts[v2Note.authorAccountId]?.avatar) {
-      return accountsBucket.accounts[v2Note.authorAccountId].avatar;
+    if (note.source === "user") return userAvatar;
+    if (v2Note.authorAccountId && accountsBucket.accounts[v2Note.authorAccountId]) {
+      return resolveXhsAccountAvatar(accountsBucket.accounts[v2Note.authorAccountId], characters, {
+        imageMap,
+        chatUserAvatarUrl: userIdentity?.avatarUrl,
+      });
     }
     return resolveAuthorAvatar(note.source, note.authorId, note.authorName, note.id);
   }
@@ -1306,6 +1322,13 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
   }
 
   function getCommentAvatar(comment: XiaohongshuComment): string {
+    if (comment.authorType === "user") return userAvatar;
+    if (comment.authorAccountId && accountsBucket.accounts[comment.authorAccountId]) {
+      return resolveXhsAccountAvatar(accountsBucket.accounts[comment.authorAccountId], characters, {
+        imageMap,
+        chatUserAvatarUrl: userIdentity?.avatarUrl,
+      });
+    }
     return resolveAuthorAvatar(comment.authorType, comment.authorId, comment.authorName, comment.id);
   }
 
@@ -1721,9 +1744,15 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
   }, [selectedNote?.id, activeVideoCaption, videoCaptionExpanded]);
 
   useEffect(() => {
+    const accountAssetIds = Object.values(accountsBucket.accounts).flatMap(acc => [
+      acc.avatarAssetId,
+      acc.coverImageAssetId,
+    ]);
     const assetIds = Array.from(new Set([
       ...state.notes.flatMap(note => (note.imageAssetIds && note.imageAssetIds.length > 0 ? note.imageAssetIds : [note.imageAssetId])),
       state.profile.coverImageAssetId,
+      state.profile.avatarAssetId,
+      ...accountAssetIds,
     ].filter(Boolean))) as string[];
     assetIds.forEach((assetId) => {
       if (imageMap[assetId]) return;
@@ -1733,7 +1762,7 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
         })
         .catch(() => undefined);
     });
-  }, [state.notes, state.profile.coverImageAssetId, imageMap]);
+  }, [state.notes, state.profile.coverImageAssetId, state.profile.avatarAssetId, accountsBucket.updatedAt, imageMap]);
 
   function persist(next: XiaohongshuState) {
     const saved = saveXiaohongshuState(next);
@@ -1862,6 +1891,26 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
     }
   }
 
+  async function handleProfileAvatarUpload(event: ChangeEvent<HTMLInputElement>) {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (!file) return;
+    try {
+      const saved = await compressAndSaveXhsImage(file, { maxWidth: 400, maxHeight: 400, quality: 0.85 });
+      setImageMap(prev => ({ ...prev, [saved.assetId]: saved.previewUrl }));
+      setProfileDraft(prev => ({ ...prev, avatarAssetId: saved.assetId, avatar: saved.previewUrl }));
+      if (coreBucket.activeUserAccountId) {
+        updateXhsUserAccountProfile(ownerUserId, coreBucket.activeUserAccountId, {
+          avatarAssetId: saved.assetId,
+        });
+        syncV2BucketsFromStorage(ownerUserId);
+      }
+      onNotice?.("头像已更新");
+    } catch (err) {
+      onNotice?.(err instanceof Error ? err.message : "上传头像失败");
+    }
+  }
+
   function handleSaveProfile() {
     if (coreBucket.activeUserAccountId) {
       const res = updateXhsUserAccountProfile(ownerUserId, coreBucket.activeUserAccountId, {
@@ -1870,6 +1919,7 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
         ipLocation: profileDraft.ipLocation,
         bio: profileDraft.signature,
         gender: profileDraft.gender,
+        avatarAssetId: profileDraft.avatarAssetId,
         coverImageAssetId: profileDraft.coverImageAssetId,
       });
       if (!res.ok) {
@@ -2010,13 +2060,22 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
         saveChatImageToIndexedDB(blob).then((assetId) => {
           const preview = URL.createObjectURL(blob);
           setImageMap(prev => ({ ...prev, [assetId]: preview }));
-          setState((current) => saveXiaohongshuState({
-            ...current,
-            profile: {
-              ...current.profile,
+          setProfileDraft(prev => ({ ...prev, coverImageAssetId: assetId }));
+          if (coreBucket.activeUserAccountId) {
+            updateXhsUserAccountProfile(ownerUserId, coreBucket.activeUserAccountId, {
               coverImageAssetId: assetId,
-            },
-          }));
+            });
+            syncV2BucketsFromStorage(ownerUserId);
+          } else {
+            setState((current) => saveXiaohongshuState({
+              ...current,
+              profile: {
+                ...current.profile,
+                coverImageAssetId: assetId,
+              },
+            }));
+          }
+          onNotice?.("主页背景图已更新");
         });
       }, "image/jpeg", 0.84);
     };
@@ -3044,6 +3103,9 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
             thread={activeDmThreadV2}
             peerAccount={activeDmPeerV2}
             userAccount={activeUserAccount}
+            characters={characters}
+            imageMap={imageMap}
+            chatUserAvatarUrl={userIdentity?.avatarUrl}
             stickerUrlMap={stickerUrlMap}
             collapseBilingualTranslation={state.settings.collapseBilingualTranslation}
             onOpenPeerProfile={(acc) => setViewingAccountId(acc.id)}
@@ -3404,6 +3466,10 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
                 ownerUserId={ownerUserId}
                 liveBucket={liveBucket}
                 economyBucket={economyBucket}
+                accountsBucket={accountsBucket}
+                characters={characters}
+                imageMap={imageMap}
+                chatUserAvatarUrl={userIdentity?.avatarUrl}
                 activeUserAccount={activeUserAccount}
                 onEnterRoom={(room) => {
                   syncV2BucketsFromStorage(ownerUserId);
@@ -3567,7 +3633,14 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
                       className="cp-xhs-thread-card"
                       onClick={() => setActiveDmThreadV2Id(thread.id)}
                     >
-                      <XhsAvatar className="cp-xhs-thread-avatar" src={peer.avatar} name={peer.nickname} />
+                      <XhsAvatar
+                        className="cp-xhs-thread-avatar"
+                        src={resolveXhsAccountAvatar(peer, characters, {
+                          imageMap,
+                          chatUserAvatarUrl: userIdentity?.avatarUrl,
+                        })}
+                        name={peer.nickname}
+                      />
                       <div className="cp-xhs-thread-meta">
                         <div className="cp-xhs-thread-text">
                           <span className="cp-xhs-thread-name">{peer.nickname}</span>
@@ -3670,7 +3743,20 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
                     </button>
                     <div><strong>{formatCount(profileStats.likedAndSavedCount)}</strong><span>获赞与收藏</span></div>
                   </div>
-                  <button type="button" className="cp-xhs-profile-edit" onClick={() => { setProfileDraft(state.profile); setProfileOpen(true); }}>编辑资料</button>
+                  <button
+                    type="button"
+                    className="cp-xhs-profile-edit"
+                    onClick={() => {
+                      setProfileDraft({
+                        ...state.profile,
+                        avatarAssetId: activeUserAccount?.avatarAssetId ?? state.profile.avatarAssetId,
+                        coverImageAssetId: activeUserAccount?.coverImageAssetId ?? state.profile.coverImageAssetId,
+                      });
+                      setProfileOpen(true);
+                    }}
+                  >
+                    编辑资料
+                  </button>
                   <button type="button" className="cp-xhs-profile-settings" aria-label="Profile settings" onClick={() => setSettingsOpen(true)}>
                     <MoreHorizontal size={22} strokeWidth={1.5} />
                   </button>
@@ -3958,7 +4044,13 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
                   { key: "npcUserPostReactionPrompt", label: "评论用户帖子", value: settingsDraft.npcUserPostReactionPrompt, onChange: (v: string) => setSettingsDraft(prev => ({ ...prev, npcUserPostReactionPrompt: v })) },
                   { key: "npcCommentReplyPrompt", label: "回复用户评论", value: settingsDraft.npcCommentReplyPrompt, onChange: (v: string) => setSettingsDraft(prev => ({ ...prev, npcCommentReplyPrompt: v })) },
                   { key: "npcMoreCommentsPrompt", label: "加载更多评论", value: settingsDraft.npcMoreCommentsPrompt ?? "", onChange: (v: string) => setSettingsDraft(prev => ({ ...prev, npcMoreCommentsPrompt: v })) },
-                  { key: "npcDmReplyPrompt", label: "回复私信", value: settingsDraft.npcDmReplyPrompt ?? "", onChange: (v: string) => setSettingsDraft(prev => ({ ...prev, npcDmReplyPrompt: v })) },
+                  { key: "npcDmReplyPrompt", label: "回复私信（含表情包协议）", value: settingsDraft.npcDmReplyPrompt ?? "", onChange: (v: string) => setSettingsDraft(prev => ({ ...prev, npcDmReplyPrompt: v })) },
+                  { key: "npcHotTrendsPrompt", label: "实时热搜生成", value: settingsDraft.npcHotTrendsPrompt ?? DEFAULT_XIAOHONGSHU_SETTINGS.npcHotTrendsPrompt ?? "", onChange: (v: string) => setSettingsDraft(prev => ({ ...prev, npcHotTrendsPrompt: v })) },
+                  { key: "npcTrendNotesPrompt", label: "热搜话题与文字视频", value: settingsDraft.npcTrendNotesPrompt ?? DEFAULT_XIAOHONGSHU_SETTINGS.npcTrendNotesPrompt ?? "", onChange: (v: string) => setSettingsDraft(prev => ({ ...prev, npcTrendNotesPrompt: v })) },
+                  { key: "npcProfileGenPrompt", label: "路人主页懒加载（含粉丝群门槛）", value: settingsDraft.npcProfileGenPrompt ?? DEFAULT_XIAOHONGSHU_SETTINGS.npcProfileGenPrompt ?? "", onChange: (v: string) => setSettingsDraft(prev => ({ ...prev, npcProfileGenPrompt: v })) },
+                  { key: "npcFanGroupPrompt", label: "粉丝群多方群聊（含表情包协议）", value: settingsDraft.npcFanGroupPrompt ?? DEFAULT_XIAOHONGSHU_SETTINGS.npcFanGroupPrompt ?? "", onChange: (v: string) => setSettingsDraft(prev => ({ ...prev, npcFanGroupPrompt: v })) },
+                  { key: "npcLivePlazaPrompt", label: "实时直播广场编排", value: settingsDraft.npcLivePlazaPrompt ?? DEFAULT_XIAOHONGSHU_SETTINGS.npcLivePlazaPrompt ?? "", onChange: (v: string) => setSettingsDraft(prev => ({ ...prev, npcLivePlazaPrompt: v })) },
+                  { key: "npcLiveDanmakuPrompt", label: "直播间批式弹幕导演", value: settingsDraft.npcLiveDanmakuPrompt ?? DEFAULT_XIAOHONGSHU_SETTINGS.npcLiveDanmakuPrompt ?? "", onChange: (v: string) => setSettingsDraft(prev => ({ ...prev, npcLiveDanmakuPrompt: v })) },
                   { key: "bilingualTranslationPrompt", label: "双语翻译", value: settingsDraft.bilingualTranslationPrompt || DEFAULT_XIAOHONGSHU_BILINGUAL_PROMPT, onChange: (v: string) => setSettingsDraft(prev => ({ ...prev, bilingualTranslationPrompt: v })) },
                 ].map(({ key, label, value, onChange }) => {
                   const isOpen = expandedPrompts.has(key);
@@ -4092,6 +4184,54 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
             </header>
 
             <div className="xhs-profile-edit-body">
+              <div className="xhs-profile-edit-media-row">
+                <button
+                  type="button"
+                  className="xhs-onboarding-avatar-btn"
+                  onClick={() => profileAvatarFileRef.current?.click()}
+                  aria-label="上传头像"
+                >
+                  <img
+                    src={
+                      (profileDraft.avatarAssetId && imageMap[profileDraft.avatarAssetId])
+                      || profileDraft.avatar
+                      || userAvatar
+                    }
+                    alt=""
+                  />
+                  <span className="xhs-onboarding-avatar-badge">
+                    <ImagePlus size={13} />
+                  </span>
+                </button>
+                <input
+                  ref={profileAvatarFileRef}
+                  type="file"
+                  accept="image/*"
+                  hidden
+                  onChange={handleProfileAvatarUpload}
+                />
+                <div className="xhs-profile-edit-media-ops">
+                  <strong>头像与主页封面</strong>
+                  <span>支持从本地相册上传照片，自动压缩并持久保存</span>
+                  <div className="xhs-profile-edit-media-btns">
+                    <button
+                      type="button"
+                      className="xhs-v2-ghost-btn"
+                      onClick={() => profileAvatarFileRef.current?.click()}
+                    >
+                      更换头像
+                    </button>
+                    <button
+                      type="button"
+                      className="xhs-v2-ghost-btn"
+                      onClick={() => profileCoverFileRef.current?.click()}
+                    >
+                      更换封面图
+                    </button>
+                  </div>
+                </div>
+              </div>
+
               <div className="xhs-profile-edit-row-2">
                 <div className="xhs-profile-edit-field">
                   <span className="xhs-profile-edit-section-title">NICKNAME <em>昵称</em></span>
@@ -4241,6 +4381,11 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
           ownerUserId={ownerUserId}
           userAccounts={userAccounts}
           activeAccountId={coreBucket.activeUserAccountId}
+          imageMap={imageMap}
+          chatUserAvatarUrl={userIdentity?.avatarUrl}
+          onAvatarAssetCreated={(assetId, previewUrl) => {
+            setImageMap(prev => ({ ...prev, [assetId]: previewUrl }));
+          }}
           onUpdated={() => syncV2BucketsFromStorage(ownerUserId)}
           onClose={() => setAccountSwitcherOpen(false)}
           onNotice={onNotice}
@@ -4252,6 +4397,8 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
           ownerUserId={ownerUserId}
           characters={characters}
           accountsBucket={accountsBucket}
+          imageMap={imageMap}
+          chatUserAvatarUrl={userIdentity?.avatarUrl}
           debugRevealMasks={coreBucket.debug.revealHiddenMasksInDebug}
           onOpenAccountProfile={(account) => {
             setCharacterCircleOpen(false);
@@ -4267,6 +4414,8 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
         <XhsSearchPage
           ownerUserId={ownerUserId}
           contentBucket={contentBucket}
+          characters={characters}
+          chatUserAvatarUrl={userIdentity?.avatarUrl}
           initialQuery={searchInitialQuery}
           initialTrend={searchInitialTrend}
           initialTopicTag={searchInitialTopicTag}
@@ -4300,6 +4449,10 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
           socialBucket={socialBucket}
           accountsBucket={accountsBucket}
           activeUserAccount={activeUserAccount}
+          userFollowerCount={profileStats.followerCount}
+          characters={characters}
+          imageMap={imageMap}
+          chatUserAvatarUrl={userIdentity?.avatarUrl}
           stickerUrlMap={stickerUrlMap}
           collapseBilingualTranslation={state.settings.collapseBilingualTranslation}
           initialGroupId={fanGroupInitialId}
@@ -4329,6 +4482,9 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
           initialTab={socialGraphTab}
           socialBucket={socialBucket}
           accountsBucket={accountsBucket}
+          characters={characters}
+          imageMap={imageMap}
+          chatUserAvatarUrl={userIdentity?.avatarUrl}
           onOpenAccountProfile={(acc) => setViewingAccountId(acc.id)}
           onOpenNpcByName={(name, accountId) => {
             void openAnyActorProfile({
@@ -4349,6 +4505,9 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
           ownerUserId={ownerUserId}
           initialRoom={activeLiveRoom}
           activeUserAccount={activeUserAccount}
+          accountsBucket={accountsBucket}
+          imageMap={imageMap}
+          chatUserAvatarUrl={userIdentity?.avatarUrl}
           characters={characters}
           appVisible={visible}
           onExit={() => {
@@ -4373,6 +4532,8 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
           ownerUserId={ownerUserId}
           account={viewingAccount}
           characters={characters}
+          imageMap={imageMap}
+          chatUserAvatarUrl={userIdentity?.avatarUrl}
           isFollowing={isFollowingXhsAccountProfile(viewingAccount)}
           isOwnAccount={viewingAccount.kind === "user_main" || viewingAccount.kind === "user_alt"}
           debugRevealMasks={coreBucket.debug.revealHiddenMasksInDebug}

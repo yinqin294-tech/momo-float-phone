@@ -2587,3 +2587,51 @@
   border-color: rgba(251, 191, 36, 0.36);
   color: #fde68a;
 }
+
+/* 批次 1 收尾：全屏角色/NPC 主页、编辑资料头像封面区、粉丝群门槛的轻液态玻璃适配（ice / pearl / obsidian + 安全区） */
+.phone-shell[data-ui-style="liquid-glass"] .xhs-fullscreen-profile {
+  --cp-appbar-safe-top: var(--lg-safe-top);
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .xhs-fsp-content {
+  background: var(--lg-page-bg-solid, #ffffff);
+  color: var(--lg-ink);
+  padding-bottom: calc(24px + var(--lg-safe-bottom, 0px));
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .xhs-fsp-tabs {
+  border-bottom-color: var(--lg-divider);
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .xhs-fsp-tabs button {
+  color: var(--lg-ink-sub);
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .xhs-fsp-tabs button.is-active {
+  color: var(--lg-ink);
+}
+
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-fsp-content {
+  background: #121722;
+  color: var(--lg-ink);
+}
+
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-fsp-more-menu {
+  background: #1c2333;
+  border-color: rgba(255, 255, 255, 0.14);
+  color: var(--lg-ink);
+}
+
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-fsp-more-menu button:not(.is-danger) {
+  color: var(--lg-ink);
+}
+
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-profile-edit-media-row,
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-v3-fg-threshold-tip {
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--lg-ink-sub);
+}
+
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-profile-edit-media-ops strong {
+  color: var(--lg-ink);
+}

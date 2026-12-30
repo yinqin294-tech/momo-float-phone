@@ -19,10 +19,16 @@ import {
   computeWithdrawableCny,
   getWealthBadgeTier,
 } from "@/lib/xiaohongshu-economy";
+import type { Character } from "@/lib/character-types";
 import { generateLivePlazaRoomsWithAI } from "@/lib/xiaohongshu-live-engine";
-import { createUserHostLiveRoomV2 } from "@/lib/xiaohongshu-v2-storage";
+import {
+  createUserHostLiveRoomV2,
+  loadXhsAccountsBucket,
+  resolveXhsActorAvatar,
+} from "@/lib/xiaohongshu-v2-storage";
 import type {
   XhsAccountProfile,
+  XhsAccountsBucket,
   XhsEconomyBucket,
   XhsLiveBucket,
   XhsLiveRoomV2,
@@ -32,6 +38,10 @@ type Props = {
   ownerUserId: string;
   liveBucket: XhsLiveBucket;
   economyBucket: XhsEconomyBucket;
+  accountsBucket?: XhsAccountsBucket;
+  characters?: Character[];
+  imageMap?: Record<string, string>;
+  chatUserAvatarUrl?: string;
   activeUserAccount: XhsAccountProfile | null;
   onEnterRoom: (room: XhsLiveRoomV2) => void;
   onOpenWallet: (tab?: "recharge" | "withdraw" | "ledger") => void;
@@ -64,12 +74,20 @@ export function XhsLivePlaza({
   ownerUserId,
   liveBucket,
   economyBucket,
+  accountsBucket,
+  characters = [],
+  imageMap,
+  chatUserAvatarUrl,
   activeUserAccount,
   onEnterRoom,
   onOpenWallet,
   onDataChanged,
   onNotice,
 }: Props) {
+  const effectiveAccounts = useMemo(
+    () => accountsBucket ?? loadXhsAccountsBucket(ownerUserId),
+    [accountsBucket, ownerUserId],
+  );
   const [refreshing, setRefreshing] = useState(false);
   const [setupOpen, setSetupOpen] = useState(false);
   const [title, setTitle] = useState("");
@@ -243,7 +261,18 @@ export function XhsLivePlaza({
 
                 <div className="xhs-live-room-card-center">
                   <img
-                    src={room.hostAvatar}
+                    src={resolveXhsActorAvatar(
+                      {
+                        type: room.hostCharacterId ? "character" : "npc",
+                        id: room.hostCharacterId || room.hostAccountId,
+                        accountId: room.hostAccountId,
+                        name: room.hostNickname,
+                        avatar: room.hostAvatar,
+                      },
+                      effectiveAccounts,
+                      characters,
+                      { imageMap, chatUserAvatarUrl },
+                    )}
                     alt={room.hostNickname}
                     className="xhs-live-room-card-avatar"
                   />

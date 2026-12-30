@@ -1,15 +1,20 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
-import { ChevronLeft, Crown, Loader2, LogOut, Plus, RotateCcw, Send, Smile, Sparkles, Users } from "lucide-react";
+import { ChevronLeft, Crown, Loader2, Lock, LogOut, Plus, RotateCcw, Send, Smile, Sparkles, Users } from "lucide-react";
+import type { Character } from "@/lib/character-types";
 import { generateXhsFanGroupRepliesV2 } from "@/lib/xiaohongshu-v2-engine";
 import {
+  XHS_USER_FAN_GROUP_MIN_FOLLOWERS,
   appendFanGroupMessagesV2,
   canRecallMessageWithinWindow,
+  canUserCreateFanGroup,
   createFanGroupV2,
   joinFanGroupV2,
   leaveFanGroupV2,
   recallFanGroupMessageV2,
+  resolveXhsAccountAvatar,
+  resolveXhsActorAvatar,
 } from "@/lib/xiaohongshu-v2-storage";
 import type { XhsAccountProfile, XhsAccountsBucket, XhsFanGroupV2, XhsSocialBucket } from "@/lib/xiaohongshu-v2-types";
 import { XhsStickerMessageBody, XhsStickerPicker } from "./xhs-sticker-picker";
@@ -19,6 +24,10 @@ type XhsFanGroupSheetProps = {
   socialBucket: XhsSocialBucket;
   accountsBucket: XhsAccountsBucket;
   activeUserAccount: XhsAccountProfile;
+  userFollowerCount?: number;
+  characters?: Character[];
+  imageMap?: Record<string, string>;
+  chatUserAvatarUrl?: string;
   stickerUrlMap: Record<string, string>;
   collapseBilingualTranslation: boolean;
   initialGroupId?: string | null;
@@ -35,6 +44,10 @@ export function XhsFanGroupSheet({
   socialBucket,
   accountsBucket,
   activeUserAccount,
+  userFollowerCount,
+  characters = [],
+  imageMap,
+  chatUserAvatarUrl,
   stickerUrlMap,
   collapseBilingualTranslation,
   initialGroupId = null,
@@ -68,7 +81,18 @@ export function XhsFanGroupSheet({
     }
   }, [activeGroup?.messages.length]);
 
+  const effectiveFollowers = Math.max(
+    activeUserAccount.followerCount || 0,
+    userFollowerCount ?? 0,
+    socialBucket.socialGraph.followers.length,
+  );
+  const canCreateOwnGroup = canUserCreateFanGroup(effectiveFollowers);
+
   function handleCreateMyGroup() {
+    if (!canCreateOwnGroup) {
+      onNotice?.(`粉丝数达到 ${XHS_USER_FAN_GROUP_MIN_FOLLOWERS} 人后才可创建个人粉丝群（当前 ${effectiveFollowers} 粉）`);
+      return;
+    }
     const cleanName = newName.trim();
     if (!cleanName) {
       onNotice?.("请填写粉丝群名称");
@@ -78,7 +102,7 @@ export function XhsFanGroupSheet({
       ownerAccountId: activeUserAccount.id,
       name: cleanName,
       announcement: newAnnouncement.trim() || undefined,
-      avatar: activeUserAccount.avatar,
+      avatar: resolveXhsAccountAvatar(activeUserAccount, characters, { imageMap, chatUserAvatarUrl }),
       joinRule: newJoinRule,
       minWealthLevel: newJoinRule === "wealth_level_min" ? newMinLevel : undefined,
       joined: true,
@@ -219,7 +243,16 @@ export function XhsFanGroupSheet({
                         }}
                       >
                         <img
-                          src={senderAcc?.avatar || activeGroup.avatar}
+                          src={
+                            senderAcc
+                              ? resolveXhsAccountAvatar(senderAcc, characters, { imageMap, chatUserAvatarUrl })
+                              : resolveXhsActorAvatar(
+                                  { id: msg.senderAccountId, name: msg.senderName, avatar: activeGroup.avatar },
+                                  accountsBucket,
+                                  characters,
+                                  { imageMap, chatUserAvatarUrl },
+                                )
+                          }
                           alt=""
                         />
                       </button>
@@ -341,10 +374,19 @@ export function XhsFanGroupSheet({
         ) : (
           <div className="xhs-profile-edit-body">
             {!creating ? (
-              <button type="button" className="xhs-v2-ghost-btn" onClick={() => setCreating(true)}>
-                <Plus size={15} />
-                创建我的粉丝群
-              </button>
+              canCreateOwnGroup ? (
+                <button type="button" className="xhs-v2-ghost-btn" onClick={() => setCreating(true)}>
+                  <Plus size={15} />
+                  创建我的粉丝群
+                </button>
+              ) : (
+                <div className="xhs-v3-fg-threshold-tip">
+                  <Lock size={14} />
+                  <span>
+                    创建个人粉丝群需粉丝数 ≥ {XHS_USER_FAN_GROUP_MIN_FOLLOWERS}（当前 {effectiveFollowers} 粉）
+                  </span>
+                </div>
+              )
             ) : (
               <div className="xhs-v2-ai-box">
                 <span className="xhs-profile-edit-section-title">NEW FAN GROUP <em>新建粉丝群</em></span>
@@ -416,7 +458,15 @@ export function XhsFanGroupSheet({
                       className="xhs-v2-account-row xhs-v2-account-pick"
                       onClick={() => setActiveGroupId(group.id)}
                     >
-                      <img src={group.avatar} alt="" className="xhs-v2-account-avatar" />
+                      <img
+                        src={
+                          ownerAcc
+                            ? resolveXhsAccountAvatar(ownerAcc, characters, { imageMap, chatUserAvatarUrl })
+                            : group.avatar
+                        }
+                        alt=""
+                        className="xhs-v2-account-avatar"
+                      />
                       <div className="xhs-v2-account-meta">
                         <div>
                           <strong>{group.name}</strong>

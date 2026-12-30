@@ -40,14 +40,17 @@ import {
 import {
   appendLiveHighlightAsHotTrendV2,
   getCharacterXhsRosterEntry,
+  loadXhsAccountsBucket,
   loadXhsEconomyBucket,
   mergeLiveContributorsV2,
   pickXhsDefaultAvatar,
+  resolveXhsActorAvatar,
   saveXhsEconomyBucket,
   upsertLiveRoomV2,
 } from "@/lib/xiaohongshu-v2-storage";
 import type {
   XhsAccountProfile,
+  XhsAccountsBucket,
   XhsEconomyBucket,
   XhsGiftDefinition,
   XhsLiveDanmakuItem,
@@ -65,6 +68,9 @@ type Props = {
   ownerUserId: string;
   initialRoom: XhsLiveRoomV2;
   activeUserAccount: XhsAccountProfile | null;
+  accountsBucket?: XhsAccountsBucket;
+  imageMap?: Record<string, string>;
+  chatUserAvatarUrl?: string;
   characters: Character[];
   appVisible?: boolean;
   onExit: () => void;
@@ -112,6 +118,9 @@ export function XhsLiveRoomView({
   ownerUserId,
   initialRoom,
   activeUserAccount,
+  accountsBucket,
+  imageMap,
+  chatUserAvatarUrl,
   characters,
   appVisible = true,
   onExit,
@@ -120,6 +129,15 @@ export function XhsLiveRoomView({
   onDataChanged,
   onNotice,
 }: Props) {
+  const effectiveAccounts = useMemo(
+    () => accountsBucket ?? loadXhsAccountsBucket(ownerUserId),
+    [accountsBucket, ownerUserId],
+  );
+  const resolveLiveAvatar = useCallback(
+    (actor: { type?: string; id?: string; accountId?: string; name?: string; avatar?: string }) =>
+      resolveXhsActorAvatar(actor, effectiveAccounts, characters, { imageMap, chatUserAvatarUrl }),
+    [effectiveAccounts, characters, imageMap, chatUserAvatarUrl],
+  );
   const [room, setRoom] = useState<XhsLiveRoomV2>(initialRoom);
   const [economy, setEconomy] = useState<XhsEconomyBucket>(() => loadXhsEconomyBucket(ownerUserId));
   const [inputMode, setInputMode] = useState<"speech" | "action">("speech");
@@ -1105,7 +1123,16 @@ export function XhsLiveRoomView({
             })
           }
         >
-          <img src={room.hostAvatar} alt={room.hostNickname} />
+          <img
+            src={resolveLiveAvatar({
+              type: room.mode === "user_host" ? "user" : room.hostCharacterId ? "character" : "npc",
+              id: room.hostCharacterId || room.hostAccountId,
+              accountId: room.hostAccountId,
+              name: room.hostNickname,
+              avatar: room.hostAvatar,
+            })}
+            alt={room.hostNickname}
+          />
           <div className="xhs-live-host-meta">
             <strong>{room.hostNickname}</strong>
             <span>{formatCompactCount(room.viewerCount)} 在线 · {formatCompactCount(room.likeCount)} 赞</span>
@@ -1125,7 +1152,10 @@ export function XhsLiveRoomView({
               <div className="xhs-live-top3-avatars">
                 {room.contributors.slice(0, 3).map((c, idx) => (
                   <span key={c.accountId} className={`is-rank-${idx + 1}`}>
-                    <img src={c.avatar} alt={c.nickname} />
+                    <img
+                      src={resolveLiveAvatar({ accountId: c.accountId, name: c.nickname, avatar: c.avatar })}
+                      alt={c.nickname}
+                    />
                   </span>
                 ))}
               </div>
@@ -1295,7 +1325,14 @@ export function XhsLiveRoomView({
                   })
                 }
               >
-                <img src={slot.guestAvatar} alt={slot.guestNickname} />
+                <img
+                  src={resolveLiveAvatar({
+                    accountId: slot.guestAccountId,
+                    name: slot.guestNickname,
+                    avatar: slot.guestAvatar,
+                  })}
+                  alt={slot.guestNickname}
+                />
                 <div>
                   <strong>{slot.guestNickname}</strong>
                   <span>{slot.recentLines[slot.recentLines.length - 1] || "连麦中..."}</span>
@@ -1338,7 +1375,16 @@ export function XhsLiveRoomView({
       {/* 中央画面氛围提示（视觉锚点） */}
       <div className="xhs-live-stage-ambient">
         <div className="xhs-live-stage-ring">
-          <img src={room.hostAvatar} alt={room.hostNickname} />
+          <img
+            src={resolveLiveAvatar({
+              type: room.mode === "user_host" ? "user" : room.hostCharacterId ? "character" : "npc",
+              id: room.hostCharacterId || room.hostAccountId,
+              accountId: room.hostAccountId,
+              name: room.hostNickname,
+              avatar: room.hostAvatar,
+            })}
+            alt={room.hostNickname}
+          />
         </div>
         <p>{room.themePrompt}</p>
       </div>
@@ -1596,7 +1642,14 @@ export function XhsLiveRoomView({
                   }}
                 >
                   <span className={`xhs-live-rank-num is-top-${idx + 1}`}>{idx + 1}</span>
-                  <img src={item.avatar} alt={item.nickname} />
+                  <img
+                    src={resolveLiveAvatar({
+                      accountId: item.accountId,
+                      name: item.nickname,
+                      avatar: item.avatar,
+                    })}
+                    alt={item.nickname}
+                  />
                   <div className="xhs-live-rank-info">
                     <strong>{item.nickname}</strong>
                     <em>Lv.{item.wealthLevel} · {getWealthBadgeTier(item.wealthLevel).label}</em>

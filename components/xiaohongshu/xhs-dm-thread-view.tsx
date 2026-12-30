@@ -2,6 +2,7 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ChevronLeft, Loader2, Lock, RotateCcw, Send, ShieldBan, Smile, Sparkles } from "lucide-react";
+import type { Character } from "@/lib/character-types";
 import { generateXhsDmReplyV2 } from "@/lib/xiaohongshu-v2-engine";
 import {
   appendDmMessageV2,
@@ -9,6 +10,7 @@ import {
   evaluateDmSendPermission,
   markDmThreadReadV2,
   recallDmMessageV2,
+  resolveXhsAccountAvatar,
 } from "@/lib/xiaohongshu-v2-storage";
 import type { XhsAccountProfile, XhsDmThreadV2 } from "@/lib/xiaohongshu-v2-types";
 import { XhsStickerMessageBody, XhsStickerPicker } from "./xhs-sticker-picker";
@@ -18,6 +20,9 @@ type XhsDmThreadViewProps = {
   thread: XhsDmThreadV2;
   peerAccount: XhsAccountProfile;
   userAccount: XhsAccountProfile;
+  characters?: Character[];
+  imageMap?: Record<string, string>;
+  chatUserAvatarUrl?: string;
   stickerUrlMap: Record<string, string>;
   collapseBilingualTranslation: boolean;
   onOpenPeerProfile: (account: XhsAccountProfile) => void;
@@ -38,6 +43,9 @@ export function XhsDmThreadView({
   thread,
   peerAccount,
   userAccount,
+  characters = [],
+  imageMap,
+  chatUserAvatarUrl,
   stickerUrlMap,
   collapseBilingualTranslation,
   onOpenPeerProfile,
@@ -46,6 +54,14 @@ export function XhsDmThreadView({
   onBack,
   onNotice,
 }: XhsDmThreadViewProps) {
+  const peerAvatar = useMemo(
+    () => resolveXhsAccountAvatar(peerAccount, characters, { imageMap, chatUserAvatarUrl }),
+    [peerAccount, characters, imageMap, chatUserAvatarUrl],
+  );
+  const myAvatar = useMemo(
+    () => resolveXhsAccountAvatar(userAccount, characters, { imageMap, chatUserAvatarUrl }),
+    [userAccount, characters, imageMap, chatUserAvatarUrl],
+  );
   const [draft, setDraft] = useState("");
   const [pickerOpen, setPickerOpen] = useState(false);
   const [generating, setGenerating] = useState(false);
@@ -137,7 +153,7 @@ export function XhsDmThreadView({
           className="cp-xhs-thread-title-block xhs-v3-header-peer-btn"
           onClick={() => onOpenPeerProfile(peerAccount)}
         >
-          <img src={peerAccount.avatar} alt="" className="xhs-v3-header-peer-avatar" />
+          <img src={peerAvatar} alt="" className="xhs-v3-header-peer-avatar" />
           <div className="xhs-v3-header-peer-copy">
             <strong>{peerAccount.nickname}</strong>
             <span>小红书号：{peerAccount.xhsId}</span>
@@ -183,7 +199,7 @@ export function XhsDmThreadView({
                       className="xhs-v3-chat-avatar-btn"
                       onClick={() => onOpenPeerProfile(peerAccount)}
                     >
-                      <img src={peerAccount.avatar} alt="" className="cp-xhs-chat-avatar" />
+                      <img src={peerAvatar} alt="" className="cp-xhs-chat-avatar" />
                     </button>
                   ) : null}
                   <div className="xhs-v3-bubble-wrap">
@@ -223,7 +239,7 @@ export function XhsDmThreadView({
                     </div>
                   </div>
                   {isOutgoing ? (
-                    <img src={userAccount.avatar} alt="" className="cp-xhs-chat-avatar cp-xhs-chat-avatar--me" />
+                    <img src={myAvatar} alt="" className="cp-xhs-chat-avatar cp-xhs-chat-avatar--me" />
                   ) : null}
                 </div>
               </div>

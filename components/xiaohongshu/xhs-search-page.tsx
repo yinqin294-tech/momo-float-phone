@@ -19,12 +19,14 @@ import {
   generateXhsHotTrendsWithAI,
   generateXhsTrendTopicNotesWithAI,
 } from "@/lib/xiaohongshu-v2-engine";
+import type { Character } from "@/lib/character-types";
 import {
   addXhsSearchHistory,
   clearXhsSearchHistory,
   listNotesForHotTrend,
   listNotesForTopicTag,
   removeXhsSearchHistory,
+  resolveXhsAccountAvatar,
   searchXhsComprehensive,
 } from "@/lib/xiaohongshu-v2-storage";
 import type {
@@ -39,6 +41,8 @@ type XhsSearchSubTab = "all" | "notes" | "accounts" | "topics";
 type XhsSearchPageProps = {
   ownerUserId: string;
   contentBucket: XhsContentBucket;
+  characters?: Character[];
+  chatUserAvatarUrl?: string;
   initialQuery?: string;
   initialTrend?: XhsHotTrend | null;
   initialTopicTag?: string | null;
@@ -80,6 +84,8 @@ function splitTwoColumns<T>(items: T[]): [T[], T[]] {
 export function XhsSearchPage({
   ownerUserId,
   contentBucket,
+  characters = [],
+  chatUserAvatarUrl,
   initialQuery = "",
   initialTrend = null,
   initialTopicTag = null,
@@ -419,7 +425,11 @@ export function XhsSearchPage({
                         className="xhs-v2-account-row xhs-v2-account-pick"
                         onClick={() => onOpenAccount(account)}
                       >
-                        <img src={account.avatar} alt="" className="xhs-v2-account-avatar" />
+                        <img
+                          src={resolveXhsAccountAvatar(account, characters, { imageMap, chatUserAvatarUrl })}
+                          alt=""
+                          className="xhs-v2-account-avatar"
+                        />
                         <div className="xhs-v2-account-meta">
                           <div>
                             <strong>{account.nickname}</strong>

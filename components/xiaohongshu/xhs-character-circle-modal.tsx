@@ -7,6 +7,7 @@ import { generateCharacterXhsProfileOnDemand } from "@/lib/xiaohongshu-v2-engine
 import {
   getCharacterXhsRosterEntry,
   loadXhsAccountsBucket,
+  resolveXhsAccountAvatar,
   searchXhsAccounts,
 } from "@/lib/xiaohongshu-v2-storage";
 import type { XhsAccountProfile, XhsAccountsBucket } from "@/lib/xiaohongshu-v2-types";
@@ -15,6 +16,8 @@ type XhsCharacterCircleModalProps = {
   ownerUserId: string;
   characters: Character[];
   accountsBucket: XhsAccountsBucket;
+  imageMap?: Record<string, string>;
+  chatUserAvatarUrl?: string;
   debugRevealMasks: boolean;
   onOpenAccountProfile: (account: XhsAccountProfile) => void;
   onDataChanged: () => void;
@@ -32,6 +35,8 @@ export function XhsCharacterCircleModal({
   ownerUserId,
   characters,
   accountsBucket,
+  imageMap,
+  chatUserAvatarUrl,
   debugRevealMasks,
   onOpenAccountProfile,
   onDataChanged,
@@ -137,7 +142,11 @@ export function XhsCharacterCircleModal({
                       className="xhs-v2-account-row xhs-v2-account-pick"
                       onClick={() => onOpenAccountProfile(account)}
                     >
-                      <img src={account.avatar} alt="" className="xhs-v2-account-avatar" />
+                      <img
+                        src={resolveXhsAccountAvatar(account, characters, { imageMap, chatUserAvatarUrl })}
+                        alt=""
+                        className="xhs-v2-account-avatar"
+                      />
                       <div className="xhs-v2-account-meta">
                         <div>
                           <strong>{account.nickname}</strong>
