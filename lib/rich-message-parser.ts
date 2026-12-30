@@ -16,6 +16,12 @@ import { stripActionShells } from "./action-parser";
 import { stripTextToolDirectives } from "./text-tool-protocol";
 import { parseCalendarReminderControls, stripCalendarReminderControls, type ParsedCalendarReminder } from "./life-memory-bridge";
 import {
+    parseGroupActivityProtocols,
+    stripGroupActivityProtocols,
+    type ParsedGroupChainOp,
+    type ParsedGroupPollOp,
+} from "./group-activity";
+import {
     formatCustomAppDirectiveSummary,
     getCustomAppDirectiveSyntaxHead,
     loadCustomAppChatDirectives,
@@ -175,6 +181,10 @@ export interface ParsedAIResponse {
     accountProposals?: ParsedAccountProposal[];
     /** 活人感与真实手机权限隐藏控制协议（<chat_live_state>...</chat_live_state>） */
     liveStateOps?: ParsedChatLiveStateOps;
+    /** 群接龙参与隐藏协议（已从正文剥离） */
+    groupChainOps?: ParsedGroupChainOp[];
+    /** 群投票参与隐藏协议（已从正文剥离） */
+    groupPollOps?: ParsedGroupPollOp[];
 }
 
 // ── Rich-media patterns (non-global, for single match with index) ──
@@ -1187,6 +1197,7 @@ export function parseAIResponse(rawText: string, previousState: StateValue[]): P
     const lifeCommitmentUpdate = parseLifeCommitmentControl(liveStateStrippedRaw);
     const calendarReminders = parseCalendarReminderControls(liveStateStrippedRaw);
     const accountProposals = parseAccountProposalControls(liveStateStrippedRaw);
+    const groupActivityParsed = parseGroupActivityProtocols(liveStateStrippedRaw);
     // 0. FIRST: extract ```html blocks and <style>+HTML before any processing
     const htmlBlockPlaceholders: { placeholder: string; original: string }[] = [];
     let protected_ = liveStateStrippedRaw;
@@ -1256,7 +1267,7 @@ export function parseAIResponse(rawText: string, previousState: StateValue[]): P
         .replace(SHOP_PROPOSAL_SHARE_RE, "")
         .replace(INTEL_PROPOSAL_COMMISSION_RE, "")
         .trim();
-    actionCleaned = stripCalendarReminderControls(actionCleaned).trim();
+    actionCleaned = stripGroupActivityProtocols(stripCalendarReminderControls(actionCleaned)).trim();
     // 模型只返回控制标记时也保留一条自然可见的答复；否则没有消息落库，
     // 共享消息层便无法执行这次头像选择。
     if (!actionCleaned && acceptedAvatarRecommendation) actionCleaned = "我换上了你推荐的头像。";
@@ -1310,7 +1321,7 @@ export function parseAIResponse(rawText: string, previousState: StateValue[]): P
     //    part empty → filtered out → inner monologue lands on the first real reply.
     const cleaned = parts.map(p => {
         if (p.mediaType) return p;
-        const display = stripChatLiveStateTags(stripTextToolDirectives(restore(p.content)));
+        const display = stripGroupActivityProtocols(stripChatLiveStateTags(stripTextToolDirectives(restore(p.content))));
         return { ...p, content: display };
     }).filter(p => p.mediaType || !isInvisibleOrWhitespaceOnly(p.content));
 
@@ -1328,5 +1339,7 @@ export function parseAIResponse(rawText: string, previousState: StateValue[]): P
         calendarReminders: calendarReminders.length > 0 ? calendarReminders : undefined,
         accountProposals: accountProposals.length > 0 ? accountProposals : undefined,
         liveStateOps,
+        groupChainOps: groupActivityParsed.chainOps.length > 0 ? groupActivityParsed.chainOps : undefined,
+        groupPollOps: groupActivityParsed.pollOps.length > 0 ? groupActivityParsed.pollOps : undefined,
     };
 }

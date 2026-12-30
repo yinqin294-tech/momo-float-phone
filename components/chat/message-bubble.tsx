@@ -43,6 +43,13 @@ import { ChatPluginSlot } from "@/components/chat/chat-plugin-slot";
 import { CustomStatusFrame } from "@/components/chat/custom-status-frame";
 import { CHAT_PLUGIN_SLOTS_CHANGED_EVENT, getChatPluginRuntime } from "@/lib/chat-plugin-runtime";
 import { getQuotePreview, normalizeQuotePreviewText } from "@/lib/chat-quote-preview";
+import { stripGroupActivityProtocols } from "@/lib/group-activity";
+import {
+    GroupChainCard,
+    GroupPollCard,
+    type GroupActivityActorInfo,
+    type GroupActivityAvatarResolver,
+} from "@/components/shared/group-activity-ui";
 
 interface MessageBubbleProps {
     quoteSource?: ChatMessage;
@@ -64,6 +71,11 @@ interface MessageBubbleProps {
     onFavoriteMedia?: (msg: ChatMessage) => void | Promise<void>;
     onOpenShopProduct?: (snapshot: ShopProductShareSnapshot) => void;
     isIMessage?: boolean;
+    groupActivityOwnerUserId?: string | null;
+    groupActivityCurrentActor?: GroupActivityActorInfo;
+    resolveGroupActivityAvatar?: GroupActivityAvatarResolver;
+    groupActivityDisabled?: boolean;
+    onGroupActivityNotice?: (text: string) => void;
 }
 
 /** 聊天插件自定义消息气泡：把裸 DOM 容器交给注册了该 kind 的插件渲染 */
@@ -107,7 +119,7 @@ function PluginKindBubble({ msg, kind }: { msg: ChatMessage; kind: string }) {
  * Renders a message bubble based on its mediaType.
  * Falls back to ReactMarkdown for plain text messages.
  */
-export const MessageBubble = memo(function MessageBubble({ msg, onUpdate, charName, userName, isSelfMessage, currentUserAccountId, onSystemMessage, groupSize, onShowDetail, characterId, onMusicPlay, onActionSelect, onMeetingInviteAction, displayContent, defaultTranslationExpanded = false, onFavoriteMedia, onOpenShopProduct, quoteSource, isIMessage }: MessageBubbleProps) {
+export const MessageBubble = memo(function MessageBubble({ msg, onUpdate, charName, userName, isSelfMessage, currentUserAccountId, onSystemMessage, groupSize, onShowDetail, characterId, onMusicPlay, onActionSelect, onMeetingInviteAction, displayContent, defaultTranslationExpanded = false, onFavoriteMedia, onOpenShopProduct, quoteSource, isIMessage, groupActivityOwnerUserId, groupActivityCurrentActor, resolveGroupActivityAvatar, groupActivityDisabled, onGroupActivityNotice }: MessageBubbleProps) {
     switch (msg.mediaType) {
         case "listening_invite":
             return <ListeningInviteCard msg={msg} />;
@@ -153,12 +165,70 @@ export const MessageBubble = memo(function MessageBubble({ msg, onUpdate, charNa
             return <VoiceMessageBubble msg={msg} characterId={characterId} onUpdate={onUpdate} defaultTranslationExpanded={defaultTranslationExpanded} />;
         case "meeting_invite":
             return <MeetingInviteBubble msg={msg} charName={charName} onAction={onMeetingInviteAction} />;
+        case "group_chain": {
+            const actor: GroupActivityActorInfo = groupActivityCurrentActor ?? {
+                actorId: currentUserAccountId || "user:self",
+                actorName: userName || "我",
+                actorKind: "user",
+            };
+            return (
+                <GroupChainCard
+                    ownerUserId={groupActivityOwnerUserId}
+                    chainId={msg.mediaData?.groupActivityId || msg.mediaData?.groupChain?.id}
+                    fallbackChain={msg.mediaData?.groupChain}
+                    currentActor={actor}
+                    resolveParticipantAvatar={resolveGroupActivityAvatar}
+                    themeVariant="chat"
+                    disabled={groupActivityDisabled}
+                    onChanged={(updated) => {
+                        const nextMediaData: ChatMessage["mediaData"] = {
+                            ...msg.mediaData,
+                            groupActivityId: updated.id,
+                            label: updated.title,
+                            groupChain: updated,
+                        };
+                        updateMessageMediaData(msg.id, nextMediaData);
+                        onUpdate?.({ ...msg, mediaData: nextMediaData });
+                    }}
+                    onNotice={onGroupActivityNotice}
+                />
+            );
+        }
+        case "group_poll": {
+            const actor: GroupActivityActorInfo = groupActivityCurrentActor ?? {
+                actorId: currentUserAccountId || "user:self",
+                actorName: userName || "我",
+                actorKind: "user",
+            };
+            return (
+                <GroupPollCard
+                    ownerUserId={groupActivityOwnerUserId}
+                    pollId={msg.mediaData?.groupActivityId || msg.mediaData?.groupPoll?.id}
+                    fallbackPoll={msg.mediaData?.groupPoll}
+                    currentActor={actor}
+                    resolveParticipantAvatar={resolveGroupActivityAvatar}
+                    themeVariant="chat"
+                    disabled={groupActivityDisabled}
+                    onChanged={(updated) => {
+                        const nextMediaData: ChatMessage["mediaData"] = {
+                            ...msg.mediaData,
+                            groupActivityId: updated.id,
+                            label: updated.title,
+                            groupPoll: updated,
+                        };
+                        updateMessageMediaData(msg.id, nextMediaData);
+                        onUpdate?.({ ...msg, mediaData: nextMediaData });
+                    }}
+                    onNotice={onGroupActivityNotice}
+                />
+            );
+        }
         default: {
             // 聊天插件自定义消息类型：mediaType = "plugin:<kind>"，由注册插件渲染
             if (msg.mediaType?.startsWith("plugin:")) {
                 return <PluginKindBubble msg={msg} kind={msg.mediaType.slice("plugin:".length)} />;
             }
-            const textBubble = <TextBubble content={stripChatLiveStateTags(displayContent ?? msg.content)} onActionSelect={onActionSelect} defaultTranslationExpanded={defaultTranslationExpanded} />;
+            const textBubble = <TextBubble content={stripGroupActivityProtocols(stripChatLiveStateTags(displayContent ?? msg.content))} onActionSelect={onActionSelect} defaultTranslationExpanded={defaultTranslationExpanded} />;
             return (
                 <>
                     {textBubble}
@@ -188,6 +258,9 @@ export const MessageBubble = memo(function MessageBubble({ msg, onUpdate, charNa
         if (prev.msg.mediaData?.meetingInviteStatus !== next.msg.mediaData?.meetingInviteStatus) return false;
         if (prev.msg.mediaData?.momentShare !== next.msg.mediaData?.momentShare) return false;
         if (prev.msg.mediaData?.novelShare !== next.msg.mediaData?.novelShare) return false;
+        if (prev.msg.mediaData?.groupActivityId !== next.msg.mediaData?.groupActivityId) return false;
+        if (prev.msg.mediaData?.groupChain !== next.msg.mediaData?.groupChain) return false;
+        if (prev.msg.mediaData?.groupPoll !== next.msg.mediaData?.groupPoll) return false;
         if (prev.msg.mediaUrl !== next.msg.mediaUrl) return false;
     }
     if (prev.charName !== next.charName) return false;
@@ -202,6 +275,11 @@ export const MessageBubble = memo(function MessageBubble({ msg, onUpdate, charNa
     if (prev.quoteSource !== next.quoteSource) return false;
     if (prev.msg.listeningContext !== next.msg.listeningContext) return false;
     if (prev.msg.mediaData?.listeningInvite !== next.msg.mediaData?.listeningInvite) return false;
+    if (prev.groupActivityOwnerUserId !== next.groupActivityOwnerUserId) return false;
+    if (prev.groupActivityDisabled !== next.groupActivityDisabled) return false;
+    if (prev.groupActivityCurrentActor?.actorId !== next.groupActivityCurrentActor?.actorId) return false;
+    if (prev.groupActivityCurrentActor?.actorName !== next.groupActivityCurrentActor?.actorName) return false;
+    if (prev.groupActivityCurrentActor?.actorAvatar !== next.groupActivityCurrentActor?.actorAvatar) return false;
     return true;
 });
 

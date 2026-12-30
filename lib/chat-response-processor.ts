@@ -18,9 +18,12 @@ import {
     markSessionUserMessagesRead,
     pushChatMessage,
     pushChatMessagesBatch,
+    resolveChatCharacterAvatar,
     retractChatMessage,
     saveChatSessions,
+    syncGroupActivityMessageSnapshot,
 } from "./chat-storage";
+import { applyGroupActivityOpsFromAI } from "./group-activity";
 import {
     resolveLivingRelationScopeId,
     setBlockedByCharacter,
@@ -513,7 +516,30 @@ export async function processGroupParts(
             lifeCommitmentUpdate: groupCommitmentUpdate,
             calendarReminders: groupCalendarReminders,
             accountProposals: groupAccountProposals,
+            groupChainOps,
+            groupPollOps,
         } = parseAIResponse(groupResponseText, getCurrentStateForCharacter(r.characterId));
+
+        if ((groupChainOps && groupChainOps.length > 0) || (groupPollOps && groupPollOps.length > 0)) {
+            const actorChar = ctx.groupCharacters.find(c => c.id === r.characterId);
+            const appliedActivities = applyGroupActivityOpsFromAI({
+                ownerUserId: ctx.ownerUserId,
+                scopeKind: "chat_group",
+                scopeId: ctx.sessionId,
+                actorId: r.characterId,
+                actorName: r.characterName,
+                actorAvatar: resolveChatCharacterAvatar(actorChar) || undefined,
+                actorKind: "character",
+                chainOps: groupChainOps || [],
+                pollOps: groupPollOps || [],
+            });
+            for (const updatedChain of appliedActivities.updatedChains) {
+                syncGroupActivityMessageSnapshot(ctx.sessionId, "chain", updatedChain);
+            }
+            for (const updatedPoll of appliedActivities.updatedPolls) {
+                syncGroupActivityMessageSnapshot(ctx.sessionId, "poll", updatedPoll);
+            }
+        }
 
         const groupShopShareParts: ParsedMessagePart[] = [];
         if (groupAccountProposals && groupAccountProposals.length > 0) {
@@ -1580,6 +1606,8 @@ export async function splitAndSaveAIMessages(
         app_card: "分享了一张应用卡片",
         quote: "引用回复",
         dice: "掷出了骰子",
+        group_chain: "发起了群接龙",
+        group_poll: "发起了群投票",
     };
 
     const getNoticeBody = (m: ChatMessage): string => {

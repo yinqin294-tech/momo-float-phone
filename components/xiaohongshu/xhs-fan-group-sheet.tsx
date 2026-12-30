@@ -1,8 +1,23 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState } from "react";
-import { ChevronLeft, Crown, Loader2, Lock, LogOut, Plus, RotateCcw, Send, Smile, Sparkles, Users } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { BarChart3, ChevronLeft, Crown, ListOrdered, Loader2, Lock, LogOut, Plus, PlusCircle, RotateCcw, Send, Smile, Sparkles, Users } from "lucide-react";
 import type { Character } from "@/lib/character-types";
+import {
+  createGroupChain,
+  createGroupPoll,
+  formatGroupChainForHistory,
+  formatGroupPollForHistory,
+  stripGroupActivityProtocols,
+} from "@/lib/group-activity";
+import {
+  CreateGroupChainModal,
+  CreateGroupPollModal,
+  GroupChainCard,
+  GroupPollCard,
+  type GroupActivityActorInfo,
+  type GroupActivityAvatarResolver,
+} from "@/components/shared/group-activity-ui";
 import { generateXhsFanGroupRepliesV2 } from "@/lib/xiaohongshu-v2-engine";
 import {
   XHS_USER_FAN_GROUP_MIN_FOLLOWERS,
@@ -15,6 +30,7 @@ import {
   recallFanGroupMessageV2,
   resolveXhsAccountAvatar,
   resolveXhsActorAvatar,
+  syncFanGroupActivitySnapshotV2,
 } from "@/lib/xiaohongshu-v2-storage";
 import type { XhsAccountProfile, XhsAccountsBucket, XhsFanGroupV2, XhsSocialBucket } from "@/lib/xiaohongshu-v2-types";
 import { XhsStickerMessageBody, XhsStickerPicker } from "./xhs-sticker-picker";
@@ -66,6 +82,8 @@ export function XhsFanGroupSheet({
   const [newMinLevel, setNewMinLevel] = useState(5);
   const [draft, setDraft] = useState("");
   const [pickerOpen, setPickerOpen] = useState(false);
+  const [plusOpen, setPlusOpen] = useState(false);
+  const [activityModal, setActivityModal] = useState<"chain" | "poll" | null>(null);
   const [generating, setGenerating] = useState(false);
   const [selectedMsgIdForRecall, setSelectedMsgIdForRecall] = useState<string | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
@@ -73,6 +91,44 @@ export function XhsFanGroupSheet({
   const activeGroup = useMemo(
     () => (activeGroupId ? socialBucket.fanGroups.find(g => g.id === activeGroupId) ?? null : null),
     [activeGroupId, socialBucket.fanGroups],
+  );
+
+  const activeUserResolvedAvatar = useMemo(
+    () => resolveXhsAccountAvatar(activeUserAccount, characters, { imageMap, chatUserAvatarUrl }),
+    [activeUserAccount, characters, imageMap, chatUserAvatarUrl],
+  );
+
+  const currentFanGroupActor = useMemo<GroupActivityActorInfo>(
+    () => ({
+      actorId: activeUserAccount.id,
+      actorName: activeUserAccount.nickname,
+      actorAvatar: activeUserResolvedAvatar,
+      actorKind: "user",
+    }),
+    [activeUserAccount.id, activeUserAccount.nickname, activeUserResolvedAvatar],
+  );
+
+  // 严格复用小红书统一头像解析：未掉马的隐藏马甲仅返回伪装头像，绝不剧透角色真头像
+  const resolveFanGroupParticipantAvatar = useCallback<GroupActivityAvatarResolver>(
+    (actor) => {
+      const matchedAcc = accountsBucket.accounts[actor.actorId];
+      if (matchedAcc) {
+        return resolveXhsAccountAvatar(matchedAcc, characters, { imageMap, chatUserAvatarUrl });
+      }
+      return resolveXhsActorAvatar(
+        {
+          id: actor.actorId,
+          accountId: actor.actorId,
+          name: actor.actorName,
+          avatar: actor.actorAvatar,
+          type: actor.actorKind === "npc" ? "npc" : undefined,
+        },
+        accountsBucket,
+        characters,
+        { imageMap, chatUserAvatarUrl },
+      );
+    },
+    [accountsBucket, characters, imageMap, chatUserAvatarUrl],
   );
 
   useEffect(() => {
@@ -133,6 +189,7 @@ export function XhsFanGroupSheet({
     ]);
     if (override?.text === undefined) setDraft("");
     setPickerOpen(false);
+    setPlusOpen(false);
     setSelectedMsgIdForRecall(null);
     onDataChanged();
   }
@@ -141,6 +198,7 @@ export function XhsFanGroupSheet({
     if (!activeGroup || generating) return;
     setGenerating(true);
     setPickerOpen(false);
+    setPlusOpen(false);
     try {
       const res = await generateXhsFanGroupRepliesV2({ ownerUserId, groupId: activeGroup.id });
       onDataChanged();
@@ -271,20 +329,52 @@ export function XhsFanGroupSheet({
                           {msg.senderAccountId === activeGroup.ownerAccountId ? <em>群主</em> : null}
                         </button>
                       ) : null}
-                      <div
-                        className={`xhs-v3-fg-bubble ${isMine ? "is-mine" : ""}`}
-                        onClick={() => {
-                          if (canRecall) setSelectedMsgIdForRecall(prev => (prev === msg.id ? null : msg.id));
-                        }}
-                      >
-                        <XhsStickerMessageBody
-                          text={msg.text}
-                          stickerName={msg.stickerName}
-                          stickerUrl={msg.stickerUrl}
-                          stickerUrlMap={stickerUrlMap}
-                          collapseBilingualTranslation={collapseBilingualTranslation}
+                      {msg.activityKind === "chain" ? (
+                        <GroupChainCard
+                          ownerUserId={ownerUserId}
+                          chainId={msg.activityId || msg.groupChain?.id}
+                          fallbackChain={msg.groupChain}
+                          currentActor={currentFanGroupActor}
+                          resolveParticipantAvatar={resolveFanGroupParticipantAvatar}
+                          themeVariant="xhs"
+                          disabled={!activeGroup.joined}
+                          onChanged={(updated) => {
+                            syncFanGroupActivitySnapshotV2(ownerUserId, activeGroup.id, "chain", updated);
+                            onDataChanged();
+                          }}
+                          onNotice={onNotice}
                         />
-                      </div>
+                      ) : msg.activityKind === "poll" ? (
+                        <GroupPollCard
+                          ownerUserId={ownerUserId}
+                          pollId={msg.activityId || msg.groupPoll?.id}
+                          fallbackPoll={msg.groupPoll}
+                          currentActor={currentFanGroupActor}
+                          resolveParticipantAvatar={resolveFanGroupParticipantAvatar}
+                          themeVariant="xhs"
+                          disabled={!activeGroup.joined}
+                          onChanged={(updated) => {
+                            syncFanGroupActivitySnapshotV2(ownerUserId, activeGroup.id, "poll", updated);
+                            onDataChanged();
+                          }}
+                          onNotice={onNotice}
+                        />
+                      ) : (
+                        <div
+                          className={`xhs-v3-fg-bubble ${isMine ? "is-mine" : ""}`}
+                          onClick={() => {
+                            if (canRecall) setSelectedMsgIdForRecall(prev => (prev === msg.id ? null : msg.id));
+                          }}
+                        >
+                          <XhsStickerMessageBody
+                            text={stripGroupActivityProtocols(msg.text)}
+                            stickerName={msg.stickerName}
+                            stickerUrl={msg.stickerUrl}
+                            stickerUrlMap={stickerUrlMap}
+                            collapseBilingualTranslation={collapseBilingualTranslation}
+                          />
+                        </div>
+                      )}
                       {showRecall ? (
                         <button
                           type="button"
@@ -311,12 +401,62 @@ export function XhsFanGroupSheet({
                     onNotice={onNotice}
                   />
                 ) : null}
+                {plusOpen ? (
+                  <div className="xhs-v3-fg-plus-panel">
+                    <button
+                      type="button"
+                      className="xhs-v3-fg-plus-btn"
+                      onClick={() => {
+                        setPlusOpen(false);
+                        setActivityModal("chain");
+                      }}
+                    >
+                      <span className="xhs-v3-fg-plus-icon">
+                        <ListOrdered size={17} />
+                      </span>
+                      <span className="xhs-v3-fg-plus-copy">
+                        <strong>群接龙</strong>
+                        <span>编号接龙，群友互动</span>
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      className="xhs-v3-fg-plus-btn"
+                      onClick={() => {
+                        setPlusOpen(false);
+                        setActivityModal("poll");
+                      }}
+                    >
+                      <span className="xhs-v3-fg-plus-icon">
+                        <BarChart3 size={17} />
+                      </span>
+                      <span className="xhs-v3-fg-plus-copy">
+                        <strong>群投票</strong>
+                        <span>单选多选，实时计票</span>
+                      </span>
+                    </button>
+                  </div>
+                ) : null}
                 <div className="cp-xhs-thread-inputbar">
+                  <button
+                    type="button"
+                    aria-label="更多群互动"
+                    className={plusOpen ? "is-active" : ""}
+                    onClick={() => {
+                      setPlusOpen(prev => !prev);
+                      setPickerOpen(false);
+                    }}
+                  >
+                    <PlusCircle size={22} strokeWidth={1.8} />
+                  </button>
                   <button
                     type="button"
                     aria-label="表情与表情包"
                     className={pickerOpen ? "is-active" : ""}
-                    onClick={() => setPickerOpen(prev => !prev)}
+                    onClick={() => {
+                      setPickerOpen(prev => !prev);
+                      setPlusOpen(false);
+                    }}
                   >
                     <Smile size={22} strokeWidth={1.8} />
                   </button>
@@ -486,6 +626,73 @@ export function XhsFanGroupSheet({
           </div>
         )}
       </section>
+
+      {activityModal === "chain" && activeGroup ? (
+        <CreateGroupChainModal
+          themeVariant="xhs"
+          onSubmit={(payload) => {
+            const record = createGroupChain({
+              ownerUserId,
+              scopeKind: "xhs_fan_group",
+              scopeId: activeGroup.id,
+              title: payload.title,
+              description: payload.description,
+              exampleItem: payload.exampleItem,
+              includeCreatorFirstEntry: payload.includeCreatorFirstEntry,
+              creatorId: currentFanGroupActor.actorId,
+              creatorName: currentFanGroupActor.actorName,
+              creatorAvatar: currentFanGroupActor.actorAvatar,
+              creatorKind: "user",
+            });
+            appendFanGroupMessagesV2(ownerUserId, activeGroup.id, [
+              {
+                senderAccountId: activeUserAccount.id,
+                senderName: activeUserAccount.nickname,
+                text: formatGroupChainForHistory(record),
+                activityKind: "chain",
+                activityId: record.id,
+                groupChain: record,
+              },
+            ]);
+            setActivityModal(null);
+            onDataChanged();
+          }}
+          onClose={() => setActivityModal(null)}
+        />
+      ) : null}
+
+      {activityModal === "poll" && activeGroup ? (
+        <CreateGroupPollModal
+          themeVariant="xhs"
+          onSubmit={(payload) => {
+            const record = createGroupPoll({
+              ownerUserId,
+              scopeKind: "xhs_fan_group",
+              scopeId: activeGroup.id,
+              title: payload.title,
+              options: payload.options,
+              multiSelect: payload.multiSelect,
+              anonymous: payload.anonymous,
+              deadlineAt: payload.deadlineAt,
+              creatorId: currentFanGroupActor.actorId,
+              creatorName: currentFanGroupActor.actorName,
+            });
+            appendFanGroupMessagesV2(ownerUserId, activeGroup.id, [
+              {
+                senderAccountId: activeUserAccount.id,
+                senderName: activeUserAccount.nickname,
+                text: formatGroupPollForHistory(record),
+                activityKind: "poll",
+                activityId: record.id,
+                groupPoll: record,
+              },
+            ]);
+            setActivityModal(null);
+            onDataChanged();
+          }}
+          onClose={() => setActivityModal(null)}
+        />
+      ) : null}
     </div>
   );
 }

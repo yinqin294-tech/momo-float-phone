@@ -25,7 +25,19 @@ import {
 } from "./settings-storage";
 import type { ApiConfig, PresetConfig, Prompt, RegexConfig } from "./settings-types";
 import { prepareShortTermContext } from "./short-term-assembler";
-import { cleanStreamText } from "./stream-preview";
+import { stripXmlTagBlocks } from "./stream-preview";
+import {
+  DEFAULT_GROUP_ACTIVITY_PROTOCOL_TEXT,
+  applyGroupActivityOpsFromAI,
+  buildGroupActivityPromptContext,
+  formatGroupChainForHistory,
+  formatGroupPollForHistory,
+  getGroupChainById,
+  getGroupPollById,
+  parseGroupActivityProtocols,
+  resolveGroupActivityProtocolInstruction,
+  stripGroupActivityProtocols,
+} from "./group-activity";
 import { DEFAULT_XIAOHONGSHU_BILINGUAL_PROMPT, resolveBilingualPrompt } from "./bilingual-prompt-defaults";
 import { makeXiaohongshuComment, makeXiaohongshuNpcId } from "./xiaohongshu-storage";
 import {
@@ -62,7 +74,9 @@ import {
   pickXhsDefaultAvatar,
   recallDmMessageV2,
   resolveCurrentXhsOwnerUserId,
+  resolveXhsAccountAvatar,
   saveXhsHotTrends,
+  syncFanGroupActivitySnapshotV2,
   upsertGeneratedCharacterXhsBundle,
   upsertGeneratedNpcAccountAndNotes,
 } from "./xiaohongshu-v2-storage";
@@ -118,9 +132,7 @@ function resolveGlobalApiConfig(): ApiConfig | null {
 }
 
 function parseLooseJsonObject(raw: string): Record<string, unknown> {
-  const stripped = cleanStreamText(raw, {
-    stripXmlTags: ["think", "thinking", "analysis", "reasoning"],
-  })
+  const stripped = stripXmlTagBlocks(raw || "", ["think", "thinking", "analysis", "reasoning"])
     .replace(/^```(?:json)?\s*/i, "")
     .replace(/\s*```$/i, "")
     .trim();
@@ -1645,13 +1657,24 @@ export async function generateXhsFanGroupRepliesV2(params: {
   const worldviewBlock = formatXhsWorldviewContext(core.worldview);
   const recentLines = group.messages.slice(-20).map((m) => {
     if (m.recalled) return `[${m.senderName}] （撤回了一条消息）`;
+    if (m.activityKind === "chain") {
+      const liveChain = (m.activityId ? getGroupChainById(ownerUserId, m.activityId) : null) ?? m.groupChain;
+      if (liveChain) return `[${m.senderName}] ${formatGroupChainForHistory(liveChain)}`;
+    }
+    if (m.activityKind === "poll") {
+      const livePoll = (m.activityId ? getGroupPollById(ownerUserId, m.activityId) : null) ?? m.groupPoll;
+      if (livePoll) return `[${m.senderName}] ${formatGroupPollForHistory(livePoll)}`;
+    }
     const stickerNote = m.stickerName ? ` [表情包:${m.stickerName}]` : "";
-    return `[${m.senderName}] ${m.text}${stickerNote}`;
+    return `[${m.senderName}] ${stripGroupActivityProtocols(m.text)}${stickerNote}`;
   });
 
   const reservedNames = collectReservedNamesForTrend(ownerUserId);
   const reservedSet = new Set(reservedNames.map(n => n.toLowerCase()));
   const stickerHint = buildXhsStickerPromptHint(ownerAcc?.linkedCharacterId);
+  const initialActivityContext = buildGroupActivityPromptContext(ownerUserId, "xhs_fan_group", group.id);
+  let activityChangeCount = 0;
+
   const generatedBatch: Array<{
     senderAccountId: string;
     senderName: string;
@@ -1669,6 +1692,9 @@ export async function generateXhsFanGroupRepliesV2(params: {
     npcFanGroupPrompt,
     worldviewBlock,
     stickerHint,
+    initialActivityContext.hasActive
+      ? `${DEFAULT_GROUP_ACTIVITY_PROTOCOL_TEXT}\n\n${initialActivityContext.contextText}`
+      : "",
     "<xiaohongshu_npc_identity_guard>",
     "以下名字为真实用户或角色，普通粉丝严禁冒用：",
     reservedNames.length > 0 ? reservedNames.map(n => `- ${n}`).join("\n") : "- 暂无",
@@ -1677,9 +1703,12 @@ export async function generateXhsFanGroupRepliesV2(params: {
     `粉丝群名称：「${group.name}」`,
     `群主：${ownerAcc?.nickname || "群主"}；群公告：${group.announcement}`,
     "请生成 3~5 条来自不同群友/粉丝的活人群聊消息（抢沙发、接梗、催更、互怼、斗图），短句口语化，可带清单内 [表情包:名称]，不要像机器人排队吹捧。",
+    initialActivityContext.hasActive
+      ? "若群内有进行中的接龙或投票，部分感兴趣的群友可在自己消息末尾附上对应隐藏协议参与接龙或投票（可同时附带一句自然吐槽，禁止机械全员参加）。"
+      : "",
     "偶发可将某条消息的 recalled 设为 true（模拟手滑撤回）。",
     '只输出严格 JSON：{"messages":[{"senderName":"粉丝网名","text":"消息内容","recalled":false}]}',
-  ].join("\n");
+  ].filter(Boolean).join("\n");
 
   const fanRaw = await sendLLMRequest(
     apiConfig,
@@ -1706,12 +1735,37 @@ export async function generateXhsFanGroupRepliesV2(params: {
     if (reservedSet.has(senderName.toLowerCase())) {
       senderName = `群友薯_${Math.floor(100 + Math.random() * 899)}`;
     }
-    const text = cleanMultiline(rec.text ?? rec.content, 400);
-    if (!text) continue;
+    const rawMsgText = cleanMultiline(rec.text ?? rec.content, 480);
+    if (!rawMsgText) continue;
+    const npcAccountId = makeXiaohongshuNpcId(senderName);
+    const parsedProto = parseGroupActivityProtocols(rawMsgText);
+    if (parsedProto.chainOps.length > 0 || parsedProto.pollOps.length > 0) {
+      const applied = applyGroupActivityOpsFromAI({
+        ownerUserId,
+        scopeKind: "xhs_fan_group",
+        scopeId: group.id,
+        actorId: npcAccountId,
+        actorName: senderName,
+        actorAvatar: pickXhsDefaultAvatar(`npc:${senderName}`),
+        actorKind: "npc",
+        chainOps: parsedProto.chainOps,
+        pollOps: parsedProto.pollOps,
+      });
+      for (const updatedChain of applied.updatedChains) {
+        syncFanGroupActivitySnapshotV2(ownerUserId, group.id, "chain", updatedChain);
+        activityChangeCount += 1;
+      }
+      for (const updatedPoll of applied.updatedPolls) {
+        syncFanGroupActivitySnapshotV2(ownerUserId, group.id, "poll", updatedPoll);
+        activityChangeCount += 1;
+      }
+    }
+    const cleanTextMsg = parsedProto.cleanText.trim();
+    if (!cleanTextMsg) continue;
     generatedBatch.push({
-      senderAccountId: makeXiaohongshuNpcId(senderName),
+      senderAccountId: npcAccountId,
       senderName,
-      text,
+      text: cleanTextMsg,
       recalled: rec.recalled === true,
       recalledBy: "other",
     });
@@ -1735,11 +1789,27 @@ export async function generateXhsFanGroupRepliesV2(params: {
         ...generatedBatch.map(m => `[${m.senderName}] ${m.recalled ? "（撤回了一条消息）" : m.text}`),
       ].slice(-22);
 
+      // 读取角色当前激活预设，检查 group_chat_chain_and_poll 开关（尊重用户手动关闭；自定义预设缺省时兜底）
+      const charBindings = loadBindingConfig();
+      const charSlot = resolveBinding(charBindings, linkedChar.id, "xiaohongshu");
+      const allPresets = loadPresets();
+      const charPreset =
+        (charSlot.presetId ? allPresets.find(p => p.id === charSlot.presetId) ?? null : null)
+        ?? allPresets.find(p => p.builtIn)
+        ?? null;
+      const charActivityProtocol = resolveGroupActivityProtocolInstruction(charPreset);
+      const liveActivityContext = buildGroupActivityPromptContext(ownerUserId, "xhs_fan_group", group.id);
+      const charActivityBlock =
+        charActivityProtocol.enabled && liveActivityContext.hasActive
+          ? `${charActivityProtocol.ruleText}\n\n${liveActivityContext.contextText}`
+          : "";
+
       const charTask = [
         "<xiaohongshu_fan_group_speak>",
         `你正在以 {{char}} 的身份在小红书粉丝群「${group.name}」里看消息并冒泡发言。`,
         worldviewBlock,
         buildXhsStickerPromptHint(linkedChar.id),
+        charActivityBlock,
         `你当前在群里的账号：${charAccountToSpeak.nickname}（${isMasked ? "隐藏马甲，严禁主动自爆真名" : ownerAcc?.id === charAccountToSpeak.id ? "本群群主" : "群成员"}）`,
         `群里用户账号名：${activeUser?.nickname || "用户"}`,
         "",
@@ -1747,10 +1817,13 @@ export async function generateXhsFanGroupRepliesV2(params: {
         combinedTranscript.join("\n"),
         "",
         "请输出 1~2 条符合 {{char}} 人设的简短冒泡消息（可带 [表情包:名称]；若觉得此时不想说话可输出空数组 []；偶发手滑撤回可将 recalled 设为 true）。",
+        charActivityBlock
+          ? "若决定参与当前进行中的接龙或投票，直接在某条发言的 text 末尾附带对应隐藏协议标记即可（也可只带协议不额外说话），系统会自动剥离协议并实时更新卡片。"
+          : "",
         '只输出严格 JSON：{"messages":[{"text":"发言内容","recalled":false}]}',
         "{{xiaohongshuBilingualInstruction}}",
         "</xiaohongshu_fan_group_speak>",
-      ].join("\n");
+      ].filter(Boolean).join("\n");
 
       try {
         const assembled = await assembleXhsCharacterTaskPayload({
@@ -1774,26 +1847,58 @@ export async function generateXhsFanGroupRepliesV2(params: {
         const charParsed = parseLooseJsonObject(charRaw);
         const charMsgs = Array.isArray(charParsed.messages) ? charParsed.messages : [];
         const spokenTexts: string[] = [];
+        const charActivitySummaries: string[] = [];
+        // 严守隐藏马甲防剧透：卡片参与者头像与昵称必须使用当前群内账号的伪装头像与马甲网名
+        const safeCharActorAvatar = resolveXhsAccountAvatar(charAccountToSpeak, [linkedChar]);
         for (const item of charMsgs.slice(0, 2)) {
           if (!item || typeof item !== "object") continue;
           const rec = item as Record<string, unknown>;
-          const text = cleanMultiline(rec.text ?? rec.content, 400);
-          if (!text) continue;
-          spokenTexts.push(text);
+          const rawCharText = cleanMultiline(rec.text ?? rec.content, 480);
+          if (!rawCharText) continue;
+          const parsedProto = parseGroupActivityProtocols(rawCharText);
+          if (charActivityProtocol.enabled && (parsedProto.chainOps.length > 0 || parsedProto.pollOps.length > 0)) {
+            const applied = applyGroupActivityOpsFromAI({
+              ownerUserId,
+              scopeKind: "xhs_fan_group",
+              scopeId: group.id,
+              actorId: charAccountToSpeak.id,
+              actorName: charAccountToSpeak.nickname,
+              actorAvatar: safeCharActorAvatar,
+              actorKind: "character",
+              chainOps: parsedProto.chainOps,
+              pollOps: parsedProto.pollOps,
+            });
+            for (const updatedChain of applied.updatedChains) {
+              syncFanGroupActivitySnapshotV2(ownerUserId, group.id, "chain", updatedChain);
+              activityChangeCount += 1;
+              charActivitySummaries.push(`参与了接龙《${updatedChain.title}》`);
+            }
+            for (const updatedPoll of applied.updatedPolls) {
+              syncFanGroupActivitySnapshotV2(ownerUserId, group.id, "poll", updatedPoll);
+              activityChangeCount += 1;
+              charActivitySummaries.push(`参与了投票《${updatedPoll.title}》`);
+            }
+          }
+          const cleanCharText = parsedProto.cleanText.trim();
+          if (!cleanCharText) continue;
+          spokenTexts.push(cleanCharText);
           generatedBatch.push({
             senderAccountId: charAccountToSpeak.id,
             senderName: charAccountToSpeak.nickname,
-            text,
+            text: cleanCharText,
             recalled: rec.recalled === true,
             recalledBy: "other",
           });
         }
-        if (spokenTexts.length > 0) {
+        if (spokenTexts.length > 0 || charActivitySummaries.length > 0) {
+          const summaryParts: string[] = [];
+          if (charActivitySummaries.length > 0) summaryParts.push(charActivitySummaries.join("、"));
+          if (spokenTexts.length > 0) summaryParts.push(`说：“${spokenTexts.join(" / ")}”`);
           recordXiaohongshuFanGroupEvent({
             characterId: linkedChar.id,
             characterName: linkedChar.name,
             groupName: group.name,
-            summary: `${isMasked ? `披着马甲“${charAccountToSpeak.nickname}”` : ""}在群里说：“${spokenTexts.join(" / ")}”`,
+            summary: `${isMasked ? `披着马甲“${charAccountToSpeak.nickname}”` : ""}在群里${summaryParts.join("，")}`,
             ownerUserId,
           });
         }
@@ -1804,5 +1909,7 @@ export async function generateXhsFanGroupRepliesV2(params: {
   }
 
   const saved = appendFanGroupMessagesV2(ownerUserId, group.id, generatedBatch);
-  return { group: saved.group, addedCount: saved.added.length };
+  const latestGroup =
+    saved.group ?? loadXhsSocialBucket(ownerUserId).fanGroups.find(g => g.id === group.id) ?? null;
+  return { group: latestGroup, addedCount: saved.added.length + activityChangeCount };
 }

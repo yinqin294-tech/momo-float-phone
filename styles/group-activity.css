@@ -1,0 +1,877 @@
+/* styles/group-activity.css
+   双端共享「群接龙」与「群投票」卡片 & 发起弹窗样式
+   红线：
+   1. 卡片内零 backdrop-filter，保证消息流滚动丝滑；
+   2. 严禁给固定弹窗祖先加 contain: layout；
+   3. 所有选择器严格以 .ga- 命名空间隔离，绝不污染单聊自定义 CSS；
+   4. 完整适配经典默认（浅/暗）与轻液态玻璃（ice / pearl / obsidian）。 */
+
+.ga-card {
+  width: 268px;
+  max-width: min(76vw, 304px);
+  border-radius: 16px;
+  overflow: hidden;
+  border: 1px solid color-mix(in srgb, var(--c-card-border, #e2e8f0) 82%, transparent);
+  background: var(--c-card, #ffffff);
+  color: var(--c-text-title, #16181d);
+  box-shadow: 0 3px 12px rgba(15, 23, 42, 0.06);
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  user-select: none;
+  text-align: left;
+}
+
+.ga-card.is-xhs {
+  width: 100%;
+  max-width: 288px;
+  background: #ffffff;
+  border-color: rgba(15, 23, 42, 0.09);
+  color: #16181d;
+}
+
+.ga-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 12px 9px;
+  border-bottom: 1px solid color-mix(in srgb, var(--c-card-border, #e5e7eb) 65%, transparent);
+  background: linear-gradient(
+    135deg,
+    color-mix(in srgb, var(--ga-accent, #2563eb) 11%, var(--c-card, #ffffff)),
+    var(--c-card, #ffffff)
+  );
+}
+
+.ga-card.is-xhs .ga-card-head {
+  background: linear-gradient(135deg, rgba(255, 36, 66, 0.09), #ffffff);
+  border-bottom-color: rgba(15, 23, 42, 0.07);
+}
+
+.ga-card-kind {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: calc(11.5px * var(--app-text-scale, 1));
+  font-weight: 750;
+  color: var(--ga-accent, #2563eb);
+}
+
+.ga-card.is-xhs .ga-card-kind {
+  color: #ff2442;
+}
+
+.ga-card-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.ga-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1.25;
+  background: color-mix(in srgb, var(--ga-accent, #2563eb) 12%, var(--c-input, #f1f5f9));
+  color: var(--ga-accent, #2563eb);
+}
+
+.ga-card.is-xhs .ga-pill {
+  background: rgba(255, 36, 66, 0.1);
+  color: #e11d48;
+}
+
+.ga-pill.is-muted {
+  background: color-mix(in srgb, var(--c-text, #64748b) 12%, transparent);
+  color: var(--c-icon, #64748b);
+}
+
+.ga-pill.is-closed {
+  background: rgba(100, 116, 139, 0.16);
+  color: #64748b;
+}
+
+.ga-card-body {
+  padding: 11px 12px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.ga-card-title {
+  margin: 0;
+  font-size: calc(14px * var(--app-text-scale, 1));
+  font-weight: 750;
+  line-height: 1.38;
+  color: var(--c-text-title, #16181d);
+  word-break: break-word;
+}
+
+.ga-card.is-xhs .ga-card-title {
+  color: #16181d;
+}
+
+.ga-card-desc {
+  margin: -4px 0 0;
+  font-size: calc(11.5px * var(--app-text-scale, 1));
+  line-height: 1.45;
+  color: var(--c-icon, #64748b);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.ga-card-meta-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 10.5px;
+  color: var(--c-icon, #7a8392);
+}
+
+/* ── 接龙条目列表 ── */
+
+.ga-chain-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ga-chain-empty {
+  padding: 10px 10px;
+  border-radius: 10px;
+  background: var(--c-input, #f4f6f9);
+  color: var(--c-icon, #7a8392);
+  font-size: calc(11.5px * var(--app-text-scale, 1));
+  text-align: center;
+}
+
+.ga-chain-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  padding: 6px 8px;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--c-input, #f4f6f9) 82%, transparent);
+}
+
+.ga-card.is-xhs .ga-chain-row {
+  background: #f6f7fa;
+}
+
+.ga-chain-row.is-mine {
+  background: color-mix(in srgb, var(--ga-accent, #2563eb) 10%, var(--c-input, #f4f6f9));
+  border: 1px solid color-mix(in srgb, var(--ga-accent, #2563eb) 28%, transparent);
+}
+
+.ga-card.is-xhs .ga-chain-row.is-mine {
+  background: #fff1f3;
+  border-color: rgba(255, 36, 66, 0.25);
+}
+
+.ga-chain-num {
+  min-width: 18px;
+  font-size: 11.5px;
+  font-weight: 800;
+  color: var(--ga-accent, #2563eb);
+  line-height: 20px;
+  text-align: right;
+  flex-shrink: 0;
+}
+
+.ga-card.is-xhs .ga-chain-num {
+  color: #ff2442;
+}
+
+.ga-chain-avatar {
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  object-fit: cover;
+  flex-shrink: 0;
+  background: rgba(148, 163, 184, 0.25);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 10px;
+  font-weight: 700;
+  color: var(--c-text-title, #334155);
+  overflow: hidden;
+}
+
+.ga-chain-avatar img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.ga-chain-copy {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.ga-chain-actor {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 10.5px;
+  font-weight: 650;
+  color: var(--c-icon, #64748b);
+  line-height: 1.3;
+}
+
+.ga-chain-actor em {
+  font-style: normal;
+  font-size: 9.5px;
+  padding: 0 4px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--ga-accent, #2563eb) 16%, transparent);
+  color: var(--ga-accent, #2563eb);
+}
+
+.ga-card.is-xhs .ga-chain-actor em {
+  background: rgba(255, 36, 66, 0.14);
+  color: #e11d48;
+}
+
+.ga-chain-text {
+  font-size: calc(12.5px * var(--app-text-scale, 1));
+  line-height: 1.4;
+  color: var(--c-text-title, #16181d);
+  word-break: break-word;
+}
+
+.ga-card.is-xhs .ga-chain-text {
+  color: #16181d;
+}
+
+.ga-inline-form {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 8px;
+  border-radius: 11px;
+  background: color-mix(in srgb, var(--c-input, #f4f6f9) 90%, transparent);
+  border: 1px solid color-mix(in srgb, var(--ga-accent, #2563eb) 28%, transparent);
+}
+
+.ga-card.is-xhs .ga-inline-form {
+  background: #fafafa;
+  border-color: rgba(255, 36, 66, 0.25);
+}
+
+.ga-inline-input {
+  width: 100%;
+  border: 1px solid color-mix(in srgb, var(--c-card-border, #d8dee8) 85%, transparent);
+  border-radius: 9px;
+  background: var(--c-card, #ffffff);
+  color: var(--c-text-title, #16181d);
+  padding: 7px 9px;
+  font-size: calc(12.5px * var(--app-text-scale, 1));
+  outline: none;
+}
+
+.ga-card.is-xhs .ga-inline-input {
+  background: #ffffff;
+  color: #16181d;
+  border-color: #e5e7eb;
+}
+
+.ga-inline-form-btns {
+  display: flex;
+  gap: 6px;
+}
+
+/* ── 投票选项列表 ── */
+
+.ga-poll-options {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.ga-poll-option {
+  position: relative;
+  width: 100%;
+  border: 1px solid color-mix(in srgb, var(--c-card-border, #dde3ec) 85%, transparent);
+  border-radius: 11px;
+  background: color-mix(in srgb, var(--c-input, #f5f7fa) 75%, transparent);
+  padding: 8px 10px;
+  overflow: hidden;
+  text-align: left;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+
+.ga-card.is-xhs .ga-poll-option {
+  background: #f7f8fb;
+  border-color: rgba(15, 23, 42, 0.08);
+}
+
+.ga-poll-option:disabled {
+  cursor: default;
+}
+
+.ga-poll-option.is-selected {
+  border-color: var(--ga-accent, #2563eb);
+  background: color-mix(in srgb, var(--ga-accent, #2563eb) 8%, var(--c-card, #ffffff));
+}
+
+.ga-card.is-xhs .ga-poll-option.is-selected {
+  border-color: #ff2442;
+  background: #fff5f6;
+}
+
+.ga-poll-option-bar {
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  background: color-mix(in srgb, var(--ga-accent, #2563eb) 14%, transparent);
+  pointer-events: none;
+  transition: width 220ms ease;
+}
+
+.ga-poll-option.is-selected .ga-poll-option-bar {
+  background: color-mix(in srgb, var(--ga-accent, #2563eb) 22%, transparent);
+}
+
+.ga-card.is-xhs .ga-poll-option-bar {
+  background: rgba(255, 36, 66, 0.12);
+}
+
+.ga-card.is-xhs .ga-poll-option.is-selected .ga-poll-option-bar {
+  background: rgba(255, 36, 66, 0.2);
+}
+
+.ga-poll-option-top {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.ga-poll-option-left {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+}
+
+.ga-poll-check {
+  width: 16px;
+  height: 16px;
+  border-radius: 999px;
+  border: 1.5px solid color-mix(in srgb, var(--c-icon, #94a3b8) 65%, transparent);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  color: #ffffff;
+  background: transparent;
+}
+
+.ga-poll-check.is-multi {
+  border-radius: 4px;
+}
+
+.ga-poll-option.is-selected .ga-poll-check {
+  border-color: var(--ga-accent, #2563eb);
+  background: var(--ga-accent, #2563eb);
+}
+
+.ga-card.is-xhs .ga-poll-option.is-selected .ga-poll-check {
+  border-color: #ff2442;
+  background: #ff2442;
+}
+
+.ga-poll-option-label {
+  font-size: calc(12.5px * var(--app-text-scale, 1));
+  font-weight: 600;
+  color: var(--c-text-title, #16181d);
+  line-height: 1.35;
+  word-break: break-word;
+}
+
+.ga-card.is-xhs .ga-poll-option-label {
+  color: #16181d;
+}
+
+.ga-poll-option-stat {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--c-icon, #64748b);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.ga-poll-option.is-selected .ga-poll-option-stat {
+  color: var(--ga-accent, #2563eb);
+}
+
+.ga-card.is-xhs .ga-poll-option.is-selected .ga-poll-option-stat {
+  color: #e11d48;
+}
+
+.ga-poll-voters-mini {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding-left: 22px;
+}
+
+.ga-poll-avatar-stack {
+  display: inline-flex;
+  align-items: center;
+}
+
+.ga-poll-mini-av {
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  border: 1.5px solid var(--c-card, #ffffff);
+  margin-left: -4px;
+  overflow: hidden;
+  background: rgba(148, 163, 184, 0.3);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 8.5px;
+  font-weight: 700;
+  color: var(--c-text-title, #334155);
+}
+
+.ga-poll-mini-av:first-child {
+  margin-left: 0;
+}
+
+.ga-poll-mini-av img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.ga-poll-voter-names {
+  font-size: 10px;
+  color: var(--c-icon, #7a8392);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ga-poll-detail-box {
+  padding: 8px 9px;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--c-input, #f4f6f9) 85%, transparent);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.ga-card.is-xhs .ga-poll-detail-box {
+  background: #f6f7fa;
+}
+
+.ga-poll-detail-group {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.ga-poll-detail-title {
+  font-size: 10.5px;
+  font-weight: 700;
+  color: var(--c-icon, #64748b);
+}
+
+.ga-poll-detail-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.ga-poll-detail-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px 2px 3px;
+  border-radius: 999px;
+  background: var(--c-card, #ffffff);
+  border: 1px solid color-mix(in srgb, var(--c-card-border, #e2e8f0) 80%, transparent);
+  font-size: 10.5px;
+  color: var(--c-text-title, #1e293b);
+}
+
+.ga-poll-detail-chip img,
+.ga-poll-detail-chip span.ga-chip-fallback {
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  object-fit: cover;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(148, 163, 184, 0.28);
+  font-size: 9px;
+  font-weight: 700;
+}
+
+/* ── 卡片底部按钮 ── */
+
+.ga-card-foot {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  padding-top: 2px;
+}
+
+.ga-btn-primary {
+  flex: 1;
+  min-width: 92px;
+  height: 32px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 10px;
+  background: var(--ga-accent, #2563eb);
+  color: #ffffff;
+  font-size: calc(12px * var(--app-text-scale, 1));
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  cursor: pointer;
+}
+
+.ga-card.is-xhs .ga-btn-primary {
+  background: #ff2442;
+}
+
+.ga-btn-primary:disabled {
+  opacity: 0.48;
+  cursor: default;
+}
+
+.ga-btn-ghost {
+  height: 32px;
+  padding: 0 10px;
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, var(--c-card-border, #d8dee8) 85%, transparent);
+  background: var(--c-input, #f4f6f9);
+  color: var(--c-text, #475569);
+  font-size: calc(11.5px * var(--app-text-scale, 1));
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.ga-card.is-xhs .ga-btn-ghost {
+  background: #f4f5f8;
+  border-color: rgba(15, 23, 42, 0.08);
+  color: #4b5563;
+}
+
+.ga-link-btn {
+  border: 0;
+  background: transparent;
+  padding: 2px 0;
+  color: var(--ga-accent, #2563eb);
+  font-size: 11px;
+  font-weight: 650;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.ga-card.is-xhs .ga-link-btn {
+  color: #e11d48;
+}
+
+/* ── 发起接龙 / 发起投票弹窗 ── */
+
+.ga-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 260;
+  background: rgba(15, 23, 42, 0.46);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+}
+
+.ga-modal-dialog {
+  width: min(92vw, 360px);
+  max-height: 84vh;
+  display: flex;
+  flex-direction: column;
+  border-radius: 20px;
+  overflow: hidden;
+  background: var(--c-card, #ffffff);
+  color: var(--c-text-title, #16181d);
+  border: 1px solid color-mix(in srgb, var(--c-card-border, #e2e8f0) 80%, transparent);
+  box-shadow: 0 18px 46px rgba(15, 23, 42, 0.24);
+}
+
+.ga-modal-dialog.is-xhs {
+  background: #ffffff;
+  color: #16181d;
+}
+
+.ga-modal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 14px 16px 12px;
+  border-bottom: 1px solid color-mix(in srgb, var(--c-card-border, #e5e7eb) 72%, transparent);
+}
+
+.ga-modal-head strong {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: calc(15px * var(--app-text-scale, 1));
+  font-weight: 750;
+  color: inherit;
+}
+
+.ga-modal-close {
+  width: 28px;
+  height: 28px;
+  border: 0;
+  border-radius: 50%;
+  background: var(--c-input, #f1f5f9);
+  color: var(--c-icon, #64748b);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.ga-modal-body {
+  padding: 14px 16px;
+  overflow-y: auto;
+  overscroll-behavior-y: contain;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.ga-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.ga-field-label {
+  font-size: calc(11.5px * var(--app-text-scale, 1));
+  font-weight: 700;
+  color: var(--c-icon, #64748b);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.ga-input,
+.ga-textarea {
+  width: 100%;
+  border: 1px solid color-mix(in srgb, var(--c-card-border, #dce2ec) 90%, transparent);
+  border-radius: 11px;
+  background: var(--c-input, #f5f7fa);
+  color: var(--c-text-title, #16181d);
+  padding: 9px 11px;
+  font-size: calc(13px * var(--app-text-scale, 1));
+  outline: none;
+}
+
+.ga-modal-dialog.is-xhs .ga-input,
+.ga-modal-dialog.is-xhs .ga-textarea {
+  background: #f5f6f9;
+  color: #16181d;
+  border-color: #e5e7eb;
+}
+
+.ga-textarea {
+  resize: none;
+  min-height: 62px;
+}
+
+.ga-option-edit-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.ga-option-idx {
+  width: 22px;
+  height: 22px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--ga-accent, #2563eb) 14%, transparent);
+  color: var(--ga-accent, #2563eb);
+  font-size: 11px;
+  font-weight: 800;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.ga-modal-dialog.is-xhs .ga-option-idx {
+  background: rgba(255, 36, 66, 0.12);
+  color: #ff2442;
+}
+
+.ga-icon-del {
+  width: 28px;
+  height: 28px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--c-icon, #94a3b8);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.ga-seg-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.ga-seg-grid.is-4 {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+
+.ga-seg-btn {
+  height: 32px;
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, var(--c-card-border, #dce2ec) 85%, transparent);
+  background: var(--c-input, #f5f7fa);
+  color: var(--c-text, #475569);
+  font-size: calc(11.5px * var(--app-text-scale, 1));
+  font-weight: 650;
+  cursor: pointer;
+}
+
+.ga-seg-btn.is-active {
+  border-color: var(--ga-accent, #2563eb);
+  background: color-mix(in srgb, var(--ga-accent, #2563eb) 13%, var(--c-card, #ffffff));
+  color: var(--ga-accent, #2563eb);
+}
+
+.ga-modal-dialog.is-xhs .ga-seg-btn.is-active {
+  border-color: #ff2442;
+  background: #fff1f3;
+  color: #e11d48;
+}
+
+.ga-checkbox-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: calc(12px * var(--app-text-scale, 1));
+  color: var(--c-text, #475569);
+  cursor: pointer;
+}
+
+.ga-modal-foot {
+  display: flex;
+  gap: 8px;
+  padding: 12px 16px 14px;
+  border-top: 1px solid color-mix(in srgb, var(--c-card-border, #e5e7eb) 72%, transparent);
+}
+
+.ga-modal-foot .ga-btn-ghost {
+  flex: 1;
+  height: 38px;
+  border-radius: 12px;
+}
+
+.ga-modal-foot .ga-btn-primary {
+  flex: 1.4;
+  height: 38px;
+  border-radius: 12px;
+}
+
+/* ── 小红书粉丝群输入栏「+」扩展面板 ── */
+
+.xhs-v3-fg-plus-panel {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  padding: 10px 12px;
+  border-top: 1px solid rgba(15, 23, 42, 0.07);
+  background: #f8f9fb;
+}
+
+.xhs-v3-fg-plus-btn {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 10px 12px;
+  border-radius: 13px;
+  border: 1px solid rgba(15, 23, 42, 0.08);
+  background: #ffffff;
+  color: #16181d;
+  text-align: left;
+  cursor: pointer;
+}
+
+.xhs-v3-fg-plus-icon {
+  width: 34px;
+  height: 34px;
+  border-radius: 11px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(255, 36, 66, 0.1);
+  color: #ff2442;
+  flex-shrink: 0;
+}
+
+.xhs-v3-fg-plus-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.xhs-v3-fg-plus-copy strong {
+  font-size: calc(12.5px * var(--app-text-scale, 1));
+  font-weight: 700;
+  color: #16181d;
+}
+
+.xhs-v3-fg-plus-copy span {
+  font-size: 10.5px;
+  color: #7a808d;
+}

@@ -2635,3 +2635,174 @@
 .phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-profile-edit-media-ops strong {
   color: var(--lg-ink);
 }
+
+/* 批次 2：双端群接龙与群投票卡片/弹窗的轻液态玻璃适配（ice / pearl / obsidian，零 backdrop-filter） */
+.phone-shell[data-ui-style="liquid-glass"] .ga-card,
+.phone-shell[data-ui-style="liquid-glass"] .ga-card.is-xhs {
+  background: var(--lg-card-bg);
+  border-color: var(--lg-edge);
+  color: var(--lg-ink);
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  box-shadow:
+    inset 0 1px 0 var(--lg-hi-top),
+    var(--lg-shadow-card);
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .ga-card-head,
+.phone-shell[data-ui-style="liquid-glass"] .ga-card.is-xhs .ga-card-head {
+  border-bottom-color: var(--lg-divider);
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .ga-card-title,
+.phone-shell[data-ui-style="liquid-glass"] .ga-card.is-xhs .ga-card-title,
+.phone-shell[data-ui-style="liquid-glass"] .ga-chain-text,
+.phone-shell[data-ui-style="liquid-glass"] .ga-card.is-xhs .ga-chain-text,
+.phone-shell[data-ui-style="liquid-glass"] .ga-poll-option-label,
+.phone-shell[data-ui-style="liquid-glass"] .ga-card.is-xhs .ga-poll-option-label {
+  color: var(--lg-ink);
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .ga-card-desc,
+.phone-shell[data-ui-style="liquid-glass"] .ga-card-meta-row,
+.phone-shell[data-ui-style="liquid-glass"] .ga-chain-actor,
+.phone-shell[data-ui-style="liquid-glass"] .ga-poll-option-stat,
+.phone-shell[data-ui-style="liquid-glass"] .ga-poll-voter-names {
+  color: var(--lg-ink-sub);
+}
+
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .ga-card,
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .ga-card.is-xhs {
+  background: rgba(24, 30, 44, 0.94);
+  border-color: rgba(255, 255, 255, 0.14);
+}
+
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .ga-card-head,
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .ga-card.is-xhs .ga-card-head {
+  background: linear-gradient(135deg, rgba(96, 165, 250, 0.16), rgba(24, 30, 44, 0.96));
+}
+
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .ga-card.is-xhs .ga-card-head {
+  background: linear-gradient(135deg, rgba(255, 77, 109, 0.18), rgba(24, 30, 44, 0.96));
+}
+
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .ga-card-kind {
+  color: #60a5fa;
+}
+
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .ga-card.is-xhs .ga-card-kind {
+  color: #ff6b81;
+}
+
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .ga-chain-row,
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .ga-card.is-xhs .ga-chain-row,
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .ga-chain-empty,
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .ga-poll-option,
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .ga-card.is-xhs .ga-poll-option,
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .ga-poll-detail-box,
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .ga-card.is-xhs .ga-poll-detail-box,
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .ga-inline-form,
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .ga-card.is-xhs .ga-inline-form {
+  background: rgba(255, 255, 255, 0.07);
+  border-color: rgba(255, 255, 255, 0.13);
+}
+
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .ga-chain-row.is-mine {
+  background: rgba(96, 165, 250, 0.16);
+  border-color: rgba(96, 165, 250, 0.36);
+}
+
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .ga-card.is-xhs .ga-chain-row.is-mine {
+  background: rgba(255, 77, 109, 0.16);
+  border-color: rgba(255, 77, 109, 0.38);
+}
+
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .ga-poll-option-bar {
+  background: rgba(96, 165, 250, 0.22);
+}
+
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .ga-poll-option.is-selected {
+  border-color: #60a5fa;
+  background: rgba(59, 130, 246, 0.16);
+}
+
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .ga-poll-option.is-selected .ga-poll-option-bar {
+  background: rgba(96, 165, 250, 0.32);
+}
+
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .ga-poll-option.is-selected .ga-poll-option-stat {
+  color: #93c5fd;
+}
+
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .ga-card.is-xhs .ga-poll-option-bar {
+  background: rgba(255, 77, 109, 0.24);
+}
+
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .ga-card.is-xhs .ga-poll-option.is-selected {
+  border-color: #ff6b81;
+  background: rgba(255, 77, 109, 0.16);
+}
+
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .ga-card.is-xhs .ga-poll-option.is-selected .ga-poll-option-bar {
+  background: rgba(255, 77, 109, 0.34);
+}
+
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .ga-card.is-xhs .ga-poll-option.is-selected .ga-poll-option-stat {
+  color: #fda4af;
+}
+
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .ga-poll-detail-chip,
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .ga-inline-input,
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .ga-card.is-xhs .ga-inline-input,
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .ga-btn-ghost,
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .ga-card.is-xhs .ga-btn-ghost {
+  background: rgba(255, 255, 255, 0.09);
+  border-color: rgba(255, 255, 255, 0.16);
+  color: var(--lg-ink);
+}
+
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .ga-poll-mini-av {
+  border-color: #181e2c;
+}
+
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-v3-fg-plus-panel {
+  background: rgba(255, 255, 255, 0.04);
+  border-top-color: rgba(255, 255, 255, 0.12);
+}
+
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-v3-fg-plus-btn {
+  background: rgba(255, 255, 255, 0.08);
+  border-color: rgba(255, 255, 255, 0.14);
+  color: var(--lg-ink);
+}
+
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-v3-fg-plus-copy strong {
+  color: var(--lg-ink);
+}
+
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-v3-fg-plus-copy span {
+  color: var(--lg-ink-sub);
+}
+
+/* Portal 挂载到 body 的弹窗在根暗色/obsidian 下同步高对比度 */
+:root[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .ga-modal-dialog,
+:root[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .ga-modal-dialog.is-xhs {
+  background: #171d2a;
+  border-color: rgba(255, 255, 255, 0.14);
+  color: #f1f5f9;
+}
+
+:root[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .ga-modal-dialog .ga-input,
+:root[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .ga-modal-dialog .ga-textarea,
+:root[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .ga-modal-dialog .ga-seg-btn:not(.is-active),
+:root[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .ga-modal-dialog .ga-btn-ghost,
+:root[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .ga-modal-dialog .ga-modal-close {
+  background: rgba(255, 255, 255, 0.08);
+  border-color: rgba(255, 255, 255, 0.15);
+  color: #f1f5f9;
+}
+
+:root[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .ga-modal-dialog .ga-field-label,
+:root[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .ga-modal-dialog .ga-checkbox-row {
+  color: #cbd5e1;
+}

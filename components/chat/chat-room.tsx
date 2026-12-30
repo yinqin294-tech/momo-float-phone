@@ -90,7 +90,19 @@ import { useKeyboardDismissAutoSend } from "@/components/chat/use-keyboard-dismi
 import { cancelBailoutKey } from "@/lib/push-bailout-client";
 import { PENDING_REPLY_PREFIX } from "@/lib/friend-request-engine";
 import type { UserIdentity } from "@/components/settings/user-identity";
-import { AlertCircle, Blocks, Bookmark, Check, FileSignature, Trash2, User, ChevronLeft, ChevronRight, Clapperboard, Clock, Gift, Languages, Loader2, MessageCircle, MoreHorizontal, PhoneCall, X } from "lucide-react";
+import { AlertCircle, BarChart3, Blocks, Bookmark, Check, FileSignature, ListOrdered, Trash2, User, ChevronLeft, ChevronRight, Clapperboard, Clock, Gift, Languages, Loader2, MessageCircle, MoreHorizontal, PhoneCall, X } from "lucide-react";
+import {
+    createGroupChain,
+    createGroupPoll,
+    formatGroupChainForHistory,
+    formatGroupPollForHistory,
+} from "@/lib/group-activity";
+import {
+    CreateGroupChainModal,
+    CreateGroupPollModal,
+    type GroupActivityActorInfo,
+    type GroupActivityAvatarResolver,
+} from "@/components/shared/group-activity-ui";
 import { setDebugChatState, clearDebugChatState } from "@/lib/debug-store";
 import { recordBlackbox } from "@/lib/crash-blackbox";
 import { ChatStreamPreview, getChatStreamPreview, subscribeChatStreamPreview } from "./chat-stream-preview";
@@ -323,6 +335,8 @@ const CHAT_VISUAL_MEDIA_TYPES = new Set([
     "video",
     "quote",
     "media_file",
+    "group_chain",
+    "group_poll",
 ]);
 
 const WEIXIN_CLOUD_DELETE_TIMEOUT_MS = 15000;
@@ -372,6 +386,8 @@ const CHAT_MEDIA_BUBBLE_TYPES = new Set([
     "shop_product_share",
     "app_card",
     "media_file",
+    "group_chain",
+    "group_poll",
 ]);
 
 const STANDALONE_CARD_BUBBLE_STYLE = {
@@ -489,7 +505,7 @@ type PendingMessageJump = {
 };
 
 const TRANSIENT_MESSAGE_PREFIX = "ui-transient-";
-type RichModalKind = "photo" | "text_photo" | "red_packet" | "transfer" | "iou" | "location" | "transfer_target" | "voice_msg" | "gift" | "system_instruction";
+type RichModalKind = "photo" | "text_photo" | "red_packet" | "transfer" | "iou" | "location" | "transfer_target" | "voice_msg" | "gift" | "system_instruction" | "group_chain" | "group_poll";
 type ChatTextInputHandle = {
     appendText: (text: string, options?: { focus?: boolean }) => void;
     clear: () => void;
@@ -742,6 +758,10 @@ const ChatTextInputBar = memo(forwardRef<ChatTextInputHandle, {
         ] : []),
         { icon: <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="var(--c-text)" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><rect x="2" y="5" width="20" height="14" rx="2" /><line x1="2" y1="10" x2="22" y2="10" /></svg>, label: "红包", onClick: () => onOpenRichModal("red_packet") },
         { icon: <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="var(--c-text)" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="12" r="10" /><text x="12" y="16" textAnchor="middle" fontSize="12" fill="var(--c-text)" stroke="none">¥</text></svg>, label: "转账", onClick: () => onOpenRichModal(isGroup ? "transfer_target" : "transfer") },
+        ...(isGroup ? [
+            { icon: <ListOrdered size={22} strokeWidth={1.5} color="var(--c-text)" />, label: "群接龙", onClick: () => onOpenRichModal("group_chain") },
+            { icon: <BarChart3 size={22} strokeWidth={1.5} color="var(--c-text)" />, label: "群投票", onClick: () => onOpenRichModal("group_poll") },
+        ] : []),
         ...(!isGroup ? [{ icon: <FileSignature size={22} strokeWidth={1.5} color="var(--c-text)" />, label: "借条", onClick: () => onOpenRichModal("iou") }] : []),
         { icon: <Gift size={22} strokeWidth={1.5} color="var(--c-text)" />, label: "礼物", onClick: () => onOpenRichModal("gift") },
         { icon: <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="var(--c-text)" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><path d="M3 18v-6a9 9 0 0 1 18 0v6" /><path d="M21 19a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3zM3 19a2 2 0 0 0 2 2h1a2 2 0 0 0 2-2v-3a2 2 0 0 0-2-2H3z" /></svg>, label: "一起听", onClick: () => onOpenRichModal("listening" as any) },
@@ -2037,6 +2057,31 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, hasAct
         }
         return null;
     }, [activeUserRevision, session.createdByUserId, session.isGroup, session.ownerUserIds, session.participantIds]);
+
+    const groupActivityOwnerUserId = currentUserId || fallbackSessionOwnerRawId || null;
+    const groupActivityCurrentActor = useMemo<GroupActivityActorInfo>(() => ({
+        actorId: currentActorEntityId || (currentUserId ? makeRoomUserEntityId(currentUserId) : "user:self"),
+        actorName: userIdentity?.name || activeChatActor.identity?.name || "我",
+        actorAvatar: effectiveUserAvatar || undefined,
+        actorKind: "user",
+    }), [activeChatActor.identity?.name, currentActorEntityId, currentUserId, effectiveUserAvatar, userIdentity?.name]);
+
+    const resolveGroupActivityAvatar = useCallback<GroupActivityAvatarResolver>((actor) => {
+        if (actor.actorKind === "character") {
+            const matched = groupCharMap.get(actor.actorId);
+            const raw = resolveChatCharacterAvatar(matched) || actor.actorAvatar || "";
+            return raw ? resolveBubbleAvatarUrl(`chat-char:${matched?.id || actor.actorId}`, raw) : "";
+        }
+        if (actor.actorKind === "user") {
+            if (actor.actorId === groupActivityCurrentActor.actorId && effectiveUserAvatar) {
+                return resolveBubbleAvatarUrl(`chat-user:${currentUserId || "self"}`, effectiveUserAvatar);
+            }
+            const matchedUser = groupUserMap.get(actor.actorId) || groupUserMap.get(actor.actorId.replace(/^user:/i, ""));
+            const raw = matchedUser?.avatarUrl || actor.actorAvatar || "";
+            return raw ? resolveBubbleAvatarUrl(`chat-user:${matchedUser?.ownerUserId || actor.actorId}`, raw) : "";
+        }
+        return actor.actorAvatar || "";
+    }, [currentUserId, effectiveUserAvatar, groupActivityCurrentActor.actorId, groupCharMap, groupUserMap, resolveBubbleAvatarUrl]);
 
     const isSelfAuthoredMessage = useCallback((msg: ChatMessage): boolean => {
         if (msg.role !== "user") return false;
@@ -6125,8 +6170,8 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, hasAct
                                                 },
                                                 onContextMenu: (e: React.MouseEvent) => { e.preventDefault(); openMessageContextMenu(msg.id, { x: e.clientX, y: e.clientY }); },
                                             } : {})}
-                                            className={`chat-bubble-role-${isSelfMsg ? "user" : "assistant"} ${isMediaBubble ? "chat-bubble-media" : ""} ${isStandaloneHtmlPreview ? "chat-bubble-html-preview" : ""} ${renderMsg.mediaType === "music_share" ? "chat-bubble-music-share" : ""} ${renderMsg.mediaType === "gift" || renderMsg.mediaType === "image" || renderMsg.mediaType === "shop_product_share" || isStandaloneHtmlPreview ? "rounded-none" : "rounded-md"} break-words relative cursor-pointer select-none`}
-                                            style={isStandaloneHtmlPreview ? STANDALONE_CARD_BUBBLE_STYLE : undefined}
+                                            className={`chat-bubble-role-${isSelfMsg ? "user" : "assistant"} ${isMediaBubble ? "chat-bubble-media" : ""} ${isStandaloneHtmlPreview ? "chat-bubble-html-preview" : ""} ${renderMsg.mediaType === "music_share" ? "chat-bubble-music-share" : ""} ${renderMsg.mediaType === "gift" || renderMsg.mediaType === "image" || renderMsg.mediaType === "shop_product_share" || renderMsg.mediaType === "group_chain" || renderMsg.mediaType === "group_poll" || isStandaloneHtmlPreview ? "rounded-none" : "rounded-md"} break-words relative cursor-pointer select-none`}
+                                            style={isStandaloneHtmlPreview || renderMsg.mediaType === "group_chain" || renderMsg.mediaType === "group_poll" ? STANDALONE_CARD_BUBBLE_STYLE : undefined}
                                             data-ui={isSelfMsg ? "bubble-user" : "bubble-bot"}
                                             data-msg-id={msg.id}
                                             data-media-type={renderMsg.mediaType || "text"}
@@ -6165,6 +6210,11 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, hasAct
                                                 onMeetingInviteAction={handleMeetingInviteAction}
                                                 defaultTranslationExpanded={session.collapseBilingualTranslation !== false ? false : true}
                                                 isIMessage={isIMessage}
+                                                groupActivityOwnerUserId={groupActivityOwnerUserId}
+                                                groupActivityCurrentActor={groupActivityCurrentActor}
+                                                resolveGroupActivityAvatar={resolveGroupActivityAvatar}
+                                                groupActivityDisabled={Boolean(inspection) || (Boolean(session.isGroup) && (Boolean(session.isSpectator) || getGroupMuteRemainingMs(session, GROUP_SELF_KEY) > 0))}
+                                                onGroupActivityNotice={showChatToast}
                                             />
                                             {renderMsg.mediaData?.tapback && (
                                                 <IMessageTapbackBadge
@@ -6765,6 +6815,77 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, hasAct
                 <SystemInstructionModal
                     onSend={(text) => {
                         const sent = sendSystemInstruction(text);
+                        if (sent) setRichModal(null);
+                    }}
+                    onClose={() => setRichModal(null)}
+                />
+            )}
+            {richModal === "group_chain" && session.isGroup && (
+                <CreateGroupChainModal
+                    themeVariant="chat"
+                    onSubmit={(payload) => {
+                        if (!ensureGroupSpeakPermission()) return;
+                        if (isGenerating) {
+                            showChatToast("请先等待对方回复");
+                            return;
+                        }
+                        const record = createGroupChain({
+                            ownerUserId: groupActivityOwnerUserId,
+                            scopeKind: "chat_group",
+                            scopeId: session.id,
+                            title: payload.title,
+                            description: payload.description,
+                            exampleItem: payload.exampleItem,
+                            includeCreatorFirstEntry: payload.includeCreatorFirstEntry,
+                            creatorId: groupActivityCurrentActor.actorId,
+                            creatorName: groupActivityCurrentActor.actorName,
+                            creatorAvatar: groupActivityCurrentActor.actorAvatar,
+                            creatorKind: "user",
+                        });
+                        const sent = sendRichMessage(
+                            "group_chain",
+                            {
+                                groupActivityId: record.id,
+                                label: record.title,
+                                groupChain: record,
+                            },
+                            formatGroupChainForHistory(record),
+                        );
+                        if (sent) setRichModal(null);
+                    }}
+                    onClose={() => setRichModal(null)}
+                />
+            )}
+            {richModal === "group_poll" && session.isGroup && (
+                <CreateGroupPollModal
+                    themeVariant="chat"
+                    onSubmit={(payload) => {
+                        if (!ensureGroupSpeakPermission()) return;
+                        if (isGenerating) {
+                            showChatToast("请先等待对方回复");
+                            return;
+                        }
+                        const record = createGroupPoll({
+                            ownerUserId: groupActivityOwnerUserId,
+                            scopeKind: "chat_group",
+                            scopeId: session.id,
+                            title: payload.title,
+                            options: payload.options,
+                            multiSelect: payload.multiSelect,
+                            anonymous: payload.anonymous,
+                            deadlineAt: payload.deadlineAt,
+                            creatorId: groupActivityCurrentActor.actorId,
+                            creatorName: groupActivityCurrentActor.actorName,
+                        });
+                        const sent = sendRichMessage(
+                            "group_poll",
+                            {
+                                groupActivityId: record.id,
+                                label: record.title,
+                                groupPoll: record,
+                            },
+                            formatGroupPollForHistory(record),
+                        );
                         if (sent) setRichModal(null);
                     }}
                     onClose={() => setRichModal(null)}

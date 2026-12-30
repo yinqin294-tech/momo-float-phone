@@ -67,6 +67,7 @@ const PRIMARY_DATA_MODULES: DataModuleDefinition[] = [
           "chat-offline-mode:",
           "chat-theater-mode:",
           "chat_plugin_data_v1:",
+          "ai_phone_group_activities_v1:",
         ],
       },
       {

@@ -222,6 +222,10 @@ export type XhsFanGroupMessageV2 = {
   text: string;
   stickerName?: string;
   stickerUrl?: string;
+  activityKind?: "chain" | "poll";
+  activityId?: string;
+  groupChain?: import("./group-activity").GroupChainRecord;
+  groupPoll?: import("./group-activity").GroupPollRecord;
   recalled?: boolean;
   recalledAt?: string;
   recalledBy?: "user" | "other";

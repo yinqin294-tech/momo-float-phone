@@ -15,6 +15,7 @@ import { matchesActiveTags } from "./content-tag-utils";
 import { formatXiaohongshuShareForPrompt } from "./chat-share";
 import { formatShopProductShareForPrompt } from "./shop-chat-share";
 import { formatNovelShareForPrompt } from "./novel-chat-share";
+import { formatGroupChainForHistory, formatGroupPollForHistory } from "./group-activity";
 import { stripStateAndInnerForPrompt } from "./prompt-sanitizer";
 import { formatPromptTimestamp, getPromptTimestampOptionsForTimeContext, resolvePromptTimeAware, type PromptTimestampOptions } from "./prompt-time";
 import { formatCharacterRelationsForPrompt } from "./character-world-storage";
@@ -1381,6 +1382,14 @@ export function formatRichMediaForHistory(msg: ChatMessage, userName: string, ch
             return d?.novelShare
                 ? formatNovelShareForPrompt(d.novelShare)
                 : (msg.content || "[分享同人文/小说]");
+        case "group_chain":
+            return d?.groupChain
+                ? formatGroupChainForHistory(d.groupChain)
+                : (msg.content || "[群接龙]");
+        case "group_poll":
+            return d?.groupPoll
+                ? formatGroupPollForHistory(d.groupPoll)
+                : (msg.content || "[群投票]");
         case "accept_red_packet":
             if (isGroup && d?.claimer && d?.owner) return `[${d.claimer}领取了${d.owner}的红包]`;
             return "[领取红包]";

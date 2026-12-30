@@ -202,6 +202,8 @@ export type ChatMessage = {
         | "reading_discuss"
         | "system_instruction"
         | "group_admin_notice"
+        | "group_chain"
+        | "group_poll"
         | "media_file"
         | `plugin:${string}`; // 聊天插件自定义消息类型（由注册该 kind 的插件渲染气泡）
     origin?: "chat" | "reading_discuss" | "custom_app" | "custom_app_background" | "story_floating_phone";
@@ -384,6 +386,10 @@ export type ChatMessage = {
         rejectedDirection?: "user_blocked_char" | "char_blocked_user";
         /** 合法「已读不回」附带的静默状态栏/内心载体（无聊天气泡，不计入预览/未读数，不清除末尾用户消息「已读」态） */
         readOnlySilentStatus?: boolean;
+        /** 群接龙 / 群投票活动 ID 与最新快照 */
+        groupActivityId?: string;
+        groupChain?: import("./group-activity").GroupChainRecord;
+        groupPoll?: import("./group-activity").GroupPollRecord;
     };
     isTyping?: boolean; // temporary flag for UI rendering
     statusPanel?: string; // AI display-only status content from [状态栏] tags
@@ -717,6 +723,8 @@ const MEDIA_PREVIEW_MAP: Record<string, string> = {
     app_card: "[应用卡片]",
     tool_notice: "[执行动作]",
     system_instruction: "[系统指令]",
+    group_chain: "[群接龙]",
+    group_poll: "[群投票]",
     media_file: "[文件]",
 };
 
@@ -837,6 +845,14 @@ export function getChatMessagePreview(msg: ChatMessage): string {
             return `[同人分享] 《${snap.title}》${chSuffix}`;
         }
         return "[同人分享]";
+    }
+    if (msg.mediaType === "group_chain") {
+        const title = msg.mediaData?.groupChain?.title || msg.mediaData?.label;
+        return title ? `[群接龙] ${title}` : "[群接龙]";
+    }
+    if (msg.mediaType === "group_poll") {
+        const title = msg.mediaData?.groupPoll?.title || msg.mediaData?.label;
+        return title ? `[群投票] ${title}` : "[群投票]";
     }
 
     if (msg.mediaType) return MEDIA_PREVIEW_MAP[msg.mediaType] || `[${msg.mediaType}]`;
@@ -3260,6 +3276,38 @@ export function updateMessageMediaData(messageId: string, data: ChatMessage["med
         _messagesCache[idx] = { ..._messagesCache[idx], mediaData: data };
         dbPutMessage(_messagesCache[idx]);
     }
+}
+
+/** 同步群聊消息流中对应群接龙/群投票卡片的 mediaData 快照，确保备份与重进一致 */
+export function syncGroupActivityMessageSnapshot(
+    sessionId: string,
+    activityKind: "chain" | "poll",
+    record: import("./group-activity").GroupChainRecord | import("./group-activity").GroupPollRecord,
+): ChatMessage | null {
+    const targetMediaType = activityKind === "chain" ? "group_chain" : "group_poll";
+    for (let i = _messagesCache.length - 1; i >= 0; i -= 1) {
+        const msg = _messagesCache[i];
+        if (msg.sessionId !== sessionId || msg.mediaType !== targetMediaType) continue;
+        const msgActId = msg.mediaData?.groupActivityId
+            || (activityKind === "chain" ? msg.mediaData?.groupChain?.id : msg.mediaData?.groupPoll?.id);
+        if (msgActId !== record.id) continue;
+        const nextMediaData: ChatMessage["mediaData"] = {
+            ...msg.mediaData,
+            groupActivityId: record.id,
+            label: record.title,
+            ...(activityKind === "chain"
+                ? { groupChain: record as import("./group-activity").GroupChainRecord }
+                : { groupPoll: record as import("./group-activity").GroupPollRecord }),
+        };
+        const updated: ChatMessage = { ...msg, mediaData: nextMediaData };
+        _messagesCache[i] = updated;
+        dbPutMessage(updated);
+        if (typeof window !== "undefined") {
+            window.dispatchEvent(new CustomEvent("chat-messages-updated", { detail: { sessionId } }));
+        }
+        return updated;
+    }
+    return null;
 }
 
 export function updateMessageMediaUrl(messageId: string, mediaUrl: string) {

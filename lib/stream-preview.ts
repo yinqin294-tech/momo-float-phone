@@ -6,6 +6,7 @@
 
 import { stripTextToolDirectives } from "./text-tool-protocol";
 import { stripCoverActionPreview } from "./chat-moments-cover-intent";
+import { stripGroupActivityProtocols } from "./group-activity";
 
 const TOOL_DIRECTIVE_START_RE = /\[[^\]\r\n]*?(?:执行动作|获取指令|获取工具|工具调用)\s*[:：]/;
 const MEDIA_DIRECTIVE_RE = /\[(?:代付请求|音乐分享|语音条|表情包|照片|红包|转账|位置|名片|音乐|礼物)\s*[:：][^\]\r\n]*\]/g;
@@ -74,6 +75,7 @@ export function cleanStreamText(raw: string, options?: { stripXmlTags?: readonly
     text = text.replace(/\[(?:发朋友圈|发微博|发帖|静默|骰子|领取红包|拒收红包|接受转账|领取转账|拒收转账|接受代付|拒绝代付)[^\]\r\n]*\]/g, "");
     text = text.replace(/[\[【]\s*(?:生活状态|生活约定|日历备忘|日程备忘|约定备忘)\s*[：:][^\]】\r\n]*[\]】]/g, "");
     text = text.replace(/[\[【]\s*(?:生活状态|生活约定|日历备忘|日程备忘|约定备忘)\s*[：:][^\]】\r\n]*$/g, "");
+    text = stripGroupActivityProtocols(text);
     text = text.replace(/\[[^\]\r\n]{0,32}拍了拍[^\]\r\n]*\]/g, "");
     // 行内状态值支持中文字段名，同时保留群聊的 [角色名]: 前缀。
     text = text.replace(/\[[^\]\r\n：:]{1,24}\s*[:：]\s*-?\d+(?:\.\d+)?\s*\]/g, "");

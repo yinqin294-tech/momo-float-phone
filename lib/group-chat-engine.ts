@@ -95,6 +95,10 @@ import type { DebugPromptSnapshot } from "./debug-store";
 import { throwIfAborted } from "./abort-utils";
 import { buildCharacterTimeContext, buildGroupTimeContext } from "./character-time";
 import { getPromptTimestampOptionsForTimeContext } from "./prompt-time";
+import {
+    buildGroupActivityPromptContext,
+    resolveGroupActivityProtocolInstruction,
+} from "./group-activity";
 
 function stripGroupFinancialActionsForMetadataRepair(text: string): string {
     return stripStateAndInnerForPrompt(text)
@@ -734,6 +738,21 @@ async function buildGroupChatPromptMessages(
                 role: "system",
                 content: `${buildCalendarReminderPromptRule(now)}\n- 群聊中由提出或敲定该约定的角色在自己发言末尾附带上述标记即可，系统会自动同步记到参与成员与用户的日历备忘录里。`,
             });
+        }
+        const groupActivityOwnerUserId = targetRawUid || sessionOwnerUserId || null;
+        const groupActivityContext = buildGroupActivityPromptContext(
+            groupActivityOwnerUserId,
+            "chat_group",
+            session.id,
+        );
+        if (groupActivityContext.hasActive) {
+            const protocol = resolveGroupActivityProtocolInstruction(preset);
+            if (protocol.enabled) {
+                llmMessages.push({
+                    role: "system",
+                    content: `${protocol.ruleText}\n\n${groupActivityContext.contextText}`,
+                });
+            }
         }
     }
 

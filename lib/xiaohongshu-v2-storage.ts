@@ -1953,6 +1953,10 @@ export function appendFanGroupMessagesV2(
     text: string;
     stickerName?: string;
     stickerUrl?: string;
+    activityKind?: "chain" | "poll";
+    activityId?: string;
+    groupChain?: import("./group-activity").GroupChainRecord;
+    groupPoll?: import("./group-activity").GroupPollRecord;
     recalled?: boolean;
     recalledBy?: "user" | "other";
   }>,
@@ -1970,6 +1974,10 @@ export function appendFanGroupMessagesV2(
       text: cleanMultiline(item.text, 600),
       ...(item.stickerName ? { stickerName: cleanText(item.stickerName, 40) } : {}),
       ...(item.stickerUrl ? { stickerUrl: cleanText(item.stickerUrl, 1200) } : {}),
+      ...(item.activityKind ? { activityKind: item.activityKind } : {}),
+      ...(item.activityId ? { activityId: cleanText(item.activityId, 80) } : {}),
+      ...(item.groupChain ? { groupChain: item.groupChain } : {}),
+      ...(item.groupPoll ? { groupPoll: item.groupPoll } : {}),
       ...(item.recalled ? { recalled: true, recalledAt: createdAt, recalledBy: item.recalledBy || "other" } : {}),
       createdAt,
     };
@@ -1989,6 +1997,43 @@ export function appendFanGroupMessagesV2(
     fanGroups: [nextGroup, ...social.fanGroups.filter(g => g.id !== groupId)],
   });
   return { group: nextGroup, added };
+}
+
+/** 同步更新粉丝群消息流中对应群接龙/群投票卡片快照 */
+export function syncFanGroupActivitySnapshotV2(
+  ownerUserId: string,
+  groupId: string,
+  activityKind: "chain" | "poll",
+  record: import("./group-activity").GroupChainRecord | import("./group-activity").GroupPollRecord,
+): XhsFanGroupV2 | null {
+  const social = loadXhsSocialBucket(ownerUserId);
+  const group = social.fanGroups.find(g => g.id === groupId);
+  if (!group) return null;
+  let matched = false;
+  const nextMessages = group.messages.map((msg) => {
+    if (msg.activityKind !== activityKind) return msg;
+    const msgActId = msg.activityId || (activityKind === "chain" ? msg.groupChain?.id : msg.groupPoll?.id);
+    if (msgActId !== record.id) return msg;
+    matched = true;
+    return {
+      ...msg,
+      activityId: record.id,
+      ...(activityKind === "chain"
+        ? { groupChain: record as import("./group-activity").GroupChainRecord }
+        : { groupPoll: record as import("./group-activity").GroupPollRecord }),
+    };
+  });
+  if (!matched) return group;
+  const nextGroup: XhsFanGroupV2 = {
+    ...group,
+    messages: nextMessages,
+    updatedAt: new Date().toISOString(),
+  };
+  saveXhsSocialBucket(ownerUserId, {
+    ...social,
+    fanGroups: social.fanGroups.map(g => (g.id === groupId ? nextGroup : g)),
+  });
+  return nextGroup;
 }
 
 export function recallFanGroupMessageV2(
