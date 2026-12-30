@@ -414,7 +414,7 @@ export function XhsEconomyWalletModal({
                 disabled={effectiveRechargeCny <= 0}
               >
                 <Coins size={15} />
-                确认支付 ¥{effectiveRechargeCny}，充值 {(effectiveRechargeCny * XHS_COINS_PER_CNY).toLocaleString()} 薯币
+                <span>确认支付 ¥{effectiveRechargeCny}，充值 {(effectiveRechargeCny * XHS_COINS_PER_CNY).toLocaleString()} 薯币</span>
               </button>
             </div>
           ) : null}
@@ -498,7 +498,7 @@ export function XhsEconomyWalletModal({
                 disabled={withdrawableCny < 1}
               >
                 <ArrowDownToLine size={15} />
-                立即提现{withdrawCnyInput.trim() ? ` ¥${withdrawCnyInput.trim()}` : withdrawableCny > 0 ? ` ¥${withdrawableCny}` : ""}
+                <span>立即提现{withdrawCnyInput.trim() ? ` ¥${withdrawCnyInput.trim()}` : withdrawableCny > 0 ? ` ¥${withdrawableCny}` : ""}</span>
               </button>
             </div>
           ) : null}

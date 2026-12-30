@@ -13,6 +13,7 @@ import {
   switchActiveXhsUserAccount,
 } from "@/lib/xiaohongshu-v2-storage";
 import { XHS_V2_DEFAULT_AVATARS, type XhsAccountProfile } from "@/lib/xiaohongshu-v2-types";
+import { XhsGenderIcon, resolveXhsGenderKind } from "./xhs-gender-badge";
 
 type XhsAccountSwitcherModalProps = {
   ownerUserId: string;
@@ -246,8 +247,22 @@ export function XhsAccountSwitcherModal({
               </em>
               <div className="xhs-profile-edit-row-2">
                 <div className="xhs-profile-edit-gender">
-                  <button type="button" className={gender === "♀" ? "is-active" : ""} onClick={() => setGender("♀")}>♀</button>
-                  <button type="button" className={gender === "♂" ? "is-active" : ""} onClick={() => setGender("♂")}>♂</button>
+                  <button
+                    type="button"
+                    className={`is-female ${resolveXhsGenderKind(gender) === "female" ? "is-active" : ""}`}
+                    onClick={() => setGender("♀")}
+                    aria-label="女"
+                  >
+                    <XhsGenderIcon gender="female" size={15} />
+                  </button>
+                  <button
+                    type="button"
+                    className={`is-male ${resolveXhsGenderKind(gender) === "male" ? "is-active" : ""}`}
+                    onClick={() => setGender("♂")}
+                    aria-label="男"
+                  >
+                    <XhsGenderIcon gender="male" size={15} />
+                  </button>
                 </div>
                 <input
                   className="xhs-profile-edit-pill"

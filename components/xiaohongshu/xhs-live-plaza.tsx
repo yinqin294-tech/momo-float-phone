@@ -228,7 +228,7 @@ export function XhsLivePlaza({
               disabled={refreshing}
             >
               {refreshing ? <Loader2 size={14} className="cp-spin" /> : <Sparkles size={14} />}
-              刷一批在线直播间
+              <span>刷一批在线直播间</span>
             </button>
             <button
               type="button"

@@ -87,8 +87,11 @@ import {
 } from "@/lib/xiaohongshu-v2-engine";
 import {
   XHS_V2_UPDATED_EVENT,
+  cleanupDuplicateCharacterCloneNpcs,
+  findMatchingCharacterForXhsActor,
   findXhsAccountForActor,
   getActiveXhsUserAccount,
+  getCharacterXhsRosterEntry,
   getOrCreateDmThreadV2,
   isCommentBlockedBySet,
   isNoteBlockedBySet,
@@ -131,6 +134,7 @@ import { XhsSocialGraphModal } from "./xhs-social-graph-modal";
 import { XhsEconomyWalletModal } from "./xhs-economy-wallet-modal";
 import { XhsLivePlaza } from "./xhs-live-plaza";
 import { XhsLiveRoomView } from "./xhs-live-room-view";
+import { XhsGenderIcon, XhsGenderPill, resolveXhsGenderKind } from "./xhs-gender-badge";
 import {
   DEFAULT_XIAOHONGSHU_SETTINGS,
   type ParsedXiaohongshuCharacterActivity,
@@ -395,18 +399,6 @@ function XiaohongshuOverviewGlyph({ type }: { type: "heart" | "user" | "chat" | 
       <circle cx="15.2" cy="11.45" r="1.18" fill="white" />
     </svg>
   );
-}
-
-function getGenderClassName(value: string): string {
-  const normalized = value.trim().toLowerCase();
-  if (!normalized) return "xhs-profile-gender xhs-profile-gender--female";
-  if (normalized.includes("女") || normalized.includes("♀") || normalized.includes("female")) {
-    return "xhs-profile-gender xhs-profile-gender--female";
-  }
-  if (normalized.includes("男") || normalized.includes("♂") || normalized.includes("male")) {
-    return "xhs-profile-gender xhs-profile-gender--male";
-  }
-  return "xhs-profile-gender";
 }
 
 function isCharacterXiaohongshuAuthor(authorName: string, character: Character, displayName: string): boolean {
@@ -1164,7 +1156,7 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
     setSearchPageOpen(true);
   }
 
-  /** 任意站内角色/NPC 点击头像/昵称必达完整个人主页（NPC 首次懒加载生成并持久化，二次秒开） */
+  /** 任意站内角色/NPC 点击头像/昵称必达完整个人主页（命中真实角色优先走角色档案，绝不生成同名 NPC 克隆号） */
   async function openAnyActorProfile(params: {
     accountId?: string;
     authorType?: "user" | "character" | "npc";
@@ -1177,33 +1169,53 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
       setViewingAccountId(activeUserAccount.id);
       return;
     }
+
+    // 1. 优先精确查找已有账号（保留未掉马隐藏马甲原样直达，绝不剧透）
     const existing = findXhsAccountForActor(ownerUserId, params, accountsBucket);
-    if (existing && existing.generationState === "generated") {
-      setViewingAccountId(existing.id);
-      return;
-    }
     if (existing && (existing.kind === "user_main" || existing.kind === "user_alt")) {
       setViewingAccountId(existing.id);
       return;
     }
-    if (params.authorType === "character" && params.authorId) {
-      const charObj = characters.find(c => c.id === params.authorId);
-      if (charObj) {
-        setLoadingNpcProfileName(charObj.name);
-        try {
-          const result = await generateCharacterXhsProfileOnDemand({ characterId: charObj.id, ownerUserId });
-          syncV2BucketsFromStorage(ownerUserId);
-          if (result.publicAccount) setViewingAccountId(result.publicAccount.id);
-          else onNotice?.(`${charObj.name}暂未公开小红书大号`);
-        } catch (err) {
-          handleGenerationError(err, "加载角色主页失败");
-        } finally {
-          setLoadingNpcProfileName(null);
-        }
-        return;
-      }
+    if (existing && existing.generationState === "generated") {
+      setViewingAccountId(existing.id);
+      return;
     }
 
+    // 2. 防复发拦截：检索是否命中现有角色真名或已公开角色账号（无论入口是否误标为 npc）
+    const matchedChar = findMatchingCharacterForXhsActor(
+      ownerUserId,
+      params,
+      accountsBucket,
+      characters,
+    );
+    if (matchedChar) {
+      const roster = getCharacterXhsRosterEntry(ownerUserId, matchedChar.character.id, accountsBucket);
+      if (roster.publicAccount) {
+        setViewingAccountId(roster.publicAccount.id);
+        return;
+      }
+      if (roster.generated) {
+        onNotice?.(`${matchedChar.character.name}暂未公开小红书大号，也许正以其他身份冲浪`);
+        return;
+      }
+      setLoadingNpcProfileName(matchedChar.character.name);
+      try {
+        const result = await generateCharacterXhsProfileOnDemand({
+          characterId: matchedChar.character.id,
+          ownerUserId,
+        });
+        syncV2BucketsFromStorage(ownerUserId);
+        if (result.publicAccount) setViewingAccountId(result.publicAccount.id);
+        else onNotice?.(`${matchedChar.character.name}暂未公开小红书大号`);
+      } catch (err) {
+        handleGenerationError(err, "加载角色主页失败");
+      } finally {
+        setLoadingNpcProfileName(null);
+      }
+      return;
+    }
+
+    // 3. 普通路人 NPC 懒加载主页
     setLoadingNpcProfileName(params.authorName);
     try {
       const generated = await ensureNpcAccountProfileOnDemand({
@@ -3731,7 +3743,7 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
                 </div>
                 <div className="cp-xhs-profile-bio">
                   <p>{state.profile.signature}</p>
-                  <em className={getGenderClassName(state.profile.gender)}>{state.profile.gender || "♀"}</em>
+                  <XhsGenderPill gender={state.profile.gender || "♀"} />
                 </div>
                 <div className="cp-xhs-profile-actions">
                   <div className="cp-xhs-profile-stats">
@@ -4149,6 +4161,36 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
                           }}
                         />
                       </div>
+                      <button
+                        type="button"
+                        className="xhs-v2-ghost-btn"
+                        style={{ marginTop: 8 }}
+                        onClick={() => {
+                          const res = cleanupDuplicateCharacterCloneNpcs(ownerUserId);
+                          syncV2BucketsFromStorage(ownerUserId);
+                          if (!res.changed) {
+                            onNotice?.("扫描完成，未发现同名角色重复克隆 NPC");
+                            return;
+                          }
+                          const parts: string[] = [];
+                          if (res.removedAccountCount > 0) {
+                            parts.push(`清理 ${res.removedAccountCount} 个重复克隆 NPC`);
+                          }
+                          if (res.mergedFollowCount > 0) {
+                            parts.push(`合并关注/粉丝 ${res.mergedFollowCount} 条`);
+                          }
+                          if (res.removedNoteCount > 0) {
+                            parts.push(`清理遗留笔记 ${res.removedNoteCount} 篇`);
+                          }
+                          if (res.removedFanGroupCount > 0) {
+                            parts.push(`清理不合门槛粉丝群 ${res.removedFanGroupCount} 个`);
+                          }
+                          onNotice?.(`清理完成：${parts.join("，")}`);
+                        }}
+                      >
+                        <RotateCw size={14} />
+                        扫描并清理重复克隆 NPC
+                      </button>
                     </div>
                   ) : null}
                 </div>
@@ -4259,19 +4301,19 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
                   <div className="xhs-profile-edit-gender">
                     <button
                       type="button"
-                      className={/女|♀|female/i.test(profileDraft.gender ?? "") ? "is-active" : ""}
+                      className={`is-female ${resolveXhsGenderKind(profileDraft.gender) === "female" ? "is-active" : ""}`}
                       onClick={() => setProfileDraft(prev => ({ ...prev, gender: "♀" }))}
                       aria-label="女"
                     >
-                      ♀
+                      <XhsGenderIcon gender="female" size={15} />
                     </button>
                     <button
                       type="button"
-                      className={/男|♂|male/i.test(profileDraft.gender ?? "") ? "is-active" : ""}
+                      className={`is-male ${resolveXhsGenderKind(profileDraft.gender) === "male" ? "is-active" : ""}`}
                       onClick={() => setProfileDraft(prev => ({ ...prev, gender: "♂" }))}
                       aria-label="男"
                     >
-                      ♂
+                      <XhsGenderIcon gender="male" size={15} />
                     </button>
                   </div>
                 </div>
@@ -4486,10 +4528,11 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
           imageMap={imageMap}
           chatUserAvatarUrl={userIdentity?.avatarUrl}
           onOpenAccountProfile={(acc) => setViewingAccountId(acc.id)}
-          onOpenNpcByName={(name, accountId) => {
+          onOpenNpcByName={(name, accountId, authorType, authorId) => {
             void openAnyActorProfile({
               accountId,
-              authorType: "npc",
+              authorType: authorType ?? "npc",
+              authorId,
               authorName: name,
             });
           }}

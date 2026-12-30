@@ -1617,7 +1617,7 @@ export function XhsLiveRoomView({
           >
             <header className="xhs-live-sheet-head">
               <div>
-                <strong><Trophy size={15} style={{ display: "inline", verticalAlign: "-2px", marginRight: 5 }} />实时贡献榜</strong>
+                <strong><Trophy size={15} />实时贡献榜</strong>
                 <span>共 {room.contributors.length} 位打赏观众</span>
               </div>
               <button type="button" className="xhs-sheet-close-btn" onClick={() => setRankSheetOpen(false)}>
@@ -1674,7 +1674,7 @@ export function XhsLiveRoomView({
           >
             <header className="xhs-live-sheet-head">
               <div>
-                <strong><Swords size={15} style={{ display: "inline", verticalAlign: "-2px", marginRight: 5 }} />开启 60 秒连麦 PK</strong>
+                <strong><Swords size={15} />开启 60 秒连麦 PK</strong>
                 <span>双向实时血条 · 末段大哥偷塔反杀 · 败方惩罚整活</span>
               </div>
               <button type="button" className="xhs-sheet-close-btn" onClick={() => setPkModalOpen(false)}>
@@ -1688,7 +1688,8 @@ export function XhsLiveRoomView({
                 className="xhs-v2-primary-btn"
                 onClick={() => handleStartPk()}
               >
-                <Swords size={15} /> 随机匹配在线主播 PK
+                <Swords size={15} />
+                <span>随机匹配在线主播 PK</span>
               </button>
 
               {characters.length > 0 ? (
@@ -1727,7 +1728,7 @@ export function XhsLiveRoomView({
           >
             <header className="xhs-live-sheet-head">
               <div>
-                <strong><Mic size={15} style={{ display: "inline", verticalAlign: "-2px", marginRight: 5 }} />抽观众 / 嘉宾上麦</strong>
+                <strong><Mic size={15} />抽观众 / 嘉宾上麦</strong>
                 <span>可能抽中搞笑真爱粉、嘴毒黑粉，或披着马甲潜伏的角色</span>
               </div>
               <button type="button" className="xhs-sheet-close-btn" onClick={() => setMicModalOpen(false)}>
@@ -1743,7 +1744,7 @@ export function XhsLiveRoomView({
                 disabled={micLoading}
               >
                 {micLoading ? <Loader2 size={15} className="cp-spin" /> : <Users size={15} />}
-                {micLoading ? "正在接通语音连麦..." : "随机抽取一名幸运观众上麦"}
+                <span>{micLoading ? "正在接通语音连麦..." : "随机抽取一名幸运观众上麦"}</span>
               </button>
 
               {characters.length > 0 ? (

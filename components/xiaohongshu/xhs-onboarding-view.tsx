@@ -12,6 +12,7 @@ import {
   registerXhsMainAccount,
 } from "@/lib/xiaohongshu-v2-storage";
 import { XHS_V2_DEFAULT_AVATARS, type XhsAccountProfile } from "@/lib/xiaohongshu-v2-types";
+import { XhsGenderIcon, resolveXhsGenderKind } from "./xhs-gender-badge";
 
 type XhsOnboardingViewProps = {
   ownerUserId: string;
@@ -163,7 +164,14 @@ export function XhsOnboardingView({
               </div>
               <div className="xhs-onboarding-preview-meta">
                 <strong>{chatDraft.nickname}</strong>
-                <span>{chatDraft.gender} · IP {chatDraft.ipLocation}</span>
+                <span className="xhs-onboarding-preview-sub">
+                  <XhsGenderIcon
+                    gender={chatDraft.gender}
+                    size={12}
+                    className={resolveXhsGenderKind(chatDraft.gender) === "male" ? "is-male" : "is-female"}
+                  />
+                  <span>· IP {chatDraft.ipLocation}</span>
+                </span>
                 <p>{chatDraft.bio}</p>
               </div>
             </div>
@@ -243,17 +251,19 @@ export function XhsOnboardingView({
                 <div className="xhs-profile-edit-gender">
                   <button
                     type="button"
-                    className={gender === "♀" ? "is-active" : ""}
+                    className={`is-female ${resolveXhsGenderKind(gender) === "female" ? "is-active" : ""}`}
                     onClick={() => setGender("♀")}
+                    aria-label="女"
                   >
-                    ♀
+                    <XhsGenderIcon gender="female" size={15} />
                   </button>
                   <button
                     type="button"
-                    className={gender === "♂" ? "is-active" : ""}
+                    className={`is-male ${resolveXhsGenderKind(gender) === "male" ? "is-active" : ""}`}
                     onClick={() => setGender("♂")}
+                    aria-label="男"
                   >
-                    ♂
+                    <XhsGenderIcon gender="male" size={15} />
                   </button>
                 </div>
               </div>

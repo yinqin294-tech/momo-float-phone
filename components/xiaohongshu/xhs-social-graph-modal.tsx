@@ -4,6 +4,7 @@ import { useMemo, useState } from "react";
 import { ShieldBan, UserCheck } from "lucide-react";
 import type { Character } from "@/lib/character-types";
 import {
+  findMatchingCharacterForXhsActor,
   listBlockedXhsAccounts,
   resolveXhsAccountAvatar,
   resolveXhsActorAvatar,
@@ -20,7 +21,7 @@ type XhsSocialGraphModalProps = {
   imageMap?: Record<string, string>;
   chatUserAvatarUrl?: string;
   onOpenAccountProfile: (account: XhsAccountProfile) => void;
-  onOpenNpcByName: (name: string, accountId?: string) => void;
+  onOpenNpcByName: (name: string, accountId?: string, authorType?: "character" | "npc", authorId?: string) => void;
   onDataChanged: () => void;
   onClose: () => void;
   onNotice?: (message: string) => void;
@@ -58,9 +59,30 @@ export function XhsSocialGraphModal({
   );
 
   function resolveAndOpen(entry: { type: string; id: string; name: string }) {
+    // 优先检索是否命中真实角色（防止点击未建档或改了网名的角色掉进 NPC 懒加载克隆）
+    const matchedChar = findMatchingCharacterForXhsActor(
+      ownerUserId,
+      {
+        accountId: accountsBucket.accounts[entry.id] ? entry.id : undefined,
+        authorType: entry.type === "character" ? "character" : "npc",
+        authorId: entry.id,
+        authorName: entry.name,
+      },
+      accountsBucket,
+      characters,
+    );
+    if (matchedChar) {
+      onClose();
+      if (matchedChar.publicAccount) {
+        onOpenAccountProfile(matchedChar.publicAccount);
+      } else {
+        onOpenNpcByName(matchedChar.character.name, undefined, "character", matchedChar.character.id);
+      }
+      return;
+    }
+
     const direct =
       accountsBucket.accounts[entry.id]
-      ?? (entry.type === "character" ? accountsBucket.accounts[`char_${entry.id}_main`] : undefined)
       ?? Object.values(accountsBucket.accounts).find(a => a.nickname === entry.name);
     if (direct) {
       onClose();
@@ -68,7 +90,7 @@ export function XhsSocialGraphModal({
       return;
     }
     onClose();
-    onOpenNpcByName(entry.name, entry.id);
+    onOpenNpcByName(entry.name, entry.id, entry.type === "character" ? "character" : "npc", entry.id);
   }
 
   const activeList = tab === "following" ? following : tab === "followers" ? followers : mutual;

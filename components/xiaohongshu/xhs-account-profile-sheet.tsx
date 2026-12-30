@@ -31,6 +31,7 @@ import {
   unblockXhsAccount,
 } from "@/lib/xiaohongshu-v2-storage";
 import type { XhsAccountProfile, XhsNoteV2 } from "@/lib/xiaohongshu-v2-types";
+import { XhsGenderPill } from "./xhs-gender-badge";
 
 type XhsAccountProfileSheetProps = {
   ownerUserId: string;
@@ -154,8 +155,6 @@ export function XhsAccountProfileSheet({
     }
   }
 
-  const genderSymbol = /男|♂|male/i.test(account.gender || "") ? "♂" : "♀";
-
   return (
     <section
       className="xhs-fullscreen-profile"
@@ -275,9 +274,7 @@ export function XhsAccountProfileSheet({
           <div className="xhs-fsp-bio">
             <p>{account.bio || "还没有填写简介"}</p>
             <div className="xhs-fsp-chips-row">
-              <em className={`xhs-gender-pill ${genderSymbol === "♂" ? "is-male" : "is-female"}`}>
-                {genderSymbol}
-              </em>
+              <XhsGenderPill gender={account.gender} />
               {account.tags.slice(0, 4).map(tag => (
                 <span key={tag} className="xhs-fsp-tag-pill">#{tag}</span>
               ))}

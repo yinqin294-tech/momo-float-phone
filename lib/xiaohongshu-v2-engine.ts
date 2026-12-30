@@ -62,9 +62,11 @@ import {
   appendNotesToXhsHotTrend,
   collectAllXhsAccountDisplayNames,
   computeXhsWorldviewHash,
+  findMatchingCharacterForXhsActor,
   findXhsAccountForActor,
   generateUniqueXhsId,
   getActiveXhsUserAccount,
+  getCharacterXhsRosterEntry,
   isXhsAccountHiddenMask,
   loadXhsAccountsBucket,
   loadXhsContentBucket,
@@ -1257,6 +1259,29 @@ export async function ensureNpcAccountProfileOnDemand(params: {
   const ownerUserId = params.ownerUserId || resolveCurrentXhsOwnerUserId();
   const cleanNick = cleanText(params.nickname, 40) || "小红薯网友";
   const accountsBucket = loadXhsAccountsBucket(ownerUserId);
+
+  // 防复发铁闸：若命中现有角色真名或已公开/已掉马角色账号，绝不生成同名 npc_ 克隆号！
+  const matchedChar = findMatchingCharacterForXhsActor(
+    ownerUserId,
+    { accountId: params.hintAccountId, authorName: cleanNick },
+    accountsBucket,
+  );
+  if (matchedChar) {
+    const roster = getCharacterXhsRosterEntry(ownerUserId, matchedChar.character.id, accountsBucket);
+    if (roster.publicAccount) {
+      return roster.publicAccount;
+    }
+    if (!roster.generated) {
+      const charResult = await generateCharacterXhsProfileOnDemand({
+        characterId: matchedChar.character.id,
+        ownerUserId,
+      });
+      if (charResult.publicAccount) {
+        return charResult.publicAccount;
+      }
+    }
+    throw new ChatEngineError(`${matchedChar.character.name}暂未公开小红书大号，也许正以其他身份冲浪。`);
+  }
 
   const existing = findXhsAccountForActor(
     ownerUserId,

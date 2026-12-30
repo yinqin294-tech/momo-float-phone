@@ -516,9 +516,10 @@ export function saveXhsCoreBucket(ownerUserId: string, bucket: XhsCoreBucket): X
   return next;
 }
 
-export function loadXhsAccountsBucket(ownerUserId = resolveCurrentXhsOwnerUserId()): XhsAccountsBucket {
-  if (typeof window === "undefined") return createDefaultXhsAccountsBucket();
-  ensureXhsV2InitializedForOwner(ownerUserId);
+const autoDedupedXhsOwners = new Set<string>();
+const dedupingXhsOwners = new Set<string>();
+
+function readXhsAccountsBucketRaw(ownerUserId: string): XhsAccountsBucket {
   try {
     const raw = kvGet(bucketKey(ownerUserId, "accounts"));
     if (!raw) return createDefaultXhsAccountsBucket();
@@ -539,6 +540,23 @@ export function loadXhsAccountsBucket(ownerUserId = resolveCurrentXhsOwnerUserId
   } catch {
     return createDefaultXhsAccountsBucket();
   }
+}
+
+export function loadXhsAccountsBucket(ownerUserId = resolveCurrentXhsOwnerUserId()): XhsAccountsBucket {
+  if (typeof window === "undefined") return createDefaultXhsAccountsBucket();
+  ensureXhsV2InitializedForOwner(ownerUserId);
+  const bucket = readXhsAccountsBucketRaw(ownerUserId);
+  if (!autoDedupedXhsOwners.has(ownerUserId) && !dedupingXhsOwners.has(ownerUserId)) {
+    autoDedupedXhsOwners.add(ownerUserId);
+    const cleaned = cleanupDuplicateCharacterCloneNpcs(ownerUserId, {
+      accountsBucket: bucket,
+      silent: true,
+    });
+    if (cleaned.accountsBucket) {
+      return cleaned.accountsBucket;
+    }
+  }
+  return bucket;
 }
 
 export function saveXhsAccountsBucket(ownerUserId: string, bucket: XhsAccountsBucket): XhsAccountsBucket {
@@ -1526,6 +1544,406 @@ export function unblockXhsAccount(ownerUserId: string, accountId: string): { ok:
   return { ok: true };
 }
 
+// ── 同名角色重复克隆 NPC 检测、无损去重迁移与防复发拦截 ──────────────────────
+
+function normalizeXhsMatchName(raw: unknown): string {
+  return String(raw ?? "").trim().toLowerCase();
+}
+
+export type XhsCloneCleanupResult = {
+  removedAccountCount: number;
+  removedAccountNames: string[];
+  mergedFollowCount: number;
+  removedNoteCount: number;
+  removedFanGroupCount: number;
+  updatedDmCount: number;
+  changed: boolean;
+  accountsBucket?: XhsAccountsBucket;
+};
+
+/**
+ * 检索指定 actor（点击头像/昵称/关注/通知/旧笔记）是否命中现有真实角色（真名或已公开/已掉马角色账号）：
+ * - 严格忽略未掉马的隐藏马甲（character_alt / hidden_mask_only），绝不造成剧透或误伤！
+ */
+export function findMatchingCharacterForXhsActor(
+  ownerUserId: string,
+  params: {
+    accountId?: string;
+    authorType?: "user" | "character" | "npc";
+    authorId?: string;
+    authorName?: string;
+  },
+  accountsBucket = loadXhsAccountsBucket(ownerUserId),
+  charactersList = loadCharacters(),
+): {
+  character: ReturnType<typeof loadCharacters>[number];
+  publicAccount: XhsAccountProfile | null;
+} | null {
+  if (!Array.isArray(charactersList) || charactersList.length === 0) return null;
+
+  // 若精确 accountId 已命中一个未掉马的隐藏马甲，绝不重定向回角色大号（防剧透）
+  if (params.accountId) {
+    const directAcc = accountsBucket.accounts[params.accountId];
+    if (directAcc && isXhsAccountHiddenMask(directAcc)) {
+      return null;
+    }
+    if (directAcc?.linkedCharacterId) {
+      const linked = charactersList.find(c => c.id === directAcc.linkedCharacterId);
+      if (linked) {
+        const roster = getCharacterXhsRosterEntry(ownerUserId, linked.id, accountsBucket);
+        return { character: linked, publicAccount: roster.publicAccount };
+      }
+    }
+    const charIdFromMain = /^char_(.+)_main$/.exec(params.accountId)?.[1];
+    if (charIdFromMain) {
+      const linked = charactersList.find(c => c.id === charIdFromMain);
+      if (linked) {
+        const roster = getCharacterXhsRosterEntry(ownerUserId, linked.id, accountsBucket);
+        return { character: linked, publicAccount: roster.publicAccount };
+      }
+    }
+  }
+
+  if (params.authorId) {
+    const byId = charactersList.find(c => c.id === params.authorId);
+    if (byId) {
+      const roster = getCharacterXhsRosterEntry(ownerUserId, byId.id, accountsBucket);
+      return { character: byId, publicAccount: roster.publicAccount };
+    }
+  }
+
+  const cleanNameKey = normalizeXhsMatchName(params.authorName);
+  if (!cleanNameKey) return null;
+
+  // 若该昵称恰好命中已存在的未掉马隐藏马甲，保持马甲身份不剧透
+  const hiddenMaskByName = Object.values(accountsBucket.accounts).find(
+    acc => isXhsAccountHiddenMask(acc) && normalizeXhsMatchName(acc.nickname) === cleanNameKey,
+  );
+  if (hiddenMaskByName) return null;
+
+  for (const character of charactersList) {
+    const roster = getCharacterXhsRosterEntry(ownerUserId, character.id, accountsBucket);
+    const publicNames = new Set<string>();
+    const realNameKey = normalizeXhsMatchName(character.name);
+    if (realNameKey) publicNames.add(realNameKey);
+    if (roster.publicAccount?.nickname) {
+      publicNames.add(normalizeXhsMatchName(roster.publicAccount.nickname));
+    }
+    for (const exposed of roster.exposedAltAccounts) {
+      if (exposed.nickname) publicNames.add(normalizeXhsMatchName(exposed.nickname));
+    }
+    if (publicNames.has(cleanNameKey)) {
+      return { character, publicAccount: roster.publicAccount };
+    }
+  }
+
+  return null;
+}
+
+/**
+ * 一次性幂等清理/无损合并历史遗留的同名角色假 NPC 克隆号：
+ * - 仅扫描 kind === "npc" 且昵称命中现有角色真名（或角色公开/已掉马昵称）的孤儿克隆号；
+ * - 严禁触碰未掉马的合法角色隐藏马甲（character_alt / hidden_mask_only）；
+ * - 将关注/粉丝关系无损合并至对应真实角色条目，并清理该假克隆号、其遗留笔记、不合门槛的粉丝群及坏私信引用。
+ */
+export function cleanupDuplicateCharacterCloneNpcs(
+  ownerUserId = resolveCurrentXhsOwnerUserId(),
+  options?: {
+    accountsBucket?: XhsAccountsBucket;
+    silent?: boolean;
+  },
+): XhsCloneCleanupResult {
+  const empty: XhsCloneCleanupResult = {
+    removedAccountCount: 0,
+    removedAccountNames: [],
+    mergedFollowCount: 0,
+    removedNoteCount: 0,
+    removedFanGroupCount: 0,
+    updatedDmCount: 0,
+    changed: false,
+  };
+  if (typeof window === "undefined") return empty;
+  if (dedupingXhsOwners.has(ownerUserId)) return empty;
+
+  dedupingXhsOwners.add(ownerUserId);
+  try {
+    const charactersList = loadCharacters();
+    if (!Array.isArray(charactersList) || charactersList.length === 0) return empty;
+
+    const accountsBucket = options?.accountsBucket
+      ? {
+          ...options.accountsBucket,
+          accounts: { ...options.accountsBucket.accounts },
+        }
+      : readXhsAccountsBucketRaw(ownerUserId);
+
+    // 建立「角色真名 / 角色已公开或已掉马昵称 -> 角色」索引（严禁包含未掉马隐藏马甲昵称）
+    const nameToCharacter = new Map<
+      string,
+      { character: (typeof charactersList)[number]; publicAccount: XhsAccountProfile | null }
+    >();
+    for (const character of charactersList) {
+      const roster = getCharacterXhsRosterEntry(ownerUserId, character.id, accountsBucket);
+      const entry = { character, publicAccount: roster.publicAccount };
+      const realKey = normalizeXhsMatchName(character.name);
+      if (realKey && !nameToCharacter.has(realKey)) {
+        nameToCharacter.set(realKey, entry);
+      }
+      if (roster.publicAccount?.nickname) {
+        const pubKey = normalizeXhsMatchName(roster.publicAccount.nickname);
+        if (pubKey && !nameToCharacter.has(pubKey)) {
+          nameToCharacter.set(pubKey, entry);
+        }
+      }
+      for (const exposed of roster.exposedAltAccounts) {
+        const expKey = normalizeXhsMatchName(exposed.nickname);
+        if (expKey && !nameToCharacter.has(expKey)) {
+          nameToCharacter.set(expKey, entry);
+        }
+      }
+    }
+
+    // 扫描所有 kind === "npc" 的孤儿重复克隆号（严格放过非 npc 与合法隐藏马甲）
+    const clonesByAccountId = new Map<
+      string,
+      {
+        clone: XhsAccountProfile;
+        character: (typeof charactersList)[number];
+        publicAccount: XhsAccountProfile | null;
+      }
+    >();
+    for (const acc of Object.values(accountsBucket.accounts)) {
+      if (acc.kind !== "npc") continue;
+      if (acc.linkedCharacterId) continue;
+      if (isXhsAccountHiddenMask(acc)) continue;
+      const matched = nameToCharacter.get(normalizeXhsMatchName(acc.nickname));
+      if (!matched) continue;
+      clonesByAccountId.set(acc.id, {
+        clone: acc,
+        character: matched.character,
+        publicAccount: matched.publicAccount,
+      });
+    }
+
+    const socialBucket = loadXhsSocialBucket(ownerUserId);
+    const contentBucket = loadXhsContentBucket(ownerUserId);
+
+    const cloneIds = new Set(clonesByAccountId.keys());
+    const cloneNameToTarget = new Map<
+      string,
+      { character: (typeof charactersList)[number]; publicAccount: XhsAccountProfile | null }
+    >();
+    clonesByAccountId.forEach(({ clone, character, publicAccount }) => {
+      cloneNameToTarget.set(normalizeXhsMatchName(clone.nickname), { character, publicAccount });
+    });
+
+    // 同步检查关注/粉丝列表里有没有把真实角色错写成 type==="npc" 的条目（即便尚未在 accounts 里落盘）
+    const mergeSocialList = (
+      list: XhsSocialBucket["socialGraph"]["following"],
+    ): { next: typeof list; mergedCount: number } => {
+      let mergedCount = 0;
+      const seenKeys = new Set<string>();
+      const result: typeof list = [];
+
+      for (const item of list) {
+        const directClone = clonesByAccountId.get(item.id);
+        const byCloneName = item.type === "npc" ? cloneNameToTarget.get(normalizeXhsMatchName(item.name)) : undefined;
+        const byCharName =
+          item.type === "npc" && !directClone && !byCloneName
+            ? nameToCharacter.get(normalizeXhsMatchName(item.name))
+            : undefined;
+        const target = directClone ?? byCloneName ?? byCharName;
+
+        let normalizedItem = item;
+        if (target) {
+          const preferredName = target.publicAccount?.nickname || target.character.name;
+          const preferredAvatar =
+            sanitizeAvatarSrc(target.character.avatar)
+            || sanitizeAvatarSrc(target.publicAccount?.avatar)
+            || item.avatar;
+          normalizedItem = {
+            type: "character",
+            id: target.character.id,
+            name: preferredName,
+            avatar: preferredAvatar || undefined,
+            followedAt: item.followedAt,
+          };
+          mergedCount += 1;
+        } else if (item.type === "character") {
+          const charObj = charactersList.find(c => c.id === item.id);
+          if (charObj) {
+            const roster = getCharacterXhsRosterEntry(ownerUserId, charObj.id, accountsBucket);
+            if (roster.publicAccount && item.name !== roster.publicAccount.nickname) {
+              normalizedItem = {
+                ...item,
+                name: roster.publicAccount.nickname,
+                avatar: sanitizeAvatarSrc(charObj.avatar) || sanitizeAvatarSrc(roster.publicAccount.avatar) || item.avatar,
+              };
+            }
+          }
+        }
+
+        const dedupeKey = `${normalizedItem.type}:${normalizedItem.id}`;
+        if (seenKeys.has(dedupeKey)) {
+          if (!target) mergedCount += 1;
+          continue;
+        }
+        seenKeys.add(dedupeKey);
+        result.push(normalizedItem);
+      }
+      return { next: result, mergedCount };
+    };
+
+    const followingMerged = mergeSocialList(socialBucket.socialGraph.following);
+    const followersMerged = mergeSocialList(socialBucket.socialGraph.followers);
+    const mergedFollowCount = followingMerged.mergedCount + followersMerged.mergedCount;
+
+    // 若没有任何假克隆号且关注/粉丝列表也没有需要规整的条目，零写入直接返回
+    if (cloneIds.size === 0 && mergedFollowCount === 0) {
+      return empty;
+    }
+
+    const removedAccountNames: string[] = [];
+    for (const id of cloneIds) {
+      const info = clonesByAccountId.get(id);
+      if (info) removedAccountNames.push(`${info.clone.nickname}(${info.clone.xhsId})`);
+      delete accountsBucket.accounts[id];
+    }
+
+    // 清理克隆号遗留笔记
+    const removedNoteIds = new Set<string>();
+    const nextNotes = contentBucket.notes.filter((note) => {
+      const isCloneNote =
+        (note.authorAccountId && cloneIds.has(note.authorAccountId))
+        || (note.source === "npc" && (cloneIds.has(note.authorId) || cloneNameToTarget.has(normalizeXhsMatchName(note.authorName))));
+      if (isCloneNote) {
+        removedNoteIds.add(note.id);
+        return false;
+      }
+      return true;
+    });
+
+    // 清理克隆号遗留粉丝群（克隆号已删除，其名下粉丝群为伪造/不合门槛的孤儿群），并同步清除群成员脏引用
+    let removedFanGroupCount = 0;
+    let cleanedFanGroupMembers = false;
+    const nextFanGroups = socialBucket.fanGroups
+      .filter((group) => {
+        if (cloneIds.has(group.ownerAccountId)) {
+          removedFanGroupCount += 1;
+          return false;
+        }
+        return true;
+      })
+      .map((group) => {
+        const hasCloneMember = group.memberAccountIds.some(mid => cloneIds.has(mid));
+        if (!hasCloneMember) return group;
+        cleanedFanGroupMembers = true;
+        return {
+          ...group,
+          memberAccountIds: group.memberAccountIds.filter(mid => !cloneIds.has(mid)),
+        };
+      });
+
+    // 处理克隆号遗留私信会话：有消息且目标角色已有公开号则无损迁移，否则移除脏引用
+    let updatedDmCount = 0;
+    const existingDmPeerKeys = new Set(
+      socialBucket.dmThreads
+        .filter(t => !cloneIds.has(t.peerAccountId))
+        .map(t => `${t.ownerAccountId}::${t.peerAccountId}`),
+    );
+    const nextDmThreads: XhsDmThreadV2[] = [];
+    for (const thread of socialBucket.dmThreads) {
+      const cloneInfo = clonesByAccountId.get(thread.peerAccountId);
+      if (!cloneInfo) {
+        nextDmThreads.push(thread);
+        continue;
+      }
+      updatedDmCount += 1;
+      const targetAcc = cloneInfo.publicAccount;
+      const targetKey = targetAcc ? `${thread.ownerAccountId}::${targetAcc.id}` : "";
+      if (targetAcc && thread.messages.length > 0 && !existingDmPeerKeys.has(targetKey)) {
+        existingDmPeerKeys.add(targetKey);
+        nextDmThreads.push({
+          ...thread,
+          peerAccountId: targetAcc.id,
+          messages: thread.messages.map(m =>
+            m.senderAccountId === cloneInfo.clone.id ? { ...m, senderAccountId: targetAcc.id } : m,
+          ),
+          updatedAt: new Date().toISOString(),
+        });
+      }
+    }
+
+    // 同步清理黑名单脏引用
+    const nextBlockedIds = (socialBucket.blockedAccountIds ?? []).filter(id => !cloneIds.has(id));
+    const nextBlockedAt: Record<string, string> = { ...(socialBucket.blockedAtById ?? {}) };
+    for (const id of cloneIds) {
+      delete nextBlockedAt[id];
+    }
+
+    const savedAccounts = rebuildAccountIndexes({
+      ...accountsBucket,
+      updatedAt: new Date().toISOString(),
+    });
+    if (cloneIds.size > 0) {
+      kvSet(bucketKey(ownerUserId, "accounts"), JSON.stringify(savedAccounts));
+      if (!options?.silent) emitXhsV2Updated(ownerUserId, "accounts");
+    }
+
+    if (
+      mergedFollowCount > 0
+      || removedFanGroupCount > 0
+      || cleanedFanGroupMembers
+      || updatedDmCount > 0
+      || nextBlockedIds.length !== (socialBucket.blockedAccountIds ?? []).length
+    ) {
+      const nextSocial: XhsSocialBucket = {
+        ...socialBucket,
+        socialGraph: {
+          following: followingMerged.next,
+          followers: followersMerged.next,
+        },
+        fanGroups: nextFanGroups,
+        dmThreads: nextDmThreads,
+        blockedAccountIds: nextBlockedIds,
+        blockedAtById: nextBlockedAt,
+        updatedAt: new Date().toISOString(),
+      };
+      kvSet(bucketKey(ownerUserId, "social"), JSON.stringify(nextSocial));
+      if (!options?.silent) emitXhsV2Updated(ownerUserId, "social");
+    }
+
+    if (removedNoteIds.size > 0) {
+      const nextContent: XhsContentBucket = {
+        ...contentBucket,
+        notes: nextNotes,
+        feedHiddenNoteIds: contentBucket.feedHiddenNoteIds.filter(id => !removedNoteIds.has(id)),
+        userInteractions: {
+          likedNoteIds: contentBucket.userInteractions.likedNoteIds.filter(id => !removedNoteIds.has(id)),
+          savedNoteIds: contentBucket.userInteractions.savedNoteIds.filter(id => !removedNoteIds.has(id)),
+          commentedNoteIds: contentBucket.userInteractions.commentedNoteIds.filter(id => !removedNoteIds.has(id)),
+        },
+        updatedAt: new Date().toISOString(),
+      };
+      kvSet(bucketKey(ownerUserId, "content"), JSON.stringify(nextContent));
+      if (!options?.silent) emitXhsV2Updated(ownerUserId, "content");
+    }
+
+    return {
+      removedAccountCount: cloneIds.size,
+      removedAccountNames,
+      mergedFollowCount,
+      removedNoteCount: removedNoteIds.size,
+      removedFanGroupCount,
+      updatedDmCount,
+      changed: true,
+      accountsBucket: savedAccounts,
+    };
+  } finally {
+    dedupingXhsOwners.delete(ownerUserId);
+  }
+}
+
 // ── 任意 NPC 持久化落盘与查找 ────────────────────────────────────────────────
 
 export function findXhsAccountForActor(
@@ -1539,17 +1957,39 @@ export function findXhsAccountForActor(
   accountsBucket = loadXhsAccountsBucket(ownerUserId),
 ): XhsAccountProfile | null {
   if (params.accountId && accountsBucket.accounts[params.accountId]) {
-    return accountsBucket.accounts[params.accountId];
+    const direct = accountsBucket.accounts[params.accountId];
+    // 隐藏马甲直接返回原账号，绝不穿透；若不小心命中历史假克隆 NPC，交由下方角色匹配拦截
+    if (direct.kind !== "npc") return direct;
+    const matchedCharForNpc = findMatchingCharacterForXhsActor(
+      ownerUserId,
+      { authorName: direct.nickname },
+      accountsBucket,
+    );
+    if (matchedCharForNpc?.publicAccount) return matchedCharForNpc.publicAccount;
+    if (!matchedCharForNpc) return direct;
   }
   if (params.authorType === "user") {
     return getActiveXhsUserAccount(ownerUserId);
   }
   if (params.authorId && accountsBucket.accounts[params.authorId]) {
-    return accountsBucket.accounts[params.authorId];
+    const byAuthId = accountsBucket.accounts[params.authorId];
+    if (byAuthId.kind !== "npc") return byAuthId;
+    const matchedChar = findMatchingCharacterForXhsActor(
+      ownerUserId,
+      { authorName: byAuthId.nickname },
+      accountsBucket,
+    );
+    if (matchedChar?.publicAccount) return matchedChar.publicAccount;
+    if (!matchedChar) return byAuthId;
   }
   if (params.authorType === "character" && params.authorId) {
-    const mainAcc = accountsBucket.accounts[`char_${params.authorId}_main`];
-    if (mainAcc) return mainAcc;
+    const roster = getCharacterXhsRosterEntry(ownerUserId, params.authorId, accountsBucket);
+    if (roster.publicAccount) return roster.publicAccount;
+  }
+  // 先检索是否命中现有角色真名或已公开角色账号，防止误落到同名假 NPC
+  const matchedChar = findMatchingCharacterForXhsActor(ownerUserId, params, accountsBucket);
+  if (matchedChar) {
+    return matchedChar.publicAccount;
   }
   const cleanName = cleanText(params.authorName, 60);
   if (cleanName) {

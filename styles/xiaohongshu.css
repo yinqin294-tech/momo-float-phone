@@ -502,27 +502,83 @@
   background: #f7f3ee;
 }
 
-/* 修复「我的」页简介下方性别胶囊 ♀/♂ 下沉错位，强制水平垂直绝对居中 */
-.xhs-profile .cp-xhs-profile-bio em,
-.xhs-profile .xhs-profile-gender {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
+/* 全站统一性别胶囊（用户「我的」页 + 角色主页 + NPC 主页共用 inline SVG，像素级居中 + 永不掉色） */
+.xhs-gender-badge,
+.xhs-profile .cp-xhs-profile-bio .xhs-gender-badge,
+.xhs-fsp-chips-row .xhs-gender-badge {
+  display: inline-flex !important;
+  align-items: center !important;
+  justify-content: center !important;
   width: 28px;
   height: 20px;
-  padding: 0;
-  margin: 0;
+  padding: 0 !important;
+  margin: 0 !important;
+  line-height: 0 !important;
+  vertical-align: middle !important;
+  border-radius: 999px;
+  flex: 0 0 auto;
+  box-sizing: border-box;
+  font-style: normal;
+  background: rgba(255, 255, 255, 0.16);
+}
+
+.xhs-gender-badge.has-label,
+.xhs-profile .cp-xhs-profile-bio .xhs-gender-badge.has-label,
+.xhs-fsp-chips-row .xhs-gender-badge.has-label {
+  width: auto;
+  gap: 4px;
+  padding: 0 8px !important;
+  line-height: 1 !important;
+}
+
+.xhs-gender-badge svg {
+  width: 12px;
+  height: 12px;
+  display: block;
+  flex-shrink: 0;
+}
+
+.xhs-gender-badge-label {
+  font-size: calc(11px * var(--app-text-scale, 1));
+  font-weight: 600;
   line-height: 1;
-  vertical-align: middle;
-  color: rgba(255, 255, 255, 0.78);
 }
 
-.xhs-profile .xhs-profile-gender--male {
-  color: #5aa7ff;
+.xhs-gender-badge.is-female,
+.xhs-profile .cp-xhs-profile-bio .xhs-gender-badge.is-female,
+.xhs-fsp-chips-row .xhs-gender-badge.is-female,
+.phone-shell[data-ui-style="liquid-glass"] .xhs-gender-badge.is-female,
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-gender-badge.is-female {
+  color: #ff6b9d !important;
+  background: rgba(255, 107, 157, 0.2) !important;
+  border: 0.5px solid rgba(255, 107, 157, 0.36);
 }
 
-.xhs-profile .xhs-profile-gender--female {
-  color: #ff7eb8;
+.xhs-gender-badge.is-male,
+.xhs-profile .cp-xhs-profile-bio .xhs-gender-badge.is-male,
+.xhs-fsp-chips-row .xhs-gender-badge.is-male,
+.phone-shell[data-ui-style="liquid-glass"] .xhs-gender-badge.is-male,
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-gender-badge.is-male {
+  color: #5eb5ff !important;
+  background: rgba(94, 181, 255, 0.2) !important;
+  border: 0.5px solid rgba(94, 181, 255, 0.36);
+}
+
+.xhs-onboarding-preview-sub {
+  display: inline-flex !important;
+  align-items: center;
+  gap: 4px;
+  margin-top: 2px;
+  font-size: calc(12px * var(--app-text-scale, 1));
+  color: #828894;
+}
+
+.xhs-onboarding-preview-sub svg.is-female {
+  color: #ff6b9d;
+}
+
+.xhs-onboarding-preview-sub svg.is-male {
+  color: #5eb5ff;
 }
 
 .xhs-profile .cp-xhs-profile-cover {
@@ -2215,6 +2271,12 @@ button.xhs-secondary-btn:hover {
   transition: background-color 160ms ease, color 160ms ease, transform 160ms ease, opacity 160ms ease;
 }
 
+.xhs-publish-sheet > header .xhs-sheet-close-btn:has(svg),
+.xhs-confirm-sheet > header .xhs-sheet-close-btn:has(svg),
+.xhs-profile-edit-header .xhs-sheet-close-btn:has(svg) {
+  padding: 0;
+}
+
 .xhs-publish-sheet > header .xhs-sheet-close-btn:hover,
 .xhs-confirm-sheet > header .xhs-sheet-close-btn:hover,
 .xhs-profile-edit-header .xhs-sheet-close-btn:hover {
@@ -2812,17 +2874,15 @@ textarea.xhs-profile-edit-pill.xhs-profile-edit-bio {
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  gap: 4px;
   background: #f1f2f4;
   border: 0;
   padding: 0;
-  padding-bottom: 16px;
   height: 36px;
   box-sizing: border-box;
   border-radius: 11px;
-  font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
-  font-size: calc(15px*var(--app-text-scale,1));
-  font-weight: 450;
-  line-height: 1;
+  font: inherit;
+  line-height: 0;
   color: #6b7280;
   cursor: pointer;
   letter-spacing: 0;
@@ -2832,6 +2892,11 @@ textarea.xhs-profile-edit-pill.xhs-profile-edit-bio {
     color 180ms ease,
     box-shadow 180ms ease,
     transform 160ms ease;
+}
+
+.xhs-profile-edit-gender button svg {
+  display: block;
+  flex-shrink: 0;
 }
 
 .xhs-profile-edit-gender button:hover {
@@ -2844,15 +2909,27 @@ textarea.xhs-profile-edit-pill.xhs-profile-edit-bio {
 }
 
 .xhs-profile-edit-gender button.is-active {
-  background: #f1f2f4;
-  color: #ff2442;
-  box-shadow: inset 0 0 0 1.5px #ff2442;
+  background: #fff1f5;
+  color: #ff6b9d;
+  box-shadow: inset 0 0 0 1.5px #ff6b9d;
+}
+
+.xhs-profile-edit-gender button.is-male.is-active {
+  background: #eff6ff;
+  color: #3b9eff;
+  box-shadow: inset 0 0 0 1.5px #5eb5ff;
 }
 
 .xhs-profile-edit-gender button.is-active:hover {
-  background: #f1f2f4;
-  color: #ff2442;
-  box-shadow: inset 0 0 0 1.5px #e6132f;
+  background: #ffe8f0;
+  color: #ff4f8b;
+  box-shadow: inset 0 0 0 1.5px #ff4f8b;
+}
+
+.xhs-profile-edit-gender button.is-male.is-active:hover {
+  background: #e0f0ff;
+  color: #2589f5;
+  box-shadow: inset 0 0 0 1.5px #3b9eff;
 }
 
 /* Stats — three pill chips inline */
@@ -3605,6 +3682,69 @@ textarea.xhs-profile-edit-pill.xhs-profile-edit-bio {
   padding-bottom: 9px;
 }
 
+.xhs-v2-sheet-title-wrap {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  min-width: 0;
+  color: #ff2442;
+}
+
+.xhs-v2-sheet-title-wrap svg {
+  flex-shrink: 0;
+  display: block;
+}
+
+.xhs-v2-sheet-title-wrap strong {
+  display: inline-block;
+  line-height: 1.2;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.xhs-v2-primary-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 40px;
+  padding: 0 18px;
+  border: 0;
+  border-radius: 999px;
+  background: linear-gradient(135deg, #ff2442 0%, #fb5a72 100%);
+  color: #ffffff;
+  font: inherit;
+  font-size: calc(13px * var(--app-text-scale, 1));
+  font-weight: 700;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  box-shadow: 0 6px 16px rgba(255, 36, 66, 0.26);
+  transition:
+    transform 140ms ease,
+    opacity 160ms ease,
+    box-shadow 160ms ease;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.xhs-v2-primary-btn svg {
+  flex-shrink: 0;
+  display: block;
+}
+
+.xhs-v2-primary-btn:active:not(:disabled) {
+  transform: scale(0.97);
+  box-shadow: 0 3px 10px rgba(255, 36, 66, 0.2);
+}
+
+.xhs-v2-primary-btn:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+  box-shadow: none;
+}
+
 .xhs-v2-ghost-btn {
   display: inline-flex;
   align-items: center;
@@ -3612,13 +3752,32 @@ textarea.xhs-profile-edit-pill.xhs-profile-edit-bio {
   gap: 6px;
   width: 100%;
   height: 38px;
+  padding: 0 14px;
   border-radius: 11px;
   border: 1px dashed #d7dbe3;
   background: #f9fafb;
   color: #363c46;
+  font: inherit;
   font-size: calc(12.5px * var(--app-text-scale, 1));
   font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
   cursor: pointer;
+  transition: transform 140ms ease, background-color 160ms ease;
+}
+
+.xhs-v2-ghost-btn svg {
+  flex-shrink: 0;
+  display: block;
+}
+
+.xhs-v2-ghost-btn:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
+.xhs-v2-ghost-btn:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
 }
 
 .xhs-v2-saved-list,
@@ -6546,9 +6705,19 @@ textarea.xhs-profile-edit-pill.xhs-profile-edit-bio {
   min-width: 0;
 }
 
+.xhs-eco-withdraw-input-row .xhs-v2-ghost-btn {
+  width: auto;
+  flex-shrink: 0;
+  height: 36px;
+  padding: 0 14px;
+  border-style: solid;
+  border-color: #dde1e8;
+}
+
 .xhs-eco-submit-btn {
   width: 100%;
-  margin-top: 2px;
+  min-height: 42px;
+  margin-top: 4px;
 }
 
 .xhs-eco-gift-catalog {
@@ -6823,14 +6992,24 @@ textarea.xhs-profile-edit-pill.xhs-profile-edit-bio {
   justify-content: center;
   flex-wrap: wrap;
   gap: 8px;
-  margin-top: 6px;
+  margin-top: 8px;
 }
 
-.xhs-live-empty-actions button {
-  white-space: nowrap;
+.xhs-live-empty-actions .xhs-v2-primary-btn,
+.xhs-live-empty-actions .xhs-v2-ghost-btn {
+  width: auto;
+  min-height: 38px;
+  height: 38px;
   flex: 0 0 auto;
-  padding-left: 14px;
-  padding-right: 14px;
+  padding: 0 16px;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+
+.xhs-live-empty-actions .xhs-v2-ghost-btn {
+  border-style: solid;
+  border-color: rgba(15, 23, 42, 0.12);
+  background: #f5f6f9;
 }
 
 .xhs-live-grid {
@@ -7795,8 +7974,68 @@ textarea.xhs-profile-edit-pill.xhs-profile-edit-bio {
 }
 
 .xhs-live-sheet-head strong {
-  display: block;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
   font-size: calc(14.5px * var(--app-text-scale, 1));
+  line-height: 1.25;
+}
+
+.xhs-live-sheet-head .xhs-sheet-close-btn {
+  width: 30px;
+  height: 30px;
+  min-width: 30px;
+  min-height: 30px;
+  border: 0;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.12);
+  color: rgba(255, 255, 255, 0.88);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  padding: 0;
+  cursor: pointer;
+}
+
+.xhs-live-sheet .xhs-v2-primary-btn {
+  width: 100%;
+  min-height: 42px;
+}
+
+.xhs-live-sheet .xhs-profile-edit-section-title {
+  color: rgba(255, 255, 255, 0.62);
+}
+
+.xhs-live-sheet .xhs-profile-edit-section-title em {
+  color: rgba(255, 255, 255, 0.78);
+}
+
+.xhs-live-sheet .xhs-profile-edit-pill {
+  background: rgba(255, 255, 255, 0.09);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  color: #ffffff;
+}
+
+.xhs-live-sheet .xhs-profile-edit-pill:focus {
+  background: rgba(255, 255, 255, 0.13);
+  border-color: rgba(255, 36, 66, 0.65);
+}
+
+.xhs-live-sheet .xhs-profile-edit-pill::placeholder {
+  color: rgba(255, 255, 255, 0.44);
+}
+
+.xhs-live-sheet .xhs-v3-rule-row button {
+  background: rgba(255, 255, 255, 0.08);
+  border-color: rgba(255, 255, 255, 0.14);
+  color: rgba(255, 255, 255, 0.82);
+}
+
+.xhs-live-sheet .xhs-v3-rule-row button.is-active {
+  background: rgba(255, 36, 66, 0.24);
+  border-color: #ff2442;
+  color: #ffffff;
 }
 
 .xhs-live-sheet-head span {
@@ -8148,6 +8387,20 @@ textarea.xhs-profile-edit-pill.xhs-profile-edit-bio {
   gap: 8px;
 }
 
+.xhs-live-report-actions .xhs-v2-primary-btn,
+.xhs-live-report-actions .xhs-v2-ghost-btn {
+  width: 100%;
+  min-height: 40px;
+  height: 40px;
+  border-radius: 999px;
+}
+
+.xhs-live-report-dialog .xhs-v2-ghost-btn {
+  background: rgba(255, 255, 255, 0.1);
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  color: #ffffff;
+}
+
 /* ===== 批次 1 收尾：全屏角色/NPC 主页、编辑资料头像封面上传、粉丝群门槛提示 ===== */
 .xhs-profile-edit-media-row {
   display: flex;
@@ -8367,29 +8620,6 @@ textarea.xhs-profile-edit-pill.xhs-profile-edit-bio {
   align-items: center;
   flex-wrap: wrap;
   gap: 6px;
-}
-
-.xhs-gender-pill {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 28px;
-  height: 20px;
-  padding: 0;
-  margin: 0;
-  border-radius: 999px;
-  background: rgba(255, 255, 255, 0.16);
-  font-style: normal;
-  font-size: calc(12px * var(--app-text-scale, 1));
-  line-height: 1;
-}
-
-.xhs-gender-pill.is-male {
-  color: #60a5fa;
-}
-
-.xhs-gender-pill.is-female {
-  color: #f472b6;
 }
 
 .xhs-fsp-tag-pill {
