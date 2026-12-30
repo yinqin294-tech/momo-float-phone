@@ -1,15 +1,18 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type ChangeEvent } from "react";
 import {
   Coins,
   Crown,
   Flame,
+  Headphones,
+  ImagePlus,
   Loader2,
   Mic,
   Radio,
   RotateCw,
   Sparkles,
+  Trash2,
   Users,
   Video,
   X,
@@ -20,6 +23,7 @@ import {
   getWealthBadgeTier,
 } from "@/lib/xiaohongshu-economy";
 import type { Character } from "@/lib/character-types";
+import { compressAndSaveXhsImage } from "@/lib/xiaohongshu-media";
 import {
   startXhsLivePlazaRefreshTask,
   useXhsBgTask,
@@ -34,6 +38,7 @@ import type {
   XhsAccountProfile,
   XhsAccountsBucket,
   XhsEconomyBucket,
+  XhsLiveBroadcastType,
   XhsLiveBucket,
   XhsLiveRoomV2,
 } from "@/lib/xiaohongshu-v2-types";
@@ -102,11 +107,24 @@ export function XhsLivePlaza({
   const plazaTask = useXhsBgTask(xhsBgLivePlazaKey(ownerUserId));
   const refreshing = plazaTask?.status === "running";
   const [setupOpen, setSetupOpen] = useState(false);
+  const [broadcastType, setBroadcastType] = useState<XhsLiveBroadcastType>("video");
   const [title, setTitle] = useState("");
   const [category, setCategory] = useState(LIVE_CATEGORIES[0]);
   const [themePrompt, setThemePrompt] = useState("轻松高活人感互动，欢迎弹幕点歌、连麦和日常闲聊");
   const [allowMic, setAllowMic] = useState(true);
+  const [stageImageAssetId, setStageImageAssetId] = useState<string | undefined>(undefined);
+  const [stageImagePreviewUrl, setStageImagePreviewUrl] = useState<string | undefined>(undefined);
+  const [uploadingStageImage, setUploadingStageImage] = useState(false);
+  const stageFileInputRef = useRef<HTMLInputElement | null>(null);
   const [selectedReportRoom, setSelectedReportRoom] = useState<XhsLiveRoomV2 | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (stageImagePreviewUrl && stageImagePreviewUrl.startsWith("blob:")) {
+        URL.revokeObjectURL(stageImagePreviewUrl);
+      }
+    };
+  }, [stageImagePreviewUrl]);
 
   const activeUserLiveRoom = useMemo(
     () => liveBucket.rooms.find(r => r.mode === "user_host" && r.status === "live") ?? null,
@@ -142,15 +160,51 @@ export function XhsLivePlaza({
     }
   };
 
+  const handleUploadStageImage = async (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (!file) return;
+    setUploadingStageImage(true);
+    try {
+      const saved = await compressAndSaveXhsImage(file, {
+        maxWidth: 960,
+        maxHeight: 1440,
+        quality: 0.86,
+      });
+      if (!mountedRef.current) return;
+      if (stageImagePreviewUrl && stageImagePreviewUrl.startsWith("blob:")) {
+        URL.revokeObjectURL(stageImagePreviewUrl);
+      }
+      setStageImageAssetId(saved.assetId);
+      setStageImagePreviewUrl(saved.previewUrl);
+    } catch (err) {
+      if (!mountedRef.current) return;
+      onNotice?.(err instanceof Error ? err.message : "上传出镜图失败，请换一张图片重试。");
+    } finally {
+      if (mountedRef.current) setUploadingStageImage(false);
+    }
+  };
+
+  const handleClearStageImage = () => {
+    if (stageImagePreviewUrl && stageImagePreviewUrl.startsWith("blob:")) {
+      URL.revokeObjectURL(stageImagePreviewUrl);
+    }
+    setStageImageAssetId(undefined);
+    setStageImagePreviewUrl(undefined);
+  };
+
   const handleStartMyLive = () => {
     const room = createUserHostLiveRoomV2(ownerUserId, {
-      title: title.trim() || `${activeUserAccount?.nickname || "我"}的实时直播间`,
+      title: title.trim() || `${activeUserAccount?.nickname || "我"}的${broadcastType === "audio" ? "语音电台" : "视频直播间"}`,
       category,
-      themePrompt: themePrompt.trim() || "轻松唠嗑互动",
+      themePrompt: themePrompt.trim() || (broadcastType === "audio" ? "深夜声控电台，轻松连麦唠嗑" : "轻松唠嗑互动"),
       allowMic,
+      broadcastType,
+      stageImageAssetId: broadcastType === "video" ? stageImageAssetId : undefined,
     });
     setSetupOpen(false);
     setTitle("");
+    handleClearStageImage();
     onDataChanged();
     onEnterRoom(room);
   };
@@ -258,40 +312,60 @@ export function XhsLivePlaza({
           {onlineRooms.map((room, index) => {
             const lastLine = room.danmaku[room.danmaku.length - 1];
             const toneIdx = (index % 4) + 1;
+            const isAudio = room.broadcastType === "audio";
+            const resolvedHostAvatar = resolveXhsActorAvatar(
+              {
+                type: room.hostCharacterId ? "character" : "npc",
+                id: room.hostCharacterId || room.hostAccountId,
+                accountId: room.hostAccountId,
+                name: room.hostNickname,
+                avatar: room.hostAvatar,
+              },
+              effectiveAccounts,
+              characters,
+              { imageMap, chatUserAvatarUrl },
+            );
             return (
               <button
                 key={room.id}
                 type="button"
-                className={`xhs-live-room-card is-tone-${toneIdx}`}
+                className={`xhs-live-room-card is-tone-${toneIdx} ${isAudio ? "is-audio-card" : "is-video-card"}`}
                 onClick={() => onEnterRoom(room)}
               >
                 <div className="xhs-live-room-card-top">
-                  <span className="xhs-live-badge-live">
-                    <i aria-hidden="true" />
-                    LIVE · {formatViewerCount(room.viewerCount)}
+                  <span className={`xhs-live-badge-live ${isAudio ? "is-audio" : ""}`}>
+                    {isAudio ? (
+                      <>
+                        <Headphones size={10} />
+                        <span>语音电台 · {formatViewerCount(room.viewerCount)}</span>
+                      </>
+                    ) : (
+                      <>
+                        <i aria-hidden="true" />
+                        <span>视频 LIVE · {formatViewerCount(room.viewerCount)}</span>
+                      </>
+                    )}
                   </span>
                   <span className="xhs-live-cat-pill">{room.category}</span>
                 </div>
 
                 <div className="xhs-live-room-card-center">
-                  <img
-                    src={resolveXhsActorAvatar(
-                      {
-                        type: room.hostCharacterId ? "character" : "npc",
-                        id: room.hostCharacterId || room.hostAccountId,
-                        accountId: room.hostAccountId,
-                        name: room.hostNickname,
-                        avatar: room.hostAvatar,
-                      },
-                      effectiveAccounts,
-                      characters,
-                      { imageMap, chatUserAvatarUrl },
-                    )}
-                    alt={room.hostNickname}
-                    className="xhs-live-room-card-avatar"
-                  />
+                  <div className={`xhs-live-card-avatar-ring ${isAudio ? "is-audio" : ""}`}>
+                    <img
+                      src={resolvedHostAvatar}
+                      alt={room.hostNickname}
+                      className="xhs-live-room-card-avatar"
+                    />
+                    {isAudio ? (
+                      <span className="xhs-live-card-wave" aria-hidden="true">
+                        <i /><i /><i />
+                      </span>
+                    ) : null}
+                  </div>
                   {room.hostCharacterId ? (
                     <span className="xhs-live-char-tag">关注圈主播</span>
+                  ) : isAudio ? (
+                    <span className="xhs-live-mode-subtag">声控陪伴</span>
                   ) : null}
                 </div>
 
@@ -374,6 +448,86 @@ export function XhsLivePlaza({
 
             <div className="xhs-profile-edit-body xhs-v2-sheet-body">
               <div className="xhs-profile-edit-field">
+                <span className="xhs-profile-edit-section-title">BROADCAST MODE <em>直播模式</em></span>
+                <div className="xhs-live-mode-grid">
+                  <button
+                    type="button"
+                    className={`xhs-live-mode-card ${broadcastType === "video" ? "is-active" : ""}`}
+                    onClick={() => setBroadcastType("video")}
+                  >
+                    <div className="xhs-live-mode-card-head">
+                      <Video size={16} />
+                      <strong>视频直播</strong>
+                    </div>
+                    <span>露脸出镜 · 支持相册封面与 AI 换镜头抓拍</span>
+                  </button>
+                  <button
+                    type="button"
+                    className={`xhs-live-mode-card ${broadcastType === "audio" ? "is-active" : ""}`}
+                    onClick={() => {
+                      setBroadcastType("audio");
+                      if (category === "穿搭颜值") setCategory("深夜电台");
+                    }}
+                  >
+                    <div className="xhs-live-mode-card-head">
+                      <Headphones size={16} />
+                      <strong>语音直播</strong>
+                    </div>
+                    <span>不露脸声控电台 · 暗夜声波厅与圆环麦位</span>
+                  </button>
+                </div>
+              </div>
+
+              {broadcastType === "video" ? (
+                <div className="xhs-profile-edit-field">
+                  <span className="xhs-profile-edit-section-title">STAGE COVER <em>出镜图 / 封面图（可选）</em></span>
+                  <div className="xhs-live-cover-upload-box">
+                    <input
+                      ref={stageFileInputRef}
+                      type="file"
+                      accept="image/*"
+                      style={{ display: "none" }}
+                      onChange={e => void handleUploadStageImage(e)}
+                    />
+                    {stageImagePreviewUrl ? (
+                      <div className="xhs-live-cover-preview">
+                        <img src={stageImagePreviewUrl} alt="直播出镜图预览" />
+                        <div className="xhs-live-cover-preview-ops">
+                          <button
+                            type="button"
+                            className="xhs-v2-ghost-btn"
+                            onClick={() => stageFileInputRef.current?.click()}
+                            disabled={uploadingStageImage}
+                          >
+                            {uploadingStageImage ? <Loader2 size={13} className="cp-spin" /> : <ImagePlus size={13} />}
+                            <span>更换出镜图</span>
+                          </button>
+                          <button
+                            type="button"
+                            className="xhs-v2-ghost-btn is-danger"
+                            onClick={handleClearStageImage}
+                          >
+                            <Trash2 size={13} />
+                            <span>清除</span>
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        className="xhs-v2-ghost-btn xhs-live-cover-pick-btn"
+                        onClick={() => stageFileInputRef.current?.click()}
+                        disabled={uploadingStageImage}
+                      >
+                        {uploadingStageImage ? <Loader2 size={14} className="cp-spin" /> : <ImagePlus size={14} />}
+                        <span>{uploadingStageImage ? "压缩保存中..." : "从相册上传出镜图（未配置生图 API 时直接做全屏舞台）"}</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+              ) : null}
+
+              <div className="xhs-profile-edit-field">
                 <span className="xhs-profile-edit-section-title">LIVE TITLE <em>直播间标题</em></span>
                 <input
                   className="xhs-profile-edit-pill"
@@ -434,20 +588,22 @@ export function XhsLivePlaza({
               </div>
             </div>
 
-            <footer className="xhs-profile-edit-footer">
+            <footer className="xhs-profile-edit-footer xhs-live-sheet-footer-btns">
               <button
                 type="button"
-                className="xhs-profile-edit-footer-cancel"
+                className="xhs-v2-ghost-btn"
                 onClick={() => setSetupOpen(false)}
               >
-                取消
+                <span>取消</span>
               </button>
               <button
                 type="button"
-                className="xhs-profile-edit-footer-save"
+                className="xhs-v2-primary-btn"
                 onClick={handleStartMyLive}
+                disabled={uploadingStageImage}
               >
-                立即开播
+                {broadcastType === "audio" ? <Headphones size={15} /> : <Video size={15} />}
+                <span>{broadcastType === "audio" ? "开启语音电台" : "立即视频开播"}</span>
               </button>
             </footer>
           </section>
@@ -465,7 +621,10 @@ export function XhsLivePlaza({
             aria-label="直播战报"
           >
             <header className="xhs-profile-edit-header">
-              <strong>本场直播战报</strong>
+              <div className="xhs-v2-sheet-title-wrap">
+                <Sparkles size={16} />
+                <strong>本场直播战报</strong>
+              </div>
               <button
                 type="button"
                 className="xhs-sheet-close-btn"
@@ -510,23 +669,24 @@ export function XhsLivePlaza({
                 </div>
               </div>
             </div>
-            <footer className="xhs-profile-edit-footer">
+            <footer className="xhs-profile-edit-footer xhs-live-sheet-footer-btns">
               <button
                 type="button"
-                className="xhs-profile-edit-footer-cancel"
+                className="xhs-v2-ghost-btn"
                 onClick={() => setSelectedReportRoom(null)}
               >
-                关闭
+                <span>关闭</span>
               </button>
               <button
                 type="button"
-                className="xhs-profile-edit-footer-save"
+                className="xhs-v2-primary-btn"
                 onClick={() => {
                   setSelectedReportRoom(null);
                   onOpenWallet("withdraw");
                 }}
               >
-                去提现收益
+                <Coins size={14} />
+                <span>去提现收益</span>
               </button>
             </footer>
           </section>

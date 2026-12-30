@@ -2588,6 +2588,43 @@
   color: #fde68a;
 }
 
+/* 第 4 批：开播双模式卡、封面预览、直播间设置卡与礼物工坊在 ice/pearl/obsidian 下的高对比度适配 */
+.phone-shell[data-ui-style="liquid-glass"] .xhs-live-mode-card:not(.is-active),
+.phone-shell[data-ui-style="liquid-glass"] .xhs-live-cover-preview {
+  background: var(--lg-card-bg);
+  border-color: var(--lg-edge);
+  color: var(--lg-ink);
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .xhs-live-mode-card:not(.is-active) > span {
+  color: var(--lg-ink-sub);
+}
+
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-live-mode-card:not(.is-active),
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-live-cover-preview {
+  background: rgba(255, 255, 255, 0.09);
+  border-color: rgba(255, 255, 255, 0.16);
+  color: #f8fafc;
+}
+
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-live-mode-card.is-active {
+  background: rgba(255, 36, 66, 0.24);
+  border-color: #ff4d67;
+  color: #ffffff;
+}
+
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-live-mode-card.is-active > span {
+  color: #fecdd3;
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .xhs-live-room-screen .xhs-live-room-topbar {
+  padding-top: calc(max(var(--lg-safe-top, 44px), env(safe-area-inset-top, 0px)) + 4px);
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .xhs-live-room-screen .xhs-live-bottom-bar {
+  padding-bottom: calc(10px + max(var(--lg-safe-bottom, 0px), env(safe-area-inset-bottom, 0px)));
+}
+
 /* 批次 1 收尾：全屏角色/NPC 主页、编辑资料头像封面区、粉丝群门槛的轻液态玻璃适配（ice / pearl / obsidian + 安全区） */
 .phone-shell[data-ui-style="liquid-glass"] .xhs-fullscreen-profile {
   --cp-appbar-safe-top: var(--lg-safe-top);

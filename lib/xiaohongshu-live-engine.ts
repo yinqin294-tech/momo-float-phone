@@ -200,6 +200,7 @@ export async function ensureNpcHostLivePersonaWithAI(params: {
   category?: string;
   themePrompt?: string;
   broadcastType?: XhsLiveBroadcastType;
+  signal?: AbortSignal;
 }): Promise<XhsNpcLivePersona | null> {
   const ownerUserId = params.ownerUserId || resolveCurrentXhsOwnerUserId();
   const accountsBucket = loadXhsAccountsBucket(ownerUserId);
@@ -265,8 +266,9 @@ export async function ensureNpcHostLivePersonaWithAI(params: {
     assembled.messages,
     assembled.regexes,
     { characterName: `小红书主播人设:${params.nickname}`, userName: assembled.userName },
-    { appId: "xiaohongshu", appTags: ["xiaohongshu", "xhs_live_persona"], skipOutputRegex: true },
+    { appId: "xiaohongshu", appTags: ["xiaohongshu", "xhs_live_persona"], skipOutputRegex: true, signal: params.signal },
   );
+  if (params.signal?.aborted) return null;
 
   const parsed = parseLooseJsonObject(raw);
   const persona = normalizeNpcLivePersonaRaw(parsed, category);
@@ -563,6 +565,7 @@ export async function generateLiveDanmakuBatchWithAI(params: {
   hostActionLine?: string;
   triggerHint?: string;
   allowCharacterDropIn?: boolean;
+  signal?: AbortSignal;
 }): Promise<XhsLiveDanmakuBatchResult> {
   const ownerUserId = params.ownerUserId || resolveCurrentXhsOwnerUserId();
   const core = loadXhsCoreBucket(ownerUserId);
@@ -660,8 +663,11 @@ export async function generateLiveDanmakuBatchWithAI(params: {
     assembled.messages,
     assembled.regexes,
     { characterName: `小红书直播弹幕:${params.room.title}`, userName: assembled.userName },
-    { appId: "xiaohongshu", appTags: ["xiaohongshu", "xhs_live_danmaku"], skipOutputRegex: true },
+    { appId: "xiaohongshu", appTags: ["xiaohongshu", "xhs_live_danmaku"], skipOutputRegex: true, signal: params.signal },
   );
+  if (params.signal?.aborted) {
+    throw new DOMException("Aborted", "AbortError");
+  }
 
   const parsed = parseLooseJsonObject(raw);
   const rawEvents = Array.isArray(parsed.events) ? parsed.events : [];
@@ -789,8 +795,11 @@ export async function generateLiveDanmakuBatchWithAI(params: {
           assembled.messages,
           assembled.regexes,
           { characterName: `小红书直播空降:${chosenChar.name}`, userName: assembled.userName },
-          { appId: "xiaohongshu", appTags: ["xiaohongshu", "xhs_live_dropin"], skipOutputRegex: true },
+          { appId: "xiaohongshu", appTags: ["xiaohongshu", "xhs_live_dropin"], skipOutputRegex: true, signal: params.signal },
         );
+        if (params.signal?.aborted) {
+          throw new DOMException("Aborted", "AbortError");
+        }
         const charParsed = parseLooseJsonObject(charRaw);
         const charDmks = Array.isArray(charParsed.danmaku)
           ? charParsed.danmaku.map(s => cleanText(s, 120)).filter(Boolean).slice(0, 2)
@@ -867,6 +876,10 @@ export async function generateLiveDanmakuBatchWithAI(params: {
     }
   }
 
+  if (params.signal?.aborted) {
+    throw new DOMException("Aborted", "AbortError");
+  }
+
   // 主播端收礼全部实时入账可提现收益池
   if (params.room.mode === "user_host") {
     for (const drop of giftDrops) {
@@ -911,6 +924,7 @@ export async function generateWatchRoomHostResponseWithAI(params: {
   userWealthLevel: number;
   userDanmaku?: string;
   userGift?: { name: string; icon: string; coins: number; count: number };
+  signal?: AbortSignal;
 }): Promise<{
   hostSpeech: string;
   hostAction?: string;
@@ -973,7 +987,7 @@ export async function generateWatchRoomHostResponseWithAI(params: {
       assembled.messages,
       assembled.regexes,
       { characterName: `小红书主播:${assembled.character.name}`, userName: assembled.userName },
-      { appId: "xiaohongshu", appTags: ["xiaohongshu", "xhs_live_host"], skipOutputRegex: true },
+      { appId: "xiaohongshu", appTags: ["xiaohongshu", "xhs_live_host"], skipOutputRegex: true, signal: params.signal },
     );
   } else {
     // NPC 主播：若尚无持久化 livePersona，首次互动前自动生成并落盘，保持全站前后一致
@@ -988,7 +1002,11 @@ export async function generateWatchRoomHostResponseWithAI(params: {
         category: params.room.category,
         themePrompt: params.room.themePrompt,
         broadcastType,
+        signal: params.signal,
       }).catch(() => null);
+      if (params.signal?.aborted) {
+        throw new DOMException("Aborted", "AbortError");
+      }
     }
     resolvedPersonaSummary = summarizeNpcLivePersona(livePersona);
     const personaBlock = formatNpcLivePersonaForPrompt(livePersona);
@@ -1029,8 +1047,11 @@ export async function generateWatchRoomHostResponseWithAI(params: {
       assembled.messages,
       assembled.regexes,
       { characterName: `小红书主播:${params.room.hostNickname}`, userName: assembled.userName },
-      { appId: "xiaohongshu", appTags: ["xiaohongshu", "xhs_live_host"], skipOutputRegex: true },
+      { appId: "xiaohongshu", appTags: ["xiaohongshu", "xhs_live_host"], skipOutputRegex: true, signal: params.signal },
     );
+  }
+  if (params.signal?.aborted) {
+    throw new DOMException("Aborted", "AbortError");
   }
 
   const parsed = parseLooseJsonObject(raw);
@@ -1075,6 +1096,7 @@ export async function generateLiveMicGuestWithAI(params: {
   ownerUserId?: string;
   room: XhsLiveRoomV2;
   targetCharacterId?: string;
+  signal?: AbortSignal;
 }): Promise<{ slot: XhsLiveMicSlot; openingLine: string }> {
   const ownerUserId = params.ownerUserId || resolveCurrentXhsOwnerUserId();
   const core = loadXhsCoreBucket(ownerUserId);
@@ -1121,8 +1143,11 @@ export async function generateLiveMicGuestWithAI(params: {
       assembled.messages,
       assembled.regexes,
       { characterName: `直播连麦:${pickedChar.name}`, userName: assembled.userName },
-      { appId: "xiaohongshu", appTags: ["xiaohongshu", "xhs_live_mic"], skipOutputRegex: true },
+      { appId: "xiaohongshu", appTags: ["xiaohongshu", "xhs_live_mic"], skipOutputRegex: true, signal: params.signal },
     );
+    if (params.signal?.aborted) {
+      throw new DOMException("Aborted", "AbortError");
+    }
     const parsed = parseLooseJsonObject(raw);
     const openingLine = cleanText(parsed.openingLine, 160) || "喂喂？能听到吗……怎么突然抽到我了。";
     return {
@@ -1178,8 +1203,11 @@ export async function generateLiveMicGuestWithAI(params: {
     assembled.messages,
     assembled.regexes,
     { characterName: "小红书直播连麦观众", userName: assembled.userName },
-    { appId: "xiaohongshu", appTags: ["xiaohongshu", "xhs_live_mic"], skipOutputRegex: true },
+    { appId: "xiaohongshu", appTags: ["xiaohongshu", "xhs_live_mic"], skipOutputRegex: true, signal: params.signal },
   );
+  if (params.signal?.aborted) {
+    throw new DOMException("Aborted", "AbortError");
+  }
   const parsed = parseLooseJsonObject(raw);
   let nickname = cleanText(parsed.nickname, 32) || (archetype === "superfan" ? "显眼包真爱粉" : "午夜杠精薯");
   if (reservedSet.has(nickname.toLowerCase())) {
@@ -1209,6 +1237,7 @@ export async function generateLivePkClimaxWithAI(params: {
   myScore: number;
   opponentScore: number;
   opponentNickname: string;
+  signal?: AbortSignal;
 }): Promise<{
   snipeByName?: string;
   snipeSide?: "me" | "opponent";
@@ -1265,8 +1294,11 @@ export async function generateLivePkClimaxWithAI(params: {
     assembled.messages,
     assembled.regexes,
     { characterName: "小红书PK导演", userName: assembled.userName },
-    { appId: "xiaohongshu", appTags: ["xiaohongshu", "xhs_live_pk"], skipOutputRegex: true },
+    { appId: "xiaohongshu", appTags: ["xiaohongshu", "xhs_live_pk"], skipOutputRegex: true, signal: params.signal },
   );
+  if (params.signal?.aborted) {
+    throw new DOMException("Aborted", "AbortError");
+  }
   const parsed = parseLooseJsonObject(raw);
   const snipeSide: "me" | "opponent" = parsed.snipeSide === "opponent" ? "opponent" : "me";
   return {
