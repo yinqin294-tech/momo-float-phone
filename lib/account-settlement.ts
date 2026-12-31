@@ -8,22 +8,27 @@ import {
   ACCOUNT_MAX_MONTHLY_SUMMARIES,
   computeNonCashTotal,
   emitAccountNotice,
+  emitSubCardActivityBanner,
   formatCnyInt,
   generateAccountRecordId,
   getSpendableBankSummary,
   loadAccountHot,
   loadAccountProfileCold,
+  resolveEffectiveUserAccountId,
   resolveStorageAccountId,
   saveAccountHot,
   seededInt,
   seededRandom,
   toPositiveInt,
   triggerFinanceLazySettlement,
+  triggerSubCardCharacterSms,
+  triggerSubCardMonthlyStatement,
   tryAutoCoverCashFromDemand,
   tryDebitBankCardForSpend,
   tryPayBySubCardFallback,
   tryRefundBankCardTransfer,
 } from "./account-storage";
+import { resolveStrictCharacterBoundUserId } from "./chat-scope-storage";
 import {
   parseAccountId,
   type AccountEarnInput,
@@ -44,8 +49,153 @@ import {
 } from "./account-types";
 
 const MAX_OFFLINE_BACKFILL_DAYS = 40;
+const MAX_NPC_SUBCARD_BACKFILL_DAYS = 7;
+const MAX_NPC_SUBCARD_SPENDS_PER_SETTLE = 3;
 const MERGE_LEDGER_THRESHOLD = 12;
 const PENDING_TX_EXPIRE_MS = 24 * 60 * 60 * 1000;
+
+/** 防止 settleAccountLazily 内部触发副卡结算（如角色互持副卡或 NPC 额度卡）产生重入递归 */
+const activeAccountSettleIds = new Set<string>();
+
+/**
+ * 解析角色在后台/自主消费时的生效用户账户作用域：
+ * 若调用方未显式传 activeUserAccountId，则优先读取该角色显式绑定的用户账户，
+ * 避免切到其他前台用户时，合法副卡被 isSubCardOwnerAccessibleInUserScope 误拦。
+ */
+function resolveEffectiveActiveUserScopeForPay(
+  actorAccountId: string,
+  explicitActiveUserAccountId?: string,
+): string | undefined {
+  if (explicitActiveUserAccountId?.trim()) {
+    return resolveEffectiveUserAccountId(explicitActiveUserAccountId);
+  }
+  const parsed = parseAccountId(actorAccountId);
+  if (parsed.kind === "character" && parsed.characterId) {
+    const boundUid = resolveStrictCharacterBoundUserId(parsed.characterId, "chat");
+    if (boundUid) {
+      return resolveEffectiveUserAccountId(boundUid);
+    }
+  }
+  return undefined;
+}
+
+/**
+ * 纯 NPC 副卡（holderType === "npc"）零 Token 拟真场景库：
+ * 根据 `${holderName} ${roleLabel}` 确定性匹配身份画像、消费频率、商户与用途。
+ */
+type NpcSubCardSceneSpec = {
+  minIntervalDays: number;
+  maxIntervalDays: number;
+  minRatio: number;
+  maxRatio: number;
+  minAmount: number;
+  maxAmount: number;
+  scenes: Array<{ title: string; category: string }>;
+};
+
+function resolveNpcSubCardSceneSpec(card: Pick<SubCard, "holderName" | "roleLabel">): NpcSubCardSceneSpec {
+  const kw = `${card.holderName || ""} ${card.roleLabel || ""}`;
+  if (/家政|保姆|阿姨|钟点工|厨师|做饭|育儿/.test(kw)) {
+    return {
+      minIntervalDays: 2,
+      maxIntervalDays: 4,
+      minRatio: 0.04,
+      maxRatio: 0.12,
+      minAmount: 38,
+      maxAmount: 260,
+      scenes: [
+        { title: "菜市场·生鲜买菜与食材采购", category: "餐饮" },
+        { title: "商超·粮油调味与厨房补货", category: "日常" },
+        { title: "社区超市·家政清洁耗材", category: "家政" },
+        { title: "鲜果店·时令水果日采", category: "日常" },
+        { title: "生鲜超市·日用与鲜食采买", category: "日常" },
+      ],
+    };
+  }
+  if (/司机|专车|车管|代驾/.test(kw)) {
+    return {
+      minIntervalDays: 4,
+      maxIntervalDays: 7,
+      minRatio: 0.06,
+      maxRatio: 0.18,
+      minAmount: 65,
+      maxAmount: 420,
+      scenes: [
+        { title: "加油站·车辆加油与充电", category: "出行" },
+        { title: "高速通行·过路费与停车费", category: "出行" },
+        { title: "汽车服务·精洗与日常养护", category: "出行" },
+      ],
+    };
+  }
+  if (/助理|秘书|管家|行政/.test(kw)) {
+    return {
+      minIntervalDays: 3,
+      maxIntervalDays: 6,
+      minRatio: 0.05,
+      maxRatio: 0.16,
+      minAmount: 50,
+      maxAmount: 380,
+      scenes: [
+        { title: "办公文具·耗材与快递代付", category: "办公" },
+        { title: "茶歇烘焙·会务饮品采购", category: "社交" },
+        { title: "衣物护理·干洗与居家维护", category: "生活服务" },
+        { title: "花艺绿植·室内鲜花养护", category: "生活品质" },
+      ],
+    };
+  }
+  if (/父母|爸|妈|父|母|家人|亲属|孩子|儿子|女儿|伴侣|老婆|老公|配偶/.test(kw)) {
+    return {
+      minIntervalDays: 3,
+      maxIntervalDays: 7,
+      minRatio: 0.05,
+      maxRatio: 0.15,
+      minAmount: 45,
+      maxAmount: 360,
+      scenes: [
+        { title: "社区超市·家庭日用采购", category: "日常" },
+        { title: "连锁药房·日常医药保健", category: "医疗" },
+        { title: "便民缴费·生活杂费与零用", category: "居家" },
+        { title: "烘焙水果店·水果与点心", category: "餐饮" },
+      ],
+    };
+  }
+  return {
+    minIntervalDays: 5,
+    maxIntervalDays: 8,
+    minRatio: 0.04,
+    maxRatio: 0.14,
+    minAmount: 35,
+    maxAmount: 280,
+    scenes: [
+      { title: "商超百货·日常代买采购", category: "日常" },
+      { title: "便利超市·日用补货消费", category: "日用" },
+      { title: "生活服务·日常杂项代付", category: "生活服务" },
+    ],
+  };
+}
+
+/**
+ * 角色日常/聊天自动支付时是否主动尝试刷本人持有的有效副卡（含用户 U 副卡、其他角色副卡、NPC 额度卡）：
+ * 仅对角色账户在 auto 模式且非银行存取/非显式卡操作时按确定性合理概率触发，
+ * 避免必须等角色现金和银行卡全部归零才刷副卡。
+ */
+function shouldCharacterProactivelyUseSubCard(
+  hot: AccountHotState,
+  input: AccountPayInput,
+  amount: number,
+  nowIso: string,
+): boolean {
+  if (hot.ownerKind !== "character") return false;
+  if (input.source === "bank") return false;
+  if (input.paymentMethod && input.paymentMethod !== "auto") return false;
+  if (input.bankCardId) return false;
+  // 聊天消费提案 / 商城消费 / 常规日常消费均允许按合理意愿优先刷有效副卡
+  const allowedSources = new Set(["ai_proposal", "pay", "gift", "lifestyle", "meal", undefined]);
+  if (!allowedSources.has(input.source)) return false;
+  const seed = `char_proactive_sub:${hot.id}:${nowIso.slice(0, 13)}:${amount}:${(input.title || "").slice(0, 12)}`;
+  const prob = input.source === "ai_proposal" ? 0.42 : 0.34;
+  return seededRandom(seed) < prob;
+}
 
 function isPendingMoneyTxExpired(tx: Pick<UnifiedTransaction, "type" | "status" | "expiresAt" | "createdAt">, nowMs: number): boolean {
   if (tx.status !== "pending") return false;
@@ -359,6 +509,8 @@ export function pay(accountId: string, input: AccountPayInput): AccountMutationR
     };
   };
 
+  const effectiveActiveUserScope = resolveEffectiveActiveUserScopeForPay(hot.id, input.activeUserAccountId);
+
   // 1) 显式指定副卡支付
   if (method === "subcard") {
     const subRes = tryPayBySubCardFallback({
@@ -369,7 +521,7 @@ export function pay(accountId: string, input: AccountPayInput): AccountMutationR
       giftName: input.giftName,
       subCardOwnerAccountId: input.subCardOwnerAccountId,
       subCardId: input.subCardId,
-      activeUserAccountId: input.activeUserAccountId,
+      activeUserAccountId: effectiveActiveUserScope,
     });
     if (!subRes.ok) {
       return { ok: false, code: "INSUFFICIENT_CASH", error: subRes.error || "副卡支付失败。", cashAfter: hot.cash };
@@ -379,6 +531,28 @@ export function pay(accountId: string, input: AccountPayInput): AccountMutationR
       saveAccountHot(markMealFedIfNeeded(latest));
     }
     return { ok: true, entry: subRes.entry, cashAfter: subRes.cashAfter ?? hot.cash };
+  }
+
+  // 1.5) 角色主动刷副卡意愿（auto 模式）：不再等到角色零钱与银行卡归零才刷副卡，覆盖用户 U 副卡 / 他人角色副卡 / NPC 额度卡
+  if (method === "auto" && shouldCharacterProactivelyUseSubCard(hot, input, amount, nowIso)) {
+    const proactiveSubRes = tryPayBySubCardFallback({
+      actorAccountId: hot.id,
+      amount,
+      title: input.title || "日常消费",
+      category: input.category || "消费",
+      giftName: input.giftName,
+      subCardOwnerAccountId: input.subCardOwnerAccountId,
+      subCardId: input.subCardId,
+      activeUserAccountId: effectiveActiveUserScope,
+      preferActiveChoice: true,
+    });
+    if (proactiveSubRes.ok) {
+      if (input.mealSlot) {
+        const latest = loadAccountHot(hot.id) ?? hot;
+        saveAccountHot(markMealFedIfNeeded(latest));
+      }
+      return { ok: true, entry: proactiveSubRes.entry, cashAfter: proactiveSubRes.cashAfter ?? hot.cash };
+    }
   }
 
   // 2) 显式指定银行卡支付（直接扣非私房银行卡并写银行卡流水）
@@ -516,7 +690,7 @@ export function pay(accountId: string, input: AccountPayInput): AccountMutationR
       giftName: input.giftName,
       subCardOwnerAccountId: input.subCardOwnerAccountId,
       subCardId: input.subCardId,
-      activeUserAccountId: input.activeUserAccountId,
+      activeUserAccountId: effectiveActiveUserScope,
     });
     if (subRes.ok) {
       if (input.mealSlot) {
@@ -567,8 +741,8 @@ function mergeBackfillEntriesIfNeeded(entries: AccountLedgerEntry[]): AccountLed
   const weeklyBuckets = new Map<string, { weekStart: string; dir: "in" | "out"; total: number; count: number; latestIso: string; sampleNames: string[] }>();
 
   for (const e of entries) {
-    // 意外开支与节日收入保持单条清晰展示，其余零碎自动流水按周聚合
-    if (e.src === "unexpected" || e.src === "holiday") {
+    // 意外开支、节日收入与副卡消费保持单条清晰展示，便于对账单与明细核对
+    if (e.src === "unexpected" || e.src === "holiday" || e.src === "subcard") {
       important.push(e);
       continue;
     }
@@ -702,6 +876,23 @@ export function payOverdueBill(accountId: string, itemId: string): AccountMutati
 // ── 主入口：惰性结算（打开页面、聊天前、读状态前按需触发，绝不轮询） ─────────────────────────────
 
 export function settleAccountLazily(accountId: string, now: Date = new Date()): AccountHotState {
+  const normalizedSelfId = resolveStorageAccountId(accountId);
+  if (activeAccountSettleIds.has(normalizedSelfId)) {
+    return loadAccountHot(normalizedSelfId) ?? ensureAccountInitialized(normalizedSelfId);
+  }
+  activeAccountSettleIds.add(normalizedSelfId);
+  try {
+    return settleAccountLazilyInternal(accountId, normalizedSelfId, now);
+  } finally {
+    activeAccountSettleIds.delete(normalizedSelfId);
+  }
+}
+
+function settleAccountLazilyInternal(
+  accountId: string,
+  normalizedSelfId: string,
+  now: Date,
+): AccountHotState {
   let hot = ensureAccountInitialized(accountId);
   const cold = loadAccountProfileCold(accountId);
   const todayIso = formatIsoDate(now);
@@ -727,7 +918,6 @@ export function settleAccountLazily(accountId: string, now: Date = new Date()): 
   }
 
   // 0.5 单聊/群聊在途红包及全部待领转账 24 小时超时惰性退回（严格幂等防重 + 资金守恒 + 立即落盘）
-  const normalizedSelfId = resolveStorageAccountId(accountId);
   const nowMs = now.getTime();
   const expiredPendingTxs = hot.pendingTxs.filter(
     tx =>
@@ -974,6 +1164,207 @@ export function settleAccountLazily(accountId: string, now: Date = new Date()): 
     };
   }
 
+  // 2.5 纯 NPC 副卡（如家政阿姨、司机、助理等）零 Token 拟真周期消费（严格资金守恒、不碰私房卡、每张卡单次补算最多近 7 天 / 至多 3 笔）
+  type NpcSubCardBatchItem = { holderName: string; amount: number; title: string; tail: string; dayIso: string };
+  const npcSubCardSpends: NpcSubCardBatchItem[] = [];
+  if (hot.subCards.some(c => c.holderType === "npc" && c.status === "active" && c.autoSpendEnabled !== false)) {
+    let cash = hot.cash;
+    const nextSubCards = [...hot.subCards];
+    const windowStartIso = addDaysIso(todayIso, -(MAX_NPC_SUBCARD_BACKFILL_DAYS - 1));
+    const linkedRecurringCardIds = new Set(
+      (cold?.recurringItems || [])
+        .filter(item => item.direction === "out" && item.payer && item.payer !== "self")
+        .map(item => item.payer),
+    );
+
+    for (let idx = 0; idx < nextSubCards.length; idx += 1) {
+      let card = nextSubCards[idx];
+      if (card.holderType !== "npc") continue;
+      if (card.status !== "active" || isSubCardPastExpiresAt(card.expiresAt, nowMs)) continue;
+      if (card.autoSpendEnabled === false) continue;
+      // 若该 NPC 副卡已显式绑定冷数据周期账单，避免与 recurringItems 重复高频扣款
+      if (linkedRecurringCardIds.has(card.id)) continue;
+
+      const spec = resolveNpcSubCardSceneSpec(card);
+      const cardCreatedIso = (card.createdAt || todayIso).slice(0, 10);
+      const baseDate = card.lastAutoSpendDate
+        ? card.lastAutoSpendDate
+        : (cardCreatedIso > windowStartIso ? cardCreatedIso : addDaysIso(windowStartIso, -1));
+      const softMonthlyCap = Math.min(card.monthlyLimit, Math.max(15, Math.floor(card.monthlyLimit * 0.75)));
+      const tag = `副卡·${card.holderName}`.slice(0, 16);
+      const tail = card.cardNumber.slice(-4);
+
+      let cursorDate = baseDate;
+      let spendsThisCard = 0;
+      let insufficientWarned = false;
+      let guard = 0;
+
+      while (spendsThisCard < MAX_NPC_SUBCARD_SPENDS_PER_SETTLE && guard < 12) {
+        guard += 1;
+        const stepDays = seededInt(
+          `npc_sub_step:${hot.id}:${card.id}:${cursorDate}`,
+          spec.minIntervalDays,
+          spec.maxIntervalDays,
+        );
+        const candidateIso = addDaysIso(cursorDate, stepDays);
+        if (candidateIso > todayIso) break;
+        if (candidateIso < windowStartIso) {
+          cursorDate = candidateIso;
+          continue;
+        }
+        // 新跨月内仅对当月执行（防跨月补算破坏上月额度归属）
+        if (candidateIso.slice(0, 7) !== currentMonth && candidateIso < todayIso) {
+          cursorDate = candidateIso;
+          continue;
+        }
+
+        const monthlyRemainingHard = Math.max(0, card.monthlyLimit - card.monthlyUsed);
+        const monthlyRemainingSoft = Math.max(0, softMonthlyCap - card.monthlyUsed);
+        if (monthlyRemainingHard < 15 || monthlyRemainingSoft < 15) {
+          // 达到本月软上限后温和止步，记录当日避免下次重复空扫
+          card = { ...card, lastAutoSpendDate: candidateIso };
+          nextSubCards[idx] = card;
+          changed = true;
+          break;
+        }
+
+        const ratio = spec.minRatio + seededRandom(`npc_sub_amt:${hot.id}:${card.id}:${candidateIso}`) * (spec.maxRatio - spec.minRatio);
+        const rawAmt = Math.round(card.monthlyLimit * ratio);
+        const clampedAmt = Math.max(
+          Math.min(spec.minAmount, card.singleLimit, monthlyRemainingSoft),
+          Math.min(spec.maxAmount, card.singleLimit, monthlyRemainingSoft, Math.max(spec.minAmount, rawAmt)),
+        );
+        const amt = Math.min(monthlyRemainingHard, Math.max(1, Math.round(clampedAmt)));
+        if (amt <= 0 || amt > card.singleLimit || card.monthlyUsed + amt > card.monthlyLimit) {
+          cursorDate = candidateIso;
+          continue;
+        }
+
+        const scene = spec.scenes[seededInt(`npc_sub_scn:${hot.id}:${card.id}:${candidateIso}`, 0, spec.scenes.length - 1)];
+        const txHour = seededInt(`npc_sub_hr:${hot.id}:${card.id}:${candidateIso}`, 8, 19);
+        const txMin = seededInt(`npc_sub_mn:${hot.id}:${card.id}:${candidateIso}`, 5, 55);
+        const txIso = `${candidateIso}T${String(txHour).padStart(2, "0")}:${String(txMin).padStart(2, "0")}:00.000Z`;
+        const txId = generateAccountRecordId("nsc");
+
+        // 严格复用与 payByCard 一致的真实资金守恒扣款顺序：绑定非私房银行卡 → 主卡零钱 → 非私房银行卡直扣 → 活期组合补扣（绝不碰私房卡、绝不赊账）
+        let paidDirectlyFromBankCard = false;
+        let debitedBankCardId: string | undefined;
+        let debitedBankBalanceAfter: number | undefined;
+
+        if (card.linkedBankCardId) {
+          const bankDebit = tryDebitBankCardForSpend({
+            accountId: hot.id,
+            cardId: card.linkedBankCardId,
+            amount: amt,
+            title: scene.title,
+            category: "副卡支出",
+            cardTag: tag,
+            txId,
+          });
+          if (bankDebit.ok) {
+            paidDirectlyFromBankCard = true;
+            debitedBankCardId = bankDebit.cardId;
+            debitedBankBalanceAfter = bankDebit.balanceAfter;
+          }
+        }
+
+        if (!paidDirectlyFromBankCard && cash < amt) {
+          const bankDebit = tryDebitBankCardForSpend({
+            accountId: hot.id,
+            amount: amt,
+            title: scene.title,
+            category: "副卡支出",
+            cardTag: tag,
+            txId,
+          });
+          if (bankDebit.ok) {
+            paidDirectlyFromBankCard = true;
+            debitedBankCardId = bankDebit.cardId;
+            debitedBankBalanceAfter = bankDebit.balanceAfter;
+          } else {
+            const covered = tryAutoCoverCashFromDemand(hot.id, amt - cash, tag);
+            if (covered.covered > 0) {
+              cash += covered.covered;
+              if (covered.ledgerEntry) generatedEntries.push(covered.ledgerEntry);
+            }
+          }
+        }
+
+        if (!paidDirectlyFromBankCard && cash < amt) {
+          // 余额不足：严禁赊账强扣；记一次低频提醒并推进日期防止死循环刷屏
+          card = { ...card, lastAutoSpendDate: candidateIso };
+          nextSubCards[idx] = card;
+          changed = true;
+          if (!insufficientWarned) {
+            insufficientWarned = true;
+            emitAccountNotice({
+              accountId: hot.id,
+              title: "副卡扣款失败",
+              message: `${card.holderName}使用尾号 ${tail} 副卡支付 ${formatCnyInt(amt)}（${scene.title}）失败：主卡余额不足`,
+              kind: "card_declined",
+            });
+            if (hot.ownerKind === "character") {
+              triggerSubCardCharacterSms({
+                accountId: hot.id,
+                eventDedupKey: `npc_sub_fail:${card.id}:${candidateIso}`,
+                text: `【动账提醒】您尾号${tail}的副卡（${card.holderName}）交易${formatCnyInt(amt)}失败，原因：主账户可用余额不足。`,
+                dateIso: candidateIso,
+              });
+            }
+          }
+          break;
+        }
+
+        if (!paidDirectlyFromBankCard) {
+          cash -= amt;
+        }
+        card = {
+          ...card,
+          monthlyUsed: card.monthlyUsed + amt,
+          lastAutoSpendDate: candidateIso,
+        };
+        nextSubCards[idx] = card;
+        generatedEntries.push({
+          id: txId,
+          t: txIso,
+          d: "out",
+          a: amt,
+          c: scene.category,
+          n: scene.title.slice(0, 28),
+          src: "subcard",
+          card: tag,
+          subCardDirection: "issued",
+          ...(debitedBankCardId ? { bankCardId: debitedBankCardId } : {}),
+          ...(typeof debitedBankBalanceAfter === "number" ? { bal: debitedBankBalanceAfter } : {}),
+        });
+        npcSubCardSpends.push({
+          holderName: card.holderName,
+          amount: amt,
+          title: scene.title,
+          tail,
+          dayIso: candidateIso,
+        });
+        spendsThisCard += 1;
+        cursorDate = candidateIso;
+        changed = true;
+      }
+    }
+
+    if (npcSubCardSpends.length > 0) {
+      hot = {
+        ...hot,
+        cash,
+        subCards: nextSubCards,
+      };
+    } else if (changed) {
+      hot = {
+        ...hot,
+        cash,
+        subCards: nextSubCards,
+      };
+    }
+  }
+
   // 3. 阶层模板日常流水 + 中国节日/生日收入 + 意外开支（按 40 天内跨天补算，基于种子随机确定性生成）
   if (effectiveGapDays > 0) {
     let cash = hot.cash;
@@ -985,29 +1376,55 @@ export function settleAccountLazily(accountId: string, now: Date = new Date()): 
       const dayIso = addDaysIso(backfillStartIso, offset);
       const dayYm = dayIso.slice(0, 7);
 
-      // 3a. 阶层日常零星消费（每日约 32% 概率发生 1 笔，金额严格按月均支出比例缩放；零钱不足自动从日常活期卡补扣）
+      // 3a. 阶层日常零星消费（每日约 32% 概率发生 1 笔，金额严格按月均支出比例缩放；角色日常消费有合理意愿刷持有副卡，否则走零钱/日常活期卡）
       if (eligibleLifestyle.length > 0 && seededRandom(`${accountId}:life_p:${dayIso}`) < 0.32) {
         const tpl = eligibleLifestyle[seededInt(`${accountId}:life_idx:${dayIso}`, 0, eligibleLifestyle.length - 1)];
         const ratio = tpl.minRatio + seededRandom(`${accountId}:life_r:${dayIso}`) * (tpl.maxRatio - tpl.minRatio);
         const amt = Math.max(5, Math.round(hot.estMonthlySpend * ratio));
-        if (cash < amt) {
-          const covered = tryAutoCoverCashFromDemand(accountId, amt - cash, tpl.name);
-          if (covered.covered > 0) {
-            cash += covered.covered;
-            if (covered.ledgerEntry) generatedEntries.push(covered.ledgerEntry);
+        let paidByHeldSubCard = false;
+        if (
+          hot.ownerKind === "character"
+          && diffDaysIso(dayIso, todayIso) <= 3
+          && seededRandom(`${accountId}:life_sub:${dayIso}`) < 0.35
+        ) {
+          const charActiveUserScope = resolveEffectiveActiveUserScopeForPay(hot.id);
+          const subRes = tryPayBySubCardFallback({
+            actorAccountId: hot.id,
+            amount: amt,
+            title: tpl.name,
+            category: tpl.category,
+            activeUserAccountId: charActiveUserScope,
+            preferActiveChoice: true,
+          });
+          if (subRes.ok) {
+            paidByHeldSubCard = true;
+            // payByCard / payByNpcSubCard 已直接落盘持卡人副卡流水，重新同步最新流水避免被旧快照覆盖
+            const latestChar = loadAccountHot(hot.id);
+            if (latestChar) {
+              hot = { ...hot, ledger: latestChar.ledger };
+            }
           }
         }
-        if (cash >= amt) {
-          cash -= amt;
-          generatedEntries.push({
-            id: generateAccountRecordId("ls"),
-            t: `${dayIso}T14:20:00.000Z`,
-            d: "out",
-            a: amt,
-            c: tpl.category,
-            n: tpl.name,
-            src: "lifestyle",
-          });
+        if (!paidByHeldSubCard) {
+          if (cash < amt) {
+            const covered = tryAutoCoverCashFromDemand(accountId, amt - cash, tpl.name);
+            if (covered.covered > 0) {
+              cash += covered.covered;
+              if (covered.ledgerEntry) generatedEntries.push(covered.ledgerEntry);
+            }
+          }
+          if (cash >= amt) {
+            cash -= amt;
+            generatedEntries.push({
+              id: generateAccountRecordId("ls"),
+              t: `${dayIso}T14:20:00.000Z`,
+              d: "out",
+              a: amt,
+              c: tpl.category,
+              n: tpl.name,
+              src: "lifestyle",
+            });
+          }
         }
       }
 
@@ -1193,8 +1610,10 @@ export function settleAccountLazily(accountId: string, now: Date = new Date()): 
     }
   }
 
-  // 6. 跨月（每月 1 号及之后首次进入）本地生成上月月度小结
+  // 6. 跨月（每月 1 号及之后首次进入）本地生成上月月度小结，并触发用户副卡月度对账单邮件
+  let crossedPrevMonthForStatement: string | null = null;
   if (hot.lastSummaryMonth && hot.lastSummaryMonth < currentMonth) {
+    crossedPrevMonthForStatement = hot.lastSummaryMonth;
     const summary = buildMonthlySummary(hot.lastSummaryMonth, hot);
     const filtered = hot.monthlySummaries.filter(m => m.month !== summary.month);
     hot = {
@@ -1215,7 +1634,55 @@ export function settleAccountLazily(accountId: string, now: Date = new Date()): 
     changed = true;
   }
 
-  const finalHot = changed ? saveAccountHot(hot, hasExpiredRefund ? { immediate: true } : undefined) : hot;
+  const finalHot = changed
+    ? saveAccountHot(hot, hasExpiredRefund || npcSubCardSpends.length > 0 ? { immediate: true } : undefined)
+    : hot;
+
+  // 7. 纯 NPC 副卡消费通知闭环（单次补算多笔自动合并为 1 条汇总横幅防刷屏；角色侧写银行动账短信）
+  if (npcSubCardSpends.length > 0) {
+    const totalAmount = npcSubCardSpends.reduce((sum, s) => sum + s.amount, 0);
+    const uniqueHolders = Array.from(new Set(npcSubCardSpends.map(s => s.holderName)));
+    const holderSummary = uniqueHolders.length === 1 ? uniqueHolders[0] : `${uniqueHolders[0]}等${uniqueHolders.length}人`;
+    const first = npcSubCardSpends[0];
+    const message = npcSubCardSpends.length === 1
+      ? `${first.holderName}使用尾号 ${first.tail} 副卡消费 ${formatCnyInt(first.amount)}（${first.title}）`
+      : `${holderSummary}近期共使用副卡消费 ${npcSubCardSpends.length} 笔，合计 ${formatCnyInt(totalAmount)}`;
+
+    emitAccountNotice({
+      accountId: finalHot.id,
+      title: "副卡消费提醒",
+      message,
+      kind: "expense",
+    });
+
+    if (finalHot.ownerKind === "user") {
+      emitSubCardActivityBanner({
+        ownerAccountId: finalHot.id,
+        title: "副卡动账提醒",
+        body: message,
+        totalAmount,
+        count: npcSubCardSpends.length,
+      });
+    } else if (finalHot.ownerKind === "character") {
+      const latestDay = npcSubCardSpends[npcSubCardSpends.length - 1]?.dayIso || todayIso;
+      triggerSubCardCharacterSms({
+        accountId: finalHot.id,
+        eventDedupKey: `npc_sub_batch:${latestDay}:${npcSubCardSpends.length}:${totalAmount}`,
+        text: `【副卡动账】${message}，已从主卡账户扣款。`,
+        dateIso: latestDay,
+      });
+    }
+  }
+
+  // 8. 进入新自然月时向用户发送上月副卡月度消费对账单邮件（上月消费为 0 时内部静默跳过，严格幂等）
+  if (finalHot.ownerKind === "user" && crossedPrevMonthForStatement) {
+    triggerSubCardMonthlyStatement({
+      ownerStorageAccountId: finalHot.id,
+      month: crossedPrevMonthForStatement,
+      hot: finalHot,
+    });
+  }
+
   triggerFinanceLazySettlement(accountId, now);
   return loadAccountHot(accountId) ?? finalHot;
 }

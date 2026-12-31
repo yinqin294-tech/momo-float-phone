@@ -223,6 +223,10 @@ export type SubCard = {
   roleLabel?: string;
   /** 可选：关联的主卡银行卡 ID（若不填默认优先扣现金并可按规则从日常卡自动补扣） */
   linkedBankCardId?: string;
+  /** 可选（仅 NPC 副卡）：上次自动周期消费日期 YYYY-MM-DD（幂等防重） */
+  lastAutoSpendDate?: string;
+  /** 可选（仅 NPC 副卡）：是否启用自动日常消费（未显式设为 false 时默认启用） */
+  autoSpendEnabled?: boolean;
   createdAt: string;
 };
 
@@ -483,4 +487,12 @@ export type AccountNoticeDetail = {
   title: string;
   message: string;
   kind?: "info" | "warning" | "income" | "expense" | "card_declined";
+};
+
+export type SubCardActivityBannerDetail = {
+  ownerAccountId: string;
+  title: string;
+  body: string;
+  totalAmount: number;
+  count: number;
 };

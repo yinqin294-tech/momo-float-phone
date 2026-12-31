@@ -159,8 +159,22 @@ import { sendBrowserNotification } from "@/lib/browser-notification";
 import type { ChatSharePayload } from "@/lib/chat-share";
 import { completePendingMcpOAuthCallback } from "@/lib/tool-executor";
 import { LayoutGrid, LoaderCircle, RefreshCw } from "lucide-react";
-import { loadChatScope, sessionMatchesChatScope } from "@/lib/chat-scope-storage";
+import {
+  ACTIVE_USER_UPDATED_EVENT,
+  getActiveChatActor,
+  loadChatScope,
+  sessionMatchesChatScope,
+} from "@/lib/chat-scope-storage";
 import { alignActiveUserScopeForSession, resolveSessionTargetScope } from "@/lib/data-access";
+import {
+  ACCOUNT_SUBCARD_BANNER_EVENT,
+  loadAccountHot,
+  resolveEffectiveUserAccountId,
+  resolveStorageAccountId,
+} from "@/lib/account-storage";
+import { settleAccountLazily } from "@/lib/account-settlement";
+import type { SubCardActivityBannerDetail } from "@/lib/account-types";
+import { formatIsoDate } from "@/lib/calendar-utils";
 
 const EMOJI_FONTS = '"Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", "Twemoji Mozilla"';
 
@@ -1126,9 +1140,10 @@ export function DesktopShell({ initialThemeProfile, initialThemeAssets }: Deskto
     setReadingLaunchTarget(null);
   }, []);
   const [chatMessageNotice, setChatMessageNotice] = useState<{
-    kind?: "chat" | "mail";
+    kind?: "chat" | "mail" | "subcard";
     sessionId: string;
     mailThreadId?: string;
+    financeAccountId?: string;
     title: string;
     body: string;
     avatar: string | null;
@@ -1137,6 +1152,7 @@ export function DesktopShell({ initialThemeProfile, initialThemeAssets }: Deskto
     chatAccountId?: string | null;
   } | null>(null);
   const chatMessageNoticeTimerRef = useRef<number | null>(null);
+  const dailyAccountSettleGuardRef = useRef<Set<string>>(new Set());
   // Swipe-up-to-dismiss state for the chat message notice banner.
   const [noticeDragY, setNoticeDragY] = useState(0);
   const noticeDragRef = useRef({ startY: 0, dy: 0, dragging: false, far: false });
@@ -2854,6 +2870,19 @@ html,body{margin:0;padding:0;width:100%;height:100%;background:#121110;color:rgb
     setActiveApp("mail" as IconId);
   }, []);
 
+  const openFinanceFromSubCardNotice = useCallback((accountId?: string) => {
+    if (chatMessageNoticeTimerRef.current !== null) {
+      window.clearTimeout(chatMessageNoticeTimerRef.current);
+      chatMessageNoticeTimerRef.current = null;
+    }
+    setChatMessageNotice(null);
+    setShowMiniChat(false);
+    if (accountId) {
+      setFinanceLaunchTarget({ accountId });
+    }
+    setActiveApp("finance" as IconId);
+  }, []);
+
   useEffect(() => {
     const handler = (e: Event) => {
       const detail = (e as CustomEvent<{
@@ -2935,11 +2964,15 @@ html,body{margin:0;padding:0;width:100%;height:100%;background:#121110;color:rgb
       openMailThreadFromNotice(chatMessageNotice.mailThreadId);
       return;
     }
+    if (chatMessageNotice.kind === "subcard") {
+      openFinanceFromSubCardNotice(chatMessageNotice.financeAccountId);
+      return;
+    }
     openChatSessionFromNotice(chatMessageNotice.sessionId, {
       ownerUserId: chatMessageNotice.ownerUserId,
       chatAccountId: chatMessageNotice.chatAccountId,
     });
-  }, [chatMessageNotice, openChatSessionFromNotice, openMailThreadFromNotice]);
+  }, [chatMessageNotice, openChatSessionFromNotice, openFinanceFromSubCardNotice, openMailThreadFromNotice]);
 
   useEffect(() => {
     const handler = (e: Event) => {
@@ -3020,6 +3053,83 @@ html,body{margin:0;padding:0;width:100%;height:100%;background:#121110;color:rgb
     window.addEventListener(MAIL_INCOMING_NOTICE_EVENT, handler);
     return () => window.removeEventListener(MAIL_INCOMING_NOTICE_EVENT, handler);
   }, [activeApp]);
+
+  // 副卡动账轻量化顶部横幅：严格校验当前活跃用户归属（多用户零串户），复用原生顶部通知栏与上滑关闭手势
+  useEffect(() => {
+    const handler = (e: Event) => {
+      const detail = (e as CustomEvent<SubCardActivityBannerDetail>).detail;
+      if (!detail?.ownerAccountId || !detail.body?.trim()) return;
+      const activeUserAcct = resolveEffectiveUserAccountId(getActiveChatActor().ownerUserEntityId);
+      if (resolveStorageAccountId(detail.ownerAccountId) !== resolveStorageAccountId(activeUserAcct)) {
+        return;
+      }
+
+      if (chatMessageNoticeTimerRef.current !== null) {
+        window.clearTimeout(chatMessageNoticeTimerRef.current);
+      }
+      noticeDragRef.current = { startY: 0, dy: 0, dragging: false, far: false };
+      setNoticeDragY(0);
+      setChatMessageNotice({
+        kind: "subcard",
+        sessionId: `subcard:${detail.ownerAccountId}:${Date.now()}`,
+        financeAccountId: detail.ownerAccountId,
+        title: detail.title || "副卡动账提醒",
+        body: detail.body.trim(),
+        avatar: null,
+      });
+      chatMessageNoticeTimerRef.current = window.setTimeout(() => {
+        setChatMessageNotice(null);
+        chatMessageNoticeTimerRef.current = null;
+      }, 6500);
+    };
+
+    window.addEventListener(ACCOUNT_SUBCARD_BANNER_EVENT, handler);
+    return () => window.removeEventListener(ACCOUNT_SUBCARD_BANNER_EVENT, handler);
+  }, []);
+
+  // 回到桌面或切换用户时，对当前活跃用户执行一次极轻量 0 Token 账户惰性结算检查（按用户+自然日幂等防重，绝不后台 setInterval 偷跑）
+  const runLightweightActiveUserAccountCheck = useCallback(() => {
+    try {
+      const actor = getActiveChatActor();
+      const targetAcctId = resolveEffectiveUserAccountId(actor.ownerUserEntityId);
+      const storageId = resolveStorageAccountId(targetAcctId);
+      const todayIso = formatIsoDate(new Date());
+      const guardKey = `${storageId}:${todayIso}`;
+      if (dailyAccountSettleGuardRef.current.has(guardKey)) return;
+      dailyAccountSettleGuardRef.current.add(guardKey);
+      // 仅对已初始化过真实账户的用户执行惰性结算，避免为未使用过钱包的新身份凭空建账
+      const existingHot = loadAccountHot(storageId);
+      if (!existingHot) return;
+      settleAccountLazily(storageId, new Date());
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!desktopReady || activeApp !== null) return;
+    const timer = window.setTimeout(() => {
+      runLightweightActiveUserAccountCheck();
+    }, 450);
+    return () => window.clearTimeout(timer);
+  }, [desktopReady, activeApp, runLightweightActiveUserAccountCheck]);
+
+  useEffect(() => {
+    if (!desktopReady) return;
+    let timer: number | null = null;
+    const onActiveUserChanged = () => {
+      if (timer !== null) window.clearTimeout(timer);
+      timer = window.setTimeout(() => {
+        timer = null;
+        runLightweightActiveUserAccountCheck();
+      }, 260);
+    };
+    window.addEventListener(ACTIVE_USER_UPDATED_EVENT, onActiveUserChanged);
+    return () => {
+      if (timer !== null) window.clearTimeout(timer);
+      window.removeEventListener(ACTIVE_USER_UPDATED_EVENT, onActiveUserChanged);
+    };
+  }, [desktopReady, runLightweightActiveUserAccountCheck]);
 
   useEffect(() => {
     return () => {

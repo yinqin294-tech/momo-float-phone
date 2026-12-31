@@ -3,8 +3,17 @@
 // 绝不消耗任何 LLM 额度，自带同事件去重键与角色查手机 VIP 商家短信同步。
 
 import { formatIsoDate } from "./calendar-utils";
-import { formatCnyInt, loadAccountHot, seededInt } from "./account-storage";
-import { parseAccountId } from "./account-types";
+import {
+  formatCnyInt,
+  getDefaultBoundUserIdForAccountAlias,
+  loadAccountHot,
+  registerSubCardMonthlyStatementHook,
+  resolveStorageAccountId,
+  seededInt,
+} from "./account-storage";
+import { parseAccountId, type AccountHotState } from "./account-types";
+import { kvGet, kvSet, registerKvMigration } from "./kv-db";
+import { makeUserEntityId } from "./entity-id";
 import { loadBankProfile } from "./finance-storage";
 import { settleFinanceLazily } from "./finance-bank-engine";
 import { settleStockMarketLazily } from "./finance-market-engine";
@@ -144,7 +153,7 @@ export async function syncFinanceAutoMailsForAccount(
       subCards.length > 0
         ? `\n\n【名下副卡额度概览】\n${subCards
             .slice(0, 4)
-            .map(sc => `• ${sc.holderName}（尾号${sc.cardNumber.slice(-4)}）：本月已用 ¥${sc.usedThisMonth} / 额度 ¥${sc.monthlyLimit}`)
+            .map(sc => `• ${sc.holderName}（尾号${sc.cardNumber.slice(-4)}）：本月已用 ¥${sc.monthlyUsed} / 额度 ¥${sc.monthlyLimit}`)
             .join("\n")}`
         : "";
 
@@ -166,6 +175,17 @@ export async function syncFinanceAutoMailsForAccount(
       sourceRef: { kind: "bank_bill", refId: currentMonth },
     });
     if (ok) delivered += 1;
+  }
+
+  // B2. 用户名下副卡上月月度消费对账单（纯代码零 Token，上月有消费才发，按月幂等）
+  if (parseAccountId(financeStorageAccountId).kind === "user") {
+    const prevMonth = getPreviousMonthYm(currentMonth);
+    const sentStmt = await deliverMonthlySubCardStatementEmailIfNeeded({
+      ownerStorageAccountId: financeStorageAccountId,
+      month: prevMonth,
+      hot: accountHot,
+    });
+    if (sentStmt) delivered += 1;
   }
 
   // C. 借条到期提醒（3天内到期）与逾期提醒
@@ -272,6 +292,148 @@ export async function pushWorldFinanceBriefMail(
 }
 
 // ── 3. 购物 APP 店铺 VIP 专属活动推送（邮箱 + 角色查手机 VIP 商家短信，纯代码零 Token） ──
+
+const SUBCARD_MONTHLY_STATEMENT_WATERMARK_KEY = "mail:subcard_stmt_v1";
+registerKvMigration(SUBCARD_MONTHLY_STATEMENT_WATERMARK_KEY);
+
+function loadSubCardStatementWatermarks(): Record<string, string> {
+  if (typeof window === "undefined") return {};
+  try {
+    const raw = kvGet(SUBCARD_MONTHLY_STATEMENT_WATERMARK_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    return parsed as Record<string, string>;
+  } catch {
+    return {};
+  }
+}
+
+function saveSubCardStatementWatermark(storageAccountId: string, month: string): void {
+  if (typeof window === "undefined") return;
+  const map = loadSubCardStatementWatermarks();
+  map[storageAccountId] = month;
+  const entries = Object.entries(map).slice(-30);
+  kvSet(SUBCARD_MONTHLY_STATEMENT_WATERMARK_KEY, JSON.stringify(Object.fromEntries(entries)));
+}
+
+function resolveUserMailOwnerFromStorageAccountId(storageAccountId: string): string | null {
+  const parsed = parseAccountId(storageAccountId);
+  if (parsed.kind !== "user") return null;
+  if (parsed.userId) return makeUserEntityId(parsed.userId);
+  const aliasUid = getDefaultBoundUserIdForAccountAlias();
+  return aliasUid ? makeUserEntityId(aliasUid) : null;
+}
+
+function getPreviousMonthYm(currentYm: string): string {
+  const [yStr, mStr] = currentYm.split("-");
+  const y = Number(yStr);
+  const m = Number(mStr);
+  if (!Number.isFinite(y) || !Number.isFinite(m)) return currentYm;
+  if (m <= 1) return `${y - 1}-12`;
+  return `${y}-${String(m - 1).padStart(2, "0")}`;
+}
+
+/**
+ * 用户（User）专属副卡月度消费对账单汇总邮件（纯代码零 Token，严格幂等防重）：
+ * - 结算进入新自然月时汇总上月名下副卡（issued）总消费与分笔明细；
+ * - 上月副卡消费为 0 时不发；
+ * - 已发送月份水位存于独立轻量 KV 键 mail:subcard_stmt_v1，不挤占 acct: 热态。
+ */
+export async function deliverMonthlySubCardStatementEmailIfNeeded(params: {
+  ownerStorageAccountId: string;
+  month: string;
+  hot?: AccountHotState | null;
+}): Promise<boolean> {
+  if (typeof window === "undefined") return false;
+  const storageId = resolveStorageAccountId(params.ownerStorageAccountId);
+  const mailOwnerId = resolveUserMailOwnerFromStorageAccountId(storageId);
+  if (!mailOwnerId) return false;
+
+  const targetMonth = params.month.slice(0, 7);
+  if (!/^\d{4}-\d{2}$/.test(targetMonth)) return false;
+
+  const watermarks = loadSubCardStatementWatermarks();
+  if (watermarks[storageId] && watermarks[storageId] >= targetMonth) return false;
+
+  const hot = params.hot ?? loadAccountHot(storageId);
+  if (!hot) return false;
+
+  const subCardEntries = hot.ledger
+    .filter(
+      e =>
+        e.d === "out"
+        && e.src === "subcard"
+        && e.subCardDirection !== "held"
+        && e.t.startsWith(targetMonth),
+    )
+    .sort((a, b) => b.t.localeCompare(a.t));
+
+  if (subCardEntries.length === 0) {
+    saveSubCardStatementWatermark(storageId, targetMonth);
+    return false;
+  }
+
+  const totalSpent = subCardEntries.reduce((sum, e) => sum + e.a, 0);
+  if (totalSpent <= 0) {
+    saveSubCardStatementWatermark(storageId, targetMonth);
+    return false;
+  }
+
+  const byHolder = new Map<string, { count: number; total: number }>();
+  for (const e of subCardEntries) {
+    const label = (e.card || "副卡").replace(/^副卡·/, "").trim() || "副卡";
+    const prev = byHolder.get(label) ?? { count: 0, total: 0 };
+    prev.count += 1;
+    prev.total += e.a;
+    byHolder.set(label, prev);
+  }
+  const holderSummaryLines = Array.from(byHolder.entries())
+    .sort((a, b) => b[1].total - a[1].total)
+    .map(([name, stat]) => `• ${name}：共 ${stat.count} 笔，合计 ${formatCnyInt(stat.total)}`);
+
+  const detailLines = subCardEntries.slice(0, 12).map(e => {
+    const timePart = e.t.slice(5, 16).replace("T", " ");
+    const cardTag = e.card || "副卡";
+    return `• ${timePart}｜${cardTag}｜-${formatCnyInt(e.a)}｜${e.n}`;
+  });
+  if (subCardEntries.length > 12) {
+    detailLines.push(`• ……其余 ${subCardEntries.length - 12} 笔消费可在钱包账单明细中核对。`);
+  }
+
+  const bankProf = loadBankProfile();
+  const bankName = bankProf.bankName || "星海商业银行";
+  const sender = makeSystemSender("bank_subcard", `${bankName}副卡账单`, "subcard-bill@crestline-bank.com", "#1A73E8");
+  const dedupKey = `mail:subcard_stmt:${mailOwnerId}:${targetMonth}`;
+
+  const sent = await deliverSystemMailOnce({
+    dedupKey,
+    ownerAccountId: mailOwnerId,
+    conversationKey: `sys_subcard_stmt_${mailOwnerId}_${targetMonth}`,
+    category: "finance",
+    originKind: "finance_bill",
+    sender,
+    subject: `【${bankName}】${targetMonth} 副卡月度消费对账单（合计 ${formatCnyInt(totalSpent)}）`,
+    body: [
+      `尊敬的持卡人您好，您名下副卡在 ${targetMonth} 共发生 ${subCardEntries.length} 笔消费，累计支出 ${formatCnyInt(totalSpent)}：`,
+      `【持卡人分项汇总】\n${holderSummaryLines.join("\n")}`,
+      `【当月消费明细】\n${detailLines.join("\n")}`,
+      `如需调整副卡月额度、单笔上限或启停自动日常消费，请前往「钱包 → 副卡管理」操作。`,
+    ].join("\n\n"),
+    sourceRef: { kind: "subcard_monthly_statement", refId: targetMonth },
+  });
+
+  saveSubCardStatementWatermark(storageId, targetMonth);
+  return sent;
+}
+
+registerSubCardMonthlyStatementHook(params => {
+  return deliverMonthlySubCardStatementEmailIfNeeded({
+    ownerStorageAccountId: params.ownerStorageAccountId,
+    month: params.month,
+    hot: params.hot,
+  }).then(() => undefined);
+});
 
 const VIP_ACTIVITY_ANGLES = [
   { tag: "新品私享预览", discount: "VIP 专享 88 折", perk: "优先锁库存 + 顺丰包邮" },

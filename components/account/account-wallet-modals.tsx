@@ -528,6 +528,7 @@ export function SubCardsModal({
   const [selectedUserId, setSelectedUserId] = useState(otherUsers[0]?.id || "");
   const [selectedCharId, setSelectedCharId] = useState(characters[0]?.id || "");
   const [npcName, setNpcName] = useState("保姆");
+  const [npcRoleLabel, setNpcRoleLabel] = useState("");
   const [monthlyLimit, setMonthlyLimit] = useState("3000");
   const [singleLimit, setSingleLimit] = useState("1000");
   const [payAmount, setPayAmount] = useState("120");
@@ -560,11 +561,14 @@ export function SubCardsModal({
       holderName: hName,
       monthlyLimit: toPositiveInt(monthlyLimit),
       singleLimit: toPositiveInt(singleLimit),
+      ...(holderType === "npc" && npcRoleLabel.trim() ? { roleLabel: npcRoleLabel.trim() } : {}),
+      ...(holderType === "npc" ? { autoSpendEnabled: true } : {}),
     });
     if (!res.ok) {
       setError(res.error || "开卡失败");
       return;
     }
+    if (holderType === "npc") setNpcRoleLabel("");
     onChanged(`已为 ${hName} 开通副卡`);
   }
 
@@ -632,7 +636,12 @@ export function SubCardsModal({
                     <span className="ts-14 font-bold text-[var(--c-text-title)] truncate">
                       {card.holderName}
                     </span>
-                    <span className="ts-10 px-2 py-0.5 rounded-full bg-[var(--c-input)] text-[var(--c-text)]">
+                    {card.roleLabel ? (
+                      <span className="ts-10 px-2 py-0.5 rounded-full bg-[var(--c-input)] text-[var(--c-text)] opacity-85 truncate max-w-[96px]">
+                        {card.roleLabel}
+                      </span>
+                    ) : null}
+                    <span className="ts-10 px-2 py-0.5 rounded-full bg-[var(--c-input)] text-[var(--c-text)] shrink-0">
                       {card.status === "frozen" ? "已冻结" : "使用中"}
                     </span>
                   </div>
@@ -644,6 +653,9 @@ export function SubCardsModal({
                   <span>本月已用 {formatCnyInt(card.monthlyUsed)}</span>
                   <span>每月 {card.resetDay} 日重置</span>
                   {card.expiresAt ? <span>有效期至 {card.expiresAt.slice(0, 10)}</span> : null}
+                  {card.holderType === "npc" ? (
+                    <span>自动日常消费：{card.autoSpendEnabled === false ? "已关闭" : "已开启"}</span>
+                  ) : null}
                 </div>
                 {canCleanupSubCards ? (
                   <div className="flex items-center flex-wrap gap-2 pt-1">
@@ -663,6 +675,25 @@ export function SubCardsModal({
                         className="px-3 py-1.5 rounded-xl ts-11 font-semibold bg-[var(--c-input)] text-[var(--c-text-title)]"
                       >
                         {card.status === "frozen" ? "解冻" : "冻结"}
+                      </button>
+                    ) : null}
+                    {!readOnly && card.holderType === "npc" ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const nextEnabled = card.autoSpendEnabled === false;
+                          const res = updateSubCard(hot.id, card.id, {
+                            autoSpendEnabled: nextEnabled,
+                          });
+                          if (!res.ok) {
+                            setError(res.error || "更新自动日常消费开关失败");
+                            return;
+                          }
+                          onChanged(nextEnabled ? "已开启 NPC 副卡自动日常消费" : "已暂停 NPC 副卡自动日常消费");
+                        }}
+                        className="px-3 py-1.5 rounded-xl ts-11 font-semibold bg-[var(--c-input)] text-[var(--c-text-title)]"
+                      >
+                        {card.autoSpendEnabled === false ? "开启自动日常消费" : "关闭自动日常消费"}
                       </button>
                     ) : null}
                     <button
@@ -820,13 +851,23 @@ export function SubCardsModal({
                   ))}
                 </select>
               ) : (
-                <input
-                  type="text"
-                  value={npcName}
-                  onChange={e => setNpcName(e.target.value)}
-                  placeholder="例如：保姆、司机、助理"
-                  className="w-full rounded-xl px-3 py-2 ts-12 bg-[var(--c-input)] text-[var(--c-text-title)]"
-                />
+                <div className="flex flex-col gap-2">
+                  <input
+                    type="text"
+                    value={npcName}
+                    onChange={e => setNpcName(e.target.value)}
+                    placeholder="持卡人称呼（如：家政阿姨、司机、助理）"
+                    className="w-full rounded-xl px-3 py-2 ts-12 bg-[var(--c-input)] text-[var(--c-text-title)]"
+                  />
+                  <input
+                    type="text"
+                    value={npcRoleLabel}
+                    onChange={e => setNpcRoleLabel(e.target.value)}
+                    maxLength={16}
+                    placeholder="用途/身份备注（可选，如：家政买菜、司机油费）"
+                    className="w-full rounded-xl px-3 py-2 ts-12 bg-[var(--c-input)] text-[var(--c-text-title)]"
+                  />
+                </div>
               )}
               <div className="grid grid-cols-2 gap-2">
                 <label className="flex flex-col gap-1">

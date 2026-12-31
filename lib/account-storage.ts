@@ -11,6 +11,7 @@ import {
   type AccountNoticeDetail,
   type AccountProfileCold,
   type NonCashAsset,
+  type SubCardActivityBannerDetail,
 } from "./account-types";
 
 export const ACCOUNT_HOT_PREFIX = "acct:";
@@ -19,6 +20,7 @@ export const ACCOUNT_COLD_PREFIX = "prof:";
 export const ACCOUNT_UPDATED_EVENT = "account-system-updated";
 export const ACCOUNT_NOTICE_EVENT = "account-system-notice";
 export const ACCOUNT_CARD_DECLINED_EVENT = "account-card-declined";
+export const ACCOUNT_SUBCARD_BANNER_EVENT = "account-subcard-activity-banner";
 
 export const ACCOUNT_MAX_LEDGER = 60;
 export const ACCOUNT_MAX_MONTHLY_SUMMARIES = 6;
@@ -141,12 +143,27 @@ export type SubCardFallbackPayFn = (params: {
   subCardOwnerAccountId?: string;
   subCardId?: string;
   activeUserAccountId?: string;
+  preferActiveChoice?: boolean;
 }) => {
   ok: boolean;
   error?: string;
   entry?: AccountLedgerEntry;
   cashAfter?: number;
 };
+
+export type SubCardMonthlyStatementHookFn = (params: {
+  ownerStorageAccountId: string;
+  month: string;
+  hot: AccountHotState;
+}) => void | Promise<void>;
+
+export type SubCardCharacterSmsHookFn = (params: {
+  accountId: string;
+  eventDedupKey: string;
+  senderName?: string;
+  text: string;
+  dateIso?: string;
+}) => void | Promise<void>;
 
 let financeRefResolver: FinanceRefValueResolver | null = null;
 let financeExtraResolver: FinanceAccountExtraAssetsResolver | null = null;
@@ -156,6 +173,8 @@ let bankCardTransferRefundHook: BankCardTransferRefundFn | null = null;
 let bankCardDirectSpendHook: BankCardDirectSpendFn | null = null;
 let spendableBankSummaryHook: AccountSpendableBankSummaryFn | null = null;
 let subCardFallbackPayHook: SubCardFallbackPayFn | null = null;
+let subCardMonthlyStatementHook: SubCardMonthlyStatementHookFn | null = null;
+let subCardCharacterSmsHook: SubCardCharacterSmsHookFn | null = null;
 const activeFinanceSettleIds = new Set<string>();
 
 export function registerFinanceValuators(
@@ -266,6 +285,7 @@ export function tryPayBySubCardFallback(params: {
   subCardOwnerAccountId?: string;
   subCardId?: string;
   activeUserAccountId?: string;
+  preferActiveChoice?: boolean;
 }): {
   ok: boolean;
   error?: string;
@@ -279,6 +299,42 @@ export function tryPayBySubCardFallback(params: {
     return subCardFallbackPayHook(params);
   } catch {
     return { ok: false, error: "副卡支付异常。" };
+  }
+}
+
+export function registerSubCardMonthlyStatementHook(fn: SubCardMonthlyStatementHookFn): void {
+  subCardMonthlyStatementHook = fn;
+}
+
+export function triggerSubCardMonthlyStatement(params: {
+  ownerStorageAccountId: string;
+  month: string;
+  hot: AccountHotState;
+}): void {
+  if (!subCardMonthlyStatementHook) return;
+  try {
+    void Promise.resolve(subCardMonthlyStatementHook(params)).catch(() => undefined);
+  } catch {
+    // ignore
+  }
+}
+
+export function registerSubCardCharacterSmsHook(fn: SubCardCharacterSmsHookFn): void {
+  subCardCharacterSmsHook = fn;
+}
+
+export function triggerSubCardCharacterSms(params: {
+  accountId: string;
+  eventDedupKey: string;
+  senderName?: string;
+  text: string;
+  dateIso?: string;
+}): void {
+  if (!subCardCharacterSmsHook) return;
+  try {
+    void Promise.resolve(subCardCharacterSmsHook(params)).catch(() => undefined);
+  } catch {
+    // ignore
   }
 }
 
@@ -464,6 +520,12 @@ export function emitAccountUpdated(accountId: string): void {
 export function emitAccountNotice(detail: AccountNoticeDetail): void {
   if (typeof window === "undefined") return;
   window.dispatchEvent(new CustomEvent(ACCOUNT_NOTICE_EVENT, { detail }));
+}
+
+export function emitSubCardActivityBanner(detail: SubCardActivityBannerDetail): void {
+  if (typeof window === "undefined") return;
+  if (!detail.ownerAccountId || !detail.body?.trim()) return;
+  window.dispatchEvent(new CustomEvent(ACCOUNT_SUBCARD_BANNER_EVENT, { detail }));
 }
 
 export function emitCardDeclinedEvent(detail: {

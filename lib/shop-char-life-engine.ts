@@ -19,6 +19,7 @@ import {
 } from "./account-storage";
 import { createUserPaymentRequest, getSpendableAssetsSnapshot } from "./account-transactions";
 import { getCharAccountId, USER_ACCOUNT_ID, type AccountHotState, type WealthTierTag } from "./account-types";
+import { resolveStrictCharacterBoundUserId } from "./chat-scope-storage";
 import { loadCharacters } from "./character-storage";
 import { publishWorldEvent } from "./world-event-bus";
 import { isCharacterScheduleFreeForShopping } from "./world-shop-bridge";
@@ -545,9 +546,11 @@ async function syncCharacterSchedulePurchasesInternal(characterId: string, hot: 
       continue;
     }
 
+    const boundUid = resolveStrictCharacterBoundUserId(characterId, "chat");
+    const boundUserAcctId = boundUid ? resolveEffectiveUserAccountId(boundUid) : undefined;
     const ratio = 0.006 + seededRandom(`sched_price:${sourceScheduleEventId}`) * 0.022;
     const estPrice = Math.max(15, Math.round(hot.estMonthlySpend * ratio));
-    const latestSnap = getSpendableAssetsSnapshot(charAcctId);
+    const latestSnap = getSpendableAssetsSnapshot(charAcctId, boundUserAcctId);
     if (latestSnap.totalSpendable < estPrice) continue;
 
     // 落盘硬去重占位后再发起异步下单，防止任何并发/重试/滚动导致重复生成订单
@@ -563,7 +566,7 @@ async function syncCharacterSchedulePurchasesInternal(characterId: string, hot: 
 
     const paymentChoice = useProxy && proxyInfo.subCardId && proxyInfo.subCardLabel
       ? { kind: "subcard" as const, ownerAccountId: charAcctId, cardId: proxyInfo.subCardId, cardLabel: proxyInfo.subCardLabel }
-      : { kind: "self" as const };
+      : { kind: "self" as const, ...(boundUserAcctId ? { activeUserAccountId: boundUserAcctId } : {}) };
 
     const res = await placeShopOrder({
       buyerAccountId: charAcctId,
@@ -625,7 +628,9 @@ export async function settleCharShoppingLifeLazily(characterId: string, now: Dat
     const shouldShopToday = seededRandom(`char_habit_p:${characterId}:${todayIso}`) < 0.28;
 
     if (shouldShopToday) {
-      const spendableSnap = getSpendableAssetsSnapshot(charAcctId);
+      const boundUid = resolveStrictCharacterBoundUserId(characterId, "chat");
+      const boundUserAcctId = boundUid ? resolveEffectiveUserAccountId(boundUid) : undefined;
+      const spendableSnap = getSpendableAssetsSnapshot(charAcctId, boundUserAcctId);
       const cache = loadShopCache();
       const cachedProducts = Object.values(cache.products).filter(p => p.basePrice <= Math.floor(spendableSnap.totalSpendable * 0.18));
       let orderItem: ShopOrderItem | null = null;
@@ -655,7 +660,7 @@ export async function settleCharShoppingLifeLazily(characterId: string, now: Dat
         const addr = resolveDefaultCharAddress(characterId, isWealthyProxy ? proxyInfo.proxyName : undefined);
         const paymentChoice = isWealthyProxy && proxyInfo.subCardId && proxyInfo.subCardLabel
           ? { kind: "subcard" as const, ownerAccountId: charAcctId, cardId: proxyInfo.subCardId, cardLabel: proxyInfo.subCardLabel }
-          : { kind: "self" as const };
+          : { kind: "self" as const, ...(boundUserAcctId ? { activeUserAccountId: boundUserAcctId } : {}) };
 
         const res = await placeShopOrder({
           buyerAccountId: charAcctId,
@@ -706,11 +711,13 @@ export async function settleCharShoppingLifeLazily(characterId: string, now: Dat
         const item = buildOrderItemFromTemplate(tpl, decision.budgetCap);
         const proxyInfo = findProxyBuyerInfo(charAcctId);
         const addr = resolveDefaultCharAddress(characterId, proxyInfo.proxyName);
+        const boundUidForSale = resolveStrictCharacterBoundUserId(characterId, "chat");
+        const boundUserAcctForSale = boundUidForSale ? resolveEffectiveUserAccountId(boundUidForSale) : undefined;
         const res = await placeShopOrder({
           buyerAccountId: charAcctId,
           items: [item],
           address: addr,
-          paymentChoice: { kind: "self" },
+          paymentChoice: { kind: "self", ...(boundUserAcctForSale ? { activeUserAccountId: boundUserAcctForSale } : {}) },
         });
         if (res.ok && res.order) {
           const latest = loadShopAccountData(charAcctId);
@@ -921,7 +928,10 @@ export async function executeCharShopBuyProposal(params: {
   const hot = settleAccountLazily(charAcctId);
   const amt = toPositiveInt(params.amount);
   const todayIso = formatIsoDate(new Date());
-  const effectiveUserAcctId = params.targetUserAccountId ? resolveEffectiveUserAccountId(params.targetUserAccountId) : undefined;
+  const boundUid = resolveStrictCharacterBoundUserId(params.characterId, "chat");
+  const effectiveUserAcctId = params.targetUserAccountId
+    ? resolveEffectiveUserAccountId(params.targetUserAccountId)
+    : (boundUid ? resolveEffectiveUserAccountId(boundUid) : undefined);
 
   const quota = checkCharShopProposalQuota(hot, amt, todayIso, effectiveUserAcctId);
   if (!quota.ok) return { ok: false, reason: quota.reason };

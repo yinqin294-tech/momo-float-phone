@@ -8,6 +8,7 @@ import {
   ACCOUNT_MAX_ACCESS_LOGS,
   emitAccountNotice,
   emitCardDeclinedEvent,
+  emitSubCardActivityBanner,
   formatCnyInt,
   generateAccountRecordId,
   getDefaultBoundUserIdForAccountAlias,
@@ -19,7 +20,9 @@ import {
   resolveStorageAccountId,
   saveAccountHot,
   saveAccountProfileCold,
+  seededInt,
   toPositiveInt,
+  triggerSubCardCharacterSms,
 } from "./account-storage";
 import {
   USER_ACCOUNT_ID,
@@ -34,7 +37,7 @@ import {
   type UnifiedTransaction,
   type UserPaymentRequest,
 } from "./account-types";
-import { getActiveUserEntityId } from "./chat-scope-storage";
+import { getActiveUserEntityId, resolveStrictCharacterBoundUserId } from "./chat-scope-storage";
 import { dedupeEntityIds, makeCharEntityId, makeUserEntityId } from "./entity-id";
 import {
   confirmIouProposal,
@@ -1311,6 +1314,8 @@ export function issueSubCard(params: {
   singleLimit: number;
   resetDay?: number;
   expiresAt?: string;
+  roleLabel?: string;
+  autoSpendEnabled?: boolean;
 }): { ok: boolean; card?: SubCard; error?: string } {
   const monthlyLimit = toPositiveInt(params.monthlyLimit);
   const singleLimit = Math.min(monthlyLimit, toPositiveInt(params.singleLimit));
@@ -1353,6 +1358,8 @@ export function issueSubCard(params: {
     resetDay: Math.min(28, Math.max(1, Math.round(params.resetDay ?? 1))),
     lastResetMonth: nowIso.slice(0, 7),
     status: "active",
+    ...(params.roleLabel?.trim() ? { roleLabel: params.roleLabel.trim().slice(0, 16) } : {}),
+    ...(params.holderType === "npc" ? { autoSpendEnabled: params.autoSpendEnabled !== false } : {}),
     ...(params.expiresAt ? { expiresAt: params.expiresAt } : {}),
     createdAt: nowIso,
   };
@@ -1471,7 +1478,7 @@ export function respondToSubCardProposal(
 export function updateSubCard(
   ownerAccountId: string,
   cardId: string,
-  patch: Partial<Pick<SubCard, "status" | "monthlyLimit" | "singleLimit" | "resetDay" | "expiresAt">>,
+  patch: Partial<Pick<SubCard, "status" | "monthlyLimit" | "singleLimit" | "resetDay" | "expiresAt" | "roleLabel" | "autoSpendEnabled">>,
 ): { ok: boolean; card?: SubCard; error?: string } {
   const hot = settleAccountLazily(ownerAccountId);
   const target = hot.subCards.find(c => c.id === cardId);
@@ -1494,6 +1501,8 @@ export function updateSubCard(
     status: nextStatus,
     ...(nextStatus === "revoked" ? { revokedAt: target.revokedAt || nowIso } : {}),
     ...(patch.expiresAt !== undefined ? { expiresAt: patch.expiresAt || undefined } : {}),
+    ...(patch.roleLabel !== undefined ? { roleLabel: patch.roleLabel.trim().slice(0, 16) || undefined } : {}),
+    ...(patch.autoSpendEnabled !== undefined ? { autoSpendEnabled: patch.autoSpendEnabled } : {}),
     monthlyLimit: nextMonthly,
     singleLimit: nextSingle,
     resetDay: patch.resetDay !== undefined ? Math.min(28, Math.max(1, Math.round(patch.resetDay))) : target.resetDay,
@@ -1862,17 +1871,53 @@ export function payByCard(
     }
   }
 
-  // 若使用的是角色签发的副卡，同步记录到角色的金融动态事件中，使角色知晓副卡消费流水
-  if (ownerHot.ownerKind === "character") {
+  const tail = card.cardNumber.slice(-4);
+  const noticeMsg = `${card.holderName}使用尾号 ${tail} 副卡消费 ${formatCnyInt(amount)}（${title}）`;
+  const todayIso = nowIso.slice(0, 10);
+
+  // 分渠道动账提醒：
+  // 1) 主卡为用户：发账户通知 + 桌面顶部轻量化动账横幅（正式汇总走月结邮件）；
+  // 2) 主卡为角色：写角色金融动态事件 + 查手机银行动账短信；
+  // 3) 持卡人为角色（且非本人主卡）：补充持卡方动账短信（同日同单去重）。
+  if (ownerHot.ownerKind === "user") {
+    emitAccountNotice({
+      accountId: ownerHot.id,
+      title: "副卡消费提醒",
+      message: noticeMsg,
+      kind: "expense",
+    });
+    emitSubCardActivityBanner({
+      ownerAccountId: ownerHot.id,
+      title: "副卡动账提醒",
+      body: noticeMsg,
+      totalAmount: amount,
+      count: 1,
+    });
+  } else if (ownerHot.ownerKind === "character") {
     const ownerFin = loadAccountFinanceHot(ownerHot.id);
     const fact = `${card.holderName}刷副卡消费${formatCnyInt(amount)}（${title}）`.slice(0, 56);
-    const todayIso = nowIso.slice(0, 10);
     const nextEvents = [
       { kind: "contract" as const, date: todayIso, fact },
       ...ownerFin.recentEvents.filter(e => e.fact !== fact),
     ].slice(0, 4);
     saveAccountFinanceHot({ ...ownerFin, recentEvents: nextEvents });
+    triggerSubCardCharacterSms({
+      accountId: ownerHot.id,
+      eventDedupKey: `sub_issued:${ownerEntry.id}`,
+      text: `【副卡动账】${noticeMsg}，已从主卡账户扣款。`,
+      dateIso: todayIso,
+    });
   }
+
+  if (holderAccountId && parseAccountId(holderAccountId).kind === "character" && resolveStorageAccountId(holderAccountId) !== resolveStorageAccountId(ownerHot.id)) {
+    triggerSubCardCharacterSms({
+      accountId: holderAccountId,
+      eventDedupKey: `sub_held:${holderEntry?.id || ownerEntry.id}`,
+      text: `【副卡消费】您使用${ownerHot.ownerName}签发的尾号${tail}副卡消费${formatCnyInt(amount)}（${title}），本月剩余额度${formatCnyInt(Math.max(0, card.monthlyLimit - (card.monthlyUsed + amount)))}。`,
+      dateIso: todayIso,
+    });
+  }
+
   return { ok: true, entry: holderEntry ?? ownerEntry, cashAfter: saved.cash };
 }
 
@@ -1964,6 +2009,14 @@ export function payByNpcSubCard(
   let auditTriggered = false;
   const parsed = parseAccountId(holderHot.id);
   if (parsed.kind === "character" && parsed.characterId) {
+    const tail = card.cardNumber.slice(-4);
+    const todayIso = nowIso.slice(0, 10);
+    triggerSubCardCharacterSms({
+      accountId: holderHot.id,
+      eventDedupKey: `npc_sub_held:${ledgerEntry.id}`,
+      text: `【副卡消费】您使用${card.issuerNpcName}（${card.issuerRelation}）尾号${tail}副卡消费${formatCnyInt(amount)}（${title}），本月剩余额度${formatCnyInt(Math.max(0, card.monthlyLimit - nextUsed))}。`,
+      dateIso: todayIso,
+    });
     const auditRes = maybePublishSubCardAuditWorldEvent({
       characterId: parsed.characterId,
       characterName: holderHot.ownerName,
@@ -2032,10 +2085,68 @@ registerSubCardFallbackPayHook(params => {
     return { ok: false, error: "未找到有权限使用的指定副卡。" };
   }
 
-  // 2) 未指定具体副卡时：先尝试 NPC 额度池副卡（不扣真实用户/角色余额），再尝试本人持有的在作用域内的真实副卡
+  // 2) 未指定具体副卡时：覆盖全部 3 类合法副卡来源（用户 U 副卡、其他角色副卡、NPC 额度卡）
+  const effectiveScopeUser = params.activeUserAccountId
+    ?? (actorHot.ownerKind === "character"
+      ? (() => {
+          const boundUid = resolveStrictCharacterBoundUserId(holderKey, "chat");
+          return boundUid ? resolveEffectiveUserAccountId(boundUid) : undefined;
+        })()
+      : undefined);
+
   const npcCandidates = listNpcQuotaPoolCardsForHolder(actorHot.id)
     .filter(c => c.status === "active" && c.singleLimit >= params.amount && c.monthlyLimit - c.monthlyUsed >= params.amount)
     .sort((a, b) => (b.monthlyLimit - b.monthlyUsed) - (a.monthlyLimit - a.monthlyUsed));
+
+  const heldCandidates = listSubCardsHeldBy(holderKey, { activeUserAccountId: effectiveScopeUser ?? null })
+    .filter(v => v.card.status === "active" && v.card.singleLimit >= params.amount && v.remainingMonthly >= params.amount)
+    .sort((a, b) => b.remainingMonthly - a.remainingMonthly);
+
+  // 主动选用模式（preferActiveChoice）：在用户 U 副卡、其他角色副卡、NPC 额度卡之间按确定性轮换/优选，避免只刷某一类而忽略 U 副卡
+  type UnifiedSubCardCandidate =
+    | { kind: "account"; ownerAccountId: string; cardId: string; remaining: number }
+    | { kind: "npc"; cardId: string; remaining: number };
+  const allCandidates: UnifiedSubCardCandidate[] = [
+    ...heldCandidates.map(hc => ({
+      kind: "account" as const,
+      ownerAccountId: hc.ownerAccountId,
+      cardId: hc.card.id,
+      remaining: hc.remainingMonthly,
+    })),
+    ...npcCandidates.map(nc => ({
+      kind: "npc" as const,
+      cardId: nc.id,
+      remaining: Math.max(0, nc.monthlyLimit - nc.monthlyUsed),
+    })),
+  ];
+
+  if (params.preferActiveChoice && allCandidates.length > 1) {
+    const startIdx = seededInt(
+      `sub_pick:${actorHot.id}:${params.amount}:${(params.title || "").slice(0, 12)}:${new Date().toISOString().slice(0, 13)}`,
+      0,
+      allCandidates.length - 1,
+    );
+    const rotated = [...allCandidates.slice(startIdx), ...allCandidates.slice(0, startIdx)];
+    for (const cand of rotated) {
+      const res = cand.kind === "npc"
+        ? payByNpcSubCard(actorHot.id, cand.cardId, {
+            amount: params.amount,
+            title: params.title,
+            category: params.category,
+            giftName: params.giftName,
+          })
+        : payByCard(cand.ownerAccountId, cand.cardId, {
+            amount: params.amount,
+            title: params.title,
+            category: params.category,
+            giftName: params.giftName,
+            activeUserAccountId: effectiveScopeUser,
+          });
+      if (res.ok) return res;
+    }
+    return { ok: false, error: "没有可用且额度充足的副卡。" };
+  }
+
   for (const nc of npcCandidates) {
     const res = payByNpcSubCard(actorHot.id, nc.id, {
       amount: params.amount,
@@ -2046,16 +2157,13 @@ registerSubCardFallbackPayHook(params => {
     if (res.ok) return res;
   }
 
-  const heldCandidates = listSubCardsHeldBy(holderKey, { activeUserAccountId: params.activeUserAccountId ?? null })
-    .filter(v => v.card.status === "active" && v.card.singleLimit >= params.amount && v.remainingMonthly >= params.amount)
-    .sort((a, b) => b.remainingMonthly - a.remainingMonthly);
   for (const hc of heldCandidates) {
     const res = payByCard(hc.ownerAccountId, hc.card.id, {
       amount: params.amount,
       title: params.title,
       category: params.category,
       giftName: params.giftName,
-      activeUserAccountId: params.activeUserAccountId,
+      activeUserAccountId: effectiveScopeUser,
     });
     if (res.ok) return res;
   }
@@ -2600,7 +2708,8 @@ export function validateAndApplyAiProposal(proposal: AiMoneyProposal): AiProposa
   // ── 常规现金花销与转账红包礼物提议（支持多用户隔离 + 大额转账自动路由日常/普通活期卡） ──
   const amount = toPositiveInt(proposal.amount);
   const explicitTarget = "targetUserAccountId" in proposal ? proposal.targetUserAccountId : undefined;
-  const targetUserAcctId = resolveEffectiveUserAccountId(explicitTarget || getActiveUserEntityId()) || USER_ACCOUNT_ID;
+  const charBoundUserId = parsed.characterId ? resolveStrictCharacterBoundUserId(parsed.characterId, "chat") : null;
+  const targetUserAcctId = resolveEffectiveUserAccountId(explicitTarget || charBoundUserId || getActiveUserEntityId()) || USER_ACCOUNT_ID;
 
   if (proposal.kind === "transfer_to_user") {
     const largeThreshold = loadFinanceGlobalSettings().largeTransferThreshold || 5000;

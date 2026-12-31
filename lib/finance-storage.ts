@@ -4,7 +4,7 @@
 
 import { formatIsoDate } from "./calendar-utils";
 import { loadPhoneSnapshot, savePhoneSnapshot } from "./checkphone-storage";
-import type { CheckPhoneMessageItem, CheckPhoneMessageThread, CheckPhoneMessagesPayload, CheckPhoneSnapshot } from "./checkphone-config";
+import type { CheckPhoneMessageBubble, CheckPhoneMessageThread, CheckPhoneMessagesPayload, CheckPhoneSnapshot } from "./checkphone-config";
 import { kvGet, kvSet, registerDynamicPrefix } from "./kv-db";
 import { loadApiConfigs, loadBindingConfig, resolveBinding } from "./settings-storage";
 import type { ApiConfig } from "./settings-types";
@@ -13,6 +13,7 @@ import {
   generateAccountRecordId,
   loadAccountHot,
   registerFinanceValuators,
+  registerSubCardCharacterSmsHook,
   resolveStorageAccountId,
   saveAccountHot,
   seededInt,
@@ -1309,13 +1310,13 @@ export async function appendFinanceSmsToCharacterPhone(params: {
   try {
     const existing = await loadPhoneSnapshot<CheckPhoneMessagesPayload>(characterId, "messages");
     const nowIso = new Date().toISOString();
-    const timeLabel = `${dayIso.slice(5)} 09:30`;
-    const newMsg: CheckPhoneMessageItem = {
+    const nowDate = new Date();
+    const timeLabel = `${dayIso.slice(5)} ${String(nowDate.getHours()).padStart(2, "0")}:${String(nowDate.getMinutes()).padStart(2, "0")}`;
+    const newMsg: CheckPhoneMessageBubble = {
       id: generateAccountRecordId("fsms"),
-      sender: params.senderName,
       text: params.text,
-      time: timeLabel,
-      isSelf: false,
+      timeLabel,
+      direction: "incoming",
     };
 
     const threads: CheckPhoneMessageThread[] = existing?.payload?.threads ? [...existing.payload.threads] : [];
@@ -1330,7 +1331,7 @@ export async function appendFinanceSmsToCharacterPhone(params: {
         ...target,
         kind: "transaction",
         preview: params.text.slice(0, 42),
-        updatedAt: timeLabel,
+        timeLabel,
         unread: true,
         messages: nextMsgs,
       });
@@ -1340,7 +1341,7 @@ export async function appendFinanceSmsToCharacterPhone(params: {
         sender: params.senderName,
         kind: "transaction",
         preview: params.text.slice(0, 42),
-        updatedAt: timeLabel,
+        timeLabel,
         unread: true,
         messages: [newMsg],
       });
@@ -1350,7 +1351,7 @@ export async function appendFinanceSmsToCharacterPhone(params: {
     let finSmsCount = 0;
     const cappedThreads = threads.map(t => {
       if (!t.id.startsWith("fin_thread_") && t.kind !== "transaction") return t;
-      const kept: CheckPhoneMessageItem[] = [];
+      const kept: CheckPhoneMessageBubble[] = [];
       for (let i = t.messages.length - 1; i >= 0; i -= 1) {
         if (finSmsCount < MAX_FINANCE_SMS_PER_CHAR) {
           kept.unshift(t.messages[i]);
@@ -1368,6 +1369,9 @@ export async function appendFinanceSmsToCharacterPhone(params: {
       updatedAt: nowIso,
       summary: existing?.summary ?? `${params.senderName}发来金融通知`,
       payload: {
+        headerTitle: existing?.payload?.headerTitle || "信息",
+        headerSubtitle: existing?.payload?.headerSubtitle || "通知与短信",
+        featuredThreadId: existing?.payload?.featuredThreadId,
         threads: cappedThreads,
       },
     };
@@ -1377,3 +1381,14 @@ export async function appendFinanceSmsToCharacterPhone(params: {
     console.warn("[FinanceSMS] write checkphone sms failed:", err);
   }
 }
+
+registerSubCardCharacterSmsHook(params => {
+  const bankName = params.senderName || loadBankProfile().bankName || "星海商业银行";
+  return appendFinanceSmsToCharacterPhone({
+    accountId: params.accountId,
+    eventDedupKey: params.eventDedupKey,
+    senderName: bankName,
+    text: params.text,
+    dateIso: params.dateIso,
+  });
+});
