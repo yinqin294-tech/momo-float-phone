@@ -80,6 +80,9 @@ import {
   isCharacterInOwnerXhsWorld,
   loadXhsAutoActivityConfig,
   loadXhsCoreBucket,
+  pushNotificationToCharacterPrivateBucket,
+  readXhsAccountsBucketRaw,
+  recordCharacterXhsBrowseActivity,
   resolveCurrentXhsOwnerUserId,
   resolveXhsWorldviewIdForOwner,
 } from "./xiaohongshu-v2-storage";
@@ -588,13 +591,28 @@ function isCharacterXiaohongshuAuthor(authorName: string, character: Character, 
   return [displayName.trim(), character.name.trim()].filter(Boolean).includes(normalized);
 }
 
+function pickCharacterAccountForAutoPost(
+  worldviewId: string,
+  ownerUserId: string,
+  characterId: string,
+): XhsAccountProfile | null {
+  const accountsBucket = readXhsAccountsBucketRaw(ownerUserId, worldviewId);
+  const candidates = Object.values(accountsBucket.accounts).filter(
+    acc => (acc.kind === "character_main" || acc.kind === "character_alt") && acc.linkedCharacterId === characterId,
+  );
+  if (candidates.length === 0) return null;
+  return candidates.find(acc => acc.kind === "character_main") ?? candidates[0] ?? null;
+}
+
 function createCharacterPostFromActivity(
   character: Character,
   activity: ParsedXiaohongshuCharacterActivity,
-): XiaohongshuNote | null {
+  charAccount?: XhsAccountProfile | null,
+): XhsNoteV2 | null {
   if (!activity.post) return null;
   const now = new Date().toISOString();
-  const displayName = resolveCharacterXiaohongshuDisplayName(character);
+  const isMaskedAlt = Boolean(charAccount && charAccount.kind === "character_alt");
+  const displayName = charAccount?.nickname || resolveCharacterXiaohongshuDisplayName(character);
   const noteId = `xhs_char_note_${character.id}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
   const comments = activity.post.comments
     .filter(comment => comment.text)
@@ -604,8 +622,11 @@ function createCharacterPostFromActivity(
       return {
         ...makeXiaohongshuComment({
           noteId,
-          authorType: isCharacterAuthor ? "character" : "npc",
-          authorId: isCharacterAuthor ? character.id : makeXiaohongshuNpcId(comment.authorName),
+          authorType: isCharacterAuthor ? (isMaskedAlt ? "npc" : "character") : "npc",
+          authorId: isCharacterAuthor
+            ? (isMaskedAlt && charAccount ? charAccount.id : character.id)
+            : makeXiaohongshuNpcId(comment.authorName),
+          ...(isCharacterAuthor && charAccount ? { authorAccountId: charAccount.id } : {}),
           authorName: isCharacterAuthor ? displayName : comment.authorName,
           text: comment.text,
           replyTo: comment.replyTo,
@@ -617,8 +638,10 @@ function createCharacterPostFromActivity(
   return {
     id: noteId,
     type: activity.post.type,
-    source: "character",
-    authorId: character.id,
+    source: isMaskedAlt ? "npc" : "character",
+    authorId: isMaskedAlt && charAccount ? charAccount.id : character.id,
+    ...(charAccount ? { authorAccountId: charAccount.id, authorXhsId: charAccount.xhsId } : {}),
+    ...(isMaskedAlt ? { hiddenCharacterId: character.id } : {}),
     authorName: displayName,
     title: activity.post.title || activity.post.body.slice(0, 24) || "新的笔记",
     body: activity.post.body,
@@ -1584,7 +1607,8 @@ export function startXhsCharacterPostTask(params: {
       if (!activity) return { posted: false, commentCount: 0 };
 
       const fresh = loadXiaohongshuState(ctx.ownerUserId);
-      const characterPost = createCharacterPostFromActivity(character, activity);
+      const charAccount = pickCharacterAccountForAutoPost(ctx.worldviewId, ctx.ownerUserId, character.id);
+      const characterPost = createCharacterPostFromActivity(character, activity, charAccount);
       if (!characterPost) {
         return { posted: false, commentCount: 0 };
       }
@@ -1604,6 +1628,25 @@ export function startXhsCharacterPostTask(params: {
         },
         ctx.ownerUserId,
       );
+
+      // 将新帖下他人的初始评论沉淀到发帖角色的独立私有桶通知中
+      for (const c of characterPost.comments) {
+        const isSelfComment =
+          (c.authorType === "character" && c.authorId === character.id)
+          || (charAccount && c.authorAccountId === charAccount.id);
+        if (isSelfComment) continue;
+        pushNotificationToCharacterPrivateBucket(character.id, {
+          id: `xhs_char_init_cmt_${c.id}`,
+          type: "comment",
+          noteId: characterPost.id,
+          actorAccountId: c.authorAccountId,
+          actorName: c.authorName,
+          text: c.text,
+          thumbnailText: characterPost.title,
+          unread: true,
+          createdAt: c.createdAt,
+        });
+      }
 
       // 关系网重要 NPC 优先现身主要角色帖子评论区（严格受开关、权限与合理概率控制）
       let extraImportantNpcComments = 0;
@@ -1641,6 +1684,19 @@ export function startXhsCharacterPostTask(params: {
                   },
                   ctx.ownerUserId,
                 );
+                for (const c of appended) {
+                  pushNotificationToCharacterPrivateBucket(character.id, {
+                    id: `xhs_char_rel_cmt_${c.id}`,
+                    type: "comment",
+                    noteId: livePost.id,
+                    actorAccountId: c.authorAccountId,
+                    actorName: c.authorName,
+                    text: c.text,
+                    thumbnailText: livePost.title,
+                    unread: true,
+                    createdAt: c.createdAt,
+                  });
+                }
               }
             }
           }
@@ -1729,6 +1785,17 @@ export function startXhsCharacterBrowseTask(params: {
       let likedCount = 0;
       let commentedCount = 0;
       const targetNote = picked.note;
+      const targetNoteAuthorCharId =
+        targetNote.source === "character"
+          ? targetNote.authorId
+          : (targetNote as XhsNoteV2).hiddenCharacterId;
+
+      // 只要刷到该笔记，立即沉淀真实浏览足迹到角色独立私有桶 xhs:v2:char:<characterId>:private
+      recordCharacterXhsBrowseActivity({
+        characterId: character.id,
+        noteId: targetNote.id,
+        viewed: true,
+      });
 
       // 判断是否达到评论概率与评论权限（硬拦截）
       const canComment =
@@ -1751,24 +1818,64 @@ export function startXhsCharacterBrowseTask(params: {
           const fresh = loadXiaohongshuState(ctx.ownerUserId);
           const liveNote = fresh.notes.find(n => n.id === targetNote.id);
           if (liveNote) {
+            const didLike = Boolean(willLike || reaction.liked);
+            const didSave = Boolean(reaction.saved);
             const applied = applyCharacterReaction(liveNote, character, {
               ...reaction,
-              liked: willLike || reaction.liked,
+              liked: didLike,
             });
             const addedComment = findAddedCharacterComment(liveNote, applied.note, character);
             if (addedComment) {
               commentedCount += 1;
-              if (willLike || reaction.liked) likedCount += 1;
+              if (didLike) likedCount += 1;
               recordXiaohongshuCommentEvent({
                 characterId: character.id,
                 characterName: character.name,
                 note: liveNote,
                 comment: addedComment,
-                liked: willLike || reaction.liked,
-                saved: reaction.saved,
+                liked: didLike,
+                saved: didSave,
               });
               recordCharacterThreadCommentEvents(character, liveNote, applied.note, applied.threadComments);
               touchCharacterMemory(character);
+              // 沉淀该角色的浏览/赞/藏/评到其独立私有桶
+              recordCharacterXhsBrowseActivity({
+                characterId: character.id,
+                noteId: liveNote.id,
+                viewed: true,
+                liked: didLike,
+                saved: didSave,
+                commented: true,
+              });
+              // 若原帖作者是另一位角色，同步把收到的评论/赞通知投递到对方角色私有桶
+              if (targetNoteAuthorCharId && targetNoteAuthorCharId !== character.id) {
+                const actorDisplayName = resolveCharacterXiaohongshuDisplayName(character);
+                pushNotificationToCharacterPrivateBucket(targetNoteAuthorCharId, {
+                  id: `xhs_char_browse_cmt_${addedComment.id}`,
+                  type: "comment",
+                  noteId: liveNote.id,
+                  actorAccountId: `char_${character.id}_main`,
+                  actorName: actorDisplayName,
+                  text: addedComment.text,
+                  thumbnailText: liveNote.title,
+                  unread: true,
+                  createdAt: addedComment.createdAt,
+                });
+                if (didLike) {
+                  pushNotificationToCharacterPrivateBucket(targetNoteAuthorCharId, {
+                    id: `xhs_char_browse_like_${liveNote.id}_${character.id}`,
+                    type: "like",
+                    noteId: liveNote.id,
+                    actorAccountId: `char_${character.id}_main`,
+                    actorName: actorDisplayName,
+                    text: `${actorDisplayName} 赞了你的笔记`,
+                    count: 1,
+                    thumbnailText: liveNote.title,
+                    unread: true,
+                    createdAt: addedComment.createdAt,
+                  });
+                }
+              }
             }
             saveXiaohongshuState(
               {
@@ -1781,16 +1888,17 @@ export function startXhsCharacterBrowseTask(params: {
           }
         }
       } else if (willLike) {
-        // 仅点赞：零 LLM 开销直接增量落盘并写通知
+        // 仅点赞：零 LLM 开销直接增量落盘并写通知 + 沉淀到角色私有桶
         const fresh = loadXiaohongshuState(ctx.ownerUserId);
         const liveNote = fresh.notes.find(n => n.id === targetNote.id);
         if (liveNote) {
           const displayName = resolveCharacterXiaohongshuDisplayName(character);
+          const nowIso = new Date().toISOString();
           const nextNote: XiaohongshuNote = {
             ...liveNote,
             likeCount: liveNote.likeCount + 1,
             recentLikeNames: Array.from(new Set([displayName, ...liveNote.recentLikeNames])).slice(0, 2),
-            updatedAt: new Date().toISOString(),
+            updatedAt: nowIso,
           };
           const notice = liveNote.source === "user"
             ? makeXiaohongshuNotification({
@@ -1811,6 +1919,26 @@ export function startXhsCharacterBrowseTask(params: {
             },
             ctx.ownerUserId,
           );
+          recordCharacterXhsBrowseActivity({
+            characterId: character.id,
+            noteId: liveNote.id,
+            viewed: true,
+            liked: true,
+          });
+          if (targetNoteAuthorCharId && targetNoteAuthorCharId !== character.id) {
+            pushNotificationToCharacterPrivateBucket(targetNoteAuthorCharId, {
+              id: `xhs_char_onlylike_${liveNote.id}_${character.id}`,
+              type: "like",
+              noteId: liveNote.id,
+              actorAccountId: `char_${character.id}_main`,
+              actorName: displayName,
+              text: `${displayName} 赞了你的笔记`,
+              count: 1,
+              thumbnailText: liveNote.title,
+              unread: true,
+              createdAt: nowIso,
+            });
+          }
           likedCount += 1;
         }
       }
@@ -1848,6 +1976,24 @@ export function startXhsCharacterBrowseTask(params: {
                     },
                     ctx.ownerUserId,
                   );
+                  recordCharacterXhsBrowseActivity({
+                    characterId: postAuthor.id,
+                    noteId: liveNote3.id,
+                    viewed: true,
+                    commented: true,
+                  });
+                  const replyAuthorName = resolveCharacterXiaohongshuDisplayName(postAuthor);
+                  pushNotificationToCharacterPrivateBucket(character.id, {
+                    id: `xhs_char_reply_${liveNote3.id}_${postAuthor.id}_${Date.now()}`,
+                    type: "comment",
+                    noteId: liveNote3.id,
+                    actorAccountId: `char_${postAuthor.id}_main`,
+                    actorName: replyAuthorName,
+                    text: `回复了你：${replyRes.comment.trim()}`,
+                    thumbnailText: liveNote3.title,
+                    unread: true,
+                    createdAt: new Date().toISOString(),
+                  });
                 }
               }
             } catch (err) {

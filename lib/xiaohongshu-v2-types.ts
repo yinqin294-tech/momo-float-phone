@@ -689,9 +689,58 @@ export type XhsUserPrivateBucket = {
   updatedAt: string;
 };
 
+/**
+ * 角色独立小红书私有桶（键名：`xhs:v2:char:<characterId>:private`）：
+ * - 沉淀角色后台自动刷小红书的浏览足迹、点赞、收藏、评论、未读提醒；
+ * - 承载查手机视角下替角色执行的黑名单、搜索历史、已退群、隐藏笔记以及当前切换的大号/马甲指针；
+ * - 完整纳入 `xhs:v2:` 前缀备份，且与所有真实用户私有桶严格隔离。
+ */
+export type XhsCharacterPrivateBucket = {
+  characterId: string;
+  /** 查角色手机时当前正在浏览/操作的账号 ID（公开大号或隐藏马甲，仅作本地视角指针，不触发掉马） */
+  activeAccountId?: string | null;
+  /** 角色浏览足迹（按最近浏览倒序去重，上限 120 条） */
+  viewedNoteIds: string[];
+  feedHiddenNoteIds: string[];
+  notifications: XiaohongshuNotification[];
+  userInteractions: XiaohongshuUserInteractions & {
+    likedCommentIds?: string[];
+    dislikedCommentIds?: string[];
+  };
+  searchHistory?: string[];
+  blockedAccountIds?: string[];
+  blockedAtById?: Record<string, string>;
+  leftFanGroupIds?: string[];
+  updatedAt: string;
+};
+
+/**
+ * 小红书 V2 统一双视角上下文：
+ * - user：真实用户视角（主小红书，或反查手机严格锁定的 ownerUserId）；
+ * - character：角色视角（查角色手机，可自由在大号与隐藏马甲间切换且绝不越权触发掉马）。
+ */
+export type XhsActorPerspective =
+  | {
+      kind: "user";
+      ownerUserId: string;
+      worldviewId?: string;
+      /** 可选指定用户主/小号；缺省读取该 ownerUserId 的 activeUserAccountId */
+      accountId?: string | null;
+    }
+  | {
+      kind: "character";
+      characterId: string;
+      /** 当前观察该角色手机的真实用户 ID（用于解析所在 worldviewId；绝不读取其私有桶或钱包） */
+      observerOwnerUserId: string;
+      worldviewId?: string;
+      /** 可选指定角色大号或隐藏马甲；缺省读取角色私有桶 activeAccountId 或公开大号 */
+      accountId?: string | null;
+    };
+
 export type XhsV2UpdateEventDetail = {
-  scope?: "world" | "user";
+  scope?: "world" | "user" | "character";
   ownerUserId?: string;
+  characterId?: string;
   worldviewId?: string;
   bucket?: string;
 };

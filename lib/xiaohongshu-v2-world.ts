@@ -17,6 +17,7 @@ import {
   type XhsAccountsBucket,
   type XhsAutoActivityConfig,
   type XhsCharacterLiveOverride,
+  type XhsCharacterPrivateBucket,
   type XhsContentBucket,
   type XhsCoreBucket,
   type XhsCustomWorldview,
@@ -37,10 +38,12 @@ import {
 } from "./xiaohongshu-v2-types";
 
 export const XHS_V2_WORLD_PREFIX = "xhs:v2:world:";
+export const XHS_V2_CHAR_PREFIX = "xhs:v2:char:";
 export const XHS_V2_WORLD_REGISTRY_KEY = "xhs:v2:world:registry";
 export const XHS_V2_UPDATED_EVENT_NAME = "xiaohongshu-v2-updated";
 
 registerDynamicPrefix(XHS_V2_WORLD_PREFIX);
+registerDynamicPrefix(XHS_V2_CHAR_PREFIX);
 
 export type XhsWorldBucketName = "config" | "accounts" | "content" | "social" | "live" | "schedule";
 
@@ -51,6 +54,10 @@ export function worldBucketKey(worldviewId: string, bucket: XhsWorldBucketName):
 
 export function userPrivateBucketKey(ownerUserId: string): string {
   return `xhs:v2:${ownerUserId}:private`;
+}
+
+export function characterPrivateBucketKey(characterId: string): string {
+  return `${XHS_V2_CHAR_PREFIX}${characterId}:private`;
 }
 
 export function normalizeWorldviewId(raw?: string | null): string {
@@ -849,6 +856,174 @@ export function pushNotificationToOwnerPrivateBucket(
   });
 }
 
+// ── 角色独立私有桶读写（xhs:v2:char:<characterId>:private） ────────────────────
+
+const MAX_CHAR_VIEWED_NOTES = 120;
+const MAX_CHAR_INTERACTION_IDS = 300;
+const MAX_CHAR_NOTIFICATIONS = 200;
+
+export function createDefaultCharacterPrivateBucket(characterId: string): XhsCharacterPrivateBucket {
+  return {
+    characterId,
+    activeAccountId: null,
+    viewedNoteIds: [],
+    feedHiddenNoteIds: [],
+    notifications: [],
+    userInteractions: {
+      likedNoteIds: [],
+      savedNoteIds: [],
+      commentedNoteIds: [],
+      likedCommentIds: [],
+      dislikedCommentIds: [],
+    },
+    searchHistory: [],
+    blockedAccountIds: [],
+    blockedAtById: {},
+    leftFanGroupIds: [],
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+export function loadXhsCharacterPrivateBucket(characterId: string): XhsCharacterPrivateBucket {
+  if (typeof window === "undefined" || !characterId) {
+    return createDefaultCharacterPrivateBucket(characterId || "");
+  }
+  try {
+    const raw = kvGet(characterPrivateBucketKey(characterId));
+    if (!raw) return createDefaultCharacterPrivateBucket(characterId);
+    const parsed = JSON.parse(raw) as Partial<XhsCharacterPrivateBucket>;
+    return {
+      characterId,
+      activeAccountId: typeof parsed.activeAccountId === "string" && parsed.activeAccountId.trim()
+        ? parsed.activeAccountId.trim()
+        : null,
+      viewedNoteIds: Array.isArray(parsed.viewedNoteIds)
+        ? Array.from(new Set(parsed.viewedNoteIds.map(String).filter(Boolean))).slice(0, MAX_CHAR_VIEWED_NOTES)
+        : [],
+      feedHiddenNoteIds: Array.isArray(parsed.feedHiddenNoteIds)
+        ? Array.from(new Set(parsed.feedHiddenNoteIds.map(String).filter(Boolean)))
+        : [],
+      notifications: Array.isArray(parsed.notifications) ? parsed.notifications.slice(0, MAX_CHAR_NOTIFICATIONS) : [],
+      userInteractions: {
+        likedNoteIds: Array.isArray(parsed.userInteractions?.likedNoteIds)
+          ? Array.from(new Set(parsed.userInteractions!.likedNoteIds.map(String).filter(Boolean))).slice(0, MAX_CHAR_INTERACTION_IDS)
+          : [],
+        savedNoteIds: Array.isArray(parsed.userInteractions?.savedNoteIds)
+          ? Array.from(new Set(parsed.userInteractions!.savedNoteIds.map(String).filter(Boolean))).slice(0, MAX_CHAR_INTERACTION_IDS)
+          : [],
+        commentedNoteIds: Array.isArray(parsed.userInteractions?.commentedNoteIds)
+          ? Array.from(new Set(parsed.userInteractions!.commentedNoteIds.map(String).filter(Boolean))).slice(0, MAX_CHAR_INTERACTION_IDS)
+          : [],
+        likedCommentIds: Array.isArray(parsed.userInteractions?.likedCommentIds)
+          ? Array.from(new Set(parsed.userInteractions!.likedCommentIds.map(String).filter(Boolean))).slice(0, MAX_CHAR_INTERACTION_IDS)
+          : [],
+        dislikedCommentIds: Array.isArray(parsed.userInteractions?.dislikedCommentIds)
+          ? Array.from(new Set(parsed.userInteractions!.dislikedCommentIds.map(String).filter(Boolean))).slice(0, MAX_CHAR_INTERACTION_IDS)
+          : [],
+      },
+      searchHistory: Array.isArray(parsed.searchHistory)
+        ? Array.from(new Set(parsed.searchHistory.map(String).filter(Boolean))).slice(0, 16)
+        : [],
+      blockedAccountIds: Array.isArray(parsed.blockedAccountIds)
+        ? Array.from(new Set(parsed.blockedAccountIds.map(String).filter(Boolean)))
+        : [],
+      blockedAtById:
+        parsed.blockedAtById && typeof parsed.blockedAtById === "object"
+          ? (parsed.blockedAtById as Record<string, string>)
+          : {},
+      leftFanGroupIds: Array.isArray(parsed.leftFanGroupIds)
+        ? Array.from(new Set(parsed.leftFanGroupIds.map(String).filter(Boolean)))
+        : [],
+      updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : new Date().toISOString(),
+    };
+  } catch {
+    return createDefaultCharacterPrivateBucket(characterId);
+  }
+}
+
+export function saveXhsCharacterPrivateBucket(
+  characterId: string,
+  bucket: XhsCharacterPrivateBucket,
+): XhsCharacterPrivateBucket {
+  const next: XhsCharacterPrivateBucket = {
+    ...bucket,
+    characterId,
+    viewedNoteIds: Array.from(new Set((bucket.viewedNoteIds ?? []).map(String).filter(Boolean))).slice(0, MAX_CHAR_VIEWED_NOTES),
+    feedHiddenNoteIds: Array.from(new Set((bucket.feedHiddenNoteIds ?? []).map(String).filter(Boolean))),
+    notifications: Array.isArray(bucket.notifications) ? bucket.notifications.slice(0, MAX_CHAR_NOTIFICATIONS) : [],
+    userInteractions: {
+      likedNoteIds: Array.from(new Set((bucket.userInteractions?.likedNoteIds ?? []).map(String).filter(Boolean))).slice(0, MAX_CHAR_INTERACTION_IDS),
+      savedNoteIds: Array.from(new Set((bucket.userInteractions?.savedNoteIds ?? []).map(String).filter(Boolean))).slice(0, MAX_CHAR_INTERACTION_IDS),
+      commentedNoteIds: Array.from(new Set((bucket.userInteractions?.commentedNoteIds ?? []).map(String).filter(Boolean))).slice(0, MAX_CHAR_INTERACTION_IDS),
+      likedCommentIds: Array.from(new Set((bucket.userInteractions?.likedCommentIds ?? []).map(String).filter(Boolean))).slice(0, MAX_CHAR_INTERACTION_IDS),
+      dislikedCommentIds: Array.from(new Set((bucket.userInteractions?.dislikedCommentIds ?? []).map(String).filter(Boolean))).slice(0, MAX_CHAR_INTERACTION_IDS),
+    },
+    searchHistory: Array.from(new Set((bucket.searchHistory ?? []).map(String).filter(Boolean))).slice(0, 16),
+    blockedAccountIds: Array.from(new Set((bucket.blockedAccountIds ?? []).map(String).filter(Boolean))),
+    blockedAtById: bucket.blockedAtById ?? {},
+    leftFanGroupIds: Array.from(new Set((bucket.leftFanGroupIds ?? []).map(String).filter(Boolean))),
+    updatedAt: new Date().toISOString(),
+  };
+  if (typeof window !== "undefined" && characterId) {
+    kvSet(characterPrivateBucketKey(characterId), JSON.stringify(next));
+    emitXhsV2ScopedUpdate({ scope: "character", characterId, bucket: "private" });
+  }
+  return next;
+}
+
+/** 向指定角色的独立私有桶定向投递小红书通知（供后台自动活跃与站内互动使用） */
+export function pushNotificationToCharacterPrivateBucket(
+  characterId: string,
+  notification: XiaohongshuNotification,
+): void {
+  if (!characterId || typeof window === "undefined") return;
+  const priv = loadXhsCharacterPrivateBucket(characterId);
+  if (priv.notifications.some(n => n.id === notification.id)) return;
+  saveXhsCharacterPrivateBucket(characterId, {
+    ...priv,
+    notifications: [notification, ...priv.notifications].slice(0, MAX_CHAR_NOTIFICATIONS),
+  });
+}
+
+/**
+ * 沉淀角色后台自动刷小红书 / 站内浏览与互动痕迹到 `xhs:v2:char:<characterId>:private`：
+ * - 浏览足迹按最新置顶去重；
+ * - 点赞 / 收藏 / 评论分别写入角色私有 userInteractions，查角色手机时可直接看到真实赞过、收藏、评论与足迹。
+ */
+export function recordCharacterXhsBrowseActivity(params: {
+  characterId: string;
+  noteId: string;
+  viewed?: boolean;
+  liked?: boolean;
+  saved?: boolean;
+  commented?: boolean;
+}): XhsCharacterPrivateBucket | null {
+  if (!params.characterId || !params.noteId || typeof window === "undefined") return null;
+  const priv = loadXhsCharacterPrivateBucket(params.characterId);
+  const nextViewed = params.viewed !== false
+    ? [params.noteId, ...priv.viewedNoteIds.filter(id => id !== params.noteId)].slice(0, MAX_CHAR_VIEWED_NOTES)
+    : priv.viewedNoteIds;
+  const nextLiked = params.liked
+    ? [params.noteId, ...priv.userInteractions.likedNoteIds.filter(id => id !== params.noteId)]
+    : priv.userInteractions.likedNoteIds;
+  const nextSaved = params.saved
+    ? [params.noteId, ...priv.userInteractions.savedNoteIds.filter(id => id !== params.noteId)]
+    : priv.userInteractions.savedNoteIds;
+  const nextCommented = params.commented
+    ? [params.noteId, ...priv.userInteractions.commentedNoteIds.filter(id => id !== params.noteId)]
+    : priv.userInteractions.commentedNoteIds;
+  return saveXhsCharacterPrivateBucket(params.characterId, {
+    ...priv,
+    viewedNoteIds: nextViewed,
+    userInteractions: {
+      ...priv.userInteractions,
+      likedNoteIds: nextLiked,
+      savedNoteIds: nextSaved,
+      commentedNoteIds: nextCommented,
+    },
+  });
+}
+
 // ── 世界共享池社交扩展（关注边 + 共享私聊 + 共享粉丝群） ───────────────────────
 
 export type XhsWorldSocialRaw = {
@@ -1041,16 +1216,21 @@ export function ensureLegacyOwnersMigratedToWorldPool(options?: {
   const allKeys = kvKeysWithPrefix("xhs:v2:");
   if (allKeys.length === 0) return report;
 
-  // 提取所有旧 ownerUserId（排除 world:*）
+  // 提取所有旧 ownerUserId（显式排除 world:* 与 char:* 角色独立私有桶，杜绝把 char 误判为旧 ownerUserId）
   const ownerIds = new Set<string>();
   for (const key of allKeys) {
-    if (key.startsWith(XHS_V2_WORLD_PREFIX)) continue;
+    if (key.startsWith(XHS_V2_WORLD_PREFIX) || key.startsWith(XHS_V2_CHAR_PREFIX)) continue;
     const rest = key.slice("xhs:v2:".length);
     const sep = rest.indexOf(":");
     if (sep <= 0) continue;
     const ownerId = rest.slice(0, sep);
     const bucket = rest.slice(sep + 1);
-    if (ownerId && ownerId !== "world" && (bucket === "core" || bucket === "accounts" || bucket === "content" || bucket === "social" || bucket === "live")) {
+    if (
+      ownerId
+      && ownerId !== "world"
+      && ownerId !== "char"
+      && (bucket === "core" || bucket === "accounts" || bucket === "content" || bucket === "social" || bucket === "live")
+    ) {
       ownerIds.add(ownerId);
     }
   }

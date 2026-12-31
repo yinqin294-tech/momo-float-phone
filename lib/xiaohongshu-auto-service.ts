@@ -48,6 +48,7 @@ export function registerXhsAutoPermissionHooks(hooks: XhsAutoNotePermissionHooks
 
 function resolveDefaultPermissionHooks(worldviewId: string): Required<XhsAutoNotePermissionHooks> {
   return {
+    // 严格绑定当前调度任务冻结的 worldviewId，并自动执行双端帖子权限 + 角色/用户双向黑名单硬拦截
     canCharacterSeeNote: (note, characterId) => {
       if (!canAccountViewNote(worldviewId, note, { characterId })) return false;
       return permissionHooks.canCharacterSeeNote ? permissionHooks.canCharacterSeeNote(note, characterId) : true;
@@ -58,14 +59,6 @@ function resolveDefaultPermissionHooks(worldviewId: string): Required<XhsAutoNot
     },
   };
 }
-
-// 启动模块即默认注册世界双端权限校验钩子，确保零空窗期
-registerXhsAutoPermissionHooks({
-  canCharacterSeeNote: (note, characterId) =>
-    canAccountViewNote(resolveXhsWorldviewIdForOwner(resolveCurrentXhsOwnerUserId()), note, { characterId }),
-  canCharacterCommentNote: (note, characterId) =>
-    canAccountCommentNote(resolveXhsWorldviewIdForOwner(resolveCurrentXhsOwnerUserId()), note, { characterId }),
-});
 
 let serviceStarted = false;
 let cancelPoll: (() => void) | null = null;

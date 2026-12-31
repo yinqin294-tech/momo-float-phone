@@ -70,8 +70,11 @@ import {
   type XhsWorldviewConfig,
 } from "./xiaohongshu-v2-types";
 import {
+  XHS_V2_CHAR_PREFIX,
   buildXhsHotTrendsPromptBlock,
   canCharacterHostLiveInWorld,
+  characterPrivateBucketKey,
+  createDefaultCharacterPrivateBucket,
   deriveWorldviewIdFromConfig,
   dmThreadMatchesPair,
   emitXhsV2ScopedUpdate,
@@ -86,6 +89,7 @@ import {
   isOwnXhsAccountForUser,
   listFollowerCharacterIdsForUserAccount,
   loadXhsAutoActivityConfig,
+  loadXhsCharacterPrivateBucket,
   loadXhsUserPrivateBucket,
   loadXhsWorldConfig,
   loadXhsWorldHotTrends,
@@ -97,8 +101,11 @@ import {
   normalizeXhsAutoActivityConfig,
   notifyFollowersOfLiveStart,
   projectDmThreadForAccount,
+  pushNotificationToCharacterPrivateBucket,
   pushNotificationToOwnerPrivateBucket,
+  recordCharacterXhsBrowseActivity,
   saveXhsAutoActivityConfig,
+  saveXhsCharacterPrivateBucket,
   saveXhsUserPrivateBucket,
   saveXhsWorldConfig,
   saveXhsWorldSchedule,
@@ -111,8 +118,11 @@ import {
 } from "./xiaohongshu-v2-world";
 
 export {
+  XHS_V2_CHAR_PREFIX,
   buildXhsHotTrendsPromptBlock,
   canCharacterHostLiveInWorld,
+  characterPrivateBucketKey,
+  createDefaultCharacterPrivateBucket,
   getCharacterLiveOverrideInWorld,
   inferCharacterLiveWillingnessFallback,
   isCharacterInXhsWorld,
@@ -120,6 +130,7 @@ export {
   isOwnXhsAccountForUser,
   listFollowerCharacterIdsForUserAccount,
   loadXhsAutoActivityConfig,
+  loadXhsCharacterPrivateBucket,
   loadXhsUserPrivateBucket,
   loadXhsWorldConfig,
   loadXhsWorldHotTrends,
@@ -127,8 +138,11 @@ export {
   loadXhsWorldSchedule,
   normalizeXhsAutoActivityConfig,
   notifyFollowersOfLiveStart,
+  pushNotificationToCharacterPrivateBucket,
   pushNotificationToOwnerPrivateBucket,
+  recordCharacterXhsBrowseActivity,
   saveXhsAutoActivityConfig,
+  saveXhsCharacterPrivateBucket,
   saveXhsUserPrivateBucket,
   saveXhsWorldConfig,
   saveXhsWorldSchedule,
@@ -217,12 +231,13 @@ function resolveLegacyV1MigrationOwnerId(): string {
 export function emitXhsV2Updated(
   ownerUserId: string,
   bucket?: XhsBucketName | "private" | "config",
-  options?: { scope?: "world" | "user"; worldviewId?: string },
+  options?: { scope?: "world" | "user" | "character"; worldviewId?: string; characterId?: string },
 ): void {
   if (typeof window === "undefined") return;
   const detail: XhsV2UpdateEventDetail = {
     scope: options?.scope ?? "user",
     ownerUserId,
+    ...(options?.characterId ? { characterId: options.characterId } : {}),
     ...(options?.worldviewId ? { worldviewId: options.worldviewId } : {}),
     bucket,
   };
@@ -672,7 +687,7 @@ export function saveXhsCoreBucket(ownerUserId: string, bucket: XhsCoreBucket): X
 const autoDedupedXhsWorlds = new Set<string>();
 const dedupingXhsOwners = new Set<string>();
 
-function readXhsAccountsBucketRaw(ownerUserId: string, explicitWorldviewId?: string): XhsAccountsBucket {
+export function readXhsAccountsBucketRaw(ownerUserId: string, explicitWorldviewId?: string): XhsAccountsBucket {
   const worldviewId = explicitWorldviewId ? normalizeWorldviewId(explicitWorldviewId) : resolveXhsWorldviewIdForOwner(ownerUserId);
   try {
     const raw = kvGet(worldBucketKey(worldviewId, "accounts"));
@@ -719,20 +734,33 @@ export function loadXhsAccountsBucket(ownerUserId = resolveCurrentXhsOwnerUserId
   return bucket;
 }
 
-export function saveXhsAccountsBucket(ownerUserId: string, bucket: XhsAccountsBucket): XhsAccountsBucket {
-  const worldviewId = resolveXhsWorldviewIdForOwner(ownerUserId);
+export function saveXhsAccountsBucketForWorld(
+  worldviewId: string,
+  bucket: XhsAccountsBucket,
+  actorHint?: { ownerUserId?: string; characterId?: string },
+): XhsAccountsBucket {
+  const safeWorldId = normalizeWorldviewId(worldviewId);
   const next = rebuildAccountIndexes({
     ...bucket,
     updatedAt: new Date().toISOString(),
   });
   if (typeof window !== "undefined") {
-    kvSet(worldBucketKey(worldviewId, "accounts"), JSON.stringify(next));
-    emitXhsV2Updated(ownerUserId, "accounts", { scope: "world", worldviewId });
+    kvSet(worldBucketKey(safeWorldId, "accounts"), JSON.stringify(next));
+    emitXhsV2Updated(actorHint?.ownerUserId || "", "accounts", {
+      scope: "world",
+      worldviewId: safeWorldId,
+      characterId: actorHint?.characterId,
+    });
   }
   return next;
 }
 
-function readWorldContentRaw(worldviewId: string): { notes: XhsNoteV2[]; hotTrends: XhsHotTrend[]; updatedAt: string } {
+export function saveXhsAccountsBucket(ownerUserId: string, bucket: XhsAccountsBucket): XhsAccountsBucket {
+  const worldviewId = resolveXhsWorldviewIdForOwner(ownerUserId);
+  return saveXhsAccountsBucketForWorld(worldviewId, bucket, { ownerUserId });
+}
+
+export function readWorldContentRaw(worldviewId: string): { notes: XhsNoteV2[]; hotTrends: XhsHotTrend[]; updatedAt: string } {
   try {
     const raw = kvGet(worldBucketKey(worldviewId, "content"));
     if (!raw) return { notes: [], hotTrends: [], updatedAt: new Date().toISOString() };
@@ -3256,6 +3284,32 @@ export function evaluateDmSendPermission(
       hintText: "你已拉黑该用户，解除拉黑后才能继续私信。",
     };
   }
+  const activeOwnerAccId = getActiveXhsUserAccount(ownerUserId)?.id || thread.ownerAccountId;
+  // 双向黑名单硬拦截：若对方（另一真实用户或角色）在自己的私有桶中拉黑了当前账号，禁止继续发私信
+  if (peerAccount) {
+    if (isOtherUserXhsAccount(peerAccount, ownerUserId) && peerAccount.ownerUserId) {
+      const peerPriv = loadXhsUserPrivateBucket(peerAccount.ownerUserId);
+      const peerBlocked = new Set(peerPriv.blockedAccountIds ?? []);
+      if (peerBlocked.has(activeOwnerAccId) || peerBlocked.has(`u_${ownerUserId}_main`)) {
+        return {
+          canSend: false,
+          reason: "blocked",
+          hintText: "对方已将你拉黑，无法发送私信。",
+        };
+      }
+    }
+    if (peerAccount.linkedCharacterId) {
+      const charPriv = loadXhsCharacterPrivateBucket(peerAccount.linkedCharacterId);
+      const charBlocked = new Set(charPriv.blockedAccountIds ?? []);
+      if (charBlocked.has(activeOwnerAccId) || charBlocked.has(`u_${ownerUserId}_main`)) {
+        return {
+          canSend: false,
+          reason: "blocked",
+          hintText: "对方已将你拉黑，无法发送私信。",
+        };
+      }
+    }
+  }
   const social = loadXhsSocialBucket(ownerUserId);
   const peerFollowsMe = peerAccount ? doesPeerFollowUserAccount(social, peerAccount) : false;
   const isMutual = peerAccount ? (peerFollowsMe && doesUserFollowPeerAccount(social, peerAccount)) : false;
@@ -4395,7 +4449,15 @@ function isViewerBlockedByOrBlockingAuthor(
       return true;
     }
   }
-  // 2) 作者作为真实用户拉黑了 viewer（拉黑对方后，对方在引擎/跨 user 视角也看不到作者的笔记与评论）
+  // 2) viewer 作为角色（含查角色手机与后台自动刷帖）在其独立私有桶中拉黑了作者
+  if (viewer.viewerCharacterId) {
+    const charPriv = loadXhsCharacterPrivateBucket(viewer.viewerCharacterId);
+    const charBlockedSet = new Set(charPriv.blockedAccountIds ?? []);
+    if (charBlockedSet.size > 0 && isNoteBlockedBySet(note as XhsNoteV2, charBlockedSet, accountsBucket)) {
+      return true;
+    }
+  }
+  // 3) 作者作为真实用户拉黑了 viewer（拉黑对方后，对方在引擎/跨 user/角色视角也看不到作者的笔记与评论）
   if (author.authorOwnerUserId && author.authorOwnerUserId !== viewer.viewerOwnerUserId) {
     const authorPriv = loadXhsUserPrivateBucket(author.authorOwnerUserId);
     const authorBlockedSet = new Set(authorPriv.blockedAccountIds ?? []);
@@ -4404,6 +4466,22 @@ function isViewerBlockedByOrBlockingAuthor(
         if (authorBlockedSet.has(vid)) return true;
       }
       if (viewer.viewerCharacterId && authorBlockedSet.has(`char_${viewer.viewerCharacterId}_main`)) {
+        return true;
+      }
+    }
+  }
+  // 4) 作者作为角色在其独立私有桶中拉黑了 viewer（角色拉黑某用户/其他角色后，被拉黑方也看不到该角色的笔记）
+  if (author.authorCharacterId && author.authorCharacterId !== viewer.viewerCharacterId) {
+    const authorCharPriv = loadXhsCharacterPrivateBucket(author.authorCharacterId);
+    const authorCharBlockedSet = new Set(authorCharPriv.blockedAccountIds ?? []);
+    if (authorCharBlockedSet.size > 0) {
+      for (const vid of viewer.viewerIds) {
+        if (authorCharBlockedSet.has(vid)) return true;
+      }
+      if (viewer.viewerOwnerUserId && authorCharBlockedSet.has(`u_${viewer.viewerOwnerUserId}_main`)) {
+        return true;
+      }
+      if (viewer.viewerCharacterId && authorCharBlockedSet.has(`char_${viewer.viewerCharacterId}_main`)) {
         return true;
       }
     }
