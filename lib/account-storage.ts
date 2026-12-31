@@ -489,29 +489,48 @@ export function emitCardDeclinedEvent(detail: {
 // ── 阶段 B 账户别名映射（旧固定 "user" 账户永久锁定到「升级时的默认绑定用户」，之后改全局默认用户不带走旧余额） ──
 
 export const LEGACY_USER_ACCOUNT_OWNER_KEY = "ai_phone_legacy_user_account_owner_v1";
+const LEGACY_USER_ACCOUNT_RETIRED = "__retired__";
 registerKvMigration(LEGACY_USER_ACCOUNT_OWNER_KEY);
 
 let cachedLockedLegacyUserOwnerId: string | null | undefined;
 
 /**
- * 获取旧固定 "user" 账户别名所绑定的用户裸 ID（全局唯一权威解析函数）：
- * - 首次调用时读取当前全局默认绑定用户（未绑定时取首个身份）并持久化锁定到 KV；
- * - 锁定后永久返回该升级时绑定的用户 ID，后续修改「全局默认绑定用户」不会迁移或带走旧 "user" 账户余额。
+ * 内部读取旧固定 "user" 存储键的锁定归属 ID（仅当该锁定用户仍然存在于身份列表且未退役时有效）。
+ * 删除旧默认用户后该锁置为 "__retired__"，从而绝不把其他已有独立账户的自定义用户错映射回 "acct:user"。
  */
-export function getDefaultBoundUserIdForAccountAlias(): string | null {
+export function getLockedLegacyAccountAliasOwnerId(): string | null {
   if (typeof window === "undefined") return null;
-  if (cachedLockedLegacyUserOwnerId) return cachedLockedLegacyUserOwnerId;
+  const identities = loadUserIdentities();
+  const validIds = new Set(identities.map(item => item.id));
 
-  const persisted = kvGet(LEGACY_USER_ACCOUNT_OWNER_KEY)?.trim();
-  if (persisted) {
-    cachedLockedLegacyUserOwnerId = persisted;
-    return persisted;
+  if (cachedLockedLegacyUserOwnerId === LEGACY_USER_ACCOUNT_RETIRED) return null;
+  if (cachedLockedLegacyUserOwnerId && validIds.has(cachedLockedLegacyUserOwnerId)) {
+    return cachedLockedLegacyUserOwnerId;
   }
 
-  const identities = loadUserIdentities();
+  const persisted = kvGet(LEGACY_USER_ACCOUNT_OWNER_KEY)?.trim();
+  if (persisted === LEGACY_USER_ACCOUNT_RETIRED) {
+    cachedLockedLegacyUserOwnerId = LEGACY_USER_ACCOUNT_RETIRED;
+    return null;
+  }
+  if (persisted) {
+    if (validIds.has(persisted)) {
+      cachedLockedLegacyUserOwnerId = persisted;
+      return persisted;
+    }
+    // 持久化锁指向的用户已被删除：自动退役，防止继续把已删 ID 当成有效归属
+    cachedLockedLegacyUserOwnerId = LEGACY_USER_ACCOUNT_RETIRED;
+    try {
+      kvSet(LEGACY_USER_ACCOUNT_OWNER_KEY, LEGACY_USER_ACCOUNT_RETIRED);
+    } catch {
+      // ignore
+    }
+    return null;
+  }
+
   if (identities.length === 0) return null;
   const boundId = loadBindingConfig().globalDefaults.userIdentityId;
-  const initialOwnerId = (boundId && identities.some(item => item.id === boundId))
+  const initialOwnerId = (boundId && validIds.has(boundId))
     ? boundId
     : (identities[0]?.id ?? null);
 
@@ -526,17 +545,44 @@ export function getDefaultBoundUserIdForAccountAlias(): string | null {
   return initialOwnerId;
 }
 
+/** 安全删除旧默认用户时调用：退役旧固定 "user" 账户别名锁，防止后续把其他独立用户错映射回 acct:user。 */
+export function retireLegacyUserAccountOwner(deletedIdentityId: string): void {
+  if (typeof window === "undefined") return;
+  const persisted = kvGet(LEGACY_USER_ACCOUNT_OWNER_KEY)?.trim();
+  if (persisted === deletedIdentityId || cachedLockedLegacyUserOwnerId === deletedIdentityId) {
+    cachedLockedLegacyUserOwnerId = LEGACY_USER_ACCOUNT_RETIRED;
+    try {
+      kvSet(LEGACY_USER_ACCOUNT_OWNER_KEY, LEGACY_USER_ACCOUNT_RETIRED);
+    } catch {
+      // ignore
+    }
+  }
+}
+
+/**
+ * 获取旧固定 "user" 账户别名所绑定的用户裸 ID（全局唯一权威解析函数）：
+ * - 若旧默认用户尚未删除，锁定返回升级时绑定的用户 ID（修改全局默认用户不会带走旧 "user" 余额）；
+ * - 若旧默认用户已安全删除（锁已退役），动态回退到当前现存首位有效用户，绝不返回已删除的幽灵 ID。
+ */
+export function getDefaultBoundUserIdForAccountAlias(): string | null {
+  if (typeof window === "undefined") return null;
+  const locked = getLockedLegacyAccountAliasOwnerId();
+  if (locked) return locked;
+  const identities = loadUserIdentities();
+  return identities[0]?.id ?? null;
+}
+
 /**
  * 阶段 B 期间的存储账户 ID 归一：
- * - 若传入的账户是「升级时锁定的默认绑定用户」的 "user:<lockedId>"，映射回旧固定键 "user"，
+ * - 若传入的账户是「升级时锁定且仍存活的默认绑定用户」的 "user:<lockedId>"，映射回旧固定键 "user"，
  *   确保现有余额/流水/密码原样延续且后续切换全局默认用户不会带走旧余额；
- * - 其他用户（包含后来新切换的全局默认用户）使用独立键 "user:<otherId>"；角色保持 "char:<id>"。
+ * - 旧默认用户删除退役后，所有现存自定义用户稳定保持各自独立键 "user:<otherId>"；角色保持 "char:<id>"。
  */
 export function resolveStorageAccountId(accountId: string): string {
   const parsed = parseAccountId(accountId);
   if (parsed.kind !== "user") return accountId;
   if (parsed.isLegacyUser || !parsed.userId) return USER_ACCOUNT_ID;
-  const lockedLegacyOwnerId = getDefaultBoundUserIdForAccountAlias();
+  const lockedLegacyOwnerId = getLockedLegacyAccountAliasOwnerId();
   if (lockedLegacyOwnerId && parsed.userId === lockedLegacyOwnerId) {
     return USER_ACCOUNT_ID;
   }

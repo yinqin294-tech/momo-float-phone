@@ -55,6 +55,7 @@ import {
 } from "@/lib/character-world-storage";
 import { MigrationAuditPanel } from "./migration-audit-panel";
 import { IntelSettingsPanel } from "./intel-settings-panel";
+import { countUnassignedLegacyMoments, migrateMomentsToUserIdentity } from "@/lib/moments-storage";
 
 const VISIBILITY_LABELS: Record<PrivacyVisibilityLevel, string> = {
     hidden: "隐藏",
@@ -131,6 +132,12 @@ export function IsolationSelfCheck({ onNotice }: IsolationSelfCheckProps) {
         return scanMisattributedPrivateSessions();
     }, [tick]);
 
+    const [momentsClaimTargetUserId, setMomentsClaimTargetUserId] = useState<string>("");
+    const unassignedLegacyMoments = useMemo(() => {
+        void tick;
+        return countUnassignedLegacyMoments();
+    }, [tick]);
+
     const mainCharPrivateSessions = useMemo(() => {
         return sessions.filter(s => (
             !s.isGroup
@@ -149,6 +156,7 @@ export function IsolationSelfCheck({ onNotice }: IsolationSelfCheckProps) {
         window.addEventListener(CHARACTER_WORLDS_UPDATED_EVENT, bump);
         window.addEventListener(WORLD_GRAPH_SETTINGS_UPDATED_EVENT, bump);
         window.addEventListener("chat-messages-updated", bump);
+        window.addEventListener("moments-updated", bump);
         return () => {
             window.removeEventListener(ACTIVE_USER_UPDATED_EVENT, bump);
             window.removeEventListener(CHAT_SCOPE_UPDATED_EVENT, bump);
@@ -157,6 +165,7 @@ export function IsolationSelfCheck({ onNotice }: IsolationSelfCheckProps) {
             window.removeEventListener(CHARACTER_WORLDS_UPDATED_EVENT, bump);
             window.removeEventListener(WORLD_GRAPH_SETTINGS_UPDATED_EVENT, bump);
             window.removeEventListener("chat-messages-updated", bump);
+            window.removeEventListener("moments-updated", bump);
         };
     }, []);
 
@@ -172,7 +181,10 @@ export function IsolationSelfCheck({ onNotice }: IsolationSelfCheckProps) {
         if (!manualTargetUserId && identities[0]) {
             setManualTargetUserId(identities[0].id);
         }
-    }, [manualTargetUserId, identities]);
+        if (!momentsClaimTargetUserId && identities[0]) {
+            setMomentsClaimTargetUserId(activeActor.ownerUserId || identities[0].id);
+        }
+    }, [manualTargetUserId, momentsClaimTargetUserId, identities, activeActor.ownerUserId]);
 
     useEffect(() => {
         if (!selectedSessionId && sessions[0]) setSelectedSessionId(sessions[0].id);
@@ -808,6 +820,73 @@ export function IsolationSelfCheck({ onNotice }: IsolationSelfCheckProps) {
                         </div>
                     )}
                 </div>
+            </section>
+
+            {/* 区块 5.5：认领未归属旧朋友圈动态（老存档 / 删除默认用户后手动迁移入口） */}
+            <section className="rounded-2xl border border-[var(--c-border)] bg-[var(--c-card)] p-4 flex flex-col gap-3">
+                <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                        <UserRound size={16} className="text-[var(--c-icon-active)]" />
+                        <h3 className="m-0 ts-14 font-bold text-[var(--c-text-title)]">认领未归属旧朋友圈动态</h3>
+                    </div>
+                    <span className="ts-11 text-[var(--c-text-muted)]">
+                        动态 {unassignedLegacyMoments.posts} · 评论 {unassignedLegacyMoments.comments} · 点赞 {unassignedLegacyMoments.likes}
+                    </span>
+                </div>
+                <p className="m-0 ts-12 text-[var(--c-text-muted)] leading-relaxed">
+                    朋友圈已严格按当前激活用户隔离展示。如老存档里存在未标记用户身份的旧动态、评论、点赞或全局封面/签名，可随时一次性迁移认领到指定用户。
+                </p>
+                {unassignedLegacyMoments.posts === 0
+                    && unassignedLegacyMoments.comments === 0
+                    && unassignedLegacyMoments.likes === 0
+                    && !unassignedLegacyMoments.hasLegacyProfile ? (
+                    <div className="ts-12 text-[var(--c-text-muted)]">
+                        当前没有未归属的旧朋友圈记录。
+                    </div>
+                ) : (
+                    <div className="flex flex-col sm:flex-row sm:items-end gap-2.5">
+                        <label className="flex flex-col gap-1 flex-1 ts-12">
+                            <span className="text-[var(--c-text-muted)]">迁移到目标用户</span>
+                            <select
+                                className="ui-input ts-12"
+                                value={momentsClaimTargetUserId}
+                                onChange={e => setMomentsClaimTargetUserId(e.target.value)}
+                            >
+                                {identities.map(u => (
+                                    <option key={u.id} value={u.id}>
+                                        {u.name || u.id}
+                                    </option>
+                                ))}
+                            </select>
+                        </label>
+                        <button
+                            type="button"
+                            className="ui-btn ui-btn-primary ts-12 py-2 px-4 shrink-0"
+                            disabled={!momentsClaimTargetUserId}
+                            onClick={() => {
+                                if (!momentsClaimTargetUserId) return;
+                                const res = migrateMomentsToUserIdentity(momentsClaimTargetUserId, {
+                                    includeUnassignedLegacy: true,
+                                    migrateProfileIfEmpty: true,
+                                });
+                                setTick(v => v + 1);
+                                const targetName = userNameById.get(momentsClaimTargetUserId) || momentsClaimTargetUserId;
+                                const summary: string[] = [];
+                                if (res.posts > 0) summary.push(`${res.posts} 条动态`);
+                                if (res.comments > 0) summary.push(`${res.comments} 条评论`);
+                                if (res.likes > 0) summary.push(`${res.likes} 条点赞`);
+                                if (res.profileMigrated) summary.push("封面/签名");
+                                onNotice(
+                                    summary.length > 0
+                                        ? `已将旧朋友圈 ${summary.join("、")} 认领到「${targetName}」`
+                                        : "没有可迁移的旧朋友圈记录",
+                                );
+                            }}
+                        >
+                            一键认领迁移
+                        </button>
+                    </div>
+                )}
             </section>
 
             {/* 区块 6：阶段 C 旧数据迁移、自动备份回滚与资金/查手机审计 */}

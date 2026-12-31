@@ -14,6 +14,8 @@ export type IdleReconnectRule = {
     id: string;
     characterId: string;
     sessionId: string;
+    /** 规则归属的主用户裸 ID（与 sessionId 绑定，多用户隔离下防止错绑空会话） */
+    ownerUserId?: string;
     /** 沉默阈值（分钟），1 分钟 ~ 72 小时 */
     intervalMinutes: number;
     /** 用户附加意图（可空） */
@@ -63,6 +65,21 @@ export function upsertIdleReconnectRule(rule: IdleReconnectRule): void {
 
 export function removeIdleReconnectRule(id: string): void {
     saveRules(loadIdleReconnectRules().filter(item => item.id !== id));
+}
+
+/** 存量规则会话纠偏：将错绑空会话的规则原地更新为角色真实活跃会话并补写 ownerUserId。 */
+export function updateIdleReconnectRuleSession(
+    id: string,
+    sessionId: string,
+    ownerUserId?: string | null,
+): IdleReconnectRule | null {
+    const rules = loadIdleReconnectRules();
+    const rule = rules.find(item => item.id === id);
+    if (!rule) return null;
+    rule.sessionId = sessionId;
+    if (ownerUserId) rule.ownerUserId = ownerUserId;
+    saveRules(rules);
+    return rule;
 }
 
 /** 记一次触发（本地触发或服务端触发回端合并时都调用）。 */

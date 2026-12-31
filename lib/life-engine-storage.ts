@@ -306,9 +306,16 @@ export function resolveEffectiveCurrentStatus(
 
   const cur = state.currentStatus;
   if (!cur) return { status: null, autoRecovered: false };
-  if (cur.availability === "unreachable" && cur.expectedEndAt) {
-    const endMs = new Date(cur.expectedEndAt).getTime();
-    if (Number.isFinite(endMs) && now.getTime() >= endMs) {
+  if (cur.availability === "unreachable") {
+    const endMs = cur.expectedEndAt ? new Date(cur.expectedEndAt).getTime() : NaN;
+    const startedMs = cur.startedAt ? new Date(cur.startedAt).getTime() : NaN;
+    const STALE_UNREACHABLE_FALLBACK_MS = 12 * 3600_000;
+    const isExpiredByEnd = Number.isFinite(endMs) && now.getTime() >= endMs;
+    // 兜底：若历史状态缺 expectedEndAt 且 startedAt 距今超 12 小时，自动解除不可触达，避免主动消息永久卡死
+    const isExpiredByStaleStart = !cur.expectedEndAt
+      && Number.isFinite(startedMs)
+      && (now.getTime() - startedMs) >= STALE_UNREACHABLE_FALLBACK_MS;
+    if (isExpiredByEnd || isExpiredByStaleStart) {
       const recoveredStatus: LifeCurrentStatus = {
         ...cur,
         availability: "available",

@@ -11,8 +11,10 @@ import {
     USER_IDENTITIES_UPDATED_EVENT,
 } from "@/lib/settings-storage";
 import {
+    ACTIVE_USER_UPDATED_EVENT,
     CHAT_SCOPE_UPDATED_EVENT,
     characterMatchesChatScope,
+    getActiveChatActor,
     loadChatScope,
     resolveChatScopeUserIdentity,
 } from "@/lib/chat-scope-storage";
@@ -29,7 +31,7 @@ import { ChatPluginManager } from "./chat-plugin-manager";
 import { ChatPluginPageBoundary } from "./chat-plugin-page-boundary";
 import { GlobalChatInfoSettings } from "./global-chat-info-settings";
 import { WalletPanel } from "./wallet-panel";
-import { loadMomentsConfig, saveMomentsConfig, DEFAULT_MOMENTS_CONFIG, type MomentsInteractionConfig, getAllPosts } from "@/lib/moments-storage";
+import { loadMomentsConfig, saveMomentsConfig, DEFAULT_MOMENTS_CONFIG, type MomentsInteractionConfig, getAllPosts, resolveMomentRecordOwnerId } from "@/lib/moments-storage";
 import { loadChatContacts, resolveChatCharacterAvatar } from "@/lib/chat-storage";
 import { loadCharacters } from "@/lib/character-storage";
 import { triggerImmediatePost } from "@/lib/moments-engine";
@@ -41,7 +43,8 @@ import { loadPushCloudScheduled, savePushCloudScheduled } from "@/lib/cloud-depl
 import { armIdleReconnectBailout, armTimedWakeBailout, cancelBailoutKey, cancelBailoutPrefix } from "@/lib/push-bailout-client";
 import { loadTimedWakeSchedules, makeTimedWakeId, removeTimedWakeSchedule, saveTimedWakeSchedule, type TimedWakeSchedule } from "@/lib/timed-wake-storage";
 import { IDLE_RECONNECT_MAX_CONSECUTIVE, loadIdleReconnectRules, removeIdleReconnectRule, upsertIdleReconnectRule, type IdleReconnectRule } from "@/lib/idle-reconnect-storage";
-import { addChatContact, createOrGetSession } from "@/lib/chat-storage";
+import { findOrCreateCharacterSessionForOwner, loadChatSessions, resolveSessionTargetOwnerEntityId } from "@/lib/chat-storage";
+import { extractRawUserId } from "@/lib/entity-id";
 import { kvGet, kvSet, kvRemove } from "@/lib/kv-db";
 import { formatWalletAmount, getWalletBalance, loadWalletState, WALLET_UPDATED_EVENT } from "@/lib/wallet-storage";
 import { ChatFallbackAvatar } from "./chat-fallback-avatar";
@@ -165,9 +168,10 @@ function readScopedUserStats() {
         ? altAccount.friendCharacterIds
         : loadChatContacts().map(contact => contact.characterId))
         .filter(characterId => characterMatchesChatScope(characterId, scope)).length;
+    const activeOwnerId = getActiveChatActor(scope).ownerUserId;
     const userPostsCount = getAllPosts().filter(post => post.authorType === "user"
         && (post.chatAccountId || null) === scope.chatAccountId
-        && (Boolean(scope.chatAccountId) || !scope.userIdentityId || !post.userIdentityId || post.userIdentityId === scope.userIdentityId)).length;
+        && (Boolean(scope.chatAccountId) || !activeOwnerId || resolveMomentRecordOwnerId(post) === activeOwnerId)).length;
     return {
         chats: contactsCount,
         moments: userPostsCount,
@@ -205,7 +209,7 @@ export function UserProfilePanel({ onClose, className }: UserProfilePanelProps) 
     });
 
     useEffect(() => {
-        setIdentity(resolveChatScopeUserIdentity());
+        setIdentity(getActiveChatActor().identity ?? resolveChatScopeUserIdentity());
         const settings = loadChatAppSettings();
         const browserGranted = isBrowserNotificationGranted();
         setNotifEnabled(settings.browserNotificationsEnabled === true && browserGranted);
@@ -226,14 +230,16 @@ export function UserProfilePanel({ onClose, className }: UserProfilePanelProps) 
 
     useEffect(() => {
         const syncIdentity = () => {
-            setIdentity(resolveChatScopeUserIdentity());
+            setIdentity(getActiveChatActor().identity ?? resolveChatScopeUserIdentity());
             try { setUserStats(readScopedUserStats()); } catch { }
         };
         window.addEventListener(USER_IDENTITIES_UPDATED_EVENT, syncIdentity);
         window.addEventListener(CHAT_SCOPE_UPDATED_EVENT, syncIdentity);
+        window.addEventListener(ACTIVE_USER_UPDATED_EVENT, syncIdentity);
         return () => {
             window.removeEventListener(USER_IDENTITIES_UPDATED_EVENT, syncIdentity);
             window.removeEventListener(CHAT_SCOPE_UPDATED_EVENT, syncIdentity);
+            window.removeEventListener(ACTIVE_USER_UPDATED_EVENT, syncIdentity);
         };
     }, []);
 
@@ -1402,12 +1408,14 @@ function OfflinePushSettingsPage({ onBack }: { onBack: () => void }) {
         const totalMinutes = Math.max(1, Math.round(amount * UNIT_MS[tmIdleUnit] / 60000));
         if (totalMinutes < 1) { setTmHint("沉默阈值至少 1 分钟。"); return; }
         if (totalMinutes > 72 * 60) { setTmHint("最长 72 小时。"); return; }
-        addChatContact(tmCharId);
-        const session = createOrGetSession(tmCharId);
+        const session = findOrCreateCharacterSessionForOwner(tmCharId, { ensureContact: true });
+        const ownerEntity = resolveSessionTargetOwnerEntityId(session);
+        const ownerUserId = ownerEntity ? (extractRawUserId(ownerEntity) || undefined) : undefined;
         const rule: IdleReconnectRule = {
             id: `idle_${tmCharId}_${Date.now().toString(36)}`,
             characterId: tmCharId,
             sessionId: session.id,
+            ...(ownerUserId ? { ownerUserId } : {}),
             intervalMinutes: totalMinutes,
             intent: "",
             consecutiveCount: 0,
@@ -1438,8 +1446,7 @@ function OfflinePushSettingsPage({ onBack }: { onBack: () => void }) {
         const delayMs = amount * UNIT_MS[tmUnit];
         if (delayMs < 60_000) { setTmHint("间隔至少 1 分钟。"); return; }
         if (delayMs > 7 * 86_400_000) { setTmHint("间隔最长 7 天。"); return; }
-        addChatContact(tmCharId);
-        const session = createOrGetSession(tmCharId);
+        const session = findOrCreateCharacterSessionForOwner(tmCharId, { ensureContact: true });
         const now = Date.now();
         const schedule: TimedWakeSchedule = {
             id: makeTimedWakeId(session.id),
@@ -1695,6 +1702,12 @@ function OfflinePushSettingsPage({ onBack }: { onBack: () => void }) {
                         <div className="menu-group">
                             {idleRules.map(rule => {
                                 const charName = loadCharacters().find(c => c.id === rule.characterId)?.name ?? "未知角色";
+                                const sess = loadChatSessions().find(s => s.id === rule.sessionId);
+                                const ownerEntity = sess ? resolveSessionTargetOwnerEntityId(sess) : null;
+                                const rawOwnerUid = rule.ownerUserId || (ownerEntity ? extractRawUserId(ownerEntity) : null);
+                                const ownerUserName = rawOwnerUid
+                                    ? (loadUserIdentities().find(u => u.id === rawOwnerUid)?.name || rawOwnerUid)
+                                    : null;
                                 const hours = Math.floor(rule.intervalMinutes / 60);
                                 const minutes = rule.intervalMinutes % 60;
                                 const intervalLabel = `${hours ? `${hours}小时` : ""}${minutes ? `${minutes}分钟` : hours ? "" : "0分钟"}`;
@@ -1702,7 +1715,9 @@ function OfflinePushSettingsPage({ onBack }: { onBack: () => void }) {
                                     <div key={rule.id} className="menu-item">
                                         <div className="menu-label-group" style={{ minWidth: 0, flex: 1 }}>
                                             <span className="menu-label">{charName} · 沉默超过 {intervalLabel}（连发 {rule.consecutiveCount}/{IDLE_RECONNECT_MAX_CONSECUTIVE}）</span>
-                                            <span className="menu-desc" style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>长时间没消息时主动来找你</span>
+                                            <span className="menu-desc" style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                                                {ownerUserName ? `归属用户：${ownerUserName} · 长时间没消息时主动来找你` : "长时间没消息时主动来找你"}
+                                            </span>
                                         </div>
                                         <button className="ui-btn ui-btn-outline py-1 px-3 ts-12" style={{ whiteSpace: "nowrap", color: "var(--c-danger)" }} onClick={() => handleDeleteIdleRule(rule)}>删除</button>
                                     </div>
@@ -1710,11 +1725,19 @@ function OfflinePushSettingsPage({ onBack }: { onBack: () => void }) {
                             })}
                             {timedSchedules.map(schedule => {
                                 const charName = loadCharacters().find(c => c.id === schedule.characterId)?.name ?? "未知角色";
+                                const sess = loadChatSessions().find(s => s.id === schedule.sessionId);
+                                const ownerEntity = sess ? resolveSessionTargetOwnerEntityId(sess) : null;
+                                const rawOwnerUid = ownerEntity ? extractRawUserId(ownerEntity) : null;
+                                const ownerUserName = rawOwnerUid
+                                    ? (loadUserIdentities().find(u => u.id === rawOwnerUid)?.name || rawOwnerUid)
+                                    : null;
                                 return (
                                     <div key={schedule.id} className="menu-item">
                                         <div className="menu-label-group" style={{ minWidth: 0, flex: 1 }}>
                                             <span className="menu-label">{charName} · {formatFireAt(schedule.fireAt)}</span>
-                                            <span className="menu-desc" style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>固定时间后主动来找你</span>
+                                            <span className="menu-desc" style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                                                {ownerUserName ? `归属用户：${ownerUserName} · 固定时间后主动来找你` : "固定时间后主动来找你"}
+                                            </span>
                                         </div>
                                         <button className="ui-btn ui-btn-outline py-1 px-3 ts-12" style={{ whiteSpace: "nowrap", color: "var(--c-danger)" }} onClick={() => handleDeleteTimedMsg(schedule)}>删除</button>
                                     </div>

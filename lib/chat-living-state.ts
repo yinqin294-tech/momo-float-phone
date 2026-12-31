@@ -5,6 +5,7 @@
 
 import { kvGet, kvSet, registerKvMigration } from "./kv-db";
 import { getActiveChatActor } from "./chat-scope-storage";
+import { loadUserIdentities } from "./settings-storage";
 import { extractRawUserId, makeAltEntityId, makeUserEntityId } from "./entity-id";
 import type { PresetConfig } from "./settings-types";
 import { CHAT_LIVING_INTERACTION_CONTENT, CHAT_LIVING_INTERACTION_ENTRY_ID } from "./chat-living-prompt";
@@ -131,7 +132,28 @@ export function resolveLivingRelationScopeId(params?: {
     if (active.chatAccountId) return makeAltEntityId(active.chatAccountId);
     if (active.ownerUserEntityId) return active.ownerUserEntityId;
     if (active.ownerUserId) return makeUserEntityId(active.ownerUserId);
+    const firstIdentity = loadUserIdentities()[0];
+    if (firstIdentity?.id) return makeUserEntityId(firstIdentity.id);
     return "user:default";
+}
+
+/** 清理已删除用户身份名下的全部活人感关系状态键（user:<identityId>::*）。 */
+export function cleanupLivingRelationStatesForUser(identityId: string): number {
+    const clean = identityId.trim();
+    if (!clean) return 0;
+    const prefix = `${makeUserEntityId(clean)}::`;
+    const store = { ...readStore() };
+    let removed = 0;
+    for (const key of Object.keys(store)) {
+        if (key.startsWith(prefix)) {
+            delete store[key as LivingRelationKey];
+            removed += 1;
+        }
+    }
+    if (removed > 0) {
+        persistStore(store);
+    }
+    return removed;
 }
 
 export function makeLivingRelationKey(ownerScopeId: string, characterId: string): LivingRelationKey {

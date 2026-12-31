@@ -32,6 +32,8 @@ export type MomentLike = {
     authorType: "user" | "character" | "npc";
     authorId: string;
     authorName?: string;            // display name for NPC (no characterId)
+    /** 用户点赞时记录所属主用户身份 ID；旧数据缺省时归属旧默认用户。 */
+    userIdentityId?: string;
     chatAccountId?: string;
     createdAt: string;
 };
@@ -42,6 +44,8 @@ export type MomentComment = {
     authorType: "user" | "character" | "npc";
     authorId: string;
     authorName?: string;            // display name for NPC (no characterId)
+    /** 用户评论时记录所属主用户身份 ID；旧数据缺省时归属旧默认用户。 */
+    userIdentityId?: string;
     chatAccountId?: string;
     content: string;
     replyToCommentId?: string;

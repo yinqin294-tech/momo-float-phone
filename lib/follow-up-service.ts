@@ -10,6 +10,8 @@ import {
     loadChatSessions,
     loadChatMessages,
     pushChatMessage,
+    findOrCreateCharacterSessionForOwner,
+    resolveSessionTargetOwnerEntityId,
     loadAllFollowUpSchedules,
     saveFollowUpSchedule,
     clearFollowUpSchedule,
@@ -30,6 +32,7 @@ import {
     markIdleReconnectFired,
     resetIdleReconnectForSession,
     suppressIdleReconnectUntil,
+    updateIdleReconnectRuleSession,
     type IdleReconnectRule,
 } from "./idle-reconnect-storage";
 import { loadFollowUpConfig } from "./settings-storage";
@@ -57,7 +60,7 @@ import { getCharAccountId, USER_ACCOUNT_ID } from "./account-types";
 import { resolveSessionOwnership, resolveSessionTargetScope } from "./data-access";
 import { getActiveUserEntityId, resolveDefaultUserIdForCharacter } from "./chat-scope-storage";
 import { getChatLivingRelationState, resolveLivingRelationScopeId } from "./chat-living-state";
-import { makeUserEntityId } from "./entity-id";
+import { extractRawUserId, makeUserEntityId } from "./entity-id";
 import {
     createPendingChatGeneratedImageData,
     generateAndApplyChatGeneratedImage,
@@ -735,21 +738,95 @@ async function fireFollowUp(sched: { sessionId: string; count: number; delaySec?
 const idleReconnectFiringSet = new Set<string>();
 let lastIdleReconnectPollAt = 0;
 const IDLE_RECONNECT_POLL_INTERVAL_MS = 60_000;
+const IDLE_RECONNECT_STAGGER_NEXT_MS = 10_000;
+const IDLE_RECONNECT_ERROR_BACKOFF_MS = 5 * 60_000;
+
+/**
+ * 存量冷场重连规则会话自愈：
+ * 若规则绑定的 sessionId 无任何用户消息（例如早先在错误用户视角下创建了空会话），
+ * 自动反查该角色显式绑定用户的真实活跃主号私聊并原地纠偏，避免该角色永久被静默跳过。
+ */
+function resolveOrRepairIdleReconnectSession(rule: IdleReconnectRule): {
+    rule: IdleReconnectRule;
+    lastUser: ChatMessage;
+} | null {
+    const currentMsgs = loadChatMessages(rule.sessionId);
+    const currentLastUser = [...currentMsgs].reverse().find(m => m.role === "user");
+    if (currentLastUser) {
+        return { rule, lastUser: currentLastUser };
+    }
+
+    const boundUid = rule.ownerUserId || resolveDefaultUserIdForCharacter(rule.characterId, "chat");
+    const sessions = loadChatSessions();
+    const candidates = sessions.filter(s => (
+        !s.isGroup
+        && !s.chatAccountId
+        && s.peerKind !== "user"
+        && !s.contactId.startsWith("user:")
+        && s.contactId === rule.characterId
+        && s.id !== rule.sessionId
+    ));
+    let targetSession = boundUid
+        ? candidates.find(s => resolveSessionOwnership(s).ownerUserIds.includes(makeUserEntityId(boundUid)))
+        : undefined;
+    if (!targetSession && candidates.length === 1) {
+        targetSession = candidates[0];
+    }
+    if (!targetSession && boundUid) {
+        const resolved = findOrCreateCharacterSessionForOwner(rule.characterId, {
+            ownerUserId: boundUid,
+            preferExistingSession: true,
+        });
+        if (resolved && resolved.id !== rule.sessionId) {
+            targetSession = resolved;
+        }
+    }
+    if (!targetSession) return null;
+
+    const targetMsgs = loadChatMessages(targetSession.id);
+    const targetLastUser = [...targetMsgs].reverse().find(m => m.role === "user");
+    if (!targetLastUser) return null;
+
+    const ownerEntity = resolveSessionTargetOwnerEntityId(targetSession);
+    const rawOwnerUid = ownerEntity ? extractRawUserId(ownerEntity) : boundUid;
+    const repaired = updateIdleReconnectRuleSession(rule.id, targetSession.id, rawOwnerUid) ?? {
+        ...rule,
+        sessionId: targetSession.id,
+        ...(rawOwnerUid ? { ownerUserId: rawOwnerUid } : {}),
+    };
+    console.log(`[IdleReconnect] Auto-repaired session for char=${rule.characterId}: ${rule.sessionId} -> ${targetSession.id}`);
+    void armIdleReconnectBailout(repaired);
+    return { rule: repaired, lastUser: targetLastUser };
+}
 
 function pollIdleReconnect(now: number) {
+    // 先判宽限期再推进轮询时间戳，避免刚回前台宽限期内命中导致白耗一整个 60s 周期
+    if (now < scheduledOutboxGraceUntil) return;
     if (now - lastIdleReconnectPollAt < IDLE_RECONNECT_POLL_INTERVAL_MS) return;
     lastIdleReconnectPollAt = now;
+    if (isWithinPushQuietHours(now)) return; // 安静时段本地也不打扰，出时段后自然触发
 
-    for (const rule of loadIdleReconnectRules()) {
-        if (idleReconnectFiringSet.has(rule.id)) continue;
+    const followUpSchedules = loadAllFollowUpSchedules();
+    const dueCandidates: Array<{
+        rule: IdleReconnectRule;
+        lastUserAt: number;
+        nextDueAt: number;
+        fairnessKey: number;
+    }> = [];
+
+    for (const rawRule of loadIdleReconnectRules()) {
+        if (idleReconnectFiringSet.has(rawRule.id)) continue;
+
+        const resolved = resolveOrRepairIdleReconnectSession(rawRule);
+        if (!resolved) continue;
+        const { rule, lastUser } = resolved;
+
         if (isSessionBackgroundBusy(rule.sessionId)) continue;
         // 追问链正在管这个会话时不叠加打扰
-        if (loadAllFollowUpSchedules().some(sched => sched.sessionId === rule.sessionId)) continue;
+        if (followUpSchedules.some(sched => sched.sessionId === rule.sessionId)) continue;
 
-        const messages = loadChatMessages(rule.sessionId);
-        const lastUser = [...messages].reverse().find(m => m.role === "user");
-        if (!lastUser) continue;
         const lastUserAt = new Date(lastUser.createdAt).getTime();
+        if (!Number.isFinite(lastUserAt)) continue;
 
         const effectiveConsecutive = rule.lastFiredAt && rule.lastFiredAt > lastUserAt ? rule.consecutiveCount : 0;
         if (effectiveConsecutive >= IDLE_RECONNECT_MAX_CONSECUTIVE) continue;
@@ -761,8 +838,7 @@ function pollIdleReconnect(now: number) {
             rule.suppressedUntil ?? 0,
         );
         if (now < nextDueAt) continue;
-        if (now < scheduledOutboxGraceUntil) continue;
-        if (isWithinPushQuietHours(now)) continue; // 安静时段本地也不打扰，出时段后自然触发
+
         const blockKey = `idle:${rule.id}`;
         if (getProactiveScheduleBlock(rule.characterId, new Date(now)).blocked) {
             if (!blockedBailoutCancelledKeys.has(blockKey)) {
@@ -773,9 +849,31 @@ function pollIdleReconnect(now: number) {
         }
         blockedBailoutCancelledKeys.delete(blockKey);
 
-        console.log(`[IdleReconnect] Firing for session=${rule.sessionId}, idle=${Math.round((now - lastUserAt) / 60000)}min`);
-        void fireIdleReconnect(rule, lastUserAt);
+        dueCandidates.push({
+            rule,
+            lastUserAt,
+            nextDueAt,
+            fairnessKey: Math.min(rule.lastFiredAt ?? 0, nextDueAt),
+        });
     }
+
+    if (dueCandidates.length === 0) return;
+
+    // 公平轮转：按「最久未发 / 最早到期」升序挑选，单次轮询最多派发 1 条，避免固定顺序饿死或并发限流
+    dueCandidates.sort((a, b) => (
+        a.fairnessKey - b.fairnessKey
+        || a.nextDueAt - b.nextDueAt
+        || a.rule.createdAt - b.rule.createdAt
+    ));
+
+    const picked = dueCandidates[0];
+    // 若还有其他到期规则排队，10s 后错峰进入下一轮，避免多等整整 60s
+    if (dueCandidates.length > 1) {
+        lastIdleReconnectPollAt = now - IDLE_RECONNECT_POLL_INTERVAL_MS + IDLE_RECONNECT_STAGGER_NEXT_MS;
+    }
+
+    console.log(`[IdleReconnect] Firing for session=${picked.rule.sessionId}, idle=${Math.round((now - picked.lastUserAt) / 60000)}min (due=${dueCandidates.length})`);
+    void fireIdleReconnect(picked.rule, picked.lastUserAt);
 }
 
 async function fireIdleReconnect(rule: IdleReconnectRule, lastUserAt: number) {
@@ -789,7 +887,10 @@ async function fireIdleReconnect(rule: IdleReconnectRule, lastUserAt: number) {
     };
     try {
         const session = loadChatSessions().find(s => s.id === rule.sessionId);
-        if (!session || session.isGroup || session.contactId !== rule.characterId || isSessionBlockedByCharacter(session)) return;
+        if (!session || session.isGroup || session.contactId !== rule.characterId || isSessionBlockedByCharacter(session)) {
+            suppressIdleReconnectUntil(rule.id, Date.now() + IDLE_RECONNECT_ERROR_BACKOFF_MS);
+            return;
+        }
 
         // 本地接手当前这次生成，先撤销服务端同规则排队任务；生成成功后才记连发次数。
         void cancelBailoutPrefix(`idle:${rule.id}:`);
@@ -836,7 +937,9 @@ async function fireIdleReconnect(rule: IdleReconnectRule, lastUserAt: number) {
             window.dispatchEvent(new CustomEvent("followup-fired", { detail: { sessionId: rule.sessionId } }));
             return;
         }
-        console.error("[IdleReconnect] Error:", error);
+        // 请求失败写入 5 分钟退避，避免单角色故障持续抢占轮询名额
+        suppressIdleReconnectUntil(rule.id, Date.now() + IDLE_RECONNECT_ERROR_BACKOFF_MS);
+        console.error("[IdleReconnect] Error (backed off 5m):", error);
         window.dispatchEvent(new CustomEvent("followup-fired", { detail: { sessionId: rule.sessionId } }));
     } finally {
         finishBackgroundApiRun(rule.sessionId, backgroundController);

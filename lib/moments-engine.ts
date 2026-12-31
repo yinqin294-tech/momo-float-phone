@@ -33,7 +33,7 @@ import {
     loadPresets,
     loadWorldBooks,
     loadRegexes,
-    resolveUserIdentity,
+    loadUserIdentities,
 } from "./settings-storage";
 import type { PresetConfig, ApiConfig } from "./settings-types";
 import { loadMemoryConfig, incrementEventCounter } from "./memory-storage";
@@ -46,6 +46,7 @@ import { prepareShortTermContext } from "./short-term-assembler";
 import { parseActionTags, dispatchActions } from "./action-parser";
 import { buildCalendarScheduleMarker } from "./calendar-storage";
 import { resolveStrictCharacterBoundUserIdentity } from "./chat-scope-storage";
+import { getDefaultBoundUserIdForAccountAlias } from "./account-storage";
 import { makeUserEntityId } from "./entity-id";
 import { getProactiveScheduleBlock } from "./life-engine-storage";
 import { getWeekStartIso } from "./calendar-utils";
@@ -112,26 +113,37 @@ function staggerOverduePosts() {
     }
 }
 
-/** Called by pollPendingReactions every 5s — check if any post is due. */
+/** Called by pollPendingReactions — check if any post is due (fair earliest-due first). */
 function pollScheduledPosts() {
     if (isGenerating) return;
     const now = Date.now();
     const contacts = loadChatContacts();
     // 用户关掉自动发帖的角色：跳过调度（评论/点赞/手动立即发帖不受此开关影响）
     const disabledIds = new Set(loadMomentsConfig().autoPostDisabledCharacterIds);
+    const seenCharIds = new Set<string>();
+    const dueCandidates: Array<{ characterId: string; nextPostAfter: number; lastPostTime: number }> = [];
     for (const contact of contacts) {
+        if (!contact.characterId || seenCharIds.has(contact.characterId)) continue;
+        seenCharIds.add(contact.characterId);
         if (disabledIds.has(contact.characterId)) continue;
         const schedule = getOrCreateSchedule(contact.characterId);
         if (schedule.nextPostAfter <= now) {
             // 睡觉或暂不可触达日程中不自动发朋友圈，等醒后再自然触发
             if (getProactiveScheduleBlock(contact.characterId, new Date(now)).blocked) continue;
-            isGenerating = true;
-            triggerAIPost(contact.characterId)
-                .catch(err => console.error("[Moments] AI post error:", err))
-                .finally(() => { isGenerating = false; });
-            return; // one at a time
+            dueCandidates.push({
+                characterId: contact.characterId,
+                nextPostAfter: schedule.nextPostAfter,
+                lastPostTime: schedule.lastPostTime,
+            });
         }
     }
+    if (dueCandidates.length === 0) return;
+    dueCandidates.sort((a, b) => a.nextPostAfter - b.nextPostAfter || a.lastPostTime - b.lastPostTime);
+    const picked = dueCandidates[0];
+    isGenerating = true;
+    triggerAIPost(picked.characterId)
+        .catch(err => console.error("[Moments] AI post error:", err))
+        .finally(() => { isGenerating = false; });
 }
 
 /** Queue of character IDs waiting for immediate post. Processed by the engine independently of UI. */
@@ -479,7 +491,7 @@ async function generateNPCReactionsViaLLM(
     if (!responseText) return;
 
     const chars = loadCharacters();
-    const userDisplayName = getUserName(character.id);
+    const userDisplayName = getUserName(character.id, post.userIdentityId);
     const findCharacterByName = (name: string) => {
         const normalized = normalizeIdentityName(name);
         if (!normalized) return undefined;
@@ -786,7 +798,7 @@ async function generateAIComment(post: MomentPost, character: Character): Promis
 
     if (!cleaned) return false;
 
-    const userName = getUserName(character.id);
+    const userName = getUserName(character.id, post.userIdentityId);
     const chars = loadCharacters();
     const existingComments = getVisibleMomentCommentsForCharacter(post, character.id, loadMomentComments(post.id));
 
@@ -907,7 +919,7 @@ async function generateTargetedNPCReply(
 
     if (!cleaned || cleaned.includes("[不回复]")) return false;
 
-    const userName = getUserName(character.id);
+    const userName = getUserName(character.id, triggeringComment.userIdentityId || post.userIdentityId);
     addMomentComment({
         postId: post.id,
         authorType: "npc",
@@ -1002,7 +1014,7 @@ async function triggerCharacterReply(
         let replyToAuthorId = replyToName;
         let replyToCommentId: string | undefined;
 
-        const userName = getUserName(characterId);
+        const userName = getUserName(characterId, post.userIdentityId);
         const chars = loadCharacters();
 
         if (normalizeIdentityName(replyToName) === normalizeIdentityName(userName)) {
@@ -1254,10 +1266,20 @@ export async function generateMomentPhotoUrl(
     return { url: `asset://${assetId}`, prompt: generated.prompt, usedReferenceImage: generated.usedReferenceImage };
 }
 
-function getUserName(characterId?: string): string {
+function getUserName(characterId?: string, preferredUserIdentityId?: string): string {
     try {
-        const identity = resolveChatScopeUserIdentity(characterId, "chat");
-        return identity?.name || "我";
+        if (preferredUserIdentityId) {
+            const matched = loadUserIdentities().find(item => item.id === preferredUserIdentityId);
+            if (matched?.name) return matched.name;
+        }
+        const bound = resolveStrictCharacterBoundUserIdentity(characterId, "moments");
+        if (bound?.name) return bound.name;
+        const legacyOwnerId = getDefaultBoundUserIdForAccountAlias();
+        if (legacyOwnerId) {
+            const legacy = loadUserIdentities().find(item => item.id === legacyOwnerId);
+            if (legacy?.name) return legacy.name;
+        }
+        return loadUserIdentities()[0]?.name || "我";
     } catch {
         return "我";
     }
@@ -1311,7 +1333,7 @@ function buildMomentUiSnapshot(
         snapshotTitle?: string;
     },
 ): string {
-    const userName = getUserName(characterId);
+    const userName = getUserName(characterId, post.userIdentityId);
     const chars = loadCharacters();
     const authorName = post.authorType === "user"
         ? userName

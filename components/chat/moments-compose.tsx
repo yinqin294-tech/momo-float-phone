@@ -5,7 +5,7 @@ import { loadCharacters } from "@/lib/character-storage";
 import { loadChatContacts } from "@/lib/chat-storage";
 import { addMomentPost } from "@/lib/moments-storage";
 import { onUserPost } from "@/lib/moments-engine";
-import { characterMatchesChatScope, loadChatScope, resolveChatScopeUserIdentity } from "@/lib/chat-scope-storage";
+import { characterMatchesChatScope, getActiveChatActor, loadChatScope, type ChatScopeState } from "@/lib/chat-scope-storage";
 import { saveChatImageToIndexedDB, getChatImageFromIndexedDB } from "@/lib/chat-asset-storage";
 import { ChatFallbackAvatar } from "./chat-fallback-avatar";
 import { resolveChatCharacterAvatar } from "@/lib/chat-storage";
@@ -30,13 +30,19 @@ export function MomentsCompose({ onClose, onPublished }: Props) {
     const [showLocation, setShowLocation] = useState(false);
     const [showVisibility, setShowVisibility] = useState(false);
 
+    const rawScope = loadChatScope();
+    const activeActor = getActiveChatActor(rawScope);
+    const effectiveScope: ChatScopeState = activeActor.ownerUserId && !rawScope.chatAccountId
+        ? { ...rawScope, userIdentityId: activeActor.ownerUserId }
+        : rawScope;
+
     const [visibility, setVisibility] = useState<Record<string, boolean>>(() => {
         const contacts = loadChatContacts();
         const chars = loadCharacters();
         const map: Record<string, boolean> = {};
         contacts.forEach(c => {
             const char = chars.find(ch => ch.id === c.characterId);
-            if (char && characterMatchesChatScope(c.characterId)) map[c.characterId] = true;
+            if (char && characterMatchesChatScope(c.characterId, effectiveScope)) map[c.characterId] = true;
         });
         return map;
     });
@@ -49,7 +55,7 @@ export function MomentsCompose({ onClose, onPublished }: Props) {
 
     const enrichedContacts = contacts
         .map(c => ({ ...c, char: chars.find(ch => ch.id === c.characterId) }))
-        .filter(c => c.char && characterMatchesChatScope(c.characterId));
+        .filter(c => c.char && characterMatchesChatScope(c.characterId, effectiveScope));
 
     const visibleCount = Object.values(visibility).filter(Boolean).length;
     const isAllSelected = enrichedContacts.length > 0 && enrichedContacts.every(c => visibility[c.characterId]);
@@ -169,10 +175,11 @@ export function MomentsCompose({ onClose, onPublished }: Props) {
             .map(([k]) => k);
 
         const currentScope = loadChatScope();
+        const currentActor = getActiveChatActor(currentScope);
         const post = addMomentPost({
             authorType: "user",
             authorId: "user",
-            userIdentityId: currentScope.userIdentityId || resolveChatScopeUserIdentity()?.id,
+            userIdentityId: currentActor.ownerUserId || undefined,
             chatAccountId: currentScope.chatAccountId || undefined,
             content,
             photoUrl: photoAssetId ? `asset://${photoAssetId}` : undefined,

@@ -2,15 +2,27 @@
 
 import { useMascotScene } from "@/components/mascot/use-mascot-scene";
 import { useState, useEffect, useCallback, useLayoutEffect, useMemo, useRef } from "react";
-import { getAllPosts, deleteMomentPost, getUnreadMomentsNotifications, saveMomentsLastSeen, addMomentComment } from "@/lib/moments-storage";
+import {
+    getAllPosts,
+    deleteMomentPost,
+    getUnreadMomentsNotifications,
+    saveMomentsLastSeen,
+    addMomentComment,
+    resolveMomentRecordOwnerId,
+    countUnassignedLegacyMoments,
+    migrateMomentsToUserIdentity,
+} from "@/lib/moments-storage";
+import { getLockedLegacyAccountAliasOwnerId } from "@/lib/account-storage";
 import { loadChatContacts, resolveChatCharacterAvatar } from "@/lib/chat-storage";
 import { loadCharacters } from "@/lib/character-storage";
 import { CHARACTER_MOMENTS_PROFILE_UPDATED, getCharacterMomentPosts, loadCharacterMomentsProfile, saveCharacterMomentsCover, saveCharacterMomentsSignature } from "@/lib/character-moments-profile";
 import { USER_IDENTITIES_UPDATED_EVENT, loadUserIdentities } from "@/lib/settings-storage";
 import { CharacterMomentsActions } from "./character-moments-actions";
 import {
+    ACTIVE_USER_UPDATED_EVENT,
     CHAT_SCOPE_UPDATED_EVENT,
     characterMatchesChatScope,
+    getActiveChatActor,
     loadChatScope,
     resolveChatScopeUserIdentity,
     resolveChatAccountUserIdentity,
@@ -104,43 +116,71 @@ export function MomentsFeed({ onCloseApp, compact = false, onUserPublished, prof
     const coverInputRef = useRef<HTMLInputElement>(null);
     const scrollRef = useRef<HTMLDivElement>(null);
     const [chatScope, setChatScope] = useState<ChatScopeState>(() => loadChatScope());
-    const [userIdentity, setUserIdentity] = useState(() => resolveChatScopeUserIdentity());
+    const [actorRevision, setActorRevision] = useState(0);
+    const activeActor = useMemo(() => {
+        void actorRevision;
+        return getActiveChatActor(chatScope);
+    }, [chatScope, actorRevision]);
+    const userIdentity = activeActor.identity;
+    const activeOwnerUserId = activeActor.ownerUserId;
     const [livingRevision, setLivingRevision] = useState(0);
     const ownerIdentity = profileUser
-        ? profileUser.chatAccountId ? resolveChatAccountUserIdentity(profileUser.chatAccountId) : loadUserIdentities().find(identity => identity.id === profileUser.identityId) || userIdentity
+        ? profileUser.chatAccountId
+            ? resolveChatAccountUserIdentity(profileUser.chatAccountId)
+            : loadUserIdentities().find(identity => identity.id === profileUser.identityId) || userIdentity
         : userIdentity;
+    const profileOwnerKey = profileUser
+        ? (profileUser.chatAccountId ? `chat-alt-identity:${profileUser.chatAccountId}` : (profileUser.identityId || activeOwnerUserId || undefined))
+        : (activeActor.chatAccountId ? `chat-alt-identity:${activeActor.chatAccountId}` : (activeOwnerUserId || ownerIdentity?.id));
+    const lockedLegacyOwnerId = useMemo(() => {
+        void actorRevision;
+        return getLockedLegacyAccountAliasOwnerId();
+    }, [actorRevision, profileRevision]);
+    // 仅旧默认用户本人（主号视角）才回退读取全局遗留封面/签名键，其他切换后的用户绝不串读默认用户资料
+    const canFallbackLegacyMomentsProfile = Boolean(
+        !profileCharacterId
+        && !(profileUser ? profileUser.chatAccountId : activeActor.chatAccountId)
+        && profileOwnerKey
+        && lockedLegacyOwnerId
+        && profileOwnerKey === lockedLegacyOwnerId,
+    );
     const profileName = profileCharacterId ? profileCharacter?.name || "角色" : ownerIdentity?.name || "我";
     const profileAvatar = profileCharacterId ? resolveChatCharacterAvatar(profileCharacter) : ownerIdentity?.avatarUrl;
     const coverIdentity = profileCharacterId
         ? profileChatAccountId === undefined
-            ? resolveChatScopeUserIdentity(profileCharacterId, "moments")
+            ? (activeActor.identity ?? resolveChatScopeUserIdentity(profileCharacterId, "moments"))
             : resolveChatAccountUserIdentity(profileChatAccountId, profileCharacterId, "chat")
         : null;
     const savedProfile = useMemo(() => profileCharacterId
         ? loadCharacterMomentsProfile(profileCharacterId)
-        : ownerIdentity?.id ? loadIdentityProfiles()[ownerIdentity.id] : undefined,
-    [ownerIdentity?.id, profileCharacterId, profileRevision]);
-    const coverAssetId = profileCharacterId ? savedProfile?.coverAssetId : savedProfile?.coverAssetId || kvGet(COVER_ASSET_KEY);
-    const coverUrl = coverImage?.id === coverAssetId ? coverImage?.url : undefined;
+        : profileOwnerKey ? loadIdentityProfiles()[profileOwnerKey] : undefined,
+    [profileOwnerKey, profileCharacterId, profileRevision]);
+    const coverAssetId = profileCharacterId
+        ? savedProfile?.coverAssetId
+        : (savedProfile?.coverAssetId || (canFallbackLegacyMomentsProfile ? kvGet(COVER_ASSET_KEY) || undefined : undefined));
+    const coverUrl = coverAssetId && coverImage?.id === coverAssetId ? coverImage?.url : undefined;
     const [signature, setSignature] = useState(() => {
-        if (typeof window !== "undefined") {
-            return kvGet("moments_signature") || "make every day count (●ˇ∀ˇ●)";
-        }
-        return "make every day count (●ˇ∀ˇ●)";
+        if (profileCharacterId) return savedProfile?.signature || "";
+        return savedProfile?.signature
+            || (canFallbackLegacyMomentsProfile && typeof window !== "undefined" ? kvGet("moments_signature") : "")
+            || "make every day count (●ˇ∀ˇ●)";
     });
 
     useEffect(() => {
         const syncIdentity = () => {
             setChatScope(loadChatScope());
-            setUserIdentity(resolveChatScopeUserIdentity());
+            setActorRevision(v => v + 1);
+            setProfileRevision(v => v + 1);
         };
         window.addEventListener(USER_IDENTITIES_UPDATED_EVENT, syncIdentity);
         window.addEventListener(CHAT_SCOPE_UPDATED_EVENT, syncIdentity);
+        window.addEventListener(ACTIVE_USER_UPDATED_EVENT, syncIdentity);
         window.addEventListener("settings-bindings-updated", syncIdentity);
         window.addEventListener("character-worlds-updated", syncIdentity);
         return () => {
             window.removeEventListener(USER_IDENTITIES_UPDATED_EVENT, syncIdentity);
             window.removeEventListener(CHAT_SCOPE_UPDATED_EVENT, syncIdentity);
+            window.removeEventListener(ACTIVE_USER_UPDATED_EVENT, syncIdentity);
             window.removeEventListener("settings-bindings-updated", syncIdentity);
             window.removeEventListener("character-worlds-updated", syncIdentity);
         };
@@ -151,8 +191,10 @@ export function MomentsFeed({ onCloseApp, compact = false, onUserPublished, prof
         const trimmed = val.trim() || (profileCharacterId ? "" : "make every day count (●ˇ∀ˇ●)");
         setSignature(trimmed);
         if (profileCharacterId) saveCharacterMomentsSignature(profileCharacterId, profileName, trimmed);
-        else if (ownerIdentity?.id) saveIdentityProfile(ownerIdentity.id, { signature: trimmed });
-        else kvSet("moments_signature", trimmed);
+        else if (profileOwnerKey) {
+            saveIdentityProfile(profileOwnerKey, { signature: trimmed });
+            setProfileRevision(v => v + 1);
+        } else kvSet("moments_signature", trimmed);
         setEditingSignature(false);
     };
 
@@ -220,22 +262,33 @@ export function MomentsFeed({ onCloseApp, compact = false, onUserPublished, prof
             return;
         }
         if (profileUser) {
-            setPosts(getAllPosts().filter(post => post.authorType === "user" && (post.chatAccountId || null) === (profileUser.chatAccountId || null)
-                && (profileUser.chatAccountId || !post.userIdentityId || post.userIdentityId === profileUser.identityId)));
+            const targetUid = profileUser.identityId || activeOwnerUserId || null;
+            setPosts(getAllPosts().filter(post => {
+                if (post.authorType !== "user") return false;
+                if ((post.chatAccountId || null) !== (profileUser.chatAccountId || null)) return false;
+                if (profileUser.chatAccountId) return true;
+                if (!targetUid) return true;
+                return resolveMomentRecordOwnerId(post) === targetUid;
+            }));
             setUnreadNotifs([]); return;
         }
         const altAccount = findChatAltAccount(chatScope.chatAccountId);
         const contactIds = new Set(altAccount ? altAccount.friendCharacterIds : loadChatContacts().map(c => c.characterId));
+        const effectiveScopeForChars: ChatScopeState = activeOwnerUserId && !chatScope.chatAccountId
+            ? { ...chatScope, userIdentityId: activeOwnerUserId }
+            : chatScope;
         setPosts(getAllPosts().filter(post => {
             if (post.authorType === "user") {
                 if ((post.chatAccountId || null) !== chatScope.chatAccountId) return false;
-                return Boolean(chatScope.chatAccountId) || !chatScope.userIdentityId || !post.userIdentityId || post.userIdentityId === chatScope.userIdentityId;
+                if (chatScope.chatAccountId) return true;
+                if (!activeOwnerUserId) return true;
+                return resolveMomentRecordOwnerId(post) === activeOwnerUserId;
             }
             if (getChatLivingRelationState(livingScopeId, post.authorId).momentsBlocked) return false;
-            return contactIds.has(post.authorId) && characterMatchesChatScope(post.authorId, chatScope);
+            return contactIds.has(post.authorId) && characterMatchesChatScope(post.authorId, effectiveScopeForChars);
         }));
-        setUnreadNotifs(getUnreadMomentsNotifications());
-    }, [chatScope, livingScopeId, profileCharacterId, profileUser]);
+        setUnreadNotifs(getUnreadMomentsNotifications(activeOwnerUserId, chatScope.chatAccountId));
+    }, [activeOwnerUserId, chatScope, livingScopeId, profileCharacterId, profileUser]);
 
     const captureScrollAnchor = useCallback((): MomentScrollAnchorSnapshot | null => {
         const el = getScrollElement();
@@ -394,6 +447,7 @@ export function MomentsFeed({ onCloseApp, compact = false, onUserPublished, prof
             postId: target.postId,
             authorType: "user",
             authorId: "user",
+            userIdentityId: activeOwnerUserId || undefined,
             chatAccountId: chatScope.chatAccountId || undefined,
             content: text,
             replyToCommentId: target.replyTo?.commentId,
@@ -405,7 +459,7 @@ export function MomentsFeed({ onCloseApp, compact = false, onUserPublished, prof
         refreshPosts();
         window.dispatchEvent(new CustomEvent("moments-updated"));
         onUserComment(target.postId);
-    }, [activeComposer, chatScope.chatAccountId, closeComposer, composerText, refreshPosts]);
+    }, [activeComposer, activeOwnerUserId, chatScope.chatAccountId, closeComposer, composerText, refreshPosts]);
 
     useEffect(() => {
         if (!activeComposer) return;
@@ -469,10 +523,46 @@ export function MomentsFeed({ onCloseApp, compact = false, onUserPublished, prof
         };
     }, [refreshPosts]);
 
+    const unassignedLegacyMoments = useMemo(() => {
+        void actorRevision;
+        void profileRevision;
+        void posts.length;
+        if (personalMode || chatScope.chatAccountId || !activeOwnerUserId) return null;
+        const stats = countUnassignedLegacyMoments();
+        if (stats.posts === 0 && stats.comments === 0 && stats.likes === 0) return null;
+        // 仅当旧默认用户已删除（锁退役）或当前用户就是非默认用户且尚未认领时提示，避免干扰已有归属视图
+        if (lockedLegacyOwnerId && lockedLegacyOwnerId === activeOwnerUserId) return null;
+        return stats;
+    }, [activeOwnerUserId, actorRevision, chatScope.chatAccountId, lockedLegacyOwnerId, personalMode, posts.length, profileRevision]);
+
+    const handleClaimLegacyMomentsToActive = useCallback(() => {
+        if (!activeOwnerUserId) return;
+        const res = migrateMomentsToUserIdentity(activeOwnerUserId, {
+            includeUnassignedLegacy: true,
+            migrateProfileIfEmpty: true,
+        });
+        setProfileRevision(v => v + 1);
+        refreshPosts();
+        if (typeof window !== "undefined") {
+            const parts: string[] = [];
+            if (res.posts > 0) parts.push(`${res.posts} 条动态`);
+            if (res.comments > 0) parts.push(`${res.comments} 条评论`);
+            if (res.likes > 0) parts.push(`${res.likes} 条点赞`);
+            window.dispatchEvent(new CustomEvent("global-notice", {
+                detail: parts.length > 0 ? `已将旧朋友圈 ${parts.join("、")} 迁移到当前用户` : "没有需要迁移的旧朋友圈记录",
+            }));
+        }
+    }, [activeOwnerUserId, refreshPosts]);
+
     useEffect(() => {
-        setSignature(profileCharacterId ? savedProfile?.signature || "" : savedProfile?.signature || kvGet("moments_signature") || "make every day count (●ˇ∀ˇ●)");
-    }, [profileCharacterId, ownerIdentity?.id, savedProfile?.signature]);
+        setSignature(
+            profileCharacterId
+                ? (savedProfile?.signature || "")
+                : (savedProfile?.signature || (canFallbackLegacyMomentsProfile ? kvGet("moments_signature") : "") || "make every day count (●ˇ∀ˇ●)"),
+        );
+    }, [profileCharacterId, profileOwnerKey, savedProfile?.signature, canFallbackLegacyMomentsProfile]);
     useEffect(() => {
+        setCoverError("");
         if (!coverAssetId || coverUrl) return;
         let cancelled = false;
         getChatImageFromIndexedDB(coverAssetId).then(url => {
@@ -524,11 +614,11 @@ export function MomentsFeed({ onCloseApp, compact = false, onUserPublished, prof
             const url = await getChatImageFromIndexedDB(id);
             if (!url) throw new Error("封面保存后无法读取，请重试");
             if (profileCharacterId) await saveCharacterMomentsCover(profileCharacterId, id, description);
-            else if (ownerIdentity?.id) {
+            else if (profileOwnerKey) {
                 const profiles = loadIdentityProfiles();
                 await kvSetAsync(IDENTITY_PROFILE_KEY, JSON.stringify({
                     ...profiles,
-                    [ownerIdentity.id]: { ...profiles[ownerIdentity.id], coverAssetId: id },
+                    [profileOwnerKey]: { ...profiles[profileOwnerKey], coverAssetId: id },
                 }));
             } else await kvSetAsync(COVER_ASSET_KEY, id);
             setCoverImage({ id, url });
@@ -689,8 +779,8 @@ export function MomentsFeed({ onCloseApp, compact = false, onUserPublished, prof
                     >
                         {/* Avatar */}
                         <div className="feed-profile-avatar w-[72px] h-[72px] rounded-full border-[3px] border-[var(--c-page-body-bg)] bg-[var(--c-input)] overflow-hidden flex items-center justify-center translate-x-[2px] pointer-events-auto"
-                            role="button" tabIndex={0} aria-label="打开我的个人朋友圈" onClick={() => setUserPage({ identityId: userIdentity?.id, chatAccountId: chatScope.chatAccountId })}
-                            onKeyDown={event => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); setUserPage({ identityId: userIdentity?.id, chatAccountId: chatScope.chatAccountId }); } }}>
+                            role="button" tabIndex={0} aria-label="打开我的个人朋友圈" onClick={() => setUserPage({ identityId: activeOwnerUserId || userIdentity?.id, chatAccountId: chatScope.chatAccountId })}
+                            onKeyDown={event => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); setUserPage({ identityId: activeOwnerUserId || userIdentity?.id, chatAccountId: chatScope.chatAccountId }); } }}>
                             {userIdentity?.avatarUrl ? (
                                 <img src={userIdentity.avatarUrl} alt="" className="feed-profile-avatar-image w-full h-full object-cover" />
                             ) : (
@@ -730,6 +820,22 @@ export function MomentsFeed({ onCloseApp, compact = false, onUserPublished, prof
                 {coverError && <p className="moments-cover-status" role="status">{coverError}</p>}
                 {uploadingCover && <p className="moments-cover-status" role="status">正在保存封面…</p>}
 
+                {/* Legacy unassigned moments claim banner (only when legacy records need claiming) */}
+                {!personalMode && unassignedLegacyMoments && unassignedLegacyMoments.posts > 0 && (
+                    <div className="mx-4 mb-3 flex items-center justify-between gap-2 rounded-2xl border border-[var(--c-border)] bg-[var(--c-card)] px-3.5 py-2.5">
+                        <span className="ts-12 text-[var(--c-text)]">
+                            检测到 {unassignedLegacyMoments.posts} 条旧存档未归属朋友圈动态
+                        </span>
+                        <button
+                            type="button"
+                            className="ui-btn ui-btn-soft-action ts-12 shrink-0 px-3 py-1"
+                            onClick={handleClaimLegacyMomentsToActive}
+                        >
+                            认领到当前用户
+                        </button>
+                    </div>
+                )}
+
                 {/* Unread notifications banner */}
                 {!personalMode && unreadNotifs.length > 0 && (
                     <button
@@ -760,7 +866,7 @@ export function MomentsFeed({ onCloseApp, compact = false, onUserPublished, prof
                             onRequestDelete={setConfirmDeleteId}
                             onOpenCommentComposer={openCommentComposer}
                             onOpenReplyComposer={openReplyComposer}
-                            onOpenUserProfile={profileUser ? undefined : post => setUserPage({ identityId: post.userIdentityId || userIdentity?.id, chatAccountId: post.chatAccountId || null })}
+                            onOpenUserProfile={profileUser ? undefined : post => setUserPage({ identityId: post.userIdentityId || resolveMomentRecordOwnerId(post) || activeOwnerUserId || userIdentity?.id, chatAccountId: post.chatAccountId || null })}
                         />
                     ))
                 )}
@@ -796,7 +902,7 @@ export function MomentsFeed({ onCloseApp, compact = false, onUserPublished, prof
 
             {/* Notification detail modal */}
             {showNotifModal && (
-                <div className="modal-overlay" onClick={() => { setShowNotifModal(false); saveMomentsLastSeen(); setUnreadNotifs([]); }}>
+                <div className="modal-overlay" onClick={() => { setShowNotifModal(false); saveMomentsLastSeen(activeOwnerUserId); setUnreadNotifs([]); }}>
                     <div className="modal-dialog" onClick={e => e.stopPropagation()} style={{ maxHeight: "60vh", overflow: "auto" }}>
                         <div className="ts-16 font-semibold text-center text-[var(--c-text)] mb-3">新消息</div>
                         {unreadNotifs.length === 0 ? (
@@ -816,7 +922,7 @@ export function MomentsFeed({ onCloseApp, compact = false, onUserPublished, prof
                         )}
                         <button
                             className="ui-btn ui-btn-ghost ui-btn-bordered-ghost w-full mt-3"
-                            onClick={() => { setShowNotifModal(false); saveMomentsLastSeen(); setUnreadNotifs([]); }}
+                            onClick={() => { setShowNotifModal(false); saveMomentsLastSeen(activeOwnerUserId); setUnreadNotifs([]); }}
                         >知道了</button>
                     </div>
                 </div>
