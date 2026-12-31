@@ -10,6 +10,7 @@ import {
 } from "@/lib/xiaohongshu-bg-tasks";
 import {
   getCharacterXhsRosterEntry,
+  isCharacterInOwnerXhsWorld,
   loadXhsAccountsBucket,
   resolveXhsAccountAvatar,
   searchXhsAccounts,
@@ -58,6 +59,11 @@ export function XhsCharacterCircleModal({
       mountedRef.current = false;
     };
   }, []);
+
+  const worldCharacters = useMemo(
+    () => characters.filter(c => isCharacterInOwnerXhsWorld(ownerUserId, c.id)),
+    [characters, ownerUserId, accountsBucket.updatedAt],
+  );
 
   const searchHits = useMemo(() => {
     const q = searchQuery.trim();
@@ -181,11 +187,11 @@ export function XhsCharacterCircleModal({
             <span className="xhs-profile-edit-section-title">
               CHARACTERS <em>角色小红书（首次点击按需走预设生成）</em>
             </span>
-            {characters.length === 0 ? (
-              <div className="xhs-v2-empty-hint">暂无角色卡，请先在角色 APP 中创建角色</div>
+            {worldCharacters.length === 0 ? (
+              <div className="xhs-v2-empty-hint">当前世界暂无参与角色，可在「小红书设置 → 参与此世界的角色」勾选开启</div>
             ) : (
               <div className="xhs-v2-roster-list">
-                {characters.map((character) => {
+                {worldCharacters.map((character) => {
                   const roster = getCharacterXhsRosterEntry(ownerUserId, character.id, accountsBucket);
                   const isBusy = bgSnapshot.tasksByKey[xhsBgCharProfileKey(ownerUserId, character.id)]?.status === "running";
                   return (

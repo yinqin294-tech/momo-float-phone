@@ -80,7 +80,13 @@ export type XhsIdentityMask = {
   isHidden: boolean;
   /** 内部一致性原因，前端正常态严禁展示 */
   maskReason?: string;
+  /** 兼容旧字段：单用户时代的掉马标记（迁移后严禁提升为公开自爆） */
   exposedToUser: boolean;
+  /** 公开自爆：全服所有 user 均可见真实身份 */
+  exposedPublicly?: boolean;
+  /** 私下对特定 ownerUserId 掉马：仅该列表内的 viewer 可见真实身份，对其他 user 零剧透 */
+  exposedToUserIds?: string[];
+  exposedCluesByUserId?: Record<string, { at: string; clue?: string }>;
   exposedAt?: string;
   exposedClue?: string;
 };
@@ -221,10 +227,16 @@ export type XhsDmThreadV2 = {
   id: string;
   ownerAccountId: string;
   peerAccountId: string;
+  /** 规范化双向参与者对（跨 user 共享会话检索用） */
+  participantAccountIds?: [string, string];
   peerHasReplied: boolean;
   userSentBeforeReplyCount: number;
   messages: XhsDmMessageV2[];
   unreadCount: number;
+  /** 跨 user 共享会话按账号分别统计未读数 */
+  unreadByAccountId?: Record<string, number>;
+  /** 跨 user 私信是否允许 AI 代回（默认 false，按会话持久化） */
+  allowAiAutoReply?: boolean;
   updatedAt: string;
 };
 
@@ -463,6 +475,8 @@ export type XhsCoreBucket = {
   registered: boolean;
   activeUserAccountId: string | null;
   userAccountIds: string[];
+  /** 当前 user 所在同服世界 ID（默认 "default"；同 worldviewId 下的所有 user 共享世界池） */
+  activeWorldviewId?: string;
   worldview: XhsWorldviewConfig;
   settings: XiaohongshuSettings;
   debug: {
@@ -470,6 +484,66 @@ export type XhsCoreBucket = {
   };
   migratedFromLegacyV1?: boolean;
   updatedAt: string;
+};
+
+export const XHS_DEFAULT_WORLDVIEW_ID = "default";
+
+export type XhsWorldRegistryEntry = {
+  id: string;
+  name: string;
+  mode: XhsWorldviewMode;
+  customWorld?: XhsCustomWorldview;
+  updatedAt: string;
+};
+
+export type XhsWorldRegistry = {
+  version: 1;
+  worlds: Record<string, XhsWorldRegistryEntry>;
+  /** 已完成老存档无损合并入世界池的 ownerUserId 列表 */
+  migratedOwnerUserIds: string[];
+  updatedAt: string;
+};
+
+export type XhsWorldConfigBucket = {
+  worldviewId: string;
+  name: string;
+  mode: XhsWorldviewMode;
+  customWorld?: XhsCustomWorldview;
+  /**
+   * 「参与此世界的角色」采用排除列表（excludedCharacterIds）：
+   * - 老存档与后续新建角色默认全部参与当前世界；
+   * - 用户在设置面板取消勾选某角色（如古风/修仙角色）即加入此排除列表，全站搜号/广场/评论/直播/定时活跃立即隔离。
+   */
+  excludedCharacterIds: string[];
+  updatedAt: string;
+};
+
+export type XhsFollowEdge = {
+  followerAccountId: string;
+  followeeAccountId: string;
+  createdAt: string;
+};
+
+export type XhsUserPrivateBucket = {
+  ownerUserId: string;
+  feedHiddenNoteIds: string[];
+  notifications: XiaohongshuNotification[];
+  userInteractions: XiaohongshuUserInteractions & {
+    likedCommentIds?: string[];
+    dislikedCommentIds?: string[];
+  };
+  searchHistory?: string[];
+  blockedAccountIds?: string[];
+  blockedAtById?: Record<string, string>;
+  livePreferences?: XhsLivePreferences;
+  updatedAt: string;
+};
+
+export type XhsV2UpdateEventDetail = {
+  scope?: "world" | "user";
+  ownerUserId?: string;
+  worldviewId?: string;
+  bucket?: string;
 };
 
 export type XhsAccountsBucket = {

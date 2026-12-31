@@ -67,7 +67,10 @@ import {
   generateUniqueXhsId,
   getActiveXhsUserAccount,
   getCharacterXhsRosterEntry,
+  isCharacterInOwnerXhsWorld,
+  isOtherUserXhsAccount,
   isXhsAccountHiddenMask,
+  listNotesByAccountId,
   loadXhsAccountsBucket,
   loadXhsContentBucket,
   loadXhsCoreBucket,
@@ -1675,14 +1678,73 @@ export async function generateXhsDmReplyV2(params: {
     : "";
 
   const isCharacterPeer = Boolean(peer.linkedCharacterId);
-  const isHiddenMask = isXhsAccountHiddenMask(peer);
+  const isOtherUserPeer = isOtherUserXhsAccount(peer, ownerUserId);
+  const isHiddenMask = isXhsAccountHiddenMask(peer, ownerUserId);
   const worldviewBlock = formatXhsWorldviewContext(core.worldview);
   const stickerHint = buildXhsStickerPromptHint(peer.linkedCharacterId);
+
+  // 记录调用前对方最后一条消息 ID，若生成期间用户切到目标 user 手动发了新消息，则放弃落盘防抢答冲突
+  const lastPeerMsgIdBeforeGen =
+    [...thread.messages].reverse().find(m => m.senderAccountId === peer.id && !m.recalled)?.id ?? "";
 
   let raw = "";
   let linkedChar: Character | undefined;
 
-  if (isCharacterPeer && peer.linkedCharacterId) {
+  if (isOtherUserPeer) {
+    // 跨 user 私信 AI 代回：读取目标 user 的小红书资料 + 对应 userIdentity 人设 + 近期笔记 + 统一激活预设 + 世界书 + 当前世界观
+    const targetUserIdentity = loadUserIdentities().find(u => u.id === peer.ownerUserId) ?? null;
+    const peerRecentNotes = listNotesByAccountId(ownerUserId, peer.id)
+      .slice(0, 4)
+      .map(n => `- 《${n.title}》：${n.body.slice(0, 80)}`);
+    const personaLines = [
+      `你的小红书资料：昵称「${peer.nickname}」，小红书号 ${peer.xhsId}，性别 ${peer.gender || "未知"}，IP ${peer.ipLocation || "未知"}，简介「${peer.bio || "暂无"}」`,
+      targetUserIdentity?.bio ? `补充人设简介：${targetUserIdentity.bio}` : "",
+      targetUserIdentity?.occupation ? `职业/身份：${targetUserIdentity.occupation}` : "",
+      targetUserIdentity?.age ? `年龄：${targetUserIdentity.age}` : "",
+      peerRecentNotes.length > 0 ? `你近期发布的小红书笔记：\n${peerRecentNotes.join("\n")}` : "",
+    ].filter(Boolean).join("\n");
+
+    const crossUserTaskInstruction = [
+      "<xiaohongshu_cross_user_dm_proxy>",
+      `你正在以同世界下小红书用户「${peer.nickname}」的本人视角回复站内私信。`,
+      worldviewBlock,
+      stickerHint,
+      personaLines,
+      "",
+      `发来私信的对象：${userName}（小红书号：${userAcc?.xhsId || "未知"}）`,
+      "近期私信对话记录：",
+      recentHistory.length > 0 ? recentHistory.join("\n") : "（新会话）",
+      "",
+      "要求：",
+      "- 严格贴合上述资料、人设与小红书社区口吻，回复 1~3 条自然简短的私信消息，禁止客服腔与 OOC；",
+      "- 可自然夹带清单内 [表情包:名称]；",
+      "- followBack 表示你是否顺手回关对方；",
+      "- 只输出严格 JSON 对象，不要 Markdown 代码块或任何解释：",
+      '{"messages":["回复1","可选回复2"],"followBack":false,"recallLastMessage":false,"afterRecallText":""}',
+      "{{xiaohongshuBilingualInstruction}}",
+      "</xiaohongshu_cross_user_dm_proxy>",
+    ].join("\n");
+
+    const assembled = await assembleXhsPresetTaskPayload({
+      ownerUserId,
+      virtualActorName: peer.nickname,
+      virtualActorPersona: personaLines,
+      taskIdentifier: "xhs_v2_cross_user_dm_reply",
+      taskName: "▸ 小红书 v2 · 跨用户私信 AI 代回",
+      taskTags: ["xiaohongshu", "xhs_dm_v2", "xhs_cross_user_dm"],
+      taskInstruction: crossUserTaskInstruction,
+      extraWorldBookContext: `小红书私信 ${peer.nickname} ${latestUserText}`,
+    });
+
+    raw = await sendLLMRequest(
+      assembled.apiConfig,
+      assembled.preset,
+      assembled.messages,
+      assembled.regexes,
+      { characterName: `小红书跨用户代回:${peer.nickname}`, userName },
+      { appId: "xiaohongshu", appTags: ["xiaohongshu", "xhs_dm_v2"], skipOutputRegex: true },
+    );
+  } else if (isCharacterPeer && peer.linkedCharacterId) {
     linkedChar = loadCharacters().find(c => c.id === peer.linkedCharacterId);
     const taskInstruction = [
       "<xiaohongshu_dm_reply_v2>",
@@ -1774,6 +1836,24 @@ export async function generateXhsDmReplyV2(params: {
     : [];
   if (rawMsgs.length === 0) {
     throw new Error("未解析到对方私信回复内容");
+  }
+
+  // 跨 user 代回防抢答守卫：落盘前重读最新会话，若目标 user 期间已亲自发送回复，则不重复落盘
+  if (isOtherUserPeer) {
+    const latestThread = loadXhsSocialBucket(ownerUserId).dmThreads.find(t => t.id === thread.id);
+    const latestPeerMsgId =
+      latestThread
+        ? ([...latestThread.messages].reverse().find(m => m.senderAccountId === peer.id && !m.recalled)?.id ?? "")
+        : "";
+    if (latestPeerMsgId && latestPeerMsgId !== lastPeerMsgIdBeforeGen) {
+      return {
+        thread: latestThread ?? thread,
+        repliedCount: 0,
+        maskExposed: false,
+        followedBack: false,
+        recalledLastMsg: false,
+      };
+    }
   }
 
   const shouldMarkUnread = Boolean(params.shouldMarkUnread?.());
@@ -1983,19 +2063,21 @@ export async function generateXhsFanGroupRepliesV2(params: {
     });
   }
 
-  // 2) 若群主或群成员中存在真实角色，走 100% assemblePromptPayload + 预设让角色冒泡发言并写共享记忆
+  // 2) 若群主或群成员中存在参与当前世界的真实角色，走 100% assemblePromptPayload + 预设让角色冒泡发言并写共享记忆
   const memberCharacterAccounts = group.memberAccountIds
     .map(id => accounts.accounts[id])
-    .filter((acc): acc is XhsAccountProfile => Boolean(acc && acc.linkedCharacterId));
+    .filter((acc): acc is XhsAccountProfile =>
+      Boolean(acc && acc.linkedCharacterId && isCharacterInOwnerXhsWorld(ownerUserId, acc.linkedCharacterId)),
+    );
   const charAccountToSpeak =
-    (ownerAcc?.linkedCharacterId ? ownerAcc : null)
+    (ownerAcc?.linkedCharacterId && isCharacterInOwnerXhsWorld(ownerUserId, ownerAcc.linkedCharacterId) ? ownerAcc : null)
     ?? memberCharacterAccounts[0]
     ?? null;
 
   if (charAccountToSpeak?.linkedCharacterId) {
     const linkedChar = loadCharacters().find(c => c.id === charAccountToSpeak.linkedCharacterId);
     if (linkedChar) {
-      const isMasked = isXhsAccountHiddenMask(charAccountToSpeak);
+      const isMasked = isXhsAccountHiddenMask(charAccountToSpeak, ownerUserId);
       const combinedTranscript = [
         ...recentLines,
         ...generatedBatch.map(m => `[${m.senderName}] ${m.recalled ? "（撤回了一条消息）" : m.text}`),

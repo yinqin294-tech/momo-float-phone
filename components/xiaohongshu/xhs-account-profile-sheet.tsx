@@ -82,7 +82,7 @@ export function XhsAccountProfileSheet({
 }: XhsAccountProfileSheetProps) {
   const [menuOpen, setMenuOpen] = useState(false);
   const [activeTab, setActiveTab] = useState<ProfileSubTab>("notes");
-  const hiddenMask = isXhsAccountHiddenMask(account);
+  const hiddenMask = isXhsAccountHiddenMask(account, ownerUserId);
   const isBlocked = isXhsAccountBlocked(ownerUserId, account.id);
   const ownedFanGroup = useMemo(() => {
     const social = loadXhsSocialBucket(ownerUserId);

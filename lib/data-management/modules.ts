@@ -227,7 +227,7 @@ const PRIMARY_DATA_MODULES: DataModuleDefinition[] = [
       { type: "indexeddb", dbName: "AiPhoneMomentsDB", label: "朋友圈记录" },
       {
         type: "kv",
-        label: "社交状态、小红书与城市关系图",
+        label: "社交状态、小红书（含共享世界池 xhs:v2:world:* 与私有桶 xhs:v2:<uid>:*）与城市关系图",
         keys: [
           "ai_phone_moments_ai_schedule_v1",
           "ai_phone_moments_pending_reactions_v1",

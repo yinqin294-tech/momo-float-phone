@@ -82,19 +82,28 @@ import {
   getActiveXhsUserAccount,
   getCharacterXhsRosterEntry,
   getOrCreateDmThreadV2,
+  isCharacterInOwnerXhsWorld,
   isCommentBlockedBySet,
   isNoteBlockedBySet,
+  isOtherUserXhsAccount,
+  isOwnXhsAccountForUser,
   listXhsUserAccounts,
+  loadCurrentXhsWorldConfigForOwner,
   loadXhsAccountsBucket,
   loadXhsContentBucket,
   loadXhsCoreBucket,
   loadXhsEconomyBucket,
   loadXhsLiveBucket,
   loadXhsSocialBucket,
+  notifyOtherUserAccountOwnerIfNeeded,
   resolveCurrentXhsOwnerUserId,
   resolveXhsAccountAvatar,
   resolveXhsActorAvatar,
+  resolveXhsWorldviewIdForOwner,
+  setAllCharactersParticipationInXhsWorld,
+  setCharacterParticipationInXhsWorld,
   setXhsDebugRevealMasks,
+  toggleFollowXhsAccountV2,
   updateXhsUserAccountProfile,
 } from "@/lib/xiaohongshu-v2-storage";
 import type {
@@ -265,7 +274,10 @@ function accountKey(account: Pick<XiaohongshuAccount, "type" | "id">): string {
 }
 
 function noteAuthorKey(note: XiaohongshuNote): string {
-  if (note.source === "user") return "";
+  const v2 = note as XhsNoteV2;
+  if (note.source === "user") {
+    return v2.authorAccountId ? accountKey({ type: "user", id: v2.authorAccountId }) : "";
+  }
   const id = note.authorId || (note.source === "npc" ? makeXiaohongshuNpcId(note.authorName) : note.source);
   return accountKey({ type: note.source, id });
 }
@@ -712,6 +724,7 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
   const [socialBucket, setSocialBucket] = useState<XhsSocialBucket>(() => loadXhsSocialBucket());
   const [liveBucket, setLiveBucket] = useState<XhsLiveBucket>(() => loadXhsLiveBucket());
   const [economyBucket, setEconomyBucket] = useState<XhsEconomyBucket>(() => loadXhsEconomyBucket());
+  const [worldConfig, setWorldConfig] = useState(() => loadCurrentXhsWorldConfigForOwner());
   const [state, setState] = useState<XiaohongshuState>(() => loadXiaohongshuState());
   const [characters, setCharacters] = useState<Character[]>([]);
   const [selectedTab, setSelectedTab] = useState<XiaohongshuTabId>("home");
@@ -912,12 +925,26 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
   );
   const discoverNotes = useMemo(() => visibleNotes.filter(note => note.type === "post" && note.feedScope !== "nearby" && !hiddenFeedNoteIds.has(note.id)).sort((a, b) => b.createdAt.localeCompare(a.createdAt)), [hiddenFeedNoteIds, visibleNotes]);
   const nearbyNotes = useMemo(() => visibleNotes.filter(note => note.type === "post" && note.feedScope === "nearby" && !hiddenFeedNoteIds.has(note.id)).sort((a, b) => b.createdAt.localeCompare(a.createdAt)), [hiddenFeedNoteIds, visibleNotes]);
-  const followedNotes = useMemo(() => visibleNotes.filter(note => note.source !== "user" && !hiddenFeedNoteIds.has(note.id) && followedAccountKeys.has(noteAuthorKey(note))).sort((a, b) => b.createdAt.localeCompare(a.createdAt)), [followedAccountKeys, hiddenFeedNoteIds, visibleNotes]);
+  const ownAccountIdSet = useMemo(() => {
+    const set = new Set<string>(coreBucket.userAccountIds);
+    if (coreBucket.activeUserAccountId) set.add(coreBucket.activeUserAccountId);
+    Object.values(accountsBucket.accounts).forEach((acc) => {
+      if (isOwnXhsAccountForUser(acc, ownerUserId)) set.add(acc.id);
+    });
+    return set;
+  }, [coreBucket.userAccountIds, coreBucket.activeUserAccountId, accountsBucket.accounts, ownerUserId]);
+  const isNoteAuthoredByCurrentOwner = (note: XiaohongshuNote): boolean => {
+    if (note.source !== "user") return false;
+    const accId = (note as XhsNoteV2).authorAccountId;
+    if (!accId) return true;
+    return ownAccountIdSet.has(accId);
+  };
+  const followedNotes = useMemo(() => visibleNotes.filter(note => !isNoteAuthoredByCurrentOwner(note) && !hiddenFeedNoteIds.has(note.id) && followedAccountKeys.has(noteAuthorKey(note))).sort((a, b) => b.createdAt.localeCompare(a.createdAt)), [followedAccountKeys, hiddenFeedNoteIds, visibleNotes, ownAccountIdSet]);
   const videoNotes = useMemo(() => visibleNotes.filter(note => note.type === "video" && !hiddenFeedNoteIds.has(note.id)).sort((a, b) => b.createdAt.localeCompare(a.createdAt)), [hiddenFeedNoteIds, visibleNotes]);
   const activeHomeNotes = homeFeedTab === "follow" ? followedNotes : homeFeedTab === "video" ? videoNotes : discoverNotes;
   const activeVideoNoteIndex = useMemo(() => videoNotes.findIndex(note => note.id === selectedNoteId), [selectedNoteId, videoNotes]);
   const activeVideoCaption = selectedNote?.type === "video" ? selectedNote.body : "";
-  const myNotes = useMemo(() => state.notes.filter(note => note.source === "user").sort((a, b) => b.createdAt.localeCompare(a.createdAt)), [state.notes]);
+  const myNotes = useMemo(() => state.notes.filter(note => isNoteAuthoredByCurrentOwner(note)).sort((a, b) => b.createdAt.localeCompare(a.createdAt)), [state.notes, ownAccountIdSet]);
   const profileNotes = useMemo(() => {
     if (profileTab === "notes") return myNotes;
     const ids = profileTab === "comments"
@@ -990,10 +1017,8 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
   const profileStats = useMemo(() => ({
     followingCount: state.socialGraph.following.length,
     followerCount: state.socialGraph.followers.length,
-    likedAndSavedCount: state.notes
-      .filter(note => note.source === "user")
-      .reduce((total, note) => total + note.likeCount + note.saveCount, 0),
-  }), [state.notes, state.socialGraph.followers.length, state.socialGraph.following.length]);
+    likedAndSavedCount: myNotes.reduce((total, note) => total + note.likeCount + note.saveCount, 0),
+  }), [myNotes, state.socialGraph.followers.length, state.socialGraph.following.length]);
   const characterAvatarMap = useMemo(() => {
     const map = new Map<string, string>();
     characters.forEach((character) => {
@@ -1058,13 +1083,14 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
 
   function getNoteAvatar(note: XiaohongshuNote): string {
     const v2Note = note as XhsNoteV2;
-    if (note.source === "user") return userAvatar;
     if (v2Note.authorAccountId && accountsBucket.accounts[v2Note.authorAccountId]) {
-      return resolveXhsAccountAvatar(accountsBucket.accounts[v2Note.authorAccountId], characters, {
+      const acc = accountsBucket.accounts[v2Note.authorAccountId];
+      return resolveXhsAccountAvatar(acc, characters, {
         imageMap,
-        chatUserAvatarUrl: userIdentity?.avatarUrl,
+        chatUserAvatarUrl: isOwnXhsAccountForUser(acc, ownerUserId) ? userIdentity?.avatarUrl : undefined,
       });
     }
+    if (note.source === "user" && isNoteAuthoredByCurrentOwner(note)) return userAvatar;
     return resolveAuthorAvatar(note.source, note.authorId, note.authorName, note.id);
   }
 
@@ -1089,6 +1115,7 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
     const nextSocial = loadXhsSocialBucket(uid);
     const nextLive = loadXhsLiveBucket(uid);
     const nextEconomy = loadXhsEconomyBucket(uid);
+    const nextWorldCfg = loadCurrentXhsWorldConfigForOwner(uid);
     const nextState = loadXiaohongshuState(uid);
     setCoreBucket(nextCore);
     setAccountsBucket(nextAccounts);
@@ -1096,6 +1123,7 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
     setSocialBucket(nextSocial);
     setLiveBucket(nextLive);
     setEconomyBucket(nextEconomy);
+    setWorldConfig(nextWorldCfg);
     setState(nextState);
     setProfileDraft(nextState.profile);
     setSettingsDraft(nextState.settings);
@@ -1124,12 +1152,20 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
     authorName: string;
     contextSnippet?: string;
   }) {
+    // 1. 优先精确查找已有账号（支持跨 user 账号直达对方主页，同时保留未掉马隐藏马甲原样直达）
+    if (params.accountId && accountsBucket.accounts[params.accountId]) {
+      setViewingAccountId(params.accountId);
+      return;
+    }
+    if (params.authorType === "user" && params.authorId && accountsBucket.accounts[params.authorId]) {
+      setViewingAccountId(params.authorId);
+      return;
+    }
     if (params.authorType === "user" && activeUserAccount) {
       setViewingAccountId(activeUserAccount.id);
       return;
     }
 
-    // 1. 优先精确查找已有账号（保留未掉马隐藏马甲原样直达，绝不剧透）
     const existing = findXhsAccountForActor(ownerUserId, params, accountsBucket);
     if (existing && (existing.kind === "user_main" || existing.kind === "user_alt")) {
       setViewingAccountId(existing.id);
@@ -1226,7 +1262,11 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
 
   function isFollowingXhsAccountProfile(account: XhsAccountProfile): boolean {
     const targetType: XiaohongshuAuthorType =
-      account.kind === "character_main" ? "character" : "npc";
+      account.kind === "character_main"
+        ? "character"
+        : account.kind === "user_main" || account.kind === "user_alt"
+          ? "user"
+          : "npc";
     const targetId =
       account.kind === "character_main" && account.linkedCharacterId
         ? account.linkedCharacterId
@@ -1239,42 +1279,13 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
   }
 
   function handleToggleFollowXhsAccount(account: XhsAccountProfile) {
-    const targetType: XiaohongshuAuthorType =
-      account.kind === "character_main" ? "character" : "npc";
-    const targetId =
-      account.kind === "character_main" && account.linkedCharacterId
-        ? account.linkedCharacterId
-        : account.id;
-    const exists = isFollowingXhsAccountProfile(account);
-    const nextFollowing = exists
-      ? state.socialGraph.following.filter(
-          item =>
-            !(item.type === targetType && item.id === targetId)
-            && item.id !== account.id,
-        )
-      : [
-          {
-            type: targetType,
-            id: targetId,
-            name: account.nickname,
-            avatar: account.avatar,
-            followedAt: new Date().toISOString(),
-          },
-          ...state.socialGraph.following,
-        ];
-    const next = saveXiaohongshuState({
-      ...state,
-      socialGraph: {
-        ...state.socialGraph,
-        following: nextFollowing,
-      },
-      profile: {
-        ...state.profile,
-        followingCount: nextFollowing.length,
-      },
-    });
-    setState(next);
-    onNotice?.(exists ? `已取消关注 ${account.nickname}` : `已关注 ${account.nickname}`);
+    if (isOwnXhsAccountForUser(account, ownerUserId)) {
+      onNotice?.("不能关注自己的账号");
+      return;
+    }
+    const res = toggleFollowXhsAccountV2(ownerUserId, account);
+    syncV2BucketsFromStorage(ownerUserId);
+    onNotice?.(res.following ? `已关注 ${account.nickname}` : `已取消关注 ${account.nickname}`);
   }
 
   async function handleRegenerateCharacterAccount(characterId: string) {
@@ -1307,12 +1318,15 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
   }
 
   function getCommentAvatar(comment: XiaohongshuComment): string {
-    if (comment.authorType === "user") return userAvatar;
     if (comment.authorAccountId && accountsBucket.accounts[comment.authorAccountId]) {
-      return resolveXhsAccountAvatar(accountsBucket.accounts[comment.authorAccountId], characters, {
+      const acc = accountsBucket.accounts[comment.authorAccountId];
+      return resolveXhsAccountAvatar(acc, characters, {
         imageMap,
-        chatUserAvatarUrl: userIdentity?.avatarUrl,
+        chatUserAvatarUrl: isOwnXhsAccountForUser(acc, ownerUserId) ? userIdentity?.avatarUrl : undefined,
       });
+    }
+    if (comment.authorType === "user" && (!comment.authorAccountId || ownAccountIdSet.has(comment.authorAccountId))) {
+      return userAvatar;
     }
     return resolveAuthorAvatar(comment.authorType, comment.authorId, comment.authorName, comment.id);
   }
@@ -1500,7 +1514,17 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
   }
 
   function makeAccountFromNote(note: XiaohongshuNote): XiaohongshuAccount | null {
-    if (note.source === "user") return null;
+    if (note.source === "user") {
+      if (isNoteAuthoredByCurrentOwner(note)) return null;
+      const v2 = note as XhsNoteV2;
+      if (!v2.authorAccountId) return null;
+      return {
+        type: "user",
+        id: v2.authorAccountId,
+        name: note.authorName,
+        followedAt: new Date().toISOString(),
+      };
+    }
     return {
       type: note.source,
       id: note.authorId || (note.source === "npc" ? makeXiaohongshuNpcId(note.authorName) : note.source),
@@ -1523,10 +1547,14 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
 
   useEffect(() => {
     const handleExternalUpdate = (event?: Event) => {
-      const detail = (event as CustomEvent<{ ownerUserId?: string }> | undefined)?.detail;
+      const detail = (event as CustomEvent<{ scope?: "world" | "user"; ownerUserId?: string; worldviewId?: string }> | undefined)?.detail;
       const currentUid = ownerUserIdRef.current;
-      // 若是后台冻结的另一主用户任务落盘，严禁干扰或刷新当前活跃用户视图
-      if (detail?.ownerUserId && detail.ownerUserId !== currentUid) {
+      const currentWorldId = resolveXhsWorldviewIdForOwner(currentUid);
+      if (detail?.scope === "world") {
+        // 同服世界变更：只要命中当前 worldviewId 就实时同步
+        if (detail.worldviewId && detail.worldviewId !== currentWorldId) return;
+      } else if (detail?.ownerUserId && detail.ownerUserId !== currentUid) {
+        // 另一主用户的私有桶变更不干扰当前活跃用户
         return;
       }
       syncV2BucketsFromStorage(currentUid);
@@ -1931,6 +1959,17 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
           updatedAt: new Date().toISOString(),
         };
       });
+      if (nextLiked) {
+        notifyOtherUserAccountOwnerIfNeeded(ownerUserId, (note as XhsNoteV2).authorAccountId, {
+          type: "like",
+          noteId: note.id,
+          actorName: current.profile.nickname || "小红薯用户",
+          text: `${current.profile.nickname || "小红薯用户"} 赞了你的笔记`,
+          count: 1,
+          thumbnailText: note.title,
+          unread: true,
+        });
+      }
       return saveXiaohongshuState({
         ...current,
         notes,
@@ -1955,6 +1994,17 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
           updatedAt: new Date().toISOString(),
         };
       });
+      if (nextSaved) {
+        notifyOtherUserAccountOwnerIfNeeded(ownerUserId, (note as XhsNoteV2).authorAccountId, {
+          type: "save",
+          noteId: note.id,
+          actorName: current.profile.nickname || "小红薯用户",
+          text: `${current.profile.nickname || "小红薯用户"} 收藏了你的笔记`,
+          count: 1,
+          thumbnailText: note.title,
+          unread: true,
+        });
+      }
       return saveXiaohongshuState({
         ...current,
         notes,
@@ -1967,6 +2017,11 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
   }
 
   function handleToggleFollowAuthor(note: XiaohongshuNote) {
+    const v2Acc = resolveNoteV2Account(note);
+    if (v2Acc) {
+      handleToggleFollowXhsAccount(v2Acc);
+      return;
+    }
     const account = makeAccountFromNote(note);
     if (!account) return;
     setState((current) => {
@@ -2076,8 +2131,26 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
     setCommentEmojiOpen(false);
     setCommentMentionOpen(false);
     setReplyTarget(null);
+    // 跨 user 笔记评论：定向向原作者的 ownerUserId 私有通知桶写入未读评论通知
+    const targetNoteV2 = selectedNote as XhsNoteV2;
+    if (targetNoteV2.authorAccountId) {
+      notifyOtherUserAccountOwnerIfNeeded(reqOwner, targetNoteV2.authorAccountId, {
+        type: "comment",
+        noteId: targetNoteId,
+        actorName: state.profile.nickname || "小红薯用户",
+        text: `${state.profile.nickname || "小红薯用户"} 评论了你的笔记：${text || (chosenSticker ? `[${chosenSticker.name}]` : "")}`,
+        thumbnailText: selectedNote.title,
+        unread: true,
+      });
+    }
     const commentForEngine = userComment.text ? userComment : { ...userComment, text: commentTextForModel };
     clearErrorState();
+    // 若评论的是同世界下另一真实 user 的笔记且未 @角色，不强制触发陌生 NPC 抢答，保留真实跨 user 互动
+    const noteAuthorAcc = targetNoteV2.authorAccountId ? accountsBucket.accounts[targetNoteV2.authorAccountId] : undefined;
+    if (noteAuthorAcc && isOtherUserXhsAccount(noteAuthorAcc, reqOwner) && !mentionCharacter && !target) {
+      onNotice?.("评论已发送，对方切换身份后即可看到提醒");
+      return;
+    }
     try {
       const res = await startXhsCommentReplyTask({
         ownerUserId: reqOwner,
@@ -3713,30 +3786,103 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
               </div>
 
               <div className="xhs-profile-edit-field">
-                <span className="xhs-profile-edit-section-title">PARTICIPANTS <em>参与角色</em></span>
+                <div className="xhs-world-whitelist-head">
+                  <span className="xhs-profile-edit-section-title">
+                    WORLD CAST <em>参与此世界的角色（{worldConfig.name}）</em>
+                  </span>
+                  {characters.length > 0 ? (
+                    <div className="xhs-world-whitelist-ops">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const updated = setAllCharactersParticipationInXhsWorld(
+                            worldConfig.worldviewId,
+                            characters.map(c => c.id),
+                            true,
+                          );
+                          setWorldConfig(updated);
+                          syncV2BucketsFromStorage(ownerUserId);
+                        }}
+                      >
+                        全选
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const updated = setAllCharactersParticipationInXhsWorld(
+                            worldConfig.worldviewId,
+                            characters.map(c => c.id),
+                            false,
+                          );
+                          setWorldConfig(updated);
+                          syncV2BucketsFromStorage(ownerUserId);
+                        }}
+                      >
+                        清空
+                      </button>
+                    </div>
+                  ) : null}
+                </div>
+                <p className="xhs-world-whitelist-hint">
+                  取消勾选的角色（如古风/修仙角色）将不会出现在当前世界的搜号、广场、评论、直播或自动活跃中；不同世界观可独立配置，新角色默认参与。
+                </p>
                 <div className="xhs-settings-edit-participants">
                   {characters.length === 0 ? (
                     <span className="xhs-settings-edit-participants-empty">暂无角色</span>
                   ) : (
                     characters.map((character) => {
-                      const selected = settingsDraft.participantCharacterIds.includes(character.id);
+                      const participating = !worldConfig.excludedCharacterIds.includes(character.id);
                       return (
                         <button
                           key={character.id}
                           type="button"
-                          className={selected ? "is-selected" : ""}
-                          onClick={() => setSettingsDraft(prev => ({
-                            ...prev,
-                            participantCharacterIds: selected
-                              ? prev.participantCharacterIds.filter(id => id !== character.id)
-                              : [...prev.participantCharacterIds, character.id],
-                          }))}
+                          className={participating ? "is-selected" : ""}
+                          onClick={() => {
+                            const updated = setCharacterParticipationInXhsWorld(
+                              worldConfig.worldviewId,
+                              character.id,
+                              !participating,
+                            );
+                            setWorldConfig(updated);
+                            syncV2BucketsFromStorage(ownerUserId);
+                          }}
                         >
                           <span>{character.avatar ? <img src={character.avatar} alt="" /> : character.name.slice(0, 1)}</span>
                           <em>{character.name}</em>
                         </button>
                       );
                     })
+                  )}
+                </div>
+              </div>
+
+              <div className="xhs-profile-edit-field">
+                <span className="xhs-profile-edit-section-title">PARTICIPANTS <em>主动互动角色（发帖/刷新响应）</em></span>
+                <div className="xhs-settings-edit-participants">
+                  {characters.filter(c => !worldConfig.excludedCharacterIds.includes(c.id)).length === 0 ? (
+                    <span className="xhs-settings-edit-participants-empty">当前世界暂无参与角色</span>
+                  ) : (
+                    characters
+                      .filter(c => !worldConfig.excludedCharacterIds.includes(c.id))
+                      .map((character) => {
+                        const selected = settingsDraft.participantCharacterIds.includes(character.id);
+                        return (
+                          <button
+                            key={character.id}
+                            type="button"
+                            className={selected ? "is-selected" : ""}
+                            onClick={() => setSettingsDraft(prev => ({
+                              ...prev,
+                              participantCharacterIds: selected
+                                ? prev.participantCharacterIds.filter(id => id !== character.id)
+                                : [...prev.participantCharacterIds, character.id],
+                            }))}
+                          >
+                            <span>{character.avatar ? <img src={character.avatar} alt="" /> : character.name.slice(0, 1)}</span>
+                            <em>{character.name}</em>
+                          </button>
+                        );
+                      })
                   )}
                 </div>
               </div>
@@ -4105,7 +4251,7 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
         <XhsWorldviewModal
           ownerUserId={ownerUserId}
           worldview={coreBucket.worldview}
-          onChange={(nextWorldview) => setCoreBucket(prev => ({ ...prev, worldview: nextWorldview }))}
+          onChange={() => syncV2BucketsFromStorage(ownerUserId)}
           onClose={() => setWorldviewOpen(false)}
           onNotice={onNotice}
         />
@@ -4269,9 +4415,9 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
           account={viewingAccount}
           characters={characters}
           imageMap={imageMap}
-          chatUserAvatarUrl={userIdentity?.avatarUrl}
+          chatUserAvatarUrl={isOwnXhsAccountForUser(viewingAccount, ownerUserId) ? userIdentity?.avatarUrl : undefined}
           isFollowing={isFollowingXhsAccountProfile(viewingAccount)}
-          isOwnAccount={viewingAccount.kind === "user_main" || viewingAccount.kind === "user_alt"}
+          isOwnAccount={isOwnXhsAccountForUser(viewingAccount, ownerUserId)}
           debugRevealMasks={coreBucket.debug.revealHiddenMasksInDebug}
           regenerating={viewingCharRegenerating}
           onToggleFollow={handleToggleFollowXhsAccount}

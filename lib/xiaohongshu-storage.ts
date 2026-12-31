@@ -389,6 +389,8 @@ export function loadXiaohongshuState(ownerUserId?: string): XiaohongshuState {
 
     const userInteractions = normalizeXiaohongshuUserInteractions(content.userInteractions);
     const socialGraph = normalizeXiaohongshuSocialGraph(social.socialGraph);
+    const ownAccountIdSet = new Set<string>(core.userAccountIds);
+    if (activeAccount?.id) ownAccountIdSet.add(activeAccount.id);
     const profile: XiaohongshuUserProfile = activeAccount
       ? {
           nickname: activeAccount.nickname,
@@ -399,7 +401,11 @@ export function loadXiaohongshuState(ownerUserId?: string): XiaohongshuState {
           followingCount: socialGraph.following.length,
           followerCount: socialGraph.followers.length,
           likedAndSavedCount: notes
-            .filter(note => note.source === "user")
+            .filter((note) => {
+              if (note.source !== "user") return false;
+              const accId = (note as { authorAccountId?: string }).authorAccountId;
+              return accId ? ownAccountIdSet.has(accId) : true;
+            })
             .reduce((sum, note) => sum + note.likeCount + note.saveCount, 0),
           coverImageAssetId: activeAccount.coverImageAssetId,
         }

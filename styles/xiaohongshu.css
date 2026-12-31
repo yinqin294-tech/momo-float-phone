@@ -10678,3 +10678,86 @@ button.xhs-bg-pill:active {
   line-height: 1.38;
   color: rgba(226, 232, 240, 0.68);
 }
+
+/* ===== 批次 1：跨用户共享世界白名单 & 跨用户私信 AI 代回控制条 ===== */
+.xhs-world-whitelist-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.xhs-world-whitelist-ops {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.xhs-world-whitelist-ops button {
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid rgba(15, 23, 42, 0.12);
+  background: rgba(15, 23, 42, 0.04);
+  color: var(--xhs-text, #1f2329);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.xhs-world-whitelist-hint {
+  margin: 4px 0 8px;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: rgba(15, 23, 42, 0.56);
+}
+
+.xhs-v3-cross-user-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 12px;
+  border-bottom: 1px solid rgba(15, 23, 42, 0.08);
+  background: rgba(255, 36, 66, 0.05);
+  font-size: 11.5px;
+  color: rgba(15, 23, 42, 0.72);
+}
+
+.xhs-v3-cross-user-ops {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.xhs-v3-cross-user-toggle,
+.xhs-v3-cross-user-ai-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid rgba(15, 23, 42, 0.12);
+  background: #ffffff;
+  color: #1f2329;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.xhs-v3-cross-user-toggle.is-on {
+  border-color: rgba(255, 36, 66, 0.45);
+  background: rgba(255, 36, 66, 0.1);
+  color: #ff2442;
+}
+
+.xhs-v3-cross-user-ai-btn {
+  border-color: rgba(255, 36, 66, 0.35);
+  background: #ff2442;
+  color: #ffffff;
+}
+
+.xhs-v3-cross-user-ai-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}

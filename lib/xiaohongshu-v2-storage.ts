@@ -26,6 +26,7 @@ import {
   DEFAULT_XHS_CUSTOM_WORLDVIEW,
   DEFAULT_XHS_LIVE_PREFERENCES,
   DEFAULT_XHS_WORLDVIEW_CONFIG,
+  XHS_DEFAULT_WORLDVIEW_ID,
   XHS_LIVE_MAX_INTERVAL_SEC,
   XHS_LIVE_MIN_INTERVAL_SEC,
   XHS_V2_DEFAULT_AVATARS,
@@ -57,8 +58,48 @@ import {
   type XhsSearchAccountHit,
   type XhsSearchTopicHit,
   type XhsSocialBucket,
+  type XhsV2UpdateEventDetail,
+  type XhsWorldConfigBucket,
   type XhsWorldviewConfig,
 } from "./xiaohongshu-v2-types";
+import {
+  deriveWorldviewIdFromConfig,
+  dmThreadMatchesPair,
+  emitXhsV2ScopedUpdate,
+  ensureLegacyOwnersMigratedToWorldPool,
+  isAccountHiddenMaskForViewer,
+  isCharacterInXhsWorld,
+  isOtherUserXhsAccount,
+  isOwnXhsAccountForUser,
+  loadXhsUserPrivateBucket,
+  loadXhsWorldConfig,
+  loadXhsWorldRegistry,
+  loadXhsWorldSocialRaw,
+  makeCanonicalDmPair,
+  normalizeWorldviewId,
+  projectDmThreadForAccount,
+  pushNotificationToOwnerPrivateBucket,
+  saveXhsUserPrivateBucket,
+  saveXhsWorldConfig,
+  saveXhsWorldSocialRaw,
+  setAllCharactersParticipationInXhsWorld,
+  setCharacterParticipationInXhsWorld,
+  worldBucketKey,
+} from "./xiaohongshu-v2-world";
+
+export {
+  isCharacterInXhsWorld,
+  isOtherUserXhsAccount,
+  isOwnXhsAccountForUser,
+  loadXhsUserPrivateBucket,
+  loadXhsWorldConfig,
+  loadXhsWorldRegistry,
+  pushNotificationToOwnerPrivateBucket,
+  saveXhsUserPrivateBucket,
+  saveXhsWorldConfig,
+  setAllCharactersParticipationInXhsWorld,
+  setCharacterParticipationInXhsWorld,
+};
 
 export const XHS_V2_PREFIX = "xhs:v2:";
 export const XHS_V2_UPDATED_EVENT = "xiaohongshu-v2-updated";
@@ -136,9 +177,59 @@ function resolveLegacyV1MigrationOwnerId(): string {
   return firstIdentity || resolveCurrentXhsOwnerUserId();
 }
 
-export function emitXhsV2Updated(ownerUserId: string, bucket?: XhsBucketName): void {
+export function emitXhsV2Updated(
+  ownerUserId: string,
+  bucket?: XhsBucketName | "private" | "config",
+  options?: { scope?: "world" | "user"; worldviewId?: string },
+): void {
   if (typeof window === "undefined") return;
-  window.dispatchEvent(new CustomEvent(XHS_V2_UPDATED_EVENT, { detail: { ownerUserId, bucket } }));
+  const detail: XhsV2UpdateEventDetail = {
+    scope: options?.scope ?? "user",
+    ownerUserId,
+    ...(options?.worldviewId ? { worldviewId: options.worldviewId } : {}),
+    bucket,
+  };
+  emitXhsV2ScopedUpdate(detail);
+}
+
+/** 解析指定 ownerUserId 当前所处的同服世界 ID（默认 "default"） */
+export function resolveXhsWorldviewIdForOwner(ownerUserId = resolveCurrentXhsOwnerUserId()): string {
+  if (typeof window === "undefined") return XHS_DEFAULT_WORLDVIEW_ID;
+  ensureLegacyOwnersMigratedToWorldPool();
+  try {
+    const raw = kvGet(bucketKey(ownerUserId, "core"));
+    if (!raw) return XHS_DEFAULT_WORLDVIEW_ID;
+    const parsed = JSON.parse(raw) as Partial<XhsCoreBucket>;
+    if (parsed.activeWorldviewId) return normalizeWorldviewId(parsed.activeWorldviewId);
+    return deriveWorldviewIdFromConfig(parsed.worldview);
+  } catch {
+    return XHS_DEFAULT_WORLDVIEW_ID;
+  }
+}
+
+/** 获取指定 ownerUserId 当前所在世界参与的角色 ID 列表（基于排除列表反向计算，新角色默认参与） */
+export function listParticipatingCharacterIdsForOwner(
+  ownerUserId = resolveCurrentXhsOwnerUserId(),
+  allCharacters = loadCharacters(),
+): string[] {
+  const worldviewId = resolveXhsWorldviewIdForOwner(ownerUserId);
+  const cfg = loadXhsWorldConfig(worldviewId);
+  const excluded = new Set(cfg.excludedCharacterIds);
+  return allCharacters.map(c => c.id).filter(id => !excluded.has(id));
+}
+
+export function isCharacterInOwnerXhsWorld(
+  ownerUserId: string,
+  characterId: string,
+): boolean {
+  if (!characterId) return false;
+  const worldviewId = resolveXhsWorldviewIdForOwner(ownerUserId);
+  return isCharacterInXhsWorld(worldviewId, characterId);
+}
+
+/** 读取指定 ownerUserId 当前所在世界配置（供设置面板直接读写） */
+export function loadCurrentXhsWorldConfigForOwner(ownerUserId = resolveCurrentXhsOwnerUserId()): XhsWorldConfigBucket {
+  return loadXhsWorldConfig(resolveXhsWorldviewIdForOwner(ownerUserId));
 }
 
 // ── 唯一小红书号规范化与防重生成 ─────────────────────────────────────────────
@@ -199,6 +290,7 @@ export function createDefaultXhsCoreBucket(ownerUserId: string): XhsCoreBucket {
     registered: false,
     activeUserAccountId: null,
     userAccountIds: [],
+    activeWorldviewId: XHS_DEFAULT_WORLDVIEW_ID,
     worldview: {
       ...DEFAULT_XHS_WORLDVIEW_CONFIG,
       customWorld: { ...DEFAULT_XHS_CUSTOM_WORLDVIEW },
@@ -370,6 +462,7 @@ function rebuildAccountIndexes(bucket: XhsAccountsBucket): XhsAccountsBucket {
  */
 export function ensureXhsV2InitializedForOwner(ownerUserId = resolveCurrentXhsOwnerUserId()): void {
   if (typeof window === "undefined") return;
+  ensureLegacyOwnersMigratedToWorldPool();
   const coreRaw = kvGet(bucketKey(ownerUserId, "core"));
   if (coreRaw) return;
 
@@ -477,9 +570,11 @@ export function ensureXhsV2InitializedForOwner(ownerUserId = resolveCurrentXhsOw
   kvSet(bucketKey(ownerUserId, "social"), JSON.stringify(social));
   kvSet(bucketKey(ownerUserId, "live"), JSON.stringify(createDefaultXhsLiveBucket()));
   kvSet(bucketKey(ownerUserId, "economy"), JSON.stringify(createDefaultXhsEconomyBucket()));
+  // 立即把新建 owner 也接入世界池迁移，防止首次切 user 产生孤立旧桶
+  ensureLegacyOwnersMigratedToWorldPool();
 }
 
-// ── 6 桶读写 API ─────────────────────────────────────────────────────────────
+// ── 双层桶读写 API（世界共享池 + 个人私有桶叠加视图） ─────────────────────────
 
 export function loadXhsCoreBucket(ownerUserId = resolveCurrentXhsOwnerUserId()): XhsCoreBucket {
   if (typeof window === "undefined") return createDefaultXhsCoreBucket(ownerUserId);
@@ -489,6 +584,10 @@ export function loadXhsCoreBucket(ownerUserId = resolveCurrentXhsOwnerUserId()):
     if (!raw) return createDefaultXhsCoreBucket(ownerUserId);
     const parsed = JSON.parse(raw) as Partial<XhsCoreBucket>;
     const defaults = createDefaultXhsCoreBucket(ownerUserId);
+    const worldview = normalizeWorldviewConfig(parsed.worldview);
+    const activeWorldviewId = parsed.activeWorldviewId
+      ? normalizeWorldviewId(parsed.activeWorldviewId)
+      : deriveWorldviewIdFromConfig(worldview);
     return {
       version: 2,
       ownerUserId,
@@ -497,7 +596,8 @@ export function loadXhsCoreBucket(ownerUserId = resolveCurrentXhsOwnerUserId()):
       userAccountIds: Array.isArray(parsed.userAccountIds)
         ? Array.from(new Set(parsed.userAccountIds.map(id => cleanText(id, 120)).filter(Boolean)))
         : [],
-      worldview: normalizeWorldviewConfig(parsed.worldview),
+      activeWorldviewId,
+      worldview,
       settings: normalizeSettings(parsed.settings),
       debug: {
         revealHiddenMasksInDebug: parsed.debug?.revealHiddenMasksInDebug === true,
@@ -511,25 +611,32 @@ export function loadXhsCoreBucket(ownerUserId = resolveCurrentXhsOwnerUserId()):
 }
 
 export function saveXhsCoreBucket(ownerUserId: string, bucket: XhsCoreBucket): XhsCoreBucket {
+  const worldview = normalizeWorldviewConfig(bucket.worldview);
+  const activeWorldviewId = bucket.activeWorldviewId
+    ? normalizeWorldviewId(bucket.activeWorldviewId)
+    : deriveWorldviewIdFromConfig(worldview);
   const next: XhsCoreBucket = {
     ...bucket,
     version: 2,
     ownerUserId,
+    activeWorldviewId,
+    worldview,
     updatedAt: new Date().toISOString(),
   };
   if (typeof window !== "undefined") {
     kvSet(bucketKey(ownerUserId, "core"), JSON.stringify(next));
-    emitXhsV2Updated(ownerUserId, "core");
+    emitXhsV2Updated(ownerUserId, "core", { scope: "user", worldviewId: activeWorldviewId });
   }
   return next;
 }
 
-const autoDedupedXhsOwners = new Set<string>();
+const autoDedupedXhsWorlds = new Set<string>();
 const dedupingXhsOwners = new Set<string>();
 
-function readXhsAccountsBucketRaw(ownerUserId: string): XhsAccountsBucket {
+function readXhsAccountsBucketRaw(ownerUserId: string, explicitWorldviewId?: string): XhsAccountsBucket {
+  const worldviewId = explicitWorldviewId ? normalizeWorldviewId(explicitWorldviewId) : resolveXhsWorldviewIdForOwner(ownerUserId);
   try {
-    const raw = kvGet(bucketKey(ownerUserId, "accounts"));
+    const raw = kvGet(worldBucketKey(worldviewId, "accounts"));
     if (!raw) return createDefaultXhsAccountsBucket();
     const parsed = JSON.parse(raw) as Partial<XhsAccountsBucket>;
     const accounts: Record<string, XhsAccountProfile> =
@@ -553,9 +660,10 @@ function readXhsAccountsBucketRaw(ownerUserId: string): XhsAccountsBucket {
 export function loadXhsAccountsBucket(ownerUserId = resolveCurrentXhsOwnerUserId()): XhsAccountsBucket {
   if (typeof window === "undefined") return createDefaultXhsAccountsBucket();
   ensureXhsV2InitializedForOwner(ownerUserId);
-  const bucket = readXhsAccountsBucketRaw(ownerUserId);
-  if (!autoDedupedXhsOwners.has(ownerUserId) && !dedupingXhsOwners.has(ownerUserId)) {
-    autoDedupedXhsOwners.add(ownerUserId);
+  const worldviewId = resolveXhsWorldviewIdForOwner(ownerUserId);
+  const bucket = readXhsAccountsBucketRaw(ownerUserId, worldviewId);
+  if (!autoDedupedXhsWorlds.has(worldviewId) && !dedupingXhsOwners.has(ownerUserId)) {
+    autoDedupedXhsWorlds.add(worldviewId);
     const cleaned = cleanupDuplicateCharacterCloneNpcs(ownerUserId, {
       accountsBucket: bucket,
       silent: true,
@@ -568,94 +676,416 @@ export function loadXhsAccountsBucket(ownerUserId = resolveCurrentXhsOwnerUserId
 }
 
 export function saveXhsAccountsBucket(ownerUserId: string, bucket: XhsAccountsBucket): XhsAccountsBucket {
+  const worldviewId = resolveXhsWorldviewIdForOwner(ownerUserId);
   const next = rebuildAccountIndexes({
     ...bucket,
     updatedAt: new Date().toISOString(),
   });
   if (typeof window !== "undefined") {
-    kvSet(bucketKey(ownerUserId, "accounts"), JSON.stringify(next));
-    emitXhsV2Updated(ownerUserId, "accounts");
+    kvSet(worldBucketKey(worldviewId, "accounts"), JSON.stringify(next));
+    emitXhsV2Updated(ownerUserId, "accounts", { scope: "world", worldviewId });
   }
   return next;
+}
+
+function readWorldContentRaw(worldviewId: string): { notes: XhsNoteV2[]; hotTrends: XhsHotTrend[]; updatedAt: string } {
+  try {
+    const raw = kvGet(worldBucketKey(worldviewId, "content"));
+    if (!raw) return { notes: [], hotTrends: [], updatedAt: new Date().toISOString() };
+    const parsed = JSON.parse(raw) as { notes?: XhsNoteV2[]; hotTrends?: XhsHotTrend[]; updatedAt?: string };
+    return {
+      notes: Array.isArray(parsed.notes) ? parsed.notes : [],
+      hotTrends: Array.isArray(parsed.hotTrends) ? parsed.hotTrends : [],
+      updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : new Date().toISOString(),
+    };
+  } catch {
+    return { notes: [], hotTrends: [], updatedAt: new Date().toISOString() };
+  }
 }
 
 export function loadXhsContentBucket(ownerUserId = resolveCurrentXhsOwnerUserId()): XhsContentBucket {
   if (typeof window === "undefined") return createDefaultXhsContentBucket();
   ensureXhsV2InitializedForOwner(ownerUserId);
-  try {
-    const raw = kvGet(bucketKey(ownerUserId, "content"));
-    if (!raw) return createDefaultXhsContentBucket();
-    const parsed = JSON.parse(raw) as Partial<XhsContentBucket>;
-    return {
-      notes: Array.isArray(parsed.notes) ? parsed.notes : [],
-      feedHiddenNoteIds: Array.isArray(parsed.feedHiddenNoteIds) ? parsed.feedHiddenNoteIds.map(String) : [],
-      notifications: Array.isArray(parsed.notifications) ? parsed.notifications : [],
-      userInteractions: {
-        likedNoteIds: Array.isArray(parsed.userInteractions?.likedNoteIds) ? parsed.userInteractions.likedNoteIds.map(String) : [],
-        savedNoteIds: Array.isArray(parsed.userInteractions?.savedNoteIds) ? parsed.userInteractions.savedNoteIds.map(String) : [],
-        commentedNoteIds: Array.isArray(parsed.userInteractions?.commentedNoteIds) ? parsed.userInteractions.commentedNoteIds.map(String) : [],
-      },
-      hotTrends: Array.isArray(parsed.hotTrends) ? parsed.hotTrends : [],
-      searchHistory: Array.isArray(parsed.searchHistory)
-        ? Array.from(new Set(parsed.searchHistory.map(item => cleanText(item, 48)).filter(Boolean))).slice(0, 16)
-        : [],
-      updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : new Date().toISOString(),
-    };
-  } catch {
-    return createDefaultXhsContentBucket();
-  }
+  const worldviewId = resolveXhsWorldviewIdForOwner(ownerUserId);
+  const worldContent = readWorldContentRaw(worldviewId);
+  const priv = loadXhsUserPrivateBucket(ownerUserId);
+  const worldCfg = loadXhsWorldConfig(worldviewId);
+  const excludedCharSet = new Set(worldCfg.excludedCharacterIds);
+
+  const likedNoteSet = new Set(priv.userInteractions.likedNoteIds);
+  const savedNoteSet = new Set(priv.userInteractions.savedNoteIds);
+  const likedCommentSet = new Set(priv.userInteractions.likedCommentIds ?? []);
+  const dislikedCommentSet = new Set(priv.userInteractions.dislikedCommentIds ?? []);
+
+  // 按当前世界角色白名单过滤 + 按个人私有桶动态投影 liked / saved 与评论赞踩态，绝不串用户
+  const projectedNotes: XhsNoteV2[] = worldContent.notes
+    .filter((note) => {
+      if (excludedCharSet.size === 0) return true;
+      if (note.source === "character" && excludedCharSet.has(note.authorId)) return false;
+      if (note.hiddenCharacterId && excludedCharSet.has(note.hiddenCharacterId)) return false;
+      return true;
+    })
+    .map((note) => ({
+      ...note,
+      liked: likedNoteSet.has(note.id),
+      saved: savedNoteSet.has(note.id),
+      comments: (note.comments ?? [])
+        .filter((c) => !(excludedCharSet.size > 0 && c.authorType === "character" && excludedCharSet.has(c.authorId)))
+        .map((c) => ({
+          ...c,
+          liked: likedCommentSet.has(c.id),
+          disliked: dislikedCommentSet.has(c.id),
+        })),
+    }));
+
+  return {
+    notes: projectedNotes,
+    feedHiddenNoteIds: priv.feedHiddenNoteIds,
+    notifications: priv.notifications,
+    userInteractions: {
+      likedNoteIds: priv.userInteractions.likedNoteIds,
+      savedNoteIds: priv.userInteractions.savedNoteIds,
+      commentedNoteIds: priv.userInteractions.commentedNoteIds,
+    },
+    hotTrends: worldContent.hotTrends,
+    searchHistory: priv.searchHistory ?? [],
+    updatedAt:
+      worldContent.updatedAt > priv.updatedAt ? worldContent.updatedAt : priv.updatedAt,
+  };
 }
 
 export function saveXhsContentBucket(ownerUserId: string, bucket: XhsContentBucket): XhsContentBucket {
-  const next: XhsContentBucket = {
-    ...bucket,
-    updatedAt: new Date().toISOString(),
-  };
+  const worldviewId = resolveXhsWorldviewIdForOwner(ownerUserId);
+  const now = new Date().toISOString();
+  const prevWorld = readWorldContentRaw(worldviewId);
+  const prevPriv = loadXhsUserPrivateBucket(ownerUserId);
+  const worldCfg = loadXhsWorldConfig(worldviewId);
+  const excludedCharSet = new Set(worldCfg.excludedCharacterIds);
+
+  // 1) 提取个人私有赞/藏/评论赞踩状态到私有桶，不污染共享世界笔记
+  const likedNoteIds = new Set(bucket.userInteractions?.likedNoteIds ?? []);
+  const savedNoteIds = new Set(bucket.userInteractions?.savedNoteIds ?? []);
+  const commentedNoteIds = new Set(bucket.userInteractions?.commentedNoteIds ?? []);
+  const likedCommentIds = new Set(prevPriv.userInteractions.likedCommentIds ?? []);
+  const dislikedCommentIds = new Set(prevPriv.userInteractions.dislikedCommentIds ?? []);
+
+  const incomingIds = new Set<string>();
+  const sanitizedIncoming: XhsNoteV2[] = (bucket.notes ?? []).map((note) => {
+    incomingIds.add(note.id);
+    if (note.liked) likedNoteIds.add(note.id);
+    else likedNoteIds.delete(note.id);
+    if (note.saved) savedNoteIds.add(note.id);
+    else savedNoteIds.delete(note.id);
+
+    const cleanComments = (note.comments ?? []).map((c) => {
+      if (c.liked) likedCommentIds.add(c.id);
+      else likedCommentIds.delete(c.id);
+      if (c.disliked) dislikedCommentIds.add(c.id);
+      else dislikedCommentIds.delete(c.id);
+      return { ...c, liked: false, disliked: false };
+    });
+
+    return {
+      ...note,
+      liked: false,
+      saved: false,
+      comments: cleanComments,
+    };
+  });
+
+  // 保留被当前世界角色白名单隐藏的笔记，防止取消勾选角色后被误物理删除
+  const preservedExcludedNotes = excludedCharSet.size > 0
+    ? prevWorld.notes.filter((note) => {
+        if (incomingIds.has(note.id)) return false;
+        return (
+          (note.source === "character" && excludedCharSet.has(note.authorId))
+          || Boolean(note.hiddenCharacterId && excludedCharSet.has(note.hiddenCharacterId))
+        );
+      })
+    : [];
+
+  const nextWorldNotes = [...sanitizedIncoming, ...preservedExcludedNotes];
+
   if (typeof window !== "undefined") {
-    kvSet(bucketKey(ownerUserId, "content"), JSON.stringify(next));
-    emitXhsV2Updated(ownerUserId, "content");
+    kvSet(
+      worldBucketKey(worldviewId, "content"),
+      JSON.stringify({
+        notes: nextWorldNotes,
+        hotTrends: Array.isArray(bucket.hotTrends) ? bucket.hotTrends : prevWorld.hotTrends,
+        updatedAt: now,
+      }),
+    );
+    saveXhsUserPrivateBucket(ownerUserId, {
+      ...prevPriv,
+      feedHiddenNoteIds: Array.isArray(bucket.feedHiddenNoteIds) ? bucket.feedHiddenNoteIds.map(String) : prevPriv.feedHiddenNoteIds,
+      notifications: Array.isArray(bucket.notifications) ? bucket.notifications : prevPriv.notifications,
+      userInteractions: {
+        likedNoteIds: Array.from(likedNoteIds),
+        savedNoteIds: Array.from(savedNoteIds),
+        commentedNoteIds: Array.from(commentedNoteIds),
+        likedCommentIds: Array.from(likedCommentIds),
+        dislikedCommentIds: Array.from(dislikedCommentIds),
+      },
+      searchHistory: Array.isArray(bucket.searchHistory)
+        ? Array.from(new Set(bucket.searchHistory.map(item => cleanText(item, 48)).filter(Boolean))).slice(0, 16)
+        : prevPriv.searchHistory,
+    });
+    emitXhsV2Updated(ownerUserId, "content", { scope: "world", worldviewId });
   }
-  return next;
+
+  return loadXhsContentBucket(ownerUserId);
+}
+
+function getOwnerAccountIdSet(ownerUserId: string, accountsBucket: XhsAccountsBucket): Set<string> {
+  const core = loadXhsCoreBucket(ownerUserId);
+  const set = new Set<string>(core.userAccountIds);
+  if (core.activeUserAccountId) set.add(core.activeUserAccountId);
+  for (const acc of Object.values(accountsBucket.accounts)) {
+    if (isOwnXhsAccountForUser(acc, ownerUserId)) set.add(acc.id);
+  }
+  return set;
+}
+
+function resolveAccountIdToLegacySocialEntry(
+  accountId: string,
+  followedAt: string,
+  accountsBucket: XhsAccountsBucket,
+  charactersList = loadCharacters(),
+): import("./xiaohongshu-types").XiaohongshuAccount | null {
+  const acc = accountsBucket.accounts[accountId];
+  if (acc) {
+    if (acc.kind === "character_main" && acc.linkedCharacterId) {
+      return {
+        type: "character",
+        id: acc.linkedCharacterId,
+        name: acc.nickname,
+        avatar: acc.avatar,
+        followedAt,
+      };
+    }
+    if (acc.kind === "user_main" || acc.kind === "user_alt") {
+      return {
+        type: "user",
+        id: acc.id,
+        name: acc.nickname,
+        avatar: acc.avatar,
+        followedAt,
+      };
+    }
+    return {
+      type: "npc",
+      id: acc.id,
+      name: acc.nickname,
+      avatar: acc.avatar,
+      followedAt,
+    };
+  }
+  if (accountId.startsWith("char_ref:")) {
+    const charId = accountId.slice("char_ref:".length);
+    const ch = charactersList.find(c => c.id === charId);
+    if (ch) {
+      return {
+        type: "character",
+        id: ch.id,
+        name: ch.name,
+        avatar: ch.avatar || undefined,
+        followedAt,
+      };
+    }
+  }
+  const chDirect = charactersList.find(c => c.id === accountId);
+  if (chDirect) {
+    return {
+      type: "character",
+      id: chDirect.id,
+      name: chDirect.name,
+      avatar: chDirect.avatar || undefined,
+      followedAt,
+    };
+  }
+  return null;
+}
+
+function resolveLegacySocialEntryToAccountId(
+  entry: { type: string; id: string; name?: string },
+  accountsBucket: XhsAccountsBucket,
+): string {
+  if (accountsBucket.accounts[entry.id]) return entry.id;
+  if (entry.type === "character") {
+    const charMain = `char_${entry.id}_main`;
+    if (accountsBucket.accounts[charMain]) return charMain;
+    return `char_ref:${entry.id}`;
+  }
+  if (entry.name) {
+    const matched = Object.values(accountsBucket.accounts).find(a => a.nickname === entry.name);
+    if (matched) return matched.id;
+  }
+  return entry.id;
 }
 
 export function loadXhsSocialBucket(ownerUserId = resolveCurrentXhsOwnerUserId()): XhsSocialBucket {
   if (typeof window === "undefined") return createDefaultXhsSocialBucket();
   ensureXhsV2InitializedForOwner(ownerUserId);
-  try {
-    const raw = kvGet(bucketKey(ownerUserId, "social"));
-    if (!raw) return createDefaultXhsSocialBucket();
-    const parsed = JSON.parse(raw) as Partial<XhsSocialBucket>;
-    return {
-      socialGraph: {
-        following: Array.isArray(parsed.socialGraph?.following) ? parsed.socialGraph.following : [],
-        followers: Array.isArray(parsed.socialGraph?.followers) ? parsed.socialGraph.followers : [],
-      },
-      dmThreads: Array.isArray(parsed.dmThreads) ? parsed.dmThreads : [],
-      fanGroups: Array.isArray(parsed.fanGroups) ? parsed.fanGroups : [],
-      blockedAccountIds: Array.isArray(parsed.blockedAccountIds)
-        ? Array.from(new Set(parsed.blockedAccountIds.map(id => cleanText(id, 140)).filter(Boolean)))
-        : [],
-      blockedAtById:
-        parsed.blockedAtById && typeof parsed.blockedAtById === "object"
-          ? (parsed.blockedAtById as Record<string, string>)
-          : {},
-      updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : new Date().toISOString(),
-    };
-  } catch {
-    return createDefaultXhsSocialBucket();
+  const worldviewId = resolveXhsWorldviewIdForOwner(ownerUserId);
+  const worldSocial = loadXhsWorldSocialRaw(worldviewId);
+  const accountsBucket = readXhsAccountsBucketRaw(ownerUserId, worldviewId);
+  const priv = loadXhsUserPrivateBucket(ownerUserId);
+  const core = loadXhsCoreBucket(ownerUserId);
+  const activeAccId = core.activeUserAccountId || core.userAccountIds[0] || `u_${ownerUserId}_main`;
+  const ownerAccountIds = getOwnerAccountIdSet(ownerUserId, accountsBucket);
+  const chars = loadCharacters();
+  const excludedCharSet = new Set(loadXhsWorldConfig(worldviewId).excludedCharacterIds);
+
+  // 从世界关注边投影当前用户 activeAccount 的 following / followers
+  const following: import("./xiaohongshu-types").XiaohongshuAccount[] = [];
+  const followers: import("./xiaohongshu-types").XiaohongshuAccount[] = [];
+  const seenFollowing = new Set<string>();
+  const seenFollowers = new Set<string>();
+
+  for (const edge of worldSocial.followEdges) {
+    if (edge.followerAccountId === activeAccId) {
+      const entry = resolveAccountIdToLegacySocialEntry(edge.followeeAccountId, edge.createdAt, accountsBucket, chars);
+      if (!entry) continue;
+      if (entry.type === "character" && excludedCharSet.has(entry.id)) continue;
+      const key = `${entry.type}:${entry.id}`;
+      if (!seenFollowing.has(key)) {
+        seenFollowing.add(key);
+        following.push(entry);
+      }
+    }
+    if (edge.followeeAccountId === activeAccId) {
+      const entry = resolveAccountIdToLegacySocialEntry(edge.followerAccountId, edge.createdAt, accountsBucket, chars);
+      if (!entry) continue;
+      if (entry.type === "character" && excludedCharSet.has(entry.id)) continue;
+      const key = `${entry.type}:${entry.id}`;
+      if (!seenFollowers.has(key)) {
+        seenFollowers.add(key);
+        followers.push(entry);
+      }
+    }
   }
+
+  // 投影当前用户账号参与的私聊会话（包含跨 user 共享会话，按当前账号视角翻转 peerAccountId）
+  const dmThreads: XhsDmThreadV2[] = [];
+  for (const thread of worldSocial.dmThreads) {
+    const participants = thread.participantAccountIds ?? [thread.ownerAccountId, thread.peerAccountId];
+    const myParticipant = participants.find(id => id === activeAccId) ?? participants.find(id => ownerAccountIds.has(id));
+    if (!myParticipant) continue;
+    const projected = projectDmThreadForAccount(thread, myParticipant);
+    if (!projected) continue;
+    const peerAcc = accountsBucket.accounts[projected.peerAccountId];
+    if (peerAcc?.linkedCharacterId && excludedCharSet.has(peerAcc.linkedCharacterId)) continue;
+    dmThreads.push(projected);
+  }
+  dmThreads.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+
+  // 投影粉丝群（全服共享，joined 按 activeAccId 成员关系动态计算）
+  const fanGroups: XhsFanGroupV2[] = worldSocial.fanGroups
+    .filter((g) => {
+      const ownerAcc = accountsBucket.accounts[g.ownerAccountId];
+      if (ownerAcc?.linkedCharacterId && excludedCharSet.has(ownerAcc.linkedCharacterId)) return false;
+      return true;
+    })
+    .map((g) => ({
+      ...g,
+      joined: g.memberAccountIds.includes(activeAccId) || g.ownerAccountId === activeAccId,
+    }));
+
+  return {
+    socialGraph: { following, followers },
+    dmThreads,
+    fanGroups,
+    blockedAccountIds: priv.blockedAccountIds ?? [],
+    blockedAtById: priv.blockedAtById ?? {},
+    updatedAt: worldSocial.updatedAt > priv.updatedAt ? worldSocial.updatedAt : priv.updatedAt,
+  };
 }
 
 export function saveXhsSocialBucket(ownerUserId: string, bucket: XhsSocialBucket): XhsSocialBucket {
-  const next: XhsSocialBucket = {
-    ...bucket,
-    updatedAt: new Date().toISOString(),
-  };
-  if (typeof window !== "undefined") {
-    kvSet(bucketKey(ownerUserId, "social"), JSON.stringify(next));
-    emitXhsV2Updated(ownerUserId, "social");
+  const worldviewId = resolveXhsWorldviewIdForOwner(ownerUserId);
+  const worldSocial = loadXhsWorldSocialRaw(worldviewId);
+  const accountsBucket = readXhsAccountsBucketRaw(ownerUserId, worldviewId);
+  const priv = loadXhsUserPrivateBucket(ownerUserId);
+  const core = loadXhsCoreBucket(ownerUserId);
+  const activeAccId = core.activeUserAccountId || core.userAccountIds[0] || `u_${ownerUserId}_main`;
+  const ownerAccountIds = getOwnerAccountIdSet(ownerUserId, accountsBucket);
+  const now = new Date().toISOString();
+
+  // 1) 更新当前 activeAccId 相关的关注边（不动其他 user 账号之间的关注边）
+  const preservedEdges = worldSocial.followEdges.filter(
+    e => e.followerAccountId !== activeAccId && e.followeeAccountId !== activeAccId,
+  );
+  const nextEdgeSet = new Set(preservedEdges.map(e => `${e.followerAccountId}->${e.followeeAccountId}`));
+  const nextEdges = [...preservedEdges];
+
+  for (const f of bucket.socialGraph?.following ?? []) {
+    const targetId = resolveLegacySocialEntryToAccountId(f, accountsBucket);
+    const k = `${activeAccId}->${targetId}`;
+    if (!nextEdgeSet.has(k)) {
+      nextEdgeSet.add(k);
+      nextEdges.push({ followerAccountId: activeAccId, followeeAccountId: targetId, createdAt: f.followedAt || now });
+    }
   }
-  return next;
+  for (const f of bucket.socialGraph?.followers ?? []) {
+    const sourceId = resolveLegacySocialEntryToAccountId(f, accountsBucket);
+    const k = `${sourceId}->${activeAccId}`;
+    if (!nextEdgeSet.has(k)) {
+      nextEdgeSet.add(k);
+      nextEdges.push({ followerAccountId: sourceId, followeeAccountId: activeAccId, createdAt: f.followedAt || now });
+    }
+  }
+
+  // 2) 合并私聊会话（保留其他 user 之间的私聊，更新当前 user 触及的会话）
+  const nextThreadMap = new Map<string, XhsDmThreadV2>(worldSocial.dmThreads.map(t => [t.id, t]));
+  const incomingThreadIds = new Set<string>();
+  for (const t of bucket.dmThreads ?? []) {
+    incomingThreadIds.add(t.id);
+    const prev = nextThreadMap.get(t.id);
+    const pair = makeCanonicalDmPair(t.ownerAccountId, t.peerAccountId);
+    nextThreadMap.set(t.id, {
+      ...prev,
+      ...t,
+      participantAccountIds: pair,
+      unreadByAccountId: {
+        ...(prev?.unreadByAccountId ?? {}),
+        ...(t.unreadByAccountId ?? {}),
+        [t.ownerAccountId]: t.unreadCount,
+      },
+    });
+  }
+  // 仅移除原本属于当前用户但已从 bucket.dmThreads 中删除的会话
+  for (const [tid, existing] of Array.from(nextThreadMap.entries())) {
+    if (incomingThreadIds.has(tid)) continue;
+    const participants = existing.participantAccountIds ?? [existing.ownerAccountId, existing.peerAccountId];
+    const belongsToCurrent = participants.some(id => id === activeAccId || ownerAccountIds.has(id));
+    if (belongsToCurrent) {
+      nextThreadMap.delete(tid);
+    }
+  }
+
+  // 3) 合并粉丝群（保留世界池内已有群，合并当前修改）
+  const nextGroupMap = new Map<string, XhsFanGroupV2>(worldSocial.fanGroups.map(g => [g.id, g]));
+  for (const g of bucket.fanGroups ?? []) {
+    nextGroupMap.set(g.id, g);
+  }
+
+  if (typeof window !== "undefined") {
+    saveXhsWorldSocialRaw(worldviewId, {
+      followEdges: nextEdges,
+      dmThreads: Array.from(nextThreadMap.values()),
+      fanGroups: Array.from(nextGroupMap.values()),
+      updatedAt: now,
+    });
+    saveXhsUserPrivateBucket(ownerUserId, {
+      ...priv,
+      blockedAccountIds: Array.isArray(bucket.blockedAccountIds)
+        ? Array.from(new Set(bucket.blockedAccountIds.map(id => cleanText(id, 140)).filter(Boolean)))
+        : priv.blockedAccountIds,
+      blockedAtById: bucket.blockedAtById ?? priv.blockedAtById,
+    });
+  }
+
+  return loadXhsSocialBucket(ownerUserId);
 }
 
 export function normalizeXhsLivePreferences(raw?: unknown): XhsLivePreferences {
@@ -709,34 +1139,62 @@ function normalizeXhsLiveRoomV2(raw: XhsLiveRoomV2): XhsLiveRoomV2 {
 export function loadXhsLiveBucket(ownerUserId = resolveCurrentXhsOwnerUserId()): XhsLiveBucket {
   if (typeof window === "undefined") return createDefaultXhsLiveBucket();
   ensureXhsV2InitializedForOwner(ownerUserId);
+  const worldviewId = resolveXhsWorldviewIdForOwner(ownerUserId);
+  const priv = loadXhsUserPrivateBucket(ownerUserId);
+  const excludedCharSet = new Set(loadXhsWorldConfig(worldviewId).excludedCharacterIds);
   try {
-    const raw = kvGet(bucketKey(ownerUserId, "live"));
-    if (!raw) return createDefaultXhsLiveBucket();
+    const raw = kvGet(worldBucketKey(worldviewId, "live"));
+    if (!raw) {
+      return {
+        ...createDefaultXhsLiveBucket(),
+        preferences: normalizeXhsLivePreferences(priv.livePreferences),
+      };
+    }
     const parsed = JSON.parse(raw) as Partial<XhsLiveBucket>;
     const rooms = Array.isArray(parsed.rooms)
-      ? parsed.rooms.filter(Boolean).map(normalizeXhsLiveRoomV2)
+      ? parsed.rooms
+          .filter(Boolean)
+          .map(normalizeXhsLiveRoomV2)
+          .filter(r => !(r.hostCharacterId && excludedCharSet.has(r.hostCharacterId)))
       : [];
     return {
       activeRoomId: typeof parsed.activeRoomId === "string" ? parsed.activeRoomId : null,
       rooms,
-      preferences: normalizeXhsLivePreferences(parsed.preferences),
+      preferences: normalizeXhsLivePreferences(priv.livePreferences ?? parsed.preferences),
       updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : new Date().toISOString(),
     };
   } catch {
-    return createDefaultXhsLiveBucket();
+    return {
+      ...createDefaultXhsLiveBucket(),
+      preferences: normalizeXhsLivePreferences(priv.livePreferences),
+    };
   }
 }
 
 export function saveXhsLiveBucket(ownerUserId: string, bucket: XhsLiveBucket): XhsLiveBucket {
+  const worldviewId = resolveXhsWorldviewIdForOwner(ownerUserId);
+  const prefs = normalizeXhsLivePreferences(bucket.preferences);
   const next: XhsLiveBucket = {
     ...bucket,
     rooms: Array.isArray(bucket.rooms) ? bucket.rooms.map(normalizeXhsLiveRoomV2) : [],
-    preferences: normalizeXhsLivePreferences(bucket.preferences),
+    preferences: prefs,
     updatedAt: new Date().toISOString(),
   };
   if (typeof window !== "undefined") {
-    kvSet(bucketKey(ownerUserId, "live"), JSON.stringify(next));
-    emitXhsV2Updated(ownerUserId, "live");
+    kvSet(
+      worldBucketKey(worldviewId, "live"),
+      JSON.stringify({
+        activeRoomId: next.activeRoomId,
+        rooms: next.rooms,
+        updatedAt: next.updatedAt,
+      }),
+    );
+    const priv = loadXhsUserPrivateBucket(ownerUserId);
+    saveXhsUserPrivateBucket(ownerUserId, {
+      ...priv,
+      livePreferences: prefs,
+    });
+    emitXhsV2Updated(ownerUserId, "live", { scope: "world", worldviewId });
   }
   return next;
 }
@@ -963,6 +1421,12 @@ export function registerXhsMainAccount(
     activeUserAccountId: id,
     userAccountIds: Array.from(new Set([id, ...core.userAccountIds])),
   });
+  // 确保当前 ownerUserId 标记为已接入世界池，避免后续误触发旧桶重复覆盖
+  const reg = loadXhsWorldRegistry();
+  if (!reg.migratedOwnerUserIds.includes(ownerUserId)) {
+    reg.migratedOwnerUserIds.push(ownerUserId);
+    kvSet("xhs:v2:world:registry", JSON.stringify({ ...reg, updatedAt: new Date().toISOString() }));
+  }
   return { core: nextCore, account };
 }
 
@@ -1115,7 +1579,20 @@ export function updateXhsWorldviewConfig(
 ): XhsWorldviewConfig {
   const core = loadXhsCoreBucket(ownerUserId);
   const nextWorldview = normalizeWorldviewConfig(updater(core.worldview));
-  saveXhsCoreBucket(ownerUserId, { ...core, worldview: nextWorldview });
+  const nextWorldviewId = deriveWorldviewIdFromConfig(nextWorldview);
+  // 同步确保目标世界配置存在并登记到世界注册表
+  const existingWorldCfg = loadXhsWorldConfig(nextWorldviewId);
+  saveXhsWorldConfig(nextWorldviewId, {
+    ...existingWorldCfg,
+    name: nextWorldview.mode === "custom" ? nextWorldview.customWorld.name : "默认现实生态",
+    mode: nextWorldview.mode,
+    ...(nextWorldview.mode === "custom" ? { customWorld: nextWorldview.customWorld } : {}),
+  });
+  saveXhsCoreBucket(ownerUserId, {
+    ...core,
+    activeWorldviewId: nextWorldviewId,
+    worldview: nextWorldview,
+  });
   return nextWorldview;
 }
 
@@ -1142,9 +1619,11 @@ export function saveCustomWorldviewPreset(
 
 // ── 角色账号、藏马甲（方案 A 强拟真）与全局精确搜索 ──────────────────────────
 
-export function isXhsAccountHiddenMask(account: XhsAccountProfile | null | undefined): boolean {
-  if (!account) return false;
-  return Boolean(account.identityMask?.isHidden && !account.identityMask.exposedToUser);
+export function isXhsAccountHiddenMask(
+  account: XhsAccountProfile | null | undefined,
+  viewerUserId?: string,
+): boolean {
+  return isAccountHiddenMaskForViewer(account, viewerUserId);
 }
 
 export function getCharacterXhsRosterEntry(
@@ -1162,17 +1641,15 @@ export function getCharacterXhsRosterEntry(
   const mainAccount = all.find(a => a.kind === "character_main") ?? null;
   const altAccounts = all.filter(a => a.kind === "character_alt");
 
-  const hiddenAccounts = all.filter(a => isXhsAccountHiddenMask(a));
-  const exposedAltAccounts = altAccounts.filter(a => !isXhsAccountHiddenMask(a));
+  const hiddenAccounts = all.filter(a => isXhsAccountHiddenMask(a, ownerUserId));
+  const exposedAltAccounts = altAccounts.filter(a => !isXhsAccountHiddenMask(a, ownerUserId));
 
-  // 方案 A 细化规则：
+  // 方案 A 细化规则（双态掉马：仅对已向当前 ownerUserId 掉马或公开自爆的账号解锁）：
   // 1) 有公开大号（非隐藏）-> 直接返回公开大号（隐身小号继续藏匿）
-  // 2) 只用马甲冲浪且未掉马 -> 返回 null（角色入口显示“暂未公开小红书账号”）
-  // 3) 掉马后 -> 解锁返回已掉马的账号
+  // 2) 只用马甲冲浪且未对当前 user 掉马 -> 返回 null（角色入口显示“暂未公开小红书账号”）
+  // 3) 对当前 user 掉马或公开自爆后 -> 解锁返回已掉马的账号
   let publicAccount: XhsAccountProfile | null = null;
-  if (mainAccount && !isXhsAccountHiddenMask(mainAccount)) {
-    publicAccount = mainAccount;
-  } else if (mainAccount && mainAccount.identityMask?.exposedToUser) {
+  if (mainAccount && !isXhsAccountHiddenMask(mainAccount, ownerUserId)) {
     publicAccount = mainAccount;
   } else if (exposedAltAccounts.length > 0) {
     publicAccount = exposedAltAccounts[0];
@@ -1270,19 +1747,31 @@ export function markXhsAccountMaskExposed(
   ownerUserId: string,
   accountId: string,
   clue?: string,
+  options?: { publicly?: boolean },
 ): XhsAccountProfile | null {
   const bucket = loadXhsAccountsBucket(ownerUserId);
   const target = bucket.accounts[accountId];
   if (!target || !target.identityMask) return null;
+  const now = new Date().toISOString();
+  const cleanClue = cleanText(clue, 200) || target.identityMask.exposedClue;
+  const nextUserIds = Array.from(new Set([...(target.identityMask.exposedToUserIds ?? []), ownerUserId]));
+  const nextClues = {
+    ...(target.identityMask.exposedCluesByUserId ?? {}),
+    [ownerUserId]: { at: now, ...(cleanClue ? { clue: cleanClue } : {}) },
+  };
+  const exposedPublicly = options?.publicly === true || target.identityMask.exposedPublicly === true;
   const updated: XhsAccountProfile = {
     ...target,
     identityMask: {
       ...target.identityMask,
-      exposedToUser: true,
-      exposedAt: new Date().toISOString(),
-      exposedClue: cleanText(clue, 200) || target.identityMask.exposedClue,
+      exposedToUser: exposedPublicly,
+      ...(exposedPublicly ? { exposedPublicly: true } : {}),
+      exposedToUserIds: nextUserIds,
+      exposedCluesByUserId: nextClues,
+      exposedAt: now,
+      exposedClue: cleanClue,
     },
-    updatedAt: new Date().toISOString(),
+    updatedAt: now,
   };
   bucket.accounts[accountId] = updated;
   saveXhsAccountsBucket(ownerUserId, bucket);
@@ -1315,10 +1804,14 @@ export function searchXhsAccounts(
   const bucket = loadXhsAccountsBucket(ownerUserId);
   const social = loadXhsSocialBucket(ownerUserId);
   const blockedSet = new Set(social.blockedAccountIds ?? []);
+  const worldviewId = resolveXhsWorldviewIdForOwner(ownerUserId);
+  const excludedCharSet = new Set(loadXhsWorldConfig(worldviewId).excludedCharacterIds);
   const hits: XhsSearchAccountHit[] = [];
 
   for (const account of Object.values(bucket.accounts)) {
     if (blockedSet.has(account.id)) continue;
+    // 严格遵守「参与此世界的角色」白名单：未参与当前世界的角色不出现在搜号结果中
+    if (account.linkedCharacterId && excludedCharSet.has(account.linkedCharacterId)) continue;
     const accXhsId = account.xhsId.toLowerCase();
     if (normalizedId && accXhsId === normalizedId) {
       hits.push({ account, matchedBy: "xhsId_exact" });
@@ -1652,7 +2145,7 @@ export function blockXhsAccount(ownerUserId: string, accountId: string): { ok: b
   const accounts = loadXhsAccountsBucket(ownerUserId);
   const target = accounts.accounts[accountId];
   if (!target) return { ok: false, error: "找不到该小红书账号。" };
-  if (target.kind === "user_main" || target.kind === "user_alt") {
+  if (isOwnXhsAccountForUser(target, ownerUserId)) {
     return { ok: false, error: "不能拉黑自己的账号。" };
   }
 
@@ -1681,8 +2174,8 @@ export function blockXhsAccount(ownerUserId: string, accountId: string): { ok: b
     blockedAtById: nextBlockedAt,
   });
 
-  // 仅当被拉黑的是已公开或已掉马的角色账号时，写入跨 APP 共享记忆（严禁未掉马时泄密，也不改动聊天 APP 黑名单）
-  if (target.linkedCharacterId && !isXhsAccountHiddenMask(target)) {
+  // 仅当被拉黑的是已公开或已对当前 user 掉马的角色账号时，写入跨 APP 共享记忆（严禁未掉马时泄密，也不改动聊天 APP 黑名单）
+  if (target.linkedCharacterId && !isXhsAccountHiddenMask(target, ownerUserId)) {
     const character = loadCharacters().find(c => c.id === target.linkedCharacterId);
     if (character) {
       recordXiaohongshuBlockEvent({
@@ -1710,7 +2203,7 @@ export function unblockXhsAccount(ownerUserId: string, accountId: string): { ok:
     blockedAtById: nextBlockedAt,
   });
 
-  if (target?.linkedCharacterId && !isXhsAccountHiddenMask(target)) {
+  if (target?.linkedCharacterId && !isXhsAccountHiddenMask(target, ownerUserId)) {
     const character = loadCharacters().find(c => c.id === target.linkedCharacterId);
     if (character) {
       recordXiaohongshuBlockEvent({
@@ -2287,7 +2780,12 @@ export function addPeerFollowerToSocialBucket(
   const social = loadXhsSocialBucket(ownerUserId);
   if (doesPeerFollowUserAccount(social, peer)) return social;
   const entry = {
-    type: peer.kind === "character_main" ? ("character" as const) : ("npc" as const),
+    type:
+      peer.kind === "character_main"
+        ? ("character" as const)
+        : peer.kind === "user_main" || peer.kind === "user_alt"
+          ? ("user" as const)
+          : ("npc" as const),
     id: peer.kind === "character_main" && peer.linkedCharacterId ? peer.linkedCharacterId : peer.id,
     name: peer.nickname,
     avatar: peer.avatar,
@@ -2302,6 +2800,99 @@ export function addPeerFollowerToSocialBucket(
   });
 }
 
+/**
+ * 跨 user / 全站统一关注与取关：
+ * - 在世界共享池写入/移除有向关注边（activeUserAccount -> targetAccount）；
+ * - 若目标账号属于同世界下另一真实 user（ownerUserId !== currentOwnerUserId），
+ *   定向给对方私有通知桶写入「关注了你」未读通知并派发 { scope: "user", ownerUserId: target.ownerUserId }。
+ */
+export function toggleFollowXhsAccountV2(
+  ownerUserId: string,
+  targetAccount: XhsAccountProfile,
+): { following: boolean; social: XhsSocialBucket } {
+  const worldviewId = resolveXhsWorldviewIdForOwner(ownerUserId);
+  const activeUser = getActiveXhsUserAccount(ownerUserId);
+  const activeAccId = activeUser?.id || `u_${ownerUserId}_main`;
+  const worldSocial = loadXhsWorldSocialRaw(worldviewId);
+  const accountsBucket = loadXhsAccountsBucket(ownerUserId);
+  const targetEdgeId =
+    targetAccount.kind === "character_main" && targetAccount.linkedCharacterId && !accountsBucket.accounts[targetAccount.id]
+      ? `char_ref:${targetAccount.linkedCharacterId}`
+      : targetAccount.id;
+
+  const altTargetIds = new Set<string>([targetAccount.id, targetEdgeId]);
+  if (targetAccount.kind === "character_main" && targetAccount.linkedCharacterId) {
+    altTargetIds.add(`char_ref:${targetAccount.linkedCharacterId}`);
+    altTargetIds.add(`char_${targetAccount.linkedCharacterId}_main`);
+  }
+
+  const alreadyFollowing = worldSocial.followEdges.some(
+    e => e.followerAccountId === activeAccId && altTargetIds.has(e.followeeAccountId),
+  );
+
+  const now = new Date().toISOString();
+  const nextEdges = alreadyFollowing
+    ? worldSocial.followEdges.filter(
+        e => !(e.followerAccountId === activeAccId && altTargetIds.has(e.followeeAccountId)),
+      )
+    : [
+        { followerAccountId: activeAccId, followeeAccountId: targetAccount.id, createdAt: now },
+        ...worldSocial.followEdges,
+      ];
+
+  saveXhsWorldSocialRaw(worldviewId, {
+    ...worldSocial,
+    followEdges: nextEdges,
+    updatedAt: now,
+  });
+
+  // 同步更新目标账号在世界池中的 followerCount（跨 user 主页实时可见）
+  if (accountsBucket.accounts[targetAccount.id]) {
+    const acc = accountsBucket.accounts[targetAccount.id];
+    accountsBucket.accounts[targetAccount.id] = {
+      ...acc,
+      followerCount: Math.max(0, (acc.followerCount || 0) + (alreadyFollowing ? -1 : 1)),
+      updatedAt: now,
+    };
+    saveXhsAccountsBucket(ownerUserId, accountsBucket);
+  }
+
+  // 若关注了同世界下的另一个真实 user 账号，定向写入对方私有通知桶并广播
+  if (!alreadyFollowing && isOtherUserXhsAccount(targetAccount, ownerUserId) && targetAccount.ownerUserId) {
+    const actorName = activeUser?.nickname || "小红薯用户";
+    pushNotificationToOwnerPrivateBucket(targetAccount.ownerUserId, {
+      id: makeId("xhs_notice_follow"),
+      type: "follow",
+      actorName,
+      text: `${actorName} 关注了你`,
+      unread: true,
+      createdAt: now,
+    });
+  }
+
+  return {
+    following: !alreadyFollowing,
+    social: loadXhsSocialBucket(ownerUserId),
+  };
+}
+
+/** 跨 user 评论/点赞/收藏定向通知投递（仅当笔记作者是另一真实 user 时写入对方私有桶） */
+export function notifyOtherUserAccountOwnerIfNeeded(
+  actorOwnerUserId: string,
+  targetAccountId: string | undefined,
+  notification: Omit<XiaohongshuNotification, "id" | "createdAt">,
+): void {
+  if (!targetAccountId) return;
+  const accountsBucket = loadXhsAccountsBucket(actorOwnerUserId);
+  const targetAcc = accountsBucket.accounts[targetAccountId];
+  if (!targetAcc || !isOtherUserXhsAccount(targetAcc, actorOwnerUserId) || !targetAcc.ownerUserId) return;
+  pushNotificationToOwnerPrivateBucket(targetAcc.ownerUserId, {
+    ...notification,
+    id: makeId("xhs_notice_xuser"),
+    createdAt: new Date().toISOString(),
+  });
+}
+
 // ── 独立私信系统（含未回限 1 条铁律 & 2 分钟物理撤回） ────────────────────────
 
 export function getOrCreateDmThreadV2(
@@ -2310,28 +2901,52 @@ export function getOrCreateDmThreadV2(
   ownerAccountId?: string,
 ): XhsDmThreadV2 {
   const activeOwnerAccId = ownerAccountId || getActiveXhsUserAccount(ownerUserId)?.id || `u_${ownerUserId}_main`;
-  const social = loadXhsSocialBucket(ownerUserId);
-  const existing = social.dmThreads.find(
-    t => t.peerAccountId === peerAccountId && t.ownerAccountId === activeOwnerAccId,
-  );
-  if (existing) return existing;
+  const worldviewId = resolveXhsWorldviewIdForOwner(ownerUserId);
+  const worldSocial = loadXhsWorldSocialRaw(worldviewId);
+  const existing = worldSocial.dmThreads.find(t => dmThreadMatchesPair(t, activeOwnerAccId, peerAccountId));
+  if (existing) {
+    return projectDmThreadForAccount(existing, activeOwnerAccId) ?? existing;
+  }
 
   const now = new Date().toISOString();
+  const pair = makeCanonicalDmPair(activeOwnerAccId, peerAccountId);
   const thread: XhsDmThreadV2 = {
     id: makeId("xhs_dm"),
     ownerAccountId: activeOwnerAccId,
     peerAccountId,
+    participantAccountIds: pair,
     peerHasReplied: false,
     userSentBeforeReplyCount: 0,
     messages: [],
     unreadCount: 0,
+    unreadByAccountId: { [activeOwnerAccId]: 0, [peerAccountId]: 0 },
+    allowAiAutoReply: false,
     updatedAt: now,
   };
-  saveXhsSocialBucket(ownerUserId, {
-    ...social,
-    dmThreads: [thread, ...social.dmThreads],
+  saveXhsWorldSocialRaw(worldviewId, {
+    ...worldSocial,
+    dmThreads: [thread, ...worldSocial.dmThreads],
   });
-  return thread;
+  return projectDmThreadForAccount(thread, activeOwnerAccId) ?? thread;
+}
+
+export function setDmThreadAllowAiAutoReplyV2(
+  ownerUserId: string,
+  threadId: string,
+  allow: boolean,
+): XhsDmThreadV2 | null {
+  const worldviewId = resolveXhsWorldviewIdForOwner(ownerUserId);
+  const worldSocial = loadXhsWorldSocialRaw(worldviewId);
+  const activeAccId = getActiveXhsUserAccount(ownerUserId)?.id || `u_${ownerUserId}_main`;
+  let updatedRaw: XhsDmThreadV2 | null = null;
+  const nextThreads = worldSocial.dmThreads.map((t) => {
+    if (t.id !== threadId) return t;
+    updatedRaw = { ...t, allowAiAutoReply: allow };
+    return updatedRaw;
+  });
+  if (!updatedRaw) return null;
+  saveXhsWorldSocialRaw(worldviewId, { ...worldSocial, dmThreads: nextThreads });
+  return projectDmThreadForAccount(updatedRaw, activeAccId) ?? updatedRaw;
 }
 
 export function evaluateDmSendPermission(
@@ -2378,10 +2993,18 @@ export function appendDmMessageV2(
     markUnread?: boolean;
   },
 ): { thread: XhsDmThreadV2 | null; message: XhsDmMessageV2 | null } {
-  const social = loadXhsSocialBucket(ownerUserId);
-  const idx = social.dmThreads.findIndex(t => t.id === threadId);
+  const worldviewId = resolveXhsWorldviewIdForOwner(ownerUserId);
+  const worldSocial = loadXhsWorldSocialRaw(worldviewId);
+  const accountsBucket = readXhsAccountsBucketRaw(ownerUserId, worldviewId);
+  const idx = worldSocial.dmThreads.findIndex(t => t.id === threadId);
   if (idx < 0) return { thread: null, message: null };
-  const target = social.dmThreads[idx];
+  const target = worldSocial.dmThreads[idx];
+  const participants = target.participantAccountIds ?? makeCanonicalDmPair(target.ownerAccountId, target.peerAccountId);
+  const recipientAccountId = participants[0] === input.senderAccountId ? participants[1] : participants[0];
+  const recipientAccount = accountsBucket.accounts[recipientAccountId];
+  const senderAccount = accountsBucket.accounts[input.senderAccountId];
+  const activeOwnerAccId = getActiveXhsUserAccount(ownerUserId)?.id || target.ownerAccountId;
+
   const now = new Date().toISOString();
   const msg: XhsDmMessageV2 = {
     id: makeId("xhs_dm_msg"),
@@ -2393,36 +3016,70 @@ export function appendDmMessageV2(
     read: input.isFromUser ? true : input.markUnread !== true,
   };
 
-  const nextThread: XhsDmThreadV2 = {
+  const prevUnreadMap: Record<string, number> = {
+    ...(target.unreadByAccountId ?? {}),
+  };
+  // 跨 user 发私信时，始终给接收方账号累积未读红点；AI 回复给当前用户时，按 markUnread 决定
+  const isRecipientAnotherUser = Boolean(recipientAccount && isOtherUserXhsAccount(recipientAccount, ownerUserId));
+  if (isRecipientAnotherUser) {
+    prevUnreadMap[recipientAccountId] = (prevUnreadMap[recipientAccountId] ?? 0) + 1;
+  } else if (!input.isFromUser && input.markUnread) {
+    prevUnreadMap[recipientAccountId] = (prevUnreadMap[recipientAccountId] ?? 0) + 1;
+  }
+
+  const nextRawThread: XhsDmThreadV2 = {
     ...target,
+    participantAccountIds: participants,
     peerHasReplied: target.peerHasReplied || !input.isFromUser,
     userSentBeforeReplyCount: input.isFromUser
       ? (target.peerHasReplied ? target.userSentBeforeReplyCount : target.userSentBeforeReplyCount + 1)
       : target.userSentBeforeReplyCount,
     messages: [...target.messages, msg],
-    unreadCount: !input.isFromUser && input.markUnread ? target.unreadCount + 1 : target.unreadCount,
+    unreadCount: prevUnreadMap[target.ownerAccountId] ?? target.unreadCount,
+    unreadByAccountId: prevUnreadMap,
     updatedAt: now,
   };
 
-  const nextThreads = [nextThread, ...social.dmThreads.filter(t => t.id !== threadId)];
-  saveXhsSocialBucket(ownerUserId, { ...social, dmThreads: nextThreads });
-  return { thread: nextThread, message: msg };
+  const nextThreads = [nextRawThread, ...worldSocial.dmThreads.filter(t => t.id !== threadId)];
+  saveXhsWorldSocialRaw(worldviewId, { ...worldSocial, dmThreads: nextThreads });
+
+  // 跨 user 私信：显式向接收方 ownerUserId 派发定向 user 级刷新事件，确保切回该 user 立即看到未读红点
+  if (isRecipientAnotherUser && recipientAccount?.ownerUserId) {
+    emitXhsV2Updated(recipientAccount.ownerUserId, "social", {
+      scope: "user",
+      worldviewId,
+    });
+    // 同时保留 senderAccount 引用防未使用
+    void senderAccount;
+  }
+
+  return {
+    thread: projectDmThreadForAccount(nextRawThread, activeOwnerAccId) ?? nextRawThread,
+    message: msg,
+  };
 }
 
 export function markDmThreadReadV2(ownerUserId: string, threadId: string): void {
-  const social = loadXhsSocialBucket(ownerUserId);
+  const worldviewId = resolveXhsWorldviewIdForOwner(ownerUserId);
+  const worldSocial = loadXhsWorldSocialRaw(worldviewId);
+  const activeAccId = getActiveXhsUserAccount(ownerUserId)?.id || `u_${ownerUserId}_main`;
   let changed = false;
-  const nextThreads = social.dmThreads.map((t) => {
+  const nextThreads = worldSocial.dmThreads.map((t) => {
     if (t.id !== threadId) return t;
-    if (t.unreadCount === 0 && t.messages.every(m => m.read)) return t;
+    const currUnread = t.unreadByAccountId?.[activeAccId] ?? (t.ownerAccountId === activeAccId ? t.unreadCount : 0);
+    if (currUnread === 0 && t.messages.every(m => m.read || m.senderAccountId === activeAccId)) return t;
     changed = true;
     return {
       ...t,
-      unreadCount: 0,
-      messages: t.messages.map(m => (m.read ? m : { ...m, read: true })),
+      unreadCount: t.ownerAccountId === activeAccId ? 0 : t.unreadCount,
+      unreadByAccountId: {
+        ...(t.unreadByAccountId ?? {}),
+        [activeAccId]: 0,
+      },
+      messages: t.messages.map(m => (m.senderAccountId !== activeAccId && !m.read ? { ...m, read: true } : m)),
     };
   });
-  if (changed) saveXhsSocialBucket(ownerUserId, { ...social, dmThreads: nextThreads });
+  if (changed) saveXhsWorldSocialRaw(worldviewId, { ...worldSocial, dmThreads: nextThreads });
 }
 
 export function recallDmMessageV2(
@@ -2528,7 +3185,7 @@ export function joinFanGroupV2(
   if (ownerAcc && isXhsAccountBlocked(ownerUserId, ownerAcc.id)) {
     return { ok: false, error: "已拉黑群主，无法加入该粉丝群。" };
   }
-  if (group.joinRule === "follow_required" && ownerAcc && ownerAcc.kind !== "user_main" && ownerAcc.kind !== "user_alt") {
+  if (group.joinRule === "follow_required" && ownerAcc && !isOwnXhsAccountForUser(ownerAcc, ownerUserId)) {
     if (!doesUserFollowPeerAccount(social, ownerAcc)) {
       return { ok: false, error: `需先关注群主「${ownerAcc.nickname}」才能入群。` };
     }

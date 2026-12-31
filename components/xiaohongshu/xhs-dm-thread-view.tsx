@@ -13,9 +13,11 @@ import {
   appendDmMessageV2,
   canRecallMessageWithinWindow,
   evaluateDmSendPermission,
+  isOtherUserXhsAccount,
   markDmThreadReadV2,
   recallDmMessageV2,
   resolveXhsAccountAvatar,
+  setDmThreadAllowAiAutoReplyV2,
 } from "@/lib/xiaohongshu-v2-storage";
 import type { XhsAccountProfile, XhsDmThreadV2 } from "@/lib/xiaohongshu-v2-types";
 import { XhsStickerMessageBody, XhsStickerPicker } from "./xhs-sticker-picker";
@@ -93,10 +95,20 @@ export function XhsDmThreadView({
     }
   }, [thread.messages.length]);
 
+  const isCrossUserPeer = isOtherUserXhsAccount(peerAccount, ownerUserId);
+  const allowAiAutoReply = thread.allowAiAutoReply === true;
+
   const permission = useMemo(
     () => evaluateDmSendPermission(ownerUserId, thread, peerAccount),
     [ownerUserId, thread, peerAccount],
   );
+
+  function handleToggleAllowAiReply() {
+    const next = !allowAiAutoReply;
+    setDmThreadAllowAiAutoReplyV2(ownerUserId, thread.id, next);
+    onDataChanged();
+    onNotice?.(next ? `已开启「${peerAccount.nickname}」AI 代回` : "已关闭 AI 代回（可随时切换身份亲自回复或手动触发）");
+  }
 
   function handleSend(override?: { text?: string; stickerName?: string; stickerUrl?: string }) {
     if (!permission.canSend) {
@@ -119,6 +131,10 @@ export function XhsDmThreadView({
     setPickerOpen(false);
     setSelectedMsgIdForRecall(null);
     onDataChanged();
+    // 跨用户私信：仅当用户显式开启了「允许 AI 代回」开关时才自动触发后台 AI 代回；默认关闭不抢答
+    if (isCrossUserPeer && allowAiAutoReply && !generating) {
+      void handleTriggerReply();
+    }
   }
 
   async function handleTriggerReply() {
@@ -187,6 +203,30 @@ export function XhsDmThreadView({
           {generating ? <Loader2 size={19} className="cp-spin" /> : <Sparkles size={19} />}
         </button>
       </header>
+
+      {isCrossUserPeer ? (
+        <div className="xhs-v3-cross-user-bar">
+          <span>跨用户私信 · 切到对方身份可亲自回复</span>
+          <div className="xhs-v3-cross-user-ops">
+            <button
+              type="button"
+              className={`xhs-v3-cross-user-toggle ${allowAiAutoReply ? "is-on" : ""}`}
+              onClick={handleToggleAllowAiReply}
+            >
+              {allowAiAutoReply ? "允许 AI 代回：开" : "允许 AI 代回：关"}
+            </button>
+            <button
+              type="button"
+              className="xhs-v3-cross-user-ai-btn"
+              onClick={() => void handleTriggerReply()}
+              disabled={generating || permission.reason === "blocked"}
+            >
+              {generating ? <Loader2 size={12} className="cp-spin" /> : <Sparkles size={12} />}
+              让 TA（AI）回复
+            </button>
+          </div>
+        </div>
+      ) : null}
 
       <div ref={listRef} className="cp-xhs-thread-messages xhs-v3-dm-messages">
         <div className="cp-xhs-chat-stack">

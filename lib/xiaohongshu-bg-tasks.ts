@@ -68,8 +68,10 @@ import {
 } from "./xiaohongshu-v2-engine";
 import {
   emitXhsV2Updated,
+  isCharacterInOwnerXhsWorld,
   loadXhsCoreBucket,
   resolveCurrentXhsOwnerUserId,
+  resolveXhsWorldviewIdForOwner,
 } from "./xiaohongshu-v2-storage";
 import type {
   XhsAccountProfile,
@@ -132,6 +134,7 @@ export type XhsBgStoreSnapshot = {
 export type XhsBgFrozenContext = {
   readonly ownerUserId: string;
   readonly activeUserAccountId: string | null;
+  readonly worldviewId: string;
 };
 
 // ── 模块级持久化运行态（脱离 React 生命周期） ────────────────────────────────
@@ -365,16 +368,18 @@ export function runXhsBgTask<T>(options: RunXhsBgTaskOptions<T>): Promise<T> {
 
   pruneStaleFinishedTasks();
 
-  // 启动瞬间冻结身份上下文，后续落盘严禁回查当前活跃用户
+  // 启动瞬间冻结身份与世界上下文，后续落盘严禁回查当前活跃用户
   const frozenOwnerUserId = options.ownerUserId || resolveCurrentXhsOwnerUserId();
   const frozenActiveUserAccountId =
     options.activeUserAccountId !== undefined
       ? options.activeUserAccountId
       : loadXhsCoreBucket(frozenOwnerUserId).activeUserAccountId;
+  const frozenWorldviewId = resolveXhsWorldviewIdForOwner(frozenOwnerUserId);
 
   const ctx: XhsBgFrozenContext = {
     ownerUserId: frozenOwnerUserId,
     activeUserAccountId: frozenActiveUserAccountId,
+    worldviewId: frozenWorldviewId,
   };
 
   const startedAt = Date.now();
@@ -419,8 +424,8 @@ export function runXhsBgTask<T>(options: RunXhsBgTaskOptions<T>): Promise<T> {
         });
       }
       emitStoreChange();
-      // 兜底广播刷新，确保仍在打开的小红书页面/重新进入时同步最新数据
-      emitXhsV2Updated(frozenOwnerUserId);
+      // 兜底广播刷新，确保同世界下仍在打开的小红书页面/重新进入时同步最新数据
+      emitXhsV2Updated(frozenOwnerUserId, undefined, { scope: "world", worldviewId: frozenWorldviewId });
       return result;
     } catch (err) {
       const finishedAt = Date.now();
@@ -700,7 +705,9 @@ export function startXhsFeedRefreshTask(params: {
       );
 
       let characterSuccessCount = 0;
-      const participantIds = activeSettings.participantCharacterIds;
+      const participantIds = activeSettings.participantCharacterIds.filter(
+        characterId => isCharacterInOwnerXhsWorld(ctx.ownerUserId, characterId),
+      );
       if (participantIds.length > 0) {
         updateXhsBgTaskLabel(taskKey, "生成角色动态");
         const allChars = loadCharacters();
@@ -841,6 +848,7 @@ export function startXhsPostReactionTask(params: {
         updateXhsBgTaskLabel(taskKey, "等待角色互动");
       }
       for (const characterId of activeSettings.participantCharacterIds) {
+        if (!isCharacterInOwnerXhsWorld(ctx.ownerUserId, characterId)) continue;
         if (Math.random() * 100 > activeSettings.sendToCharacterProbability) continue;
         const character = allChars.find(item => item.id === characterId);
         if (!character) continue;

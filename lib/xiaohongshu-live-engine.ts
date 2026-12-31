@@ -38,6 +38,7 @@ import {
   findMatchingCharacterForXhsActor,
   getCharacterXhsRosterEntry,
   getLiveRoomByIdV2,
+  isCharacterInOwnerXhsWorld,
   isXhsAccountHiddenMask,
   loadXhsAccountsBucket,
   loadXhsCoreBucket,
@@ -165,7 +166,7 @@ function resolveCharacterLiveIdentity(
     nickname: acc.nickname,
     avatar: acc.avatar,
     wealthLevel: acc.wealthLevel || 12,
-    isHiddenMask: isXhsAccountHiddenMask(acc),
+    isHiddenMask: isXhsAccountHiddenMask(acc, ownerUserId),
   });
 
   if (preferMask && roster.hiddenAccounts.length > 0) {
@@ -294,8 +295,9 @@ export async function generateLivePlazaRoomsWithAI(
   const reservedNames = collectAllXhsAccountDisplayNames(ownerUserId);
   const reservedSet = new Set(reservedNames.map(n => n.toLowerCase()));
 
-  // 挑选最多 2 位已公开小红书大号的角色作为可能在线开播的主播（绝不把纯隐藏马甲角色当公开主播剧透）
+  // 挑选最多 2 位「参与当前世界 + 已公开小红书大号」的角色作为可能在线开播的主播（绝不把未参与世界或纯隐藏马甲角色当公开主播剧透）
   const publicCharCandidates = allChars
+    .filter(c => isCharacterInOwnerXhsWorld(ownerUserId, c.id))
     .map(c => ({ char: c, roster: getCharacterXhsRosterEntry(ownerUserId, c.id, accountsBucket) }))
     .filter(item => Boolean(item.roster.publicAccount))
     .slice(0, 2);
@@ -749,10 +751,10 @@ export async function generateLiveDanmakuBatchWithAI(params: {
     }
   }
 
-  // ── 角色空降直播间（100% 走 assembleXhsCharacterTaskPayload + 真实账户扣款） ──
+  // ── 角色空降直播间（100% 走 assembleXhsCharacterTaskPayload + 真实账户扣款 + 严格世界角色白名单） ──
   if (params.allowCharacterDropIn && params.room.mode === "user_host") {
     const participantIds = core.settings.participantCharacterIds;
-    const allChars = loadCharacters();
+    const allChars = loadCharacters().filter(c => isCharacterInOwnerXhsWorld(ownerUserId, c.id));
     const pool = participantIds.length > 0
       ? allChars.filter(c => participantIds.includes(c.id))
       : allChars.slice(0, 3);
