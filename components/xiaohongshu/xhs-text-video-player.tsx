@@ -11,6 +11,7 @@ import {
   Heart,
   Loader2,
   MessageCircle,
+  MoreHorizontal,
   Pause,
   Play,
   Plus,
@@ -38,9 +39,12 @@ type XhsTextVideoPlayerProps = {
   onSwitchVideo: (direction: "previous" | "next") => void;
   onToggleLike: () => void;
   onToggleSave: () => void;
+  /** 仅博主本人为 true：控制右上角 ⋯ 管理/删除入口，防止非作者误删他人视频 */
+  canManage?: boolean;
   onToggleFollow: () => void;
   onShare: () => void;
   onDelete: () => void;
+  onOpenManage?: () => void;
   onOpenAuthor: () => void;
   onClickTag: (tag: string) => void;
 };
@@ -74,11 +78,13 @@ export function XhsTextVideoPlayer({
   onSetCommentsOpen,
   onBack,
   onSwitchVideo,
+  canManage = false,
   onToggleLike,
   onToggleSave,
   onToggleFollow,
   onShare,
   onDelete,
+  onOpenManage,
   onOpenAuthor,
   onClickTag,
 }: XhsTextVideoPlayerProps) {
@@ -197,9 +203,19 @@ export function XhsTextVideoPlayer({
             />
           ))}
         </div>
-        <button type="button" className="xhs-tvp-icon-btn" onClick={onDelete} aria-label="删除视频">
-          <Trash2 size={17} strokeWidth={2} />
-        </button>
+        {canManage ? (
+          <button
+            type="button"
+            className="xhs-tvp-icon-btn"
+            onClick={onOpenManage ?? onDelete}
+            aria-label={onOpenManage ? "管理笔记权限与删除" : "删除视频"}
+            title={onOpenManage ? "权限设置与删除" : "删除视频"}
+          >
+            {onOpenManage ? <MoreHorizontal size={19} strokeWidth={2.2} /> : <Trash2 size={17} strokeWidth={2} />}
+          </button>
+        ) : (
+          <span style={{ width: 34, height: 34, flexShrink: 0 }} aria-hidden="true" />
+        )}
       </header>
 
       {/* 中心 9:16 画面与分镜点击区（单击暂停/播放） */}

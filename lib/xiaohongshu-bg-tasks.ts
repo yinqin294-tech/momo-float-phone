@@ -71,6 +71,8 @@ import {
   type XhsDmReplyResult,
 } from "./xiaohongshu-v2-engine";
 import {
+  canAccountCommentNote,
+  canAccountViewNote,
   emitXhsV2Updated,
   isCharacterInOwnerXhsWorld,
   loadXhsCoreBucket,
@@ -737,11 +739,14 @@ export function startXhsFeedRefreshTask(params: {
         let firstError: unknown = null;
         for (const character of participants) {
           const snapshotBeforeChar = loadXiaohongshuState(ctx.ownerUserId);
+          const visibleForChar = snapshotBeforeChar.notes
+            .filter(n => canAccountViewNote(ctx.worldviewId, n, { characterId: character.id }))
+            .slice(0, 30);
           let activity: ParsedXiaohongshuCharacterActivity | null = null;
           try {
             activity = await generateXiaohongshuCharacterActivity(
               character.id,
-              snapshotBeforeChar.notes.slice(0, 30),
+              visibleForChar,
               activeSettings,
             );
           } catch (err) {
@@ -752,10 +757,11 @@ export function startXhsFeedRefreshTask(params: {
           if (!activity) continue;
           characterSuccessCount += 1;
 
-          // 再次重读最新桶增量应用该角色动态
+          // 再次重读最新桶增量应用该角色动态（评论前再过一次评论权限硬拦截）
           const fresh = loadXiaohongshuState(ctx.ownerUserId);
           const collectedNotifications: XiaohongshuState["notifications"] = [];
           const updatedNotes = fresh.notes.map((note) => {
+            if (!canAccountCommentNote(ctx.worldviewId, note, { characterId: character.id })) return note;
             const related = activity.comments.filter(comment => comment.noteId === note.id);
             if (related.length === 0) return note;
             let nextNote = note;
@@ -842,25 +848,30 @@ export function startXhsPostReactionTask(params: {
       const initial = loadXiaohongshuState(ctx.ownerUserId);
       const activeSettings = params.settings ?? initial.settings;
 
-      // 1. NPC 评论与点赞/关注反应
-      const npcReaction = await generateXiaohongshuNpcReactionForUserPost(params.note, activeSettings);
-      const freshAfterNpc = loadXiaohongshuState(ctx.ownerUserId);
-      const targetNoteForNpc = freshAfterNpc.notes.find(n => n.id === params.note.id);
+      // 1. NPC 评论与点赞/关注反应（仅当笔记对匿名路人可见且评论区允许路人评论时触发，严防私密/受限帖穿帮）
       let npcComments = 0;
-      if (targetNoteForNpc) {
-        const npcApplied = applyNpcReaction(targetNoteForNpc, npcReaction);
-        npcComments = Math.max(0, npcApplied.note.comments.length - targetNoteForNpc.comments.length);
-        const npcFollowerAccounts = npcReaction.followerNames.map(makeNpcAccount);
-        let nextAfterNpc: XiaohongshuState = {
-          ...freshAfterNpc,
-          notes: freshAfterNpc.notes.map(n => (n.id === targetNoteForNpc.id ? npcApplied.note : n)),
-          notifications: [...npcApplied.notifications, ...freshAfterNpc.notifications],
-        };
-        nextAfterNpc = addFollowersToState(nextAfterNpc, npcFollowerAccounts, targetNoteForNpc).next;
-        saveXiaohongshuState(nextAfterNpc, ctx.ownerUserId);
+      const npcCanInteract =
+        canAccountViewNote(ctx.worldviewId, params.note, { isNpc: true })
+        && canAccountCommentNote(ctx.worldviewId, params.note, { isNpc: true });
+      if (npcCanInteract) {
+        const npcReaction = await generateXiaohongshuNpcReactionForUserPost(params.note, activeSettings);
+        const freshAfterNpc = loadXiaohongshuState(ctx.ownerUserId);
+        const targetNoteForNpc = freshAfterNpc.notes.find(n => n.id === params.note.id);
+        if (targetNoteForNpc && canAccountCommentNote(ctx.worldviewId, targetNoteForNpc, { isNpc: true })) {
+          const npcApplied = applyNpcReaction(targetNoteForNpc, npcReaction);
+          npcComments = Math.max(0, npcApplied.note.comments.length - targetNoteForNpc.comments.length);
+          const npcFollowerAccounts = npcReaction.followerNames.map(makeNpcAccount);
+          let nextAfterNpc: XiaohongshuState = {
+            ...freshAfterNpc,
+            notes: freshAfterNpc.notes.map(n => (n.id === targetNoteForNpc.id ? npcApplied.note : n)),
+            notifications: [...npcApplied.notifications, ...freshAfterNpc.notifications],
+          };
+          nextAfterNpc = addFollowersToState(nextAfterNpc, npcFollowerAccounts, targetNoteForNpc).next;
+          saveXiaohongshuState(nextAfterNpc, ctx.ownerUserId);
+        }
       }
 
-      // 2. 参与角色评论反应
+      // 2. 参与角色评论反应（逐个校验可见性与评论权限硬拦截）
       let charReplies = 0;
       const allChars = loadCharacters();
       if (activeSettings.participantCharacterIds.length > 0) {
@@ -875,6 +886,12 @@ export function startXhsPostReactionTask(params: {
         const beforeCharState = loadXiaohongshuState(ctx.ownerUserId);
         const latestNote = beforeCharState.notes.find(n => n.id === params.note.id);
         if (!latestNote) break;
+        if (
+          !canAccountViewNote(ctx.worldviewId, latestNote, { characterId })
+          || !canAccountCommentNote(ctx.worldviewId, latestNote, { characterId })
+        ) {
+          continue;
+        }
 
         const reaction = await generateXiaohongshuCharacterReactionToUserPost(
           characterId,
@@ -964,12 +981,22 @@ export function startXhsCommentReplyTask(params: {
       const allChars = loadCharacters();
       let repliedCount = 0;
 
-      // A. @指定角色
+      // A. @指定角色（必须先校验对方可见性与评论权限）
       if (params.mentionCharacterId) {
         const mentionCharacter = allChars.find(c => c.id === params.mentionCharacterId);
         const latestNote = initial.notes.find(n => n.id === params.noteId);
         if (!mentionCharacter || !latestNote) {
           return { noteId: params.noteId, repliedCount: 0 };
+        }
+        if (
+          !canAccountViewNote(ctx.worldviewId, latestNote, { characterId: mentionCharacter.id })
+          || !canAccountCommentNote(ctx.worldviewId, latestNote, { characterId: mentionCharacter.id })
+        ) {
+          return {
+            noteId: params.noteId,
+            repliedCount: 0,
+            noConfigHint: `受当前笔记权限或黑名单限制，${mentionCharacter.name} 无法查看或回复此评论`,
+          };
         }
         const reaction = await generateXiaohongshuCharacterMentionReply(
           mentionCharacter.id,
@@ -1023,7 +1050,11 @@ export function startXhsCommentReplyTask(params: {
             ? noteBefore.authorId
             : "";
       const character = roleCharacterId ? allChars.find(item => item.id === roleCharacterId) : undefined;
-      if (character) {
+      if (
+        character
+        && canAccountViewNote(ctx.worldviewId, noteBefore, { characterId: character.id })
+        && canAccountCommentNote(ctx.worldviewId, noteBefore, { characterId: character.id })
+      ) {
         try {
           const reaction = await generateXiaohongshuCharacterReplyToUserComment(
             character.id,
@@ -1065,10 +1096,16 @@ export function startXhsCommentReplyTask(params: {
         }
       }
 
-      // C. 路人 NPC 回复
+      // C. 路人 NPC 回复（先校验匿名 NPC 可见与可评权限）
       const beforeNpcState = loadXiaohongshuState(ctx.ownerUserId);
       const noteForNpc = beforeNpcState.notes.find(n => n.id === params.noteId);
-      if (!noteForNpc) return { noteId: params.noteId, repliedCount };
+      if (
+        !noteForNpc
+        || !canAccountViewNote(ctx.worldviewId, noteForNpc, { isNpc: true })
+        || !canAccountCommentNote(ctx.worldviewId, noteForNpc, { isNpc: true })
+      ) {
+        return { noteId: params.noteId, repliedCount };
+      }
 
       const npcReply = await generateXiaohongshuNpcReplyToUserComment(
         noteForNpc,
@@ -1119,6 +1156,12 @@ export function startXhsMoreCommentsTask(params: {
       const activeSettings = params.settings ?? initial.settings;
       const sourceNote = initial.notes.find(n => n.id === params.noteId);
       if (!sourceNote) throw new Error("找不到该篇笔记。");
+      if (
+        !canAccountViewNote(ctx.worldviewId, sourceNote, { isNpc: true })
+        || !canAccountCommentNote(ctx.worldviewId, sourceNote, { isNpc: true })
+      ) {
+        throw new Error("当前笔记未开放陌生人评论，无法加载更多路人评论。");
+      }
 
       const reaction = await generateXiaohongshuNpcMoreComments(sourceNote, activeSettings);
       const addedCount = reaction.comments.filter(comment => comment.text).length;
@@ -1488,9 +1531,11 @@ export function startXhsCharacterPostTask(params: {
       if (!character) return { posted: false, commentCount: 0 };
 
       const snapshot = loadXiaohongshuState(ctx.ownerUserId);
-      const visibleNotes = params.canCharacterSeeNote
-        ? snapshot.notes.filter(n => params.canCharacterSeeNote!(n, character.id))
-        : snapshot.notes;
+      const visibleNotes = snapshot.notes.filter(
+        n =>
+          canAccountViewNote(ctx.worldviewId, n, { characterId: character.id })
+          && (!params.canCharacterSeeNote || params.canCharacterSeeNote(n, character.id)),
+      );
 
       const activity = await generateXiaohongshuCharacterActivity(
         character.id,
@@ -1562,6 +1607,9 @@ export function startXhsCharacterBrowseTask(params: {
       const recentCandidates = snapshot.notes
         .slice(0, 20)
         .filter((note) => {
+          if (!canAccountViewNote(ctx.worldviewId, note, { characterId: character.id })) {
+            return false;
+          }
           if (params.canCharacterSeeNote && !params.canCharacterSeeNote(note, character.id)) {
             return false;
           }
@@ -1585,8 +1633,10 @@ export function startXhsCharacterBrowseTask(params: {
       let commentedCount = 0;
       const targetNote = seenNotes[0];
 
-      // 判断是否达到评论概率与评论权限
-      const canComment = !params.canCharacterCommentNote || params.canCharacterCommentNote(targetNote, character.id);
+      // 判断是否达到评论概率与评论权限（硬拦截）
+      const canComment =
+        canAccountCommentNote(ctx.worldviewId, targetNote, { characterId: character.id })
+        && (!params.canCharacterCommentNote || params.canCharacterCommentNote(targetNote, character.id));
       const willComment = canComment && Math.random() * 100 < params.commentProb;
       const willLike = Math.random() * 100 < params.likeProb;
 
@@ -1712,7 +1762,12 @@ export function startXhsCharacterBrowseTask(params: {
         const freshNpc = loadXiaohongshuState(ctx.ownerUserId);
         const liveNoteNpc = freshNpc.notes.find(n => n.id === targetNote.id);
         const latestComment = liveNoteNpc?.comments[liveNoteNpc.comments.length - 1];
-        if (liveNoteNpc && latestComment) {
+        if (
+          liveNoteNpc
+          && latestComment
+          && canAccountViewNote(ctx.worldviewId, liveNoteNpc, { isNpc: true })
+          && canAccountCommentNote(ctx.worldviewId, liveNoteNpc, { isNpc: true })
+        ) {
           try {
             const npcReply = await generateXiaohongshuNpcReplyToUserComment(
               liveNoteNpc,

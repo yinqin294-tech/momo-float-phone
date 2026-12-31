@@ -22,12 +22,12 @@ import {
   blockXhsAccount,
   canAccountHaveFanGroup,
   createFanGroupV2,
+  findActiveOwnedFanGroupV2,
   getCharacterLiveOverrideInWorld,
   inferCharacterLiveWillingnessFallback,
   isXhsAccountBlocked,
   isXhsAccountHiddenMask,
   listNotesByAccountId,
-  loadXhsSocialBucket,
   markXhsAccountMaskExposed,
   resolveXhsAccountAvatar,
   resolveXhsWorldviewIdForOwner,
@@ -88,10 +88,10 @@ export function XhsAccountProfileSheet({
   const [activeTab, setActiveTab] = useState<ProfileSubTab>("notes");
   const hiddenMask = isXhsAccountHiddenMask(account, ownerUserId);
   const isBlocked = isXhsAccountBlocked(ownerUserId, account.id);
-  const ownedFanGroup = useMemo(() => {
-    const social = loadXhsSocialBucket(ownerUserId);
-    return social.fanGroups.find(g => g.ownerAccountId === account.id) ?? null;
-  }, [ownerUserId, account.id]);
+  const ownedFanGroup = useMemo(
+    () => findActiveOwnedFanGroupV2(ownerUserId, account.id),
+    [ownerUserId, account.id],
+  );
   const linkedCharacter = useMemo(
     () => (account.linkedCharacterId ? characters.find(c => c.id === account.linkedCharacterId) ?? null : null),
     [account.linkedCharacterId, characters],

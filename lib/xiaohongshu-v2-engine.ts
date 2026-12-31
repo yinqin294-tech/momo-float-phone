@@ -1953,7 +1953,8 @@ export async function generateXhsFanGroupRepliesV2(params: {
   const accounts = loadXhsAccountsBucket(ownerUserId);
   const core = loadXhsCoreBucket(ownerUserId);
   const group = social.fanGroups.find(g => g.id === params.groupId);
-  if (!group) throw new ChatEngineError("粉丝群不存在。");
+  if (!group || group.dissolved) throw new ChatEngineError("该粉丝群不存在或已解散。");
+  if (!group.joined) throw new ChatEngineError("你已退出该粉丝群，无法接收新消息。");
 
   const ownerAcc = accounts.accounts[group.ownerAccountId];
   const activeUser = getActiveXhsUserAccount(ownerUserId);

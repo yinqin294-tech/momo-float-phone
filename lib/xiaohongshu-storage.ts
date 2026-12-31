@@ -380,6 +380,8 @@ export function loadXiaohongshuState(ownerUserId?: string): XiaohongshuState {
           ...(note.authorXhsId ? { authorXhsId: note.authorXhsId } : {}),
           ...(note.hiddenCharacterId ? { hiddenCharacterId: note.hiddenCharacterId } : {}),
           ...(note.videoScript ? { videoScript: note.videoScript } : {}),
+          ...(note.visibility ? { visibility: note.visibility } : {}),
+          ...(note.commentPermission ? { commentPermission: note.commentPermission } : {}),
         };
       })
       .filter((note): note is XiaohongshuNote => Boolean(note));
@@ -470,7 +472,14 @@ export function saveXiaohongshuState(state: XiaohongshuState, ownerUserId?: stri
   return next;
 }
 
-export function createUserXiaohongshuNote(input: XiaohongshuUserPostInput, profile: XiaohongshuUserProfile): XiaohongshuNote {
+export function createUserXiaohongshuNote(
+  input: XiaohongshuUserPostInput,
+  profile: XiaohongshuUserProfile,
+  options?: {
+    visibility?: import("./xiaohongshu-v2-types").XhsNoteVisibility;
+    commentPermission?: import("./xiaohongshu-v2-types").XhsNoteCommentPermission;
+  },
+): import("./xiaohongshu-v2-types").XhsNoteV2 {
   const now = new Date().toISOString();
   const activeAccount = typeof window !== "undefined" ? getActiveXhsUserAccount() : null;
   const imageAssetIds = (input.images && input.images.length > 0)
@@ -502,6 +511,8 @@ export function createUserXiaohongshuNote(input: XiaohongshuUserPostInput, profi
     imageDescription: cleanMultiline(primaryImage?.description, 500) || undefined,
     imageWidth: optionalPositiveNumber(primaryImage?.width),
     imageHeight: optionalPositiveNumber(primaryImage?.height),
+    ...(options?.visibility ? { visibility: options.visibility } : {}),
+    ...(options?.commentPermission ? { commentPermission: options.commentPermission } : {}),
     createdAt: now,
     updatedAt: now,
   };

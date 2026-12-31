@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { BarChart3, ChevronLeft, Crown, ListOrdered, Loader2, Lock, LogOut, Plus, PlusCircle, RotateCcw, Send, Smile, Sparkles, Users } from "lucide-react";
+import { BarChart3, ChevronLeft, Crown, ListOrdered, Loader2, Lock, LogOut, Plus, PlusCircle, RotateCcw, Send, Smile, Sparkles, Trash2, Users } from "lucide-react";
 import type { Character } from "@/lib/character-types";
 import {
   createGroupChain,
@@ -29,6 +29,8 @@ import {
   canRecallMessageWithinWindow,
   canUserCreateFanGroup,
   createFanGroupV2,
+  dissolveFanGroupV2,
+  isOwnXhsAccountForUser,
   joinFanGroupV2,
   leaveFanGroupV2,
   recallFanGroupMessageV2,
@@ -89,6 +91,7 @@ export function XhsFanGroupSheet({
   const [plusOpen, setPlusOpen] = useState(false);
   const [activityModal, setActivityModal] = useState<"chain" | "poll" | null>(null);
   const [selectedMsgIdForRecall, setSelectedMsgIdForRecall] = useState<string | null>(null);
+  const [pendingGroupAction, setPendingGroupAction] = useState<"leave" | "dissolve" | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
   const mountedRef = useRef(true);
 
@@ -103,6 +106,12 @@ export function XhsFanGroupSheet({
     () => (activeGroupId ? socialBucket.fanGroups.find(g => g.id === activeGroupId) ?? null : null),
     [activeGroupId, socialBucket.fanGroups],
   );
+  const isActiveGroupOwner = useMemo(() => {
+    if (!activeGroup) return false;
+    if (activeGroup.ownerAccountId === activeUserAccount.id) return true;
+    const ownerAcc = accountsBucket.accounts[activeGroup.ownerAccountId];
+    return Boolean(ownerAcc && isOwnXhsAccountForUser(ownerAcc, ownerUserId));
+  }, [activeGroup, activeUserAccount.id, accountsBucket.accounts, ownerUserId]);
   const fanGroupTask = useXhsBgTask(activeGroup ? xhsBgFanGroupKey(ownerUserId, activeGroup.id) : null);
   const generating = fanGroupTask?.status === "running";
 
@@ -261,17 +270,23 @@ export function XhsFanGroupSheet({
           ) : null}
           <strong>{activeGroup ? `${activeGroup.name} (${activeGroup.memberAccountIds.length})` : "小红书粉丝群"}</strong>
           <div className="xhs-v2-sheet-head-actions">
-            {activeGroup && activeGroup.joined ? (
+            {activeGroup && isActiveGroupOwner ? (
+              <button
+                type="button"
+                className="xhs-v2-mini-icon-btn is-danger"
+                onClick={() => setPendingGroupAction("dissolve")}
+                title="解散群聊"
+                aria-label="解散群聊"
+              >
+                <Trash2 size={14} />
+              </button>
+            ) : activeGroup && activeGroup.joined ? (
               <button
                 type="button"
                 className="xhs-v2-mini-icon-btn"
-                onClick={() => {
-                  leaveFanGroupV2(ownerUserId, activeGroup.id);
-                  onDataChanged();
-                  onNotice?.(`已退出「${activeGroup.name}」`);
-                }}
-                title="退出粉丝群"
-                aria-label="退出粉丝群"
+                onClick={() => setPendingGroupAction("leave")}
+                title="退出群聊"
+                aria-label="退出群聊"
               >
                 <LogOut size={14} />
               </button>
@@ -709,6 +724,68 @@ export function XhsFanGroupSheet({
           }}
           onClose={() => setActivityModal(null)}
         />
+      ) : null}
+
+      {pendingGroupAction && activeGroup ? (
+        <div className="xhs-modal-backdrop" onClick={() => setPendingGroupAction(null)}>
+          <section
+            className="xhs-confirm-sheet"
+            onClick={e => e.stopPropagation()}
+            role="dialog"
+            aria-modal="true"
+            aria-label={pendingGroupAction === "dissolve" ? "确认解散群聊" : "确认退出群聊"}
+          >
+            <header>
+              <strong>{pendingGroupAction === "dissolve" ? "解散这个粉丝群？" : "退出这个粉丝群？"}</strong>
+              <button
+                type="button"
+                className="xhs-sheet-close-btn"
+                onClick={() => setPendingGroupAction(null)}
+                aria-label="关闭"
+              >
+                ×
+              </button>
+            </header>
+            <p>
+              {pendingGroupAction === "dissolve"
+                ? `解散「${activeGroup.name}」后，该群将从全站群列表移除并停止接收任何新消息，此操作不可恢复。`
+                : `退出「${activeGroup.name}」后，将从你的粉丝群列表移除并停止接收该群新消息推送（后续仍可从群主主页重新加入）。`}
+            </p>
+            <div className="xhs-confirm-actions">
+              <button type="button" onClick={() => setPendingGroupAction(null)}>取消</button>
+              <button
+                type="button"
+                className="xhs-confirm-delete-btn"
+                onClick={() => {
+                  const groupName = activeGroup.name;
+                  if (pendingGroupAction === "dissolve") {
+                    const res = dissolveFanGroupV2(ownerUserId, activeGroup.id);
+                    setPendingGroupAction(null);
+                    if (!res.ok) {
+                      onNotice?.(res.error || "解散失败");
+                      return;
+                    }
+                    setActiveGroupId(null);
+                    onDataChanged();
+                    onNotice?.(`已解散粉丝群「${groupName}」`);
+                  } else {
+                    const res = leaveFanGroupV2(ownerUserId, activeGroup.id);
+                    setPendingGroupAction(null);
+                    if (!res.ok) {
+                      onNotice?.(res.error || "退群失败");
+                      return;
+                    }
+                    setActiveGroupId(null);
+                    onDataChanged();
+                    onNotice?.(`已退出「${groupName}」`);
+                  }
+                }}
+              >
+                {pendingGroupAction === "dissolve" ? "确认解散" : "确认退出"}
+              </button>
+            </div>
+          </section>
+        </div>
       ) : null}
     </div>
   );

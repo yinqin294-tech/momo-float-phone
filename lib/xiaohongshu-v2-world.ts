@@ -690,6 +690,7 @@ export function createDefaultUserPrivateBucket(ownerUserId: string): XhsUserPriv
     searchHistory: [],
     blockedAccountIds: [],
     blockedAtById: {},
+    leftFanGroupIds: [],
     livePreferences: { ...DEFAULT_XHS_LIVE_PREFERENCES },
     updatedAt: new Date().toISOString(),
   };
@@ -730,6 +731,9 @@ export function loadXhsUserPrivateBucket(ownerUserId: string): XhsUserPrivateBuc
         parsed.blockedAtById && typeof parsed.blockedAtById === "object"
           ? (parsed.blockedAtById as Record<string, string>)
           : {},
+      leftFanGroupIds: Array.isArray(parsed.leftFanGroupIds)
+        ? Array.from(new Set(parsed.leftFanGroupIds.map(String).filter(Boolean)))
+        : [],
       livePreferences: parsed.livePreferences
         ? { ...DEFAULT_XHS_LIVE_PREFERENCES, ...parsed.livePreferences }
         : { ...DEFAULT_XHS_LIVE_PREFERENCES },
@@ -835,14 +839,21 @@ export function dmThreadMatchesPair(thread: XhsDmThreadV2, accA: string, accB: s
   );
 }
 
-/** 将共享私聊会话按当前 viewerAccountId 视角投影为标准 XhsDmThreadV2（peerAccountId 始终指向对方） */
+/** 将共享私聊会话按当前 viewerAccountId 视角投影为标准 XhsDmThreadV2（peerAccountId 始终指向对方；严格应用单侧删除墓碑） */
 export function projectDmThreadForAccount(
   thread: XhsDmThreadV2,
   viewerAccountId: string,
 ): XhsDmThreadV2 | null {
   const participants = thread.participantAccountIds ?? [thread.ownerAccountId, thread.peerAccountId];
   if (!participants.includes(viewerAccountId)) return null;
+  if (thread.deletedForAccountIds?.includes(viewerAccountId)) return null;
   const peerAccountId = participants[0] === viewerAccountId ? participants[1] : participants[0];
+  const clearedBefore = thread.clearedBeforeByAccountId?.[viewerAccountId];
+  const visibleMessages = thread.messages.filter((m) => {
+    if (m.deletedForAccountIds?.includes(viewerAccountId)) return false;
+    if (clearedBefore && m.createdAt <= clearedBefore) return false;
+    return true;
+  });
   const unreadCount =
     thread.unreadByAccountId && typeof thread.unreadByAccountId[viewerAccountId] === "number"
       ? thread.unreadByAccountId[viewerAccountId]
@@ -851,12 +862,13 @@ export function projectDmThreadForAccount(
         : 0;
   const peerHasReplied =
     thread.peerHasReplied
-    || thread.messages.some(m => !m.recalled && m.senderAccountId === peerAccountId);
+    || visibleMessages.some(m => !m.recalled && m.senderAccountId === peerAccountId);
   return {
     ...thread,
     ownerAccountId: viewerAccountId,
     peerAccountId,
     participantAccountIds: makeCanonicalDmPair(viewerAccountId, peerAccountId),
+    messages: visibleMessages,
     peerHasReplied,
     unreadCount,
   };

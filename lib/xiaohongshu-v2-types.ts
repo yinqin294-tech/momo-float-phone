@@ -190,12 +190,38 @@ export type XhsTextVideoScript = {
   scenes: XhsTextVideoScene[];
 };
 
+export type XhsNoteVisibilityMode =
+  | "public"
+  | "followers"
+  | "following"
+  | "mutual"
+  | "allow_list"
+  | "deny_list"
+  | "private";
+
+export type XhsNoteVisibility = {
+  mode: XhsNoteVisibilityMode;
+  /** 仅 allow_list / deny_list 使用：目标账号 ID 列表（兼容角色 ID） */
+  accountIds?: string[];
+};
+
+export type XhsNoteCommentPermission =
+  | "everyone"
+  | "followers"
+  | "following"
+  | "mutual"
+  | "closed";
+
 export type XhsNoteV2 = XiaohongshuNote & {
   authorAccountId?: string;
   authorXhsId?: string;
   /** 仅用于隐藏马甲发帖后的内部事件归属，前端常规视图严禁透底 */
   hiddenCharacterId?: string;
   videoScript?: XhsTextVideoScript;
+  /** 批次 4B：帖子精细可见性（缺省视为公开 public） */
+  visibility?: XhsNoteVisibility;
+  /** 批次 4B：帖子评论区权限（缺省视为所有人可评 everyone） */
+  commentPermission?: XhsNoteCommentPermission;
 };
 
 export type XhsHotTrend = {
@@ -222,6 +248,8 @@ export type XhsDmMessageV2 = {
   recalled?: boolean;
   recalledAt?: string;
   recalledBy?: "user" | "peer";
+  /** 批次 4A：单侧视角删除墓碑（跨 user 共享会话中仅对这些 accountId 隐藏，不影响对方历史） */
+  deletedForAccountIds?: string[];
   createdAt: string;
   read: boolean;
 };
@@ -240,6 +268,10 @@ export type XhsDmThreadV2 = {
   unreadByAccountId?: Record<string, number>;
   /** 跨 user 私信是否允许 AI 代回（默认 false，按会话持久化） */
   allowAiAutoReply?: boolean;
+  /** 批次 4A：单侧删除会话墓碑（跨 user 不影响对方侧会话与历史） */
+  deletedForAccountIds?: string[];
+  /** 批次 4A：单侧清空时间线（该账号仅显示 createdAt 晚于此 ISO 时间的新消息） */
+  clearedBeforeByAccountId?: Record<string, string>;
   updatedAt: string;
 };
 
@@ -271,6 +303,9 @@ export type XhsFanGroupV2 = {
   memberAccountIds: string[];
   messages: XhsFanGroupMessageV2[];
   joined: boolean;
+  /** 批次 4A：群主解散标记（解散后从全站群列表隐藏并停止推送） */
+  dissolved?: boolean;
+  dissolvedAt?: string;
   updatedAt: string;
 };
 
@@ -637,6 +672,8 @@ export type XhsUserPrivateBucket = {
   searchHistory?: string[];
   blockedAccountIds?: string[];
   blockedAtById?: Record<string, string>;
+  /** 批次 4A：用户主动退出的粉丝群 ID（从该用户群列表移除并停止新消息推送） */
+  leftFanGroupIds?: string[];
   livePreferences?: XhsLivePreferences;
   updatedAt: string;
 };

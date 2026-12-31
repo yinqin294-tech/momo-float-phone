@@ -200,11 +200,12 @@ export function XhsInteractionSettingsPage({
   }
 
   return (
-    <PageShell
-      title="小红书互动设置"
-      onBack={onBack}
-      className="absolute inset-0 z-[120] xhs-interaction-settings-shell"
-    >
+    <div className="xhs-interaction-settings-overlay" role="dialog" aria-modal="true" aria-label="小红书互动设置">
+      <PageShell
+        title="小红书互动设置"
+        onBack={onBack}
+        className="xhs-interaction-settings-shell"
+      >
       <div className="page-menu profile-settings-menu xhs-interaction-settings-body">
         {/* 顶栏总开关与状态提示 */}
         <div className="menu-group">
@@ -628,8 +629,10 @@ export function XhsInteractionSettingsPage({
         </div>
       </div>
 
+      </PageShell>
+
       {confirmResetOpen ? (
-        <div className="xhs-modal-backdrop" onClick={() => setConfirmResetOpen(false)}>
+        <div className="xhs-modal-backdrop xhs-interaction-confirm-backdrop" onClick={() => setConfirmResetOpen(false)}>
           <section
             className="xhs-confirm-sheet"
             onClick={e => e.stopPropagation()}
@@ -658,6 +661,6 @@ export function XhsInteractionSettingsPage({
           </section>
         </div>
       ) : null}
-    </PageShell>
+    </div>
   );
 }

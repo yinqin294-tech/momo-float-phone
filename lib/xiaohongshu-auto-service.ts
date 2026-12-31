@@ -18,6 +18,8 @@ import {
 } from "./xiaohongshu-bg-tasks";
 import type { XiaohongshuNote } from "./xiaohongshu-types";
 import {
+  canAccountCommentNote,
+  canAccountViewNote,
   isCharacterInXhsWorld,
   loadXhsAutoActivityConfig,
   loadXhsWorldSchedule,
@@ -39,10 +41,31 @@ export type XhsAutoNotePermissionHooks = {
 
 let permissionHooks: XhsAutoNotePermissionHooks = {};
 
-/** 批次 4 可注册双端权限与黑名单硬拦截钩子 */
+/** 批次 4 正式接入双端权限与黑名单硬拦截钩子（默认绑定 canAccountViewNote / canAccountCommentNote） */
 export function registerXhsAutoPermissionHooks(hooks: XhsAutoNotePermissionHooks): void {
   permissionHooks = { ...permissionHooks, ...hooks };
 }
+
+function resolveDefaultPermissionHooks(worldviewId: string): Required<XhsAutoNotePermissionHooks> {
+  return {
+    canCharacterSeeNote: (note, characterId) => {
+      if (!canAccountViewNote(worldviewId, note, { characterId })) return false;
+      return permissionHooks.canCharacterSeeNote ? permissionHooks.canCharacterSeeNote(note, characterId) : true;
+    },
+    canCharacterCommentNote: (note, characterId) => {
+      if (!canAccountCommentNote(worldviewId, note, { characterId })) return false;
+      return permissionHooks.canCharacterCommentNote ? permissionHooks.canCharacterCommentNote(note, characterId) : true;
+    },
+  };
+}
+
+// 启动模块即默认注册世界双端权限校验钩子，确保零空窗期
+registerXhsAutoPermissionHooks({
+  canCharacterSeeNote: (note, characterId) =>
+    canAccountViewNote(resolveXhsWorldviewIdForOwner(resolveCurrentXhsOwnerUserId()), note, { characterId }),
+  canCharacterCommentNote: (note, characterId) =>
+    canAccountCommentNote(resolveXhsWorldviewIdForOwner(resolveCurrentXhsOwnerUserId()), note, { characterId }),
+});
 
 let serviceStarted = false;
 let cancelPoll: (() => void) | null = null;
@@ -170,6 +193,7 @@ async function tickXhsAutoActivity(): Promise<void> {
       scheduleBucket.lastGlobalAutoRunAt = now;
       saveXhsWorldSchedule(worldviewId, scheduleBucket);
 
+      const effectiveHooks = resolveDefaultPermissionHooks(worldviewId);
       autoTaskInFlight = true;
       try {
         await startXhsCharacterPostTask({
@@ -178,7 +202,7 @@ async function tickXhsAutoActivity(): Promise<void> {
           characterId: character.id,
           characterName: character.name,
           isImmediate: false,
-          canCharacterSeeNote: permissionHooks.canCharacterSeeNote,
+          canCharacterSeeNote: effectiveHooks.canCharacterSeeNote,
         });
       } catch (err) {
         console.warn("[XiaohongshuAuto] Scheduled post failed:", character.name, err);
@@ -212,6 +236,7 @@ async function tickXhsAutoActivity(): Promise<void> {
       scheduleBucket.lastGlobalAutoRunAt = now;
       saveXhsWorldSchedule(worldviewId, scheduleBucket);
 
+      const effectiveHooks = resolveDefaultPermissionHooks(worldviewId);
       autoTaskInFlight = true;
       try {
         await startXhsCharacterBrowseTask({
@@ -224,8 +249,8 @@ async function tickXhsAutoActivity(): Promise<void> {
           commentProb: config.commentProb,
           authorReplyProb: config.authorReplyProb,
           npcCommentProb: config.npcCommentProb,
-          canCharacterSeeNote: permissionHooks.canCharacterSeeNote,
-          canCharacterCommentNote: permissionHooks.canCharacterCommentNote,
+          canCharacterSeeNote: effectiveHooks.canCharacterSeeNote,
+          canCharacterCommentNote: effectiveHooks.canCharacterCommentNote,
         });
       } catch (err) {
         console.warn("[XiaohongshuAuto] Scheduled browse failed:", character.name, err);
@@ -245,6 +270,7 @@ async function drainImmediatePostQueue(): Promise<void> {
       const item = immediateQueue.shift()!;
       const character = allCharacters.find(c => c.id === item.characterId);
       if (!character || !isCharacterInXhsWorld(item.worldviewId, character.id)) continue;
+      const effectiveHooks = resolveDefaultPermissionHooks(item.worldviewId);
       autoTaskInFlight = true;
       try {
         await startXhsCharacterPostTask({
@@ -253,7 +279,7 @@ async function drainImmediatePostQueue(): Promise<void> {
           characterId: character.id,
           characterName: character.name,
           isImmediate: true,
-          canCharacterSeeNote: permissionHooks.canCharacterSeeNote,
+          canCharacterSeeNote: effectiveHooks.canCharacterSeeNote,
         });
         // 顺手更新该角色的定时发帖排期，避免刚手动发完立刻又自动发
         const cfg = loadXhsAutoActivityConfig(item.worldviewId);

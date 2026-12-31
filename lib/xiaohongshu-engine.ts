@@ -54,9 +54,12 @@ import { resolveCharacterXiaohongshuDisplayName } from "./xiaohongshu-character-
 import { buildXhsStickerPromptHint } from "./xiaohongshu-stickers";
 import { formatXhsWorldviewContext } from "./xiaohongshu-v2-engine";
 import {
+  canAccountCommentNote,
+  canAccountViewNote,
   collectAllXhsAccountDisplayNames,
   loadXhsCoreBucket,
   resolveCurrentXhsOwnerUserId,
+  resolveXhsWorldviewIdForOwner,
 } from "./xiaohongshu-v2-storage";
 
 type ParsedBlock = {
@@ -1188,6 +1191,19 @@ export async function generateXiaohongshuNpcReactionForUserPost(
   note: XiaohongshuNote,
   settings: XiaohongshuSettings,
 ): Promise<ParsedXiaohongshuNpcReaction> {
+  if (typeof window !== "undefined") {
+    const wvId = resolveXhsWorldviewIdForOwner(resolveCurrentXhsOwnerUserId());
+    if (!canAccountViewNote(wvId, note, { isNpc: true }) || !canAccountCommentNote(wvId, note, { isNpc: true })) {
+      return {
+        likeCount: 0,
+        saveCount: 0,
+        recentLikeNames: [],
+        recentSaveNames: [],
+        followerNames: [],
+        comments: [],
+      };
+    }
+  }
   const apiConfig = resolveGlobalApiConfig();
   if (!apiConfig) throw new ChatEngineError("未配置全局默认 API。");
   const userNames = getUserXiaohongshuNamesFromNote(note);
@@ -1220,13 +1236,17 @@ export async function generateXiaohongshuCharacterActivity(
   notes: XiaohongshuNote[],
   settings?: XiaohongshuSettings,
 ): Promise<ParsedXiaohongshuCharacterActivity | null> {
-  const userNames = getUserXiaohongshuNamesFromNotes(notes);
+  const wvId = typeof window !== "undefined" ? resolveXhsWorldviewIdForOwner(resolveCurrentXhsOwnerUserId()) : "default";
+  const visibleNotes = typeof window !== "undefined"
+    ? notes.filter(n => canAccountViewNote(wvId, n, { characterId }))
+    : notes;
+  const userNames = getUserXiaohongshuNamesFromNotes(visibleNotes);
   const context = userNames.length > 0
     ? prependXiaohongshuUserIdentityHint(
-        formatXiaohongshuFeedContext(notes),
+        formatXiaohongshuFeedContext(visibleNotes),
         buildXiaohongshuUserIdentityHint({ characterId, xiaohongshuNames: userNames }),
       )
-    : formatXiaohongshuFeedContext(notes);
+    : formatXiaohongshuFeedContext(visibleNotes);
   const resolved = await resolveCharacterAssemblerInput(characterId, ["xiaohongshu", "activity"], {
     feedContext: context,
   }, settings);
@@ -1240,7 +1260,19 @@ export async function generateXiaohongshuCharacterActivity(
     { characterName: `小红书:${resolved.character.name}`, userName: resolved.input.userIdentity?.name },
     { appId: "xiaohongshu", appTags: ["xiaohongshu", "activity"] },
   );
-  return parseWithDebug(raw, output => parseXiaohongshuCharacterActivity(output, notes.map(note => note.id)), "无法解析小红书角色互动内容");
+  const parsed = parseWithDebug(
+    raw,
+    output => parseXiaohongshuCharacterActivity(output, visibleNotes.map(note => note.id)),
+    "无法解析小红书角色互动内容",
+  );
+  if (typeof window !== "undefined" && parsed.comments.length > 0) {
+    const noteById = new Map(visibleNotes.map(n => [n.id, n]));
+    parsed.comments = parsed.comments.filter((c) => {
+      const target = noteById.get(c.noteId);
+      return Boolean(target && canAccountCommentNote(wvId, target, { characterId }));
+    });
+  }
+  return parsed;
 }
 
 export async function generateXiaohongshuCharacterReactionToUserPost(
@@ -1248,6 +1280,12 @@ export async function generateXiaohongshuCharacterReactionToUserPost(
   note: XiaohongshuNote,
   settings?: XiaohongshuSettings,
 ): Promise<ParsedXiaohongshuCharacterReaction | null> {
+  if (typeof window !== "undefined") {
+    const wvId = resolveXhsWorldviewIdForOwner(resolveCurrentXhsOwnerUserId());
+    if (!canAccountViewNote(wvId, note, { characterId }) || !canAccountCommentNote(wvId, note, { characterId })) {
+      return null;
+    }
+  }
   const context = prependXiaohongshuUserIdentityHint(
     formatXiaohongshuUserPostContext(note),
     buildXiaohongshuUserIdentityHint({ characterId, xiaohongshuNames: getUserXiaohongshuNamesFromNote(note) }),
@@ -1278,6 +1316,12 @@ export async function generateXiaohongshuNpcReplyToUserComment(
   settings: XiaohongshuSettings,
   targetComment?: XiaohongshuComment,
 ): Promise<ParsedXiaohongshuNpcCommentReply> {
+  if (typeof window !== "undefined") {
+    const wvId = resolveXhsWorldviewIdForOwner(resolveCurrentXhsOwnerUserId());
+    if (!canAccountViewNote(wvId, note, { isNpc: true }) || !canAccountCommentNote(wvId, note, { isNpc: true })) {
+      return { comments: [] };
+    }
+  }
   const apiConfig = resolveGlobalApiConfig();
   if (!apiConfig) throw new ChatEngineError("未配置全局默认 API。");
   const commentContext = formatXiaohongshuCommentContext(note, userComment, targetComment);
@@ -1314,6 +1358,12 @@ export async function generateXiaohongshuNpcMoreComments(
   note: XiaohongshuNote,
   settings: XiaohongshuSettings,
 ): Promise<ParsedXiaohongshuNpcCommentReply> {
+  if (typeof window !== "undefined") {
+    const wvId = resolveXhsWorldviewIdForOwner(resolveCurrentXhsOwnerUserId());
+    if (!canAccountViewNote(wvId, note, { isNpc: true }) || !canAccountCommentNote(wvId, note, { isNpc: true })) {
+      throw new XiaohongshuGenerationError("当前笔记未开放陌生人评论。");
+    }
+  }
   const apiConfig = resolveGlobalApiConfig();
   if (!apiConfig) throw new ChatEngineError("未配置全局默认 API。");
   const commentContext = formatXiaohongshuNoteCommentContext(note);
@@ -1380,6 +1430,12 @@ export async function generateXiaohongshuCharacterReplyToUserComment(
   targetComment?: XiaohongshuComment,
   settings?: XiaohongshuSettings,
 ): Promise<ParsedXiaohongshuCharacterReaction | null> {
+  if (typeof window !== "undefined") {
+    const wvId = resolveXhsWorldviewIdForOwner(resolveCurrentXhsOwnerUserId());
+    if (!canAccountViewNote(wvId, note, { characterId }) || !canAccountCommentNote(wvId, note, { characterId })) {
+      return null;
+    }
+  }
   const userNames = collectCleanNames([
     ...getUserXiaohongshuNamesFromNote(note),
     userComment.authorType === "user" ? userComment.authorName : "",
@@ -1416,6 +1472,12 @@ export async function generateXiaohongshuCharacterMentionReply(
   targetComment?: XiaohongshuComment,
   settings?: XiaohongshuSettings,
 ): Promise<ParsedXiaohongshuCharacterMentionReply | null> {
+  if (typeof window !== "undefined") {
+    const wvId = resolveXhsWorldviewIdForOwner(resolveCurrentXhsOwnerUserId());
+    if (!canAccountViewNote(wvId, note, { characterId }) || !canAccountCommentNote(wvId, note, { characterId })) {
+      return null;
+    }
+  }
   const character = loadCharacters().find(item => item.id === characterId);
   if (!character) return null;
   const userNames = collectCleanNames([

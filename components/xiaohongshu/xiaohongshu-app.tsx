@@ -16,6 +16,7 @@ import {
   Home,
   ImagePlus,
   Loader2,
+  Lock,
   MapPin,
   MessageCircle,
   MoreHorizontal,
@@ -23,6 +24,7 @@ import {
   RotateCw,
   Search,
   Send,
+  Shield,
   ShieldBan,
   Smile,
   Sparkles,
@@ -49,7 +51,6 @@ import {
   saveXiaohongshuState,
 } from "@/lib/xiaohongshu-storage";
 import {
-  deleteXiaohongshuProjectionEventForComment,
   deleteXiaohongshuProjectionEventsForNote,
 } from "@/lib/xiaohongshu-memory";
 import { resolveCharacterXiaohongshuDisplayName } from "@/lib/xiaohongshu-character-profile";
@@ -77,11 +78,21 @@ import {
 } from "@/lib/xiaohongshu-bg-tasks";
 import {
   XHS_V2_UPDATED_EVENT,
+  canAccountCommentNote,
+  canAccountViewNote,
+  canUserDeleteCommentV2,
+  canUserDeleteNoteV2,
   cleanupDuplicateCharacterCloneNpcs,
+  deleteDmThreadV2,
+  deleteXhsCommentV2,
+  deleteXhsNoteV2,
   findMatchingCharacterForXhsActor,
   findXhsAccountForActor,
+  formatNoteCommentPermissionLabel,
+  formatNoteVisibilityLabel,
   getActiveXhsUserAccount,
   getCharacterXhsRosterEntry,
+  getNoteCommentBlockReason,
   getOrCreateDmThreadV2,
   isCharacterInOwnerXhsWorld,
   isCommentBlockedBySet,
@@ -105,6 +116,7 @@ import {
   setCharacterParticipationInXhsWorld,
   setXhsDebugRevealMasks,
   toggleFollowXhsAccountV2,
+  updateXhsNotePermissionsV2,
   updateXhsUserAccountProfile,
 } from "@/lib/xiaohongshu-v2-storage";
 import type {
@@ -116,7 +128,9 @@ import type {
   XhsHotTrend,
   XhsLiveBucket,
   XhsLiveRoomV2,
+  XhsNoteCommentPermission,
   XhsNoteV2,
+  XhsNoteVisibility,
   XhsSocialBucket,
 } from "@/lib/xiaohongshu-v2-types";
 import { XhsOnboardingView } from "./xhs-onboarding-view";
@@ -134,6 +148,7 @@ import { XhsEconomyWalletModal } from "./xhs-economy-wallet-modal";
 import { XhsLivePlaza } from "./xhs-live-plaza";
 import { XhsLiveRoomView } from "./xhs-live-room-view";
 import { XhsInteractionSettingsPage } from "./xhs-interaction-settings-page";
+import { XhsNotePermissionSheet } from "./xhs-note-permission-sheet";
 import { XhsGenderIcon, XhsGenderPill, resolveXhsGenderKind } from "./xhs-gender-badge";
 import {
   DEFAULT_XIAOHONGSHU_SETTINGS,
@@ -168,7 +183,9 @@ type XiaohongshuDmThread = {
 };
 type PendingDeleteTarget =
   | { type: "note"; noteId: string; title: string }
-  | { type: "comment"; comment: XiaohongshuComment; noteTitle: string };
+  | { type: "comment"; comment: XiaohongshuComment; noteTitle: string }
+  | { type: "dm_v2"; threadId: string; peerName: string; isCrossUser: boolean }
+  | { type: "dm_legacy"; threadId: string; actorName: string };
 type PendingFeedAction = "refresh" | "clear";
 
 const TABS: Array<{ id: XiaohongshuTabId; label: string; icon: typeof Home }> = [
@@ -629,6 +646,8 @@ function CommentList({
   comments,
   getAvatar,
   stickerUrlMap,
+  canReply = true,
+  canDeleteComment,
   onReply,
   onDeleteComment,
   onVoteComment,
@@ -638,6 +657,8 @@ function CommentList({
   comments: XiaohongshuComment[];
   getAvatar: (comment: XiaohongshuComment) => string;
   stickerUrlMap: Record<string, string>;
+  canReply?: boolean;
+  canDeleteComment?: (comment: XiaohongshuComment) => boolean;
   onReply: (comment: XiaohongshuComment) => void;
   onDeleteComment: (comment: XiaohongshuComment) => void;
   onVoteComment: (comment: XiaohongshuComment, vote: "like" | "dislike") => void;
@@ -654,6 +675,7 @@ function CommentList({
           : null;
         const targetName = parentComment?.authorName ?? (!comment.replyToCommentId ? comment.replyTo : undefined);
         const depth = parentComment || (!comment.replyToCommentId && comment.replyTo) ? 1 : 0;
+        const allowDelete = canDeleteComment ? canDeleteComment(comment) : true;
         return (
           <div key={comment.id} className={`cp-xhs-comment-card cp-xhs-comment-card--depth-${depth}`}>
             <button
@@ -686,8 +708,8 @@ function CommentList({
               <div className="xhs-comment-actions">
                 <div className="xhs-comment-text-actions">
                   <time className="xhs-comment-time" dateTime={comment.createdAt}>{formatTime(comment.createdAt)}</time>
-                  <button type="button" onClick={() => onReply(comment)}>回复</button>
-                  <button type="button" onClick={() => onDeleteComment(comment)}>删除</button>
+                  {canReply ? <button type="button" onClick={() => onReply(comment)}>回复</button> : null}
+                  {allowDelete ? <button type="button" onClick={() => onDeleteComment(comment)}>删除</button> : null}
                 </div>
                 <div className="xhs-comment-vote-actions">
                   <button
@@ -801,6 +823,10 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
     tags: [],
     image: {},
   });
+  const [draftVisibility, setDraftVisibility] = useState<XhsNoteVisibility>({ mode: "public" });
+  const [draftCommentPermission, setDraftCommentPermission] = useState<XhsNoteCommentPermission>("everyone");
+  const [composePermSheetOpen, setComposePermSheetOpen] = useState(false);
+  const [noteManageTargetId, setNoteManageTargetId] = useState<string | null>(null);
   const [tagInput, setTagInput] = useState("");
   const fileRef = useRef<HTMLInputElement | null>(null);
   const profileCoverFileRef = useRef<HTMLInputElement | null>(null);
@@ -930,9 +956,46 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
   const blockedAccountSet = useMemo(() => new Set(socialBucket.blockedAccountIds ?? []), [socialBucket.blockedAccountIds]);
   const hiddenFeedNoteIds = useMemo(() => new Set(state.feedHiddenNoteIds), [state.feedHiddenNoteIds]);
   const followedAccountKeys = useMemo(() => new Set(state.socialGraph.following.map(accountKey)), [state.socialGraph.following]);
+  const currentViewerAccountId = coreBucket.activeUserAccountId || coreBucket.userAccountIds[0] || `u_${ownerUserId}_main`;
   const visibleNotes = useMemo(
-    () => state.notes.filter(note => !isNoteBlockedBySet(note as XhsNoteV2, blockedAccountSet, accountsBucket)),
-    [state.notes, blockedAccountSet, accountsBucket],
+    () =>
+      state.notes.filter(
+        note =>
+          !isNoteBlockedBySet(note as XhsNoteV2, blockedAccountSet, accountsBucket)
+          && canAccountViewNote(worldConfig.worldviewId, note as XhsNoteV2, {
+            ownerUserId,
+            accountId: currentViewerAccountId,
+          }),
+      ),
+    [state.notes, blockedAccountSet, accountsBucket, worldConfig.worldviewId, ownerUserId, currentViewerAccountId],
+  );
+  const selectedNoteCanManage = useMemo(
+    () => Boolean(selectedNote && canUserDeleteNoteV2(ownerUserId, selectedNote)),
+    [ownerUserId, selectedNote],
+  );
+  const selectedNoteCommentBlockReason = useMemo(
+    () =>
+      selectedNote
+        ? getNoteCommentBlockReason(worldConfig.worldviewId, selectedNote, {
+            ownerUserId,
+            accountId: currentViewerAccountId,
+          })
+        : null,
+    [worldConfig.worldviewId, selectedNote, ownerUserId, currentViewerAccountId],
+  );
+  const selectedNoteCanComment = selectedNoteCommentBlockReason === null;
+  const selectedNoteCanLoadMoreNpcComments = useMemo(
+    () =>
+      Boolean(
+        selectedNote
+        && canAccountViewNote(worldConfig.worldviewId, selectedNote, { isNpc: true })
+        && canAccountCommentNote(worldConfig.worldviewId, selectedNote, { isNpc: true }),
+      ),
+    [worldConfig.worldviewId, selectedNote],
+  );
+  const managingNote = useMemo(
+    () => (noteManageTargetId ? (state.notes.find(n => n.id === noteManageTargetId) as XhsNoteV2 | undefined) ?? null : null),
+    [noteManageTargetId, state.notes],
   );
   const selectedNoteVisibleComments = useMemo(
     () => (selectedNote ? selectedNote.comments.filter(c => !isCommentBlockedBySet(c, blockedAccountSet, accountsBucket)) : []),
@@ -1952,7 +2015,14 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
     if (!draft.title.trim() && !draft.body.trim()) return;
     const reqOwner = ownerUserId;
     clearErrorState();
-    const userNote = createUserXiaohongshuNote({ ...draft, tags: tagInput.split(/[,，、#\s]+/).filter(Boolean) }, state.profile);
+    const userNote = createUserXiaohongshuNote(
+      { ...draft, tags: tagInput.split(/[,，、#\s]+/).filter(Boolean) },
+      state.profile,
+      {
+        visibility: draftVisibility,
+        commentPermission: draftCommentPermission,
+      },
+    );
     const saved = saveXiaohongshuState(
       {
         ...state,
@@ -1962,9 +2032,13 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
     );
     setState(saved);
     setComposeOpen(false);
+    setComposePermSheetOpen(false);
     setDraft({ title: "", body: "", tags: [], image: {} });
+    setDraftVisibility({ mode: "public" });
+    setDraftCommentPermission("everyone");
     setTagInput("");
-    onNotice?.("笔记已发布，网友和角色正在后台赶来互动");
+    const isPrivateOrClosed = draftVisibility.mode === "private" || draftCommentPermission === "closed";
+    onNotice?.(isPrivateOrClosed ? "笔记已按权限发布" : "笔记已发布，可见范围内的网友和角色正在后台赶来互动");
 
     try {
       await startXhsPostReactionTask({
@@ -2120,6 +2194,10 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
     const text = (options.textOverride ?? commentDraft).trim();
     const chosenSticker = options.stickerOverride !== undefined ? options.stickerOverride : pendingCommentSticker;
     if (noteCommentReplying || !selectedNote || (!text && !chosenSticker)) return;
+    if (selectedNoteCommentBlockReason) {
+      onNotice?.(selectedNoteCommentBlockReason);
+      return;
+    }
     const reqOwner = ownerUserId;
     const targetNoteId = selectedNote.id;
     const target = replyTarget && selectedNote.comments.some(comment => comment.id === replyTarget.id)
@@ -2243,55 +2321,33 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
   }
 
   function handleDeleteComment(comment: XiaohongshuComment) {
-    const sourceNote = state.notes.find(note => note.id === comment.noteId);
-    const deletedCommentIdsForEvents = sourceNote ? collectCommentThreadIds(sourceNote.comments, comment.id) : new Set([comment.id]);
-    deletedCommentIdsForEvents.forEach(id => deleteXiaohongshuProjectionEventForComment(id));
-    setState((current) => {
-      const notes = current.notes.map((note) => {
-        if (note.id !== comment.noteId) return note;
-        const deletedCommentIds = collectCommentThreadIds(note.comments, comment.id);
-        const comments = note.comments.filter(item => !deletedCommentIds.has(item.id));
-        return {
-          ...note,
-          comments,
-          commentCount: Math.max(0, note.commentCount - deletedCommentIds.size),
-          updatedAt: new Date().toISOString(),
-        };
-      });
-      const targetNote = notes.find(note => note.id === comment.noteId);
-      return saveXiaohongshuState({
-        ...current,
-        notes,
-        userInteractions: {
-          ...current.userInteractions,
-          commentedNoteIds: targetNote && (comment.authorType !== "user" || noteHasUserComment(targetNote))
-            ? current.userInteractions.commentedNoteIds
-            : removeId(current.userInteractions.commentedNoteIds, comment.noteId),
-        },
-      });
-    });
-    if (replyTarget && deletedCommentIdsForEvents.has(replyTarget.id)) setReplyTarget(null);
+    const res = deleteXhsCommentV2(ownerUserId, comment.noteId, comment.id);
+    if (!res.ok) {
+      onNotice?.(res.error || "无法删除该评论");
+      return;
+    }
+    syncV2BucketsFromStorage(ownerUserId);
+    if (replyTarget && (res.deletedIds?.includes(replyTarget.id) || replyTarget.id === comment.id)) {
+      setReplyTarget(null);
+    }
+    onNotice?.("已删除评论");
   }
 
   function handleDeleteNote(noteId: string) {
-    deleteXiaohongshuProjectionEventsForNote(noteId);
-    setState((current) => saveXiaohongshuState({
-      ...current,
-      notes: current.notes.filter(note => note.id !== noteId),
-      feedHiddenNoteIds: removeId(current.feedHiddenNoteIds, noteId),
-      notifications: current.notifications.filter(notice => notice.noteId !== noteId),
-      userInteractions: {
-        likedNoteIds: removeId(current.userInteractions.likedNoteIds, noteId),
-        savedNoteIds: removeId(current.userInteractions.savedNoteIds, noteId),
-        commentedNoteIds: removeId(current.userInteractions.commentedNoteIds, noteId),
-      },
-    }));
+    const res = deleteXhsNoteV2(ownerUserId, noteId);
+    if (!res.ok) {
+      onNotice?.(res.error || "无法删除该笔记");
+      return;
+    }
+    syncV2BucketsFromStorage(ownerUserId);
+    setNoteManageTargetId(null);
     setSelectedNoteId(null);
     setVideoCommentsOpen(false);
     setReplyTarget(null);
     setCommentDraft("");
     setCommentEmojiOpen(false);
     setCommentMentionOpen(false);
+    onNotice?.("已删除笔记");
   }
 
   function requestFeedAction(action: PendingFeedAction) {
@@ -2323,8 +2379,33 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
     if (!deleteTarget) return;
     if (deleteTarget.type === "note") {
       handleDeleteNote(deleteTarget.noteId);
-    } else {
+    } else if (deleteTarget.type === "comment") {
       handleDeleteComment(deleteTarget.comment);
+    } else if (deleteTarget.type === "dm_v2") {
+      const res = deleteDmThreadV2(ownerUserId, deleteTarget.threadId);
+      if (res.ok) {
+        if (activeDmThreadV2Id === deleteTarget.threadId) setActiveDmThreadV2Id(null);
+        syncV2BucketsFromStorage(ownerUserId);
+        onNotice?.(deleteTarget.isCrossUser ? "已删除该私信会话（不影响对方历史）" : "已删除私信会话");
+      } else {
+        onNotice?.(res.error || "删除私信会话失败");
+      }
+    } else if (deleteTarget.type === "dm_legacy") {
+      setState((current) =>
+        saveXiaohongshuState(
+          {
+            ...current,
+            notifications: current.notifications.filter((n) => {
+              if (n.type !== "dm") return true;
+              const tid = n.threadId?.trim() || `dm:${n.threadName?.trim() || n.actorName.trim() || "小红书用户"}`;
+              return tid !== deleteTarget.threadId;
+            }),
+          },
+          ownerUserId,
+        ),
+      );
+      if (selectedDmThreadId === deleteTarget.threadId) setSelectedDmThreadId(null);
+      onNotice?.("已删除私信会话");
     }
     setDeleteTarget(null);
   }
@@ -2619,15 +2700,17 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
                 </button>
               ) : null}
               <time>{formatTime(note.createdAt)}</time>
-              <button
-                type="button"
-                className="xhs-delete-note-btn xhs-video-delete-note-btn"
-                onClick={() => requestDeleteNote(note)}
-                aria-label="删除帖子"
-              >
-                <Trash2 size={14} strokeWidth={2.1} />
-                删除
-              </button>
+              {canUserDeleteNoteV2(ownerUserId, note) ? (
+                <button
+                  type="button"
+                  className="xhs-delete-note-btn xhs-video-delete-note-btn"
+                  onClick={() => requestDeleteNote(note)}
+                  aria-label="删除帖子"
+                >
+                  <Trash2 size={14} strokeWidth={2.1} />
+                  删除
+                </button>
+              ) : null}
             </div>
             <h3>
               <CheckPhoneBilingualText
@@ -3067,9 +3150,11 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
             }}
             onToggleLike={() => handleToggleLike(selectedNote)}
             onToggleSave={() => handleToggleSave(selectedNote)}
+            canManage={selectedNoteCanManage}
             onToggleFollow={() => handleToggleFollowAuthor(selectedNote)}
             onShare={() => handleShareNote(selectedNote)}
             onDelete={() => requestDeleteNote(selectedNote)}
+            onOpenManage={() => setNoteManageTargetId(selectedNote.id)}
             onOpenAuthor={() => {
               void openAnyActorProfile({
                 accountId: (selectedNote as XhsNoteV2).authorAccountId,
@@ -3096,46 +3181,59 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
                       comments={selectedNoteVisibleComments}
                       getAvatar={getCommentAvatar}
                       stickerUrlMap={stickerUrlMap}
+                      canReply={selectedNoteCanComment}
+                      canDeleteComment={comment => canUserDeleteCommentV2(ownerUserId, selectedNote, comment)}
                       onReply={comment => setReplyTarget(comment)}
                       onDeleteComment={requestDeleteComment}
                       onVoteComment={handleVoteComment}
                       onOpenAuthor={handleOpenCommentAuthor}
                       collapseBilingualTranslation={state.settings.collapseBilingualTranslation}
                     />
-                    <button
-                      type="button"
-                      className="xhs-load-comments-btn"
-                      onClick={() => void handleLoadMoreComments(selectedNote)}
-                      disabled={noteMoreCommentsLoading}
-                    >
-                      {noteMoreCommentsLoading ? <Loader2 className="cp-spin" size={15} /> : null}
-                      {noteMoreCommentsLoading ? "加载中" : "加载更多评论"}
-                    </button>
+                    {selectedNoteCanLoadMoreNpcComments ? (
+                      <button
+                        type="button"
+                        className="xhs-load-comments-btn"
+                        onClick={() => void handleLoadMoreComments(selectedNote)}
+                        disabled={noteMoreCommentsLoading}
+                      >
+                        {noteMoreCommentsLoading ? <Loader2 className="cp-spin" size={15} /> : null}
+                        {noteMoreCommentsLoading ? "加载中" : "加载更多评论"}
+                      </button>
+                    ) : null}
                   </div>
                   <div className={`xhs-video-comment-composer ${commentComposerExpanded ? "is-expanded" : ""}`}>
-                    {replyTarget && replyTarget.noteId === selectedNote.id ? (
-                      <div className="xhs-reply-target">
-                        <span>回复 {replyTarget.authorName}</span>
-                        <button type="button" onClick={() => setReplyTarget(null)}>取消</button>
+                    {!selectedNoteCanComment ? (
+                      <div className="xhs-comment-locked-bar">
+                        <Lock size={14} />
+                        <span>{selectedNoteCommentBlockReason}</span>
                       </div>
-                    ) : null}
-                    <div className="xhs-comment-input-row">
-                      <textarea
-                        value={commentDraft}
-                        onChange={event => setCommentDraft(event.target.value)}
-                        onFocus={() => setCommentComposerFocused(true)}
-                        onBlur={() => window.setTimeout(() => setCommentComposerFocused(false), 120)}
-                        placeholder={replyTarget ? "写回复" : "写评论"}
-                        rows={commentComposerExpanded ? 3 : 1}
-                      />
-                      {!commentComposerExpanded ? (
-                        <button type="button" onClick={handleSubmitUserComment} disabled={noteCommentReplying || !commentDraft.trim()}>
-                          {noteCommentReplying ? <Loader2 className="cp-spin" size={15} /> : null}
-                          发送
-                        </button>
-                      ) : null}
-                    </div>
-                    {commentComposerExpanded ? commentToolbar : null}
+                    ) : (
+                      <>
+                        {replyTarget && replyTarget.noteId === selectedNote.id ? (
+                          <div className="xhs-reply-target">
+                            <span>回复 {replyTarget.authorName}</span>
+                            <button type="button" onClick={() => setReplyTarget(null)}>取消</button>
+                          </div>
+                        ) : null}
+                        <div className="xhs-comment-input-row">
+                          <textarea
+                            value={commentDraft}
+                            onChange={event => setCommentDraft(event.target.value)}
+                            onFocus={() => setCommentComposerFocused(true)}
+                            onBlur={() => window.setTimeout(() => setCommentComposerFocused(false), 120)}
+                            placeholder={replyTarget ? "写回复" : "写评论"}
+                            rows={commentComposerExpanded ? 3 : 1}
+                          />
+                          {!commentComposerExpanded ? (
+                            <button type="button" onClick={handleSubmitUserComment} disabled={noteCommentReplying || !commentDraft.trim()}>
+                              {noteCommentReplying ? <Loader2 className="cp-spin" size={15} /> : null}
+                              发送
+                            </button>
+                          ) : null}
+                        </div>
+                        {commentComposerExpanded ? commentToolbar : null}
+                      </>
+                    )}
                   </div>
                 </section>
               </div>
@@ -3175,6 +3273,17 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
               <button type="button" className="cp-xhs-detail-share" aria-label="分享" onClick={() => handleShareNote(selectedNote)}>
                 <ShareFat size={25} weight="regular" />
               </button>
+              {selectedNoteCanManage ? (
+                <button
+                  type="button"
+                  className="cp-xhs-detail-share xhs-detail-manage-btn"
+                  aria-label="权限管理与删除"
+                  title="谁可以看 / 谁可以评论 / 删除笔记"
+                  onClick={() => setNoteManageTargetId(selectedNote.id)}
+                >
+                  <MoreHorizontal size={22} strokeWidth={2} />
+                </button>
+              ) : null}
             </div>
             <article className="cp-xhs-note-detail xhs-note-detail-page">
               <div className="xhs-note-detail-media">
@@ -3219,15 +3328,29 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
                 ) : null}
                 <div className="xhs-note-detail-meta-row">
                   <div className="cp-xhs-note-detail-time">{formatTime(selectedNote.createdAt)}</div>
-                  <button
-                    type="button"
-                    className="xhs-delete-note-btn"
-                    onClick={() => requestDeleteNote(selectedNote)}
-                    aria-label="删除帖子"
-                  >
-                    <Trash2 size={14} strokeWidth={2.1} />
-                    删除
-                  </button>
+                  {((selectedNote as XhsNoteV2).visibility?.mode && (selectedNote as XhsNoteV2).visibility?.mode !== "public")
+                  || ((selectedNote as XhsNoteV2).commentPermission && (selectedNote as XhsNoteV2).commentPermission !== "everyone") ? (
+                    <button
+                      type="button"
+                      className="xhs-note-perm-pill"
+                      onClick={() => {
+                        if (selectedNoteCanManage) setNoteManageTargetId(selectedNote.id);
+                      }}
+                      disabled={!selectedNoteCanManage}
+                    >
+                      <Lock size={11} />
+                      <span>
+                        {[
+                          (selectedNote as XhsNoteV2).visibility?.mode && (selectedNote as XhsNoteV2).visibility?.mode !== "public"
+                            ? formatNoteVisibilityLabel((selectedNote as XhsNoteV2).visibility)
+                            : "",
+                          (selectedNote as XhsNoteV2).commentPermission && (selectedNote as XhsNoteV2).commentPermission !== "everyone"
+                            ? formatNoteCommentPermissionLabel((selectedNote as XhsNoteV2).commentPermission)
+                            : "",
+                        ].filter(Boolean).join(" · ")}
+                      </span>
+                    </button>
+                  ) : null}
                 </div>
               </div>
               <div className="cp-xhs-comment-section xhs-detail-comment-section">
@@ -3237,48 +3360,61 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
                     comments={selectedNoteVisibleComments}
                     getAvatar={getCommentAvatar}
                     stickerUrlMap={stickerUrlMap}
+                    canReply={selectedNoteCanComment}
+                    canDeleteComment={comment => canUserDeleteCommentV2(ownerUserId, selectedNote, comment)}
                     onReply={comment => setReplyTarget(comment)}
                     onDeleteComment={requestDeleteComment}
                     onVoteComment={handleVoteComment}
                     onOpenAuthor={handleOpenCommentAuthor}
                     collapseBilingualTranslation={state.settings.collapseBilingualTranslation}
                   />
-                  <button
-                    type="button"
-                    className="xhs-load-comments-btn"
-                    onClick={() => void handleLoadMoreComments(selectedNote)}
-                    disabled={noteMoreCommentsLoading}
-                  >
-                    {noteMoreCommentsLoading ? <Loader2 className="cp-spin" size={15} /> : null}
-                    {noteMoreCommentsLoading ? "加载中" : "加载更多评论"}
-                  </button>
+                  {selectedNoteCanLoadMoreNpcComments ? (
+                    <button
+                      type="button"
+                      className="xhs-load-comments-btn"
+                      onClick={() => void handleLoadMoreComments(selectedNote)}
+                      disabled={noteMoreCommentsLoading}
+                    >
+                      {noteMoreCommentsLoading ? <Loader2 className="cp-spin" size={15} /> : null}
+                      {noteMoreCommentsLoading ? "加载中" : "加载更多评论"}
+                    </button>
+                  ) : null}
                 </div>
               </div>
             </article>
-            <div className={`cp-xhs-detail-bottom-bar xhs-detail-bottom-bar ${commentComposerExpanded ? "is-expanded" : ""}`}>
+            <div className={`cp-xhs-detail-bottom-bar xhs-detail-bottom-bar ${commentComposerExpanded && selectedNoteCanComment ? "is-expanded" : ""}`}>
               <div className="xhs-detail-comment-stack">
-                {replyTarget && replyTarget.noteId === selectedNote.id ? (
-                  <div className="xhs-reply-target xhs-detail-reply-target">
-                    <span>回复 {replyTarget.authorName}</span>
-                    <button type="button" onClick={() => setReplyTarget(null)}>取消</button>
+                {!selectedNoteCanComment ? (
+                  <div className="xhs-comment-locked-bar">
+                    <Lock size={14} />
+                    <span>{selectedNoteCommentBlockReason}</span>
                   </div>
-                ) : null}
-                <div className="cp-xhs-input-box xhs-detail-input-box">
-                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M12 20h9"></path><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4 12.5-12.5z"></path></svg>
-                  <textarea
-                    value={commentDraft}
-                    onChange={event => setCommentDraft(event.target.value)}
-                    onFocus={() => setCommentComposerFocused(true)}
-                    onBlur={() => window.setTimeout(() => setCommentComposerFocused(false), 120)}
-                    placeholder={replyTarget ? "写回复" : "说点什么..."}
-                    rows={commentComposerExpanded ? 3 : 1}
-                  />
-                </div>
-                {commentComposerExpanded ? commentToolbar : null}
+                ) : (
+                  <>
+                    {replyTarget && replyTarget.noteId === selectedNote.id ? (
+                      <div className="xhs-reply-target xhs-detail-reply-target">
+                        <span>回复 {replyTarget.authorName}</span>
+                        <button type="button" onClick={() => setReplyTarget(null)}>取消</button>
+                      </div>
+                    ) : null}
+                    <div className="cp-xhs-input-box xhs-detail-input-box">
+                      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M12 20h9"></path><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4 12.5-12.5z"></path></svg>
+                      <textarea
+                        value={commentDraft}
+                        onChange={event => setCommentDraft(event.target.value)}
+                        onFocus={() => setCommentComposerFocused(true)}
+                        onBlur={() => window.setTimeout(() => setCommentComposerFocused(false), 120)}
+                        placeholder={replyTarget ? "写回复" : "说点什么..."}
+                        rows={commentComposerExpanded ? 3 : 1}
+                      />
+                    </div>
+                    {commentComposerExpanded ? commentToolbar : null}
+                  </>
+                )}
               </div>
-              {!commentComposerExpanded && commentDraft.trim() ? (
-                <button type="button" className="xhs-detail-send-btn" onClick={handleSubmitUserComment} disabled={busy !== "idle"}>
-                  {busy === "comment-reply" || busy === "mention-reply" ? <Loader2 className="cp-spin" size={15} /> : "发送"}
+              {selectedNoteCanComment && !commentComposerExpanded && commentDraft.trim() ? (
+                <button type="button" className="xhs-detail-send-btn" onClick={handleSubmitUserComment} disabled={noteCommentReplying}>
+                  {noteCommentReplying ? <Loader2 className="cp-spin" size={15} /> : "发送"}
                 </button>
               ) : null}
               {!commentComposerExpanded ? <div className="cp-xhs-action-icons">
@@ -3513,55 +3649,91 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
                       : formatXhsStickerPlainPreview(lastMsg.text, lastMsg.stickerName) || "点击查看消息"
                     : "点击开始私信";
                   return (
-                    <button
-                      key={thread.id}
-                      type="button"
-                      className="cp-xhs-thread-card"
-                      onClick={() => setActiveDmThreadV2Id(thread.id)}
-                    >
-                      <XhsAvatar
-                        className="cp-xhs-thread-avatar"
-                        src={resolveXhsAccountAvatar(peer, characters, {
-                          imageMap,
-                          chatUserAvatarUrl: userIdentity?.avatarUrl,
-                        })}
-                        name={peer.nickname}
-                      />
-                      <div className="cp-xhs-thread-meta">
-                        <div className="cp-xhs-thread-text">
-                          <span className="cp-xhs-thread-name">{peer.nickname}</span>
-                          <span className="cp-xhs-thread-preview">{previewText}</span>
+                    <div key={thread.id} className="xhs-thread-row-wrap">
+                      <button
+                        type="button"
+                        className="cp-xhs-thread-card"
+                        onClick={() => setActiveDmThreadV2Id(thread.id)}
+                      >
+                        <XhsAvatar
+                          className="cp-xhs-thread-avatar"
+                          src={resolveXhsAccountAvatar(peer, characters, {
+                            imageMap,
+                            chatUserAvatarUrl: userIdentity?.avatarUrl,
+                          })}
+                          name={peer.nickname}
+                        />
+                        <div className="cp-xhs-thread-meta">
+                          <div className="cp-xhs-thread-text">
+                            <span className="cp-xhs-thread-name">{peer.nickname}</span>
+                            <span className="cp-xhs-thread-preview">{previewText}</span>
+                          </div>
+                          <div className="cp-xhs-thread-status">
+                            <time className="cp-xhs-thread-time">{formatTime(thread.updatedAt)}</time>
+                            {thread.unreadCount > 0 ? (
+                              <span className="cp-xhs-thread-unread-badge">{formatBadgeCount(thread.unreadCount)}</span>
+                            ) : (
+                              <span className="cp-xhs-thread-spacer" />
+                            )}
+                          </div>
                         </div>
-                        <div className="cp-xhs-thread-status">
-                          <time className="cp-xhs-thread-time">{formatTime(thread.updatedAt)}</time>
-                          {thread.unreadCount > 0 ? (
-                            <span className="cp-xhs-thread-unread-badge">{formatBadgeCount(thread.unreadCount)}</span>
-                          ) : (
-                            <span className="cp-xhs-thread-spacer" />
-                          )}
-                        </div>
-                      </div>
-                    </button>
+                      </button>
+                      <button
+                        type="button"
+                        className="xhs-thread-del-btn"
+                        aria-label={`删除与 ${peer.nickname} 的私信`}
+                        title="删除会话"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setDeleteTarget({
+                            type: "dm_v2",
+                            threadId: thread.id,
+                            peerName: peer.nickname,
+                            isCrossUser: isOtherUserXhsAccount(peer, ownerUserId),
+                          });
+                        }}
+                      >
+                        <Trash2 size={14} />
+                      </button>
+                    </div>
                   );
                 })}
                 {dmThreads.map((thread, index) => (
-                  <button key={thread.id} type="button" className="cp-xhs-thread-card" onClick={() => handleOpenDmThread(thread)}>
-                    <XhsAvatar
-                      className={`cp-xhs-thread-avatar cp-xhs-thread-avatar--tone-${(index % 6) + 1}`}
-                      src={getNotificationAvatar(thread.actorName, thread.id)}
-                      name={thread.actorName}
-                    />
-                    <div className="cp-xhs-thread-meta">
-                      <div className="cp-xhs-thread-text">
-                        <span className="cp-xhs-thread-name">{thread.actorName}</span>
-                        <span className="cp-xhs-thread-preview">{getXhsPlainText(thread.latest.text)}</span>
+                  <div key={thread.id} className="xhs-thread-row-wrap">
+                    <button type="button" className="cp-xhs-thread-card" onClick={() => handleOpenDmThread(thread)}>
+                      <XhsAvatar
+                        className={`cp-xhs-thread-avatar cp-xhs-thread-avatar--tone-${(index % 6) + 1}`}
+                        src={getNotificationAvatar(thread.actorName, thread.id)}
+                        name={thread.actorName}
+                      />
+                      <div className="cp-xhs-thread-meta">
+                        <div className="cp-xhs-thread-text">
+                          <span className="cp-xhs-thread-name">{thread.actorName}</span>
+                          <span className="cp-xhs-thread-preview">{getXhsPlainText(thread.latest.text)}</span>
+                        </div>
+                        <div className="cp-xhs-thread-status">
+                          <time className="cp-xhs-thread-time">{formatTime(thread.latest.createdAt)}</time>
+                          {thread.unreadCount > 0 ? <span className="cp-xhs-thread-unread-badge">{formatBadgeCount(thread.unreadCount)}</span> : <span className="cp-xhs-thread-spacer" />}
+                        </div>
                       </div>
-                      <div className="cp-xhs-thread-status">
-                        <time className="cp-xhs-thread-time">{formatTime(thread.latest.createdAt)}</time>
-                        {thread.unreadCount > 0 ? <span className="cp-xhs-thread-unread-badge">{formatBadgeCount(thread.unreadCount)}</span> : <span className="cp-xhs-thread-spacer" />}
-                      </div>
-                    </div>
-                  </button>
+                    </button>
+                    <button
+                      type="button"
+                      className="xhs-thread-del-btn"
+                      aria-label={`删除与 ${thread.actorName} 的私信`}
+                      title="删除会话"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setDeleteTarget({
+                          type: "dm_legacy",
+                          threadId: thread.id,
+                          actorName: thread.actorName,
+                        });
+                      }}
+                    >
+                      <Trash2 size={14} />
+                    </button>
+                  </div>
                 ))}
               </div>
             </section>
@@ -3830,6 +4002,22 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
                     placeholder="添加标签，用空格或逗号分隔"
                   />
                 </div>
+                <button
+                  type="button"
+                  className="xhs-publish-perm-row"
+                  onClick={() => setComposePermSheetOpen(true)}
+                >
+                  <div className="xhs-publish-perm-left">
+                    <Shield size={14} />
+                    <span>可见与评论权限</span>
+                  </div>
+                  <div className="xhs-publish-perm-right">
+                    <em>{formatNoteVisibilityLabel(draftVisibility)}</em>
+                    <span>·</span>
+                    <em>{formatNoteCommentPermissionLabel(draftCommentPermission)}</em>
+                    <ChevronRight size={14} />
+                  </div>
+                </button>
                 <div className="xhs-publish-actions">
                   <button type="button" className="xhs-publish-submit-btn" onClick={handlePublish} disabled={!draft.title.trim() && !draft.body.trim()}>
                     <Send size={18} />
@@ -4340,13 +4528,25 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
         <div className="xhs-modal-backdrop" onClick={() => setDeleteTarget(null)}>
           <section className="xhs-confirm-sheet" onClick={event => event.stopPropagation()} role="dialog" aria-modal="true" aria-label="确认删除">
             <header>
-              <strong>{deleteTarget.type === "note" ? "删除这篇笔记？" : "删除这条评论？"}</strong>
+              <strong>
+                {deleteTarget.type === "note"
+                  ? "删除这篇笔记？"
+                  : deleteTarget.type === "comment"
+                    ? "删除这条评论？"
+                    : deleteTarget.type === "dm_v2"
+                      ? `删除与「${deleteTarget.peerName}」的私信？`
+                      : `删除与「${deleteTarget.actorName}」的私信？`}
+              </strong>
               <button type="button" className="xhs-sheet-close-btn" onClick={() => setDeleteTarget(null)} aria-label="关闭">×</button>
             </header>
             <p>
               {deleteTarget.type === "note"
                 ? `将删除《${deleteTarget.title}》，相关评论、消息和短期记忆事件也会一并清理。`
-                : `将删除 ${deleteTarget.comment.authorName} 在《${deleteTarget.noteTitle}》下的评论，相关短期记忆事件也会一并清理。`}
+                : deleteTarget.type === "comment"
+                  ? `将删除 ${deleteTarget.comment.authorName} 在《${deleteTarget.noteTitle}》下的评论，相关短期记忆事件也会一并清理。`
+                  : deleteTarget.type === "dm_v2" && deleteTarget.isCrossUser
+                    ? "仅会清空并从你的私信列表移除该会话，不会影响对方侧的历史记录。"
+                    : "将清空当前聊天记录并从私信列表移除该会话。"}
             </p>
             {deleteTarget.type === "comment" ? (
               <blockquote>{deleteTarget.comment.text}</blockquote>
@@ -4357,6 +4557,56 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
             </div>
           </section>
         </div>
+      ) : null}
+
+      {composePermSheetOpen ? (
+        <XhsNotePermissionSheet
+          ownerUserId={ownerUserId}
+          characters={characters}
+          imageMap={imageMap}
+          chatUserAvatarUrl={userIdentity?.avatarUrl}
+          initialVisibility={draftVisibility}
+          initialCommentPermission={draftCommentPermission}
+          title="发布权限设置"
+          onSave={({ visibility, commentPermission }) => {
+            setDraftVisibility(visibility);
+            setDraftCommentPermission(commentPermission);
+            setComposePermSheetOpen(false);
+          }}
+          onClose={() => setComposePermSheetOpen(false)}
+        />
+      ) : null}
+
+      {managingNote ? (
+        <XhsNotePermissionSheet
+          ownerUserId={ownerUserId}
+          characters={characters}
+          imageMap={imageMap}
+          chatUserAvatarUrl={userIdentity?.avatarUrl}
+          initialVisibility={managingNote.visibility}
+          initialCommentPermission={managingNote.commentPermission}
+          showDeleteAction={true}
+          title="笔记权限与管理"
+          onSave={({ visibility, commentPermission }) => {
+            const res = updateXhsNotePermissionsV2(ownerUserId, managingNote.id, {
+              visibility,
+              commentPermission,
+            });
+            setNoteManageTargetId(null);
+            if (!res.ok) {
+              onNotice?.(res.error || "更新权限失败");
+              return;
+            }
+            syncV2BucketsFromStorage(ownerUserId);
+            onNotice?.(`已更新权限：${formatNoteVisibilityLabel(visibility)} · ${formatNoteCommentPermissionLabel(commentPermission)}`);
+          }}
+          onRequestDelete={() => {
+            const target = managingNote;
+            setNoteManageTargetId(null);
+            requestDeleteNote(target);
+          }}
+          onClose={() => setNoteManageTargetId(null)}
+        />
       ) : null}
 
       {pendingFeedAction ? (

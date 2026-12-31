@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
-import { ChevronLeft, Loader2, Lock, RotateCcw, Send, ShieldBan, Smile, Sparkles } from "lucide-react";
+import { ChevronLeft, Loader2, Lock, RotateCcw, Send, ShieldBan, Smile, Sparkles, Trash2 } from "lucide-react";
 import type { Character } from "@/lib/character-types";
 import {
   registerOpenXhsDmV2Thread,
@@ -12,6 +12,8 @@ import {
 import {
   appendDmMessageV2,
   canRecallMessageWithinWindow,
+  deleteDmMessageV2,
+  deleteDmThreadV2,
   evaluateDmSendPermission,
   isOtherUserXhsAccount,
   markDmThreadReadV2,
@@ -71,7 +73,8 @@ export function XhsDmThreadView({
   );
   const [draft, setDraft] = useState("");
   const [pickerOpen, setPickerOpen] = useState(false);
-  const [selectedMsgIdForRecall, setSelectedMsgIdForRecall] = useState<string | null>(null);
+  const [selectedMsgIdForAction, setSelectedMsgIdForAction] = useState<string | null>(null);
+  const [confirmDeleteThreadOpen, setConfirmDeleteThreadOpen] = useState(false);
   const listRef = useRef<HTMLDivElement | null>(null);
   const mountedRef = useRef(true);
   const dmTask = useXhsBgTask(xhsBgDmV2Key(ownerUserId, thread.id));
@@ -129,7 +132,7 @@ export function XhsDmThreadView({
     });
     if (override?.text === undefined) setDraft("");
     setPickerOpen(false);
-    setSelectedMsgIdForRecall(null);
+    setSelectedMsgIdForAction(null);
     onDataChanged();
     // 跨用户私信：仅当用户显式开启了「允许 AI 代回」开关时才自动触发后台 AI 代回；默认关闭不抢答
     if (isCrossUserPeer && allowAiAutoReply && !generating) {
@@ -166,13 +169,36 @@ export function XhsDmThreadView({
 
   function handleRecallUserMessage(messageId: string) {
     const res = recallDmMessageV2(ownerUserId, thread.id, messageId, "user");
-    setSelectedMsgIdForRecall(null);
+    setSelectedMsgIdForAction(null);
     if (!res.ok) {
       onNotice?.(res.error || "无法撤回该消息");
       return;
     }
     onDataChanged();
     onNotice?.("已撤回一条消息");
+  }
+
+  function handleDeleteMessage(messageId: string) {
+    const res = deleteDmMessageV2(ownerUserId, thread.id, messageId);
+    setSelectedMsgIdForAction(null);
+    if (!res.ok) {
+      onNotice?.(res.error || "无法删除该消息");
+      return;
+    }
+    onDataChanged();
+    onNotice?.(isCrossUserPeer ? "已删除该条消息（仅对你自己隐藏）" : "已删除一条消息");
+  }
+
+  function handleConfirmDeleteThread() {
+    const res = deleteDmThreadV2(ownerUserId, thread.id);
+    setConfirmDeleteThreadOpen(false);
+    if (!res.ok) {
+      onNotice?.(res.error || "删除会话失败");
+      return;
+    }
+    onDataChanged();
+    onNotice?.(isCrossUserPeer ? "已删除该私信会话（不影响对方历史记录）" : "已删除私信会话");
+    onBack();
   }
 
   return (
@@ -192,16 +218,27 @@ export function XhsDmThreadView({
             <span>小红书号：{peerAccount.xhsId}</span>
           </div>
         </button>
-        <button
-          type="button"
-          className="cp-xhs-thread-nav-button"
-          onClick={() => void handleTriggerReply()}
-          disabled={generating || permission.reason === "blocked"}
-          aria-label="等待对方回复"
-          title="让对方回复私信"
-        >
-          {generating ? <Loader2 size={19} className="cp-spin" /> : <Sparkles size={19} />}
-        </button>
+        <div className="xhs-v3-dm-head-ops">
+          <button
+            type="button"
+            className="cp-xhs-thread-nav-button"
+            onClick={() => void handleTriggerReply()}
+            disabled={generating || permission.reason === "blocked"}
+            aria-label="等待对方回复"
+            title="让对方回复私信"
+          >
+            {generating ? <Loader2 size={19} className="cp-spin" /> : <Sparkles size={19} />}
+          </button>
+          <button
+            type="button"
+            className="cp-xhs-thread-nav-button xhs-v3-dm-del-head-btn"
+            onClick={() => setConfirmDeleteThreadOpen(true)}
+            aria-label="删除会话"
+            title="删除该私信会话"
+          >
+            <Trash2 size={17} />
+          </button>
+        </div>
       </header>
 
       {isCrossUserPeer ? (
@@ -246,7 +283,7 @@ export function XhsDmThreadView({
               );
             }
             const canRecall = isOutgoing && canRecallMessageWithinWindow(msg.createdAt);
-            const showRecallMenu = selectedMsgIdForRecall === msg.id && canRecall;
+            const showActionMenu = selectedMsgIdForAction === msg.id;
             return (
               <div key={msg.id} className="cp-xhs-chat-message-block">
                 <div className={`cp-xhs-chat-row ${isOutgoing ? "is-outgoing" : "is-incoming"}`}>
@@ -263,14 +300,11 @@ export function XhsDmThreadView({
                     <div
                       className="cp-xhs-chat-content xhs-v3-chat-bubble"
                       onClick={() => {
-                        if (canRecall) {
-                          setSelectedMsgIdForRecall(prev => (prev === msg.id ? null : msg.id));
-                        }
+                        setSelectedMsgIdForAction(prev => (prev === msg.id ? null : msg.id));
                       }}
                       onContextMenu={(e) => {
-                        if (!canRecall) return;
                         e.preventDefault();
-                        setSelectedMsgIdForRecall(msg.id);
+                        setSelectedMsgIdForAction(msg.id);
                       }}
                     >
                       <XhsStickerMessageBody
@@ -283,15 +317,27 @@ export function XhsDmThreadView({
                     </div>
                     <div className={`xhs-v3-msg-meta ${isOutgoing ? "is-out" : ""}`}>
                       <span>{formatMsgTime(msg.createdAt)}</span>
-                      {showRecallMenu ? (
-                        <button
-                          type="button"
-                          className="xhs-v3-recall-btn"
-                          onClick={() => handleRecallUserMessage(msg.id)}
-                        >
-                          <RotateCcw size={11} />
-                          撤回
-                        </button>
+                      {showActionMenu ? (
+                        <span className="xhs-v3-msg-action-bar">
+                          {canRecall ? (
+                            <button
+                              type="button"
+                              className="xhs-v3-recall-btn"
+                              onClick={() => handleRecallUserMessage(msg.id)}
+                            >
+                              <RotateCcw size={11} />
+                              撤回
+                            </button>
+                          ) : null}
+                          <button
+                            type="button"
+                            className="xhs-v3-recall-btn is-danger"
+                            onClick={() => handleDeleteMessage(msg.id)}
+                          >
+                            <Trash2 size={11} />
+                            删除
+                          </button>
+                        </span>
                       ) : null}
                     </div>
                   </div>
@@ -374,6 +420,41 @@ export function XhsDmThreadView({
           </>
         )}
       </div>
+
+      {confirmDeleteThreadOpen ? (
+        <div className="xhs-modal-backdrop" onClick={() => setConfirmDeleteThreadOpen(false)}>
+          <section
+            className="xhs-confirm-sheet"
+            onClick={e => e.stopPropagation()}
+            role="dialog"
+            aria-modal="true"
+            aria-label="确认删除私信会话"
+          >
+            <header>
+              <strong>删除与「{peerAccount.nickname}」的私信？</strong>
+              <button
+                type="button"
+                className="xhs-sheet-close-btn"
+                onClick={() => setConfirmDeleteThreadOpen(false)}
+                aria-label="关闭"
+              >
+                ×
+              </button>
+            </header>
+            <p>
+              {isCrossUserPeer
+                ? "仅会清空并从你的私信列表移除该会话，不会影响对方侧的聊天记录。"
+                : "将清空当前聊天记录并从私信列表移除该会话。"}
+            </p>
+            <div className="xhs-confirm-actions">
+              <button type="button" onClick={() => setConfirmDeleteThreadOpen(false)}>取消</button>
+              <button type="button" className="xhs-confirm-delete-btn" onClick={handleConfirmDeleteThread}>
+                确认删除
+              </button>
+            </div>
+          </section>
+        </div>
+      ) : null}
     </div>
   );
 }
