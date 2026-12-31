@@ -178,8 +178,14 @@ export type XhsComprehensiveSearchResult = {
 export type XhsTextVideoScene = {
   id: string;
   atSec: number;
+  /** 批次 4C：单帧时长秒数（可选，缺省按相邻 atSec 或默认 4s 推进，严格向下兼容老视频） */
+  durationSec?: number;
   visualDesc: string;
+  /** 批次 4C：镜头/动作说明（如：缓慢推进特写 / 俯拍拉远） */
+  cameraAction?: string;
   subtitle: string;
+  /** 批次 4C：配乐/音效氛围标签（如：咖啡杯轻碰声 / 雨声渐起） */
+  audioAmbience?: string;
   stickerNote?: string;
 };
 

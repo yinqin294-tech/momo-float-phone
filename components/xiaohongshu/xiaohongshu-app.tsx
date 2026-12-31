@@ -149,6 +149,12 @@ import { XhsLivePlaza } from "./xhs-live-plaza";
 import { XhsLiveRoomView } from "./xhs-live-room-view";
 import { XhsInteractionSettingsPage } from "./xhs-interaction-settings-page";
 import { XhsNotePermissionSheet } from "./xhs-note-permission-sheet";
+import {
+  XhsVideoComposeEditor,
+  buildFinalizedVideoScript,
+  createInitialVideoComposeDraft,
+  type XhsVideoComposeDraft,
+} from "./xhs-video-compose-editor";
 import { XhsGenderIcon, XhsGenderPill, resolveXhsGenderKind } from "./xhs-gender-badge";
 import {
   DEFAULT_XIAOHONGSHU_SETTINGS,
@@ -817,12 +823,14 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
   const [profileDraft, setProfileDraft] = useState(state.profile);
   const [settingsDraft, setSettingsDraft] = useState(state.settings);
   const [expandedPrompts, setExpandedPrompts] = useState<Set<string>>(new Set());
+  const [composeMode, setComposeMode] = useState<"post" | "video">("post");
   const [draft, setDraft] = useState<XiaohongshuUserPostInput>({
     title: "",
     body: "",
     tags: [],
     image: {},
   });
+  const [videoDraft, setVideoDraft] = useState<XhsVideoComposeDraft>(() => createInitialVideoComposeDraft());
   const [draftVisibility, setDraftVisibility] = useState<XhsNoteVisibility>({ mode: "public" });
   const [draftCommentPermission, setDraftCommentPermission] = useState<XhsNoteCommentPermission>("everyone");
   const [composePermSheetOpen, setComposePermSheetOpen] = useState(false);
@@ -2012,13 +2020,39 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
   }
 
   async function handlePublish() {
-    if (!draft.title.trim() && !draft.body.trim()) return;
+    const isVideo = composeMode === "video";
+    const hasVideoContent =
+      videoDraft.scenes.some(s => s.visualDesc.trim() || s.subtitle.trim())
+      || Boolean(draft.title.trim() || draft.body.trim());
+    if (!isVideo && !draft.title.trim() && !draft.body.trim()) return;
+    if (isVideo && !hasVideoContent) return;
+
     const reqOwner = ownerUserId;
     clearErrorState();
+    const parsedTags = tagInput.split(/[,，、#\s]+/).filter(Boolean);
+    const finalizedScript = isVideo
+      ? buildFinalizedVideoScript(videoDraft, state.profile.nickname || "我")
+      : undefined;
+    const postInput: XiaohongshuUserPostInput = isVideo
+      ? {
+          title: draft.title.trim() || finalizedScript?.scenes[0]?.subtitle.slice(0, 24) || "我的视频笔记",
+          body: draft.body.trim() || videoDraft.videoDescription.trim() || finalizedScript?.scenes.map(s => s.subtitle).filter(Boolean).join(" ") || "",
+          tags: parsedTags,
+          image: videoDraft.coverAssetId ? { assetId: videoDraft.coverAssetId, dataUrl: videoDraft.coverPreviewUrl } : {},
+        }
+      : { ...draft, tags: parsedTags };
+
     const userNote = createUserXiaohongshuNote(
-      { ...draft, tags: tagInput.split(/[,，、#\s]+/).filter(Boolean) },
+      postInput,
       state.profile,
       {
+        type: isVideo ? "video" : "post",
+        ...(isVideo
+          ? {
+              videoDescription: videoDraft.videoDescription.trim() || finalizedScript?.scenes[0]?.visualDesc,
+              videoScript: finalizedScript,
+            }
+          : {}),
         visibility: draftVisibility,
         commentPermission: draftCommentPermission,
       },
@@ -2033,12 +2067,18 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
     setState(saved);
     setComposeOpen(false);
     setComposePermSheetOpen(false);
+    setComposeMode("post");
     setDraft({ title: "", body: "", tags: [], image: {} });
+    setVideoDraft(createInitialVideoComposeDraft());
     setDraftVisibility({ mode: "public" });
     setDraftCommentPermission("everyone");
     setTagInput("");
     const isPrivateOrClosed = draftVisibility.mode === "private" || draftCommentPermission === "closed";
-    onNotice?.(isPrivateOrClosed ? "笔记已按权限发布" : "笔记已发布，可见范围内的网友和角色正在后台赶来互动");
+    onNotice?.(
+      isPrivateOrClosed
+        ? (isVideo ? "视频笔记已按权限发布" : "笔记已按权限发布")
+        : (isVideo ? "视频笔记已发布，可见范围内的网友和角色正在后台赶来互动" : "笔记已发布，可见范围内的网友和角色正在后台赶来互动"),
+    );
 
     try {
       await startXhsPostReactionTask({
@@ -3897,100 +3937,152 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
 
       {composeOpen ? (
         <div className="xhs-modal-backdrop" onClick={() => setComposeOpen(false)}>
-          <section className="xhs-publish-sheet" onClick={event => event.stopPropagation()}>
+          <section className={`xhs-publish-sheet ${composeMode === "video" ? "is-video-mode" : ""}`} onClick={event => event.stopPropagation()}>
             <header>
-              <strong>发布新笔记</strong>
+              <div className="xhs-v2-sheet-title-wrap">
+                <strong>{composeMode === "video" ? "发布视频笔记" : "发布新笔记"}</strong>
+              </div>
               <button type="button" className="xhs-sheet-close-btn" onClick={() => setComposeOpen(false)} aria-label="关闭">×</button>
             </header>
+            <div className="xhs-publish-mode-bar" role="tablist" aria-label="笔记类型">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={composeMode === "post"}
+                className={composeMode === "post" ? "is-active" : ""}
+                onClick={() => setComposeMode("post")}
+              >
+                图文笔记
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={composeMode === "video"}
+                className={composeMode === "video" ? "is-active" : ""}
+                onClick={() => setComposeMode("video")}
+              >
+                视频笔记
+              </button>
+            </div>
             <div className="xhs-publish-content">
-              <div className="xhs-publish-left">
-                {((draft.images && draft.images.length > 0) || draft.image?.dataUrl) ? (
-                  <div className="xhs-publish-multi-images">
-                    <div className="xhs-publish-images-grid">
-                      {(draft.images || [draft.image!]).map((img, idx) => (
-                        <div key={img.assetId || idx} className="xhs-publish-grid-item">
-                          <img src={img.dataUrl} alt={`Preview ${idx + 1}`} />
-                          <button
-                            type="button"
-                            className="xhs-publish-img-remove"
-                            onClick={() => {
-                              setDraft((prev) => {
-                                const list = (prev.images || [prev.image!]).filter((_, i) => i !== idx);
-                                return {
-                                  ...prev,
-                                  image: list[0] || {},
-                                  images: list.length > 0 ? list : undefined,
-                                };
-                              });
-                            }}
-                            aria-label="删除图片"
-                          >
-                            ×
-                          </button>
-                        </div>
-                      ))}
+              {composeMode === "post" ? (
+                <div className="xhs-publish-left">
+                  {((draft.images && draft.images.length > 0) || draft.image?.dataUrl) ? (
+                    <div className="xhs-publish-multi-images">
+                      <div className="xhs-publish-images-grid">
+                        {(draft.images || [draft.image!]).map((img, idx) => (
+                          <div key={img.assetId || idx} className="xhs-publish-grid-item">
+                            <img src={img.dataUrl} alt={`Preview ${idx + 1}`} />
+                            <button
+                              type="button"
+                              className="xhs-publish-img-remove"
+                              onClick={() => {
+                                setDraft((prev) => {
+                                  const list = (prev.images || [prev.image!]).filter((_, i) => i !== idx);
+                                  return {
+                                    ...prev,
+                                    image: list[0] || {},
+                                    images: list.length > 0 ? list : undefined,
+                                  };
+                                });
+                              }}
+                              aria-label="删除图片"
+                            >
+                              ×
+                            </button>
+                          </div>
+                        ))}
+                        <button
+                          type="button"
+                          className="xhs-publish-grid-add"
+                          onClick={() => fileRef.current?.click()}
+                          aria-label="继续添加图片"
+                        >
+                          <Plus size={24} />
+                          <span>添加</span>
+                        </button>
+                      </div>
+                      <input ref={fileRef} type="file" accept="image/*" multiple hidden onChange={handleImageChange} />
                       <button
                         type="button"
-                        className="xhs-publish-grid-add"
-                        onClick={() => fileRef.current?.click()}
-                        aria-label="继续添加图片"
+                        className="xhs-upload-change-btn"
+                        onClick={() => setDraft(prev => ({ ...prev, image: {}, images: undefined }))}
                       >
-                        <Plus size={24} />
-                        <span>添加</span>
+                        清空所有图片
                       </button>
                     </div>
-                    <input ref={fileRef} type="file" accept="image/*" multiple hidden onChange={handleImageChange} />
-                    <button
-                      type="button"
-                      className="xhs-upload-change-btn"
-                      onClick={() => setDraft(prev => ({ ...prev, image: {}, images: undefined }))}
-                    >
-                      清空所有图片
-                    </button>
-                  </div>
-                ) : draft.image?.description === undefined ? (
-                  <div className="xhs-image-upload-area">
-                    <div className="xhs-publish-placeholder">
-                      <ImagePlus size={42} strokeWidth={1.5} color="#bbb" />
-                      <div className="xhs-placeholder-actions">
-                        <button type="button" onClick={() => fileRef.current?.click()}>上传图片 (支持多张)</button>
-                        <button type="button" onClick={() => setDraft(prev => ({ ...prev, image: { ...prev.image, description: "" } }))}>描述图片</button>
+                  ) : draft.image?.description === undefined ? (
+                    <div className="xhs-image-upload-area">
+                      <div className="xhs-publish-placeholder">
+                        <ImagePlus size={42} strokeWidth={1.5} color="#bbb" />
+                        <div className="xhs-placeholder-actions">
+                          <button type="button" onClick={() => fileRef.current?.click()}>上传图片 (支持多张)</button>
+                          <button type="button" onClick={() => setDraft(prev => ({ ...prev, image: { ...prev.image, description: "" } }))}>描述图片</button>
+                        </div>
                       </div>
+                      <input ref={fileRef} type="file" accept="image/*" multiple hidden onChange={handleImageChange} />
                     </div>
-                    <input ref={fileRef} type="file" accept="image/*" multiple hidden onChange={handleImageChange} />
-                  </div>
-                ) : (
-                  <>
-                    <div className="xhs-image-upload-area is-text-mode">
-                      <div className="xhs-text-image-preview">
-                        {draft.image.description?.trim() || "在此区域下方输入描述\n即可生成文字图片"}
+                  ) : (
+                    <>
+                      <div className="xhs-image-upload-area is-text-mode">
+                        <div className="xhs-text-image-preview">
+                          {draft.image.description?.trim() || "在此区域下方输入描述\n即可生成文字图片"}
+                        </div>
                       </div>
-                    </div>
-                    <div className="xhs-publish-field">
-                      <label>文字图片内容</label>
-                      <textarea
-                        placeholder="输入文字描述..."
-                        value={draft.image.description || ""}
-                        onChange={event => setDraft(prev => ({ ...prev, image: { ...prev.image, description: event.target.value } }))}
-                        autoFocus
-                      />
-                    </div>
-                    <button type="button" className="xhs-upload-change-btn" onClick={() => setDraft(prev => ({ ...prev, image: {} }))}>
-                      取消并重新选择
-                    </button>
-                  </>
-                )}
-              </div>
+                      <div className="xhs-publish-field">
+                        <label>文字图片内容</label>
+                        <textarea
+                          placeholder="输入文字描述..."
+                          value={draft.image.description || ""}
+                          onChange={event => setDraft(prev => ({ ...prev, image: { ...prev.image, description: event.target.value } }))}
+                          autoFocus
+                        />
+                      </div>
+                      <button type="button" className="xhs-upload-change-btn" onClick={() => setDraft(prev => ({ ...prev, image: {} }))}>
+                        取消并重新选择
+                      </button>
+                    </>
+                  )}
+                </div>
+              ) : (
+                <div className="xhs-publish-video-col">
+                  <XhsVideoComposeEditor
+                    ownerUserId={ownerUserId}
+                    activeUserAccountId={coreBucket.activeUserAccountId}
+                    authorName={state.profile.nickname || "我"}
+                    authorAvatar={userAvatar}
+                    title={draft.title}
+                    body={draft.body}
+                    tags={tagInput.split(/[,，、#\s]+/).filter(Boolean)}
+                    value={videoDraft}
+                    onChange={setVideoDraft}
+                    onApplyAiMetadata={(meta) => {
+                      setDraft(prev => ({
+                        ...prev,
+                        title: meta.title || prev.title,
+                        body: meta.body || prev.body,
+                      }));
+                      if (meta.tags && meta.tags.length > 0) {
+                        setTagInput(meta.tags.join(" "));
+                      }
+                    }}
+                    onCoverAssetCreated={(assetId, previewUrl) => {
+                      setImageMap(prev => ({ ...prev, [assetId]: previewUrl }));
+                    }}
+                    onNotice={onNotice}
+                  />
+                </div>
+              )}
               <div className="xhs-publish-right">
                 <input
                   className="xhs-publish-title-input"
-                  placeholder="填写标题会有更多赞哦~"
+                  placeholder={composeMode === "video" ? "填写视频标题..." : "填写标题会有更多赞哦~"}
                   value={draft.title}
                   onChange={event => setDraft(prev => ({ ...prev, title: event.target.value }))}
                 />
                 <textarea
                   className="xhs-publish-body-input"
-                  placeholder="添加正文，和大家分享你的见闻..."
+                  placeholder={composeMode === "video" ? "补充视频配文简介（可选）..." : "添加正文，和大家分享你的见闻..."}
                   value={draft.body}
                   onChange={event => setDraft(prev => ({ ...prev, body: event.target.value }))}
                 />
@@ -4019,9 +4111,18 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
                   </div>
                 </button>
                 <div className="xhs-publish-actions">
-                  <button type="button" className="xhs-publish-submit-btn" onClick={handlePublish} disabled={!draft.title.trim() && !draft.body.trim()}>
+                  <button
+                    type="button"
+                    className="xhs-publish-submit-btn"
+                    onClick={handlePublish}
+                    disabled={
+                      composeMode === "video"
+                        ? !draft.title.trim() && !draft.body.trim() && !videoDraft.scenes.some(s => s.visualDesc.trim() || s.subtitle.trim())
+                        : !draft.title.trim() && !draft.body.trim()
+                    }
+                  >
                     <Send size={18} />
-                    发布笔记
+                    {composeMode === "video" ? "发布视频笔记" : "发布笔记"}
                   </button>
                 </div>
               </div>

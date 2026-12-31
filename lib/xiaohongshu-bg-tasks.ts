@@ -64,11 +64,13 @@ import {
   generateCharacterXhsProfileOnDemand,
   generateXhsDmReplyV2,
   generateXhsFanGroupRepliesV2,
+  generateUserVideoScriptWithAI,
   generateXhsHotTrendsWithAI,
   generateXhsTrendTopicNotesWithAI,
   generateXhsWorldviewWithAI,
   type GenerateCharacterXhsProfileResult,
   type XhsDmReplyResult,
+  type XhsGeneratedUserVideoDraft,
 } from "./xiaohongshu-v2-engine";
 import {
   canAccountCommentNote,
@@ -103,7 +105,8 @@ export type XhsBgTaskKind =
   | "live_plaza"
   | "live_notify_followers"
   | "auto_post"
-  | "auto_browse";
+  | "auto_browse"
+  | "video_script_gen";
 
 export type XhsBgTaskStatus = "running" | "success" | "error";
 
@@ -192,8 +195,8 @@ function pruneStaleFinishedTasks(): void {
   let mutated = false;
   for (const [key, rec] of Object.entries(storeTasks)) {
     if (rec.status === "running") continue;
-    // 世界观生成草稿保留至被消费或下次重新生成，避免用户隔几分钟再开弹窗丢草稿
-    if (rec.kind === "worldview_gen" && rec.status === "success" && !rec.consumed) continue;
+    // 世界观/视频分镜生成草稿保留至被消费或下次重新生成，避免用户关窗切走再开丢草稿
+    if ((rec.kind === "worldview_gen" || rec.kind === "video_script_gen") && rec.status === "success" && !rec.consumed) continue;
     if (rec.finishedAt && now - rec.finishedAt > FINISHED_TASK_TTL_MS) {
       delete storeTasks[key];
       mutated = true;
@@ -308,6 +311,10 @@ export function xhsBgTrendNotesKey(ownerUserId: string, trendId: string): string
 
 export function xhsBgWorldviewGenKey(ownerUserId: string): string {
   return `${ownerUserId}:worldview:gen`;
+}
+
+export function xhsBgVideoScriptGenKey(ownerUserId: string): string {
+  return `${ownerUserId}:video:script:gen`;
 }
 
 export function xhsBgDmV2Key(ownerUserId: string, threadId: string): string {
@@ -1309,6 +1316,35 @@ export function startXhsWorldviewGenTask(params: {
       generateXhsWorldviewWithAI({
         keywords: params.keywords,
         seedDescription: params.seedDescription,
+      }),
+  });
+}
+
+// ── 9b. 批次 4C：AI 一键生成用户视频笔记分镜（脱离弹窗运行，关窗再开可回填草稿） ─
+
+export function startXhsVideoScriptGenTask(params: {
+  ownerUserId?: string;
+  activeUserAccountId?: string | null;
+  idea: string;
+  aspectMood?: string;
+  sceneCount?: number;
+}): Promise<XhsGeneratedUserVideoDraft> {
+  const ownerUserId = params.ownerUserId || resolveCurrentXhsOwnerUserId();
+  const taskKey = xhsBgVideoScriptGenKey(ownerUserId);
+
+  return runXhsBgTask({
+    taskKey,
+    kind: "video_script_gen",
+    ownerUserId,
+    activeUserAccountId: params.activeUserAccountId,
+    label: "生成视频分镜脚本",
+    formatSuccessSummary: draft => `视频分镜《${draft.title}》（${draft.scenes.length} 帧）已就绪，打开发布页即可微调`,
+    executor: async (ctx) =>
+      generateUserVideoScriptWithAI({
+        ownerUserId: ctx.ownerUserId,
+        idea: params.idea,
+        aspectMood: params.aspectMood,
+        sceneCount: params.sceneCount,
       }),
   });
 }

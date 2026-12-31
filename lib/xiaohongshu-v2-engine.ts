@@ -1028,15 +1028,39 @@ function hashTextSimple(input: string): number {
  */
 export function synthesizeTextVideoScript(note: XhsNoteV2): XhsTextVideoScript {
   if (note.videoScript && Array.isArray(note.videoScript.scenes) && note.videoScript.scenes.length > 0) {
-    const scenes = note.videoScript.scenes.map((scene, idx) => ({
-      id: scene.id || `${note.id}_sc_${idx + 1}`,
-      atSec: Number.isFinite(scene.atSec) ? Math.max(0, scene.atSec) : idx * 4,
-      visualDesc: cleanMultiline(scene.visualDesc, 260) || note.videoDescription || note.title,
-      subtitle: cleanText(scene.subtitle, 160) || note.title,
-      stickerNote: scene.stickerNote ? cleanText(scene.stickerNote, 36) : undefined,
-    }));
-    const lastStart = scenes[scenes.length - 1]?.atSec ?? 0;
-    const durationSec = Math.max(lastStart + 4, Math.round(note.videoScript.durationSec || scenes.length * 4.2));
+    const rawScenes = note.videoScript.scenes;
+    const hasExplicitDurations = rawScenes.some(
+      s => typeof s.durationSec === "number" && Number.isFinite(s.durationSec) && s.durationSec > 0,
+    );
+    let cursor = 0;
+    const scenes: XhsTextVideoScene[] = rawScenes.map((scene, idx) => {
+      const explicitDur =
+        typeof scene.durationSec === "number" && Number.isFinite(scene.durationSec) && scene.durationSec > 0
+          ? Math.max(2, Math.min(20, Math.round(scene.durationSec)))
+          : undefined;
+      const atSec = hasExplicitDurations
+        ? Number(cursor.toFixed(1))
+        : Number.isFinite(scene.atSec)
+          ? Math.max(0, scene.atSec)
+          : idx * 4;
+      cursor += explicitDur ?? 4;
+      return {
+        id: scene.id || `${note.id}_sc_${idx + 1}`,
+        atSec,
+        ...(explicitDur ? { durationSec: explicitDur } : {}),
+        visualDesc: cleanMultiline(scene.visualDesc, 260) || note.videoDescription || note.title,
+        ...(scene.cameraAction ? { cameraAction: cleanText(scene.cameraAction, 48) } : {}),
+        subtitle: cleanText(scene.subtitle, 160) || note.title,
+        ...(scene.audioAmbience ? { audioAmbience: cleanText(scene.audioAmbience, 48) } : {}),
+        stickerNote: scene.stickerNote ? cleanText(scene.stickerNote, 36) : undefined,
+      };
+    });
+    const lastScene = scenes[scenes.length - 1];
+    const minDuration = (lastScene?.atSec ?? 0) + (lastScene?.durationSec ?? 4);
+    const durationSec = Math.max(
+      minDuration,
+      Math.round(hasExplicitDurations ? cursor : note.videoScript.durationSec || scenes.length * 4.2),
+    );
     return {
       durationSec,
       bgmTitle: cleanText(note.videoScript.bgmTitle, 64) || `原声 - ${note.authorName}`,
@@ -2218,4 +2242,150 @@ export async function generateXhsFanGroupRepliesV2(params: {
   const latestGroup =
     saved.group ?? loadXhsSocialBucket(ownerUserId).fanGroups.find(g => g.id === group.id) ?? null;
   return { group: latestGroup, addedCount: saved.added.length + activityChangeCount };
+}
+
+// ── 批次 4C：用户自发「视频笔记」AI 一键生成分镜脚本（100% 走 assembleXhsPresetTaskPayload） ──
+
+export type XhsGeneratedUserVideoDraft = {
+  title: string;
+  body: string;
+  tags: string[];
+  videoDescription: string;
+  bgmTitle: string;
+  aspectMood: "warm_film" | "cool_night" | "vibrant_vlog" | "minimal_mono";
+  scenes: XhsTextVideoScene[];
+  durationSec: number;
+};
+
+const VALID_VIDEO_MOODS = new Set(["warm_film", "cool_night", "vibrant_vlog", "minimal_mono"]);
+
+export async function generateUserVideoScriptWithAI(params: {
+  ownerUserId?: string;
+  idea: string;
+  aspectMood?: string;
+  sceneCount?: number;
+}): Promise<XhsGeneratedUserVideoDraft> {
+  const ownerUserId = params.ownerUserId || resolveCurrentXhsOwnerUserId();
+  const idea = cleanMultiline(params.idea, 600);
+  if (!idea) {
+    throw new ChatEngineError("请先填写视频梗概或想拍的画面想法。");
+  }
+  const targetCount = Math.max(3, Math.min(10, Math.round(params.sceneCount || 5)));
+  const preferredMood = VALID_VIDEO_MOODS.has(params.aspectMood || "") ? params.aspectMood! : "warm_film";
+  const core = loadXhsCoreBucket(ownerUserId);
+  const activeUser = getActiveXhsUserAccount(ownerUserId);
+  const authorName = activeUser?.nickname || "我";
+  const worldviewBlock = formatXhsWorldviewContext(core.worldview);
+
+  const taskInstruction = [
+    "<xiaohongshu_user_video_script_gen>",
+    "你是小红书短视频分镜导演，正在帮用户把一段视频想法扩写成可直接发布的「文字版短视频分镜脚本」。",
+    worldviewBlock,
+    `作者昵称：${authorName}`,
+    `用户提供的视频梗概：${idea}`,
+    `目标分镜帧数：${targetCount} 帧（每帧时长 3~8 秒）`,
+    `期望画面氛围风格：${preferredMood}（可选值：warm_film / cool_night / vibrant_vlog / minimal_mono）`,
+    "",
+    "创作要求：",
+    "- 标题有小红书真实网感、简短抓人（8~28字）；正文自然口语化（30~260字）；",
+    "- 每个分镜必须包含画面描写（visualDesc）、镜头/动作（cameraAction，如“特写缓推”“手持跟拍”）、台词/字幕（subtitle）、单帧时长秒数（durationSec，3~8）、配乐/音效氛围（audioAmbience，如“雨声渐起”“咖啡杯轻碰”）；",
+    "- 贴合当前世界观，不要出现 AI、分镜生成、系统提示等出戏词。",
+    "- 只输出严格 JSON 对象，不要 Markdown 代码块或任何解释：",
+    "{",
+    '  "title": "视频标题",',
+    '  "body": "视频配文正文",',
+    '  "tags": ["标签1", "标签2", "标签3"],',
+    '  "videoDescription": "一句话总览视频封面画面（可用于封面生图）",',
+    '  "bgmTitle": "背景音乐名 - 氛围描述",',
+    `  "aspectMood": "${preferredMood}",`,
+    '  "scenes": [',
+    '    {',
+    '      "durationSec": 4,',
+    '      "visualDesc": "具体画面描写",',
+    '      "cameraAction": "镜头与动作",',
+    '      "subtitle": "台词或旁白字幕",',
+    '      "audioAmbience": "环境音效或配乐变化",',
+    '      "stickerNote": "可选贴纸微标，无则留空"',
+    "    }",
+    "  ]",
+    "}",
+    "</xiaohongshu_user_video_script_gen>",
+  ].join("\n");
+
+  const assembled = await assembleXhsPresetTaskPayload({
+    ownerUserId,
+    virtualActorName: "小红书视频分镜导演",
+    virtualActorPersona: "擅长将生活碎片与剧情梗概转化为高质感小红书短视频分镜脚本的站内导演。",
+    taskIdentifier: "xhs_v2_user_video_script_gen",
+    taskName: "▸ 小红书 v2 · 视频笔记分镜生成",
+    taskTags: ["xiaohongshu", "video_script_gen"],
+    taskInstruction,
+    extraWorldBookContext: `小红书视频创作 ${idea.slice(0, 120)}`,
+  });
+
+  const raw = await sendLLMRequest(
+    assembled.apiConfig,
+    assembled.preset,
+    assembled.messages,
+    assembled.regexes,
+    { characterName: "小红书视频分镜生成", userName: assembled.userName },
+    { appId: "xiaohongshu", appTags: ["xiaohongshu", "video_script_gen"], skipOutputRegex: true },
+  );
+
+  const parsed = parseLooseJsonObject(raw);
+  const rawScenes = Array.isArray(parsed.scenes) ? parsed.scenes : [];
+  let cursor = 0;
+  const scenes: XhsTextVideoScene[] = rawScenes
+    .filter((s): s is Record<string, unknown> => Boolean(s && typeof s === "object"))
+    .slice(0, 10)
+    .map((s, idx) => {
+      const rawDur = Number(s.durationSec);
+      const durationSec = Number.isFinite(rawDur) ? Math.max(2, Math.min(15, Math.round(rawDur))) : 4;
+      const atSec = Number(cursor.toFixed(1));
+      cursor += durationSec;
+      return {
+        id: makeId(`uvsc_${idx + 1}`),
+        atSec,
+        durationSec,
+        visualDesc: cleanMultiline(s.visualDesc ?? s.visual, 260) || idea.slice(0, 100),
+        cameraAction: cleanText(s.cameraAction ?? s.camera, 48) || undefined,
+        subtitle: cleanText(s.subtitle ?? s.line, 160) || "",
+        audioAmbience: cleanText(s.audioAmbience ?? s.audio, 48) || undefined,
+        stickerNote: cleanText(s.stickerNote, 36) || undefined,
+      };
+    });
+
+  if (scenes.length === 0) {
+    scenes.push({
+      id: makeId("uvsc_1"),
+      atSec: 0,
+      durationSec: 4,
+      visualDesc: idea.slice(0, 220),
+      cameraAction: "缓慢推进",
+      subtitle: idea.slice(0, 60),
+      audioAmbience: "轻柔环境音",
+    });
+    cursor = 4;
+  }
+
+  const aspectMoodRaw = cleanText(parsed.aspectMood, 24);
+  const aspectMood = (VALID_VIDEO_MOODS.has(aspectMoodRaw) ? aspectMoodRaw : preferredMood) as XhsGeneratedUserVideoDraft["aspectMood"];
+  const title = cleanText(parsed.title, 80) || idea.slice(0, 22);
+  const body = cleanMultiline(parsed.body, 2000) || idea;
+  const tags = Array.isArray(parsed.tags)
+    ? Array.from(new Set(parsed.tags.map(t => cleanText(t, 18).replace(/^#+/, "")).filter(Boolean))).slice(0, 6)
+    : [];
+  const videoDescription = cleanMultiline(parsed.videoDescription, 320) || scenes[0]?.visualDesc || title;
+  const bgmTitle = cleanText(parsed.bgmTitle, 64) || `原声 - ${authorName}`;
+
+  return {
+    title,
+    body,
+    tags,
+    videoDescription,
+    bgmTitle,
+    aspectMood,
+    scenes,
+    durationSec: Math.max(4, Math.round(cursor)),
+  };
 }

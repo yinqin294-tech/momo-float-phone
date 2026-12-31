@@ -3046,3 +3046,48 @@
 .phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-perm-check {
   border-color: rgba(226, 232, 240, 0.34);
 }
+
+/* 批次 4C：视频笔记编辑器在 obsidian 暗色下高对比度适配（零 backdrop-filter） */
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-publish-mode-bar button:not(.is-active) {
+  background: rgba(255, 255, 255, 0.08);
+  border-color: rgba(255, 255, 255, 0.14);
+  color: #e2e8f0;
+}
+
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-video-ai-card,
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-video-meta-card,
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-video-scene-card {
+  background: rgba(255, 255, 255, 0.06);
+  border-color: rgba(255, 255, 255, 0.14);
+}
+
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-video-ai-head strong,
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-video-cover-ops strong,
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-video-scenes-head strong,
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-video-scene-card-head strong {
+  color: #f8fafc;
+}
+
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-video-ai-head span,
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-video-count-pick,
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-video-bgm-field label {
+  color: rgba(226, 232, 240, 0.72);
+}
+
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-video-ai-input,
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-video-scene-textarea,
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-video-scene-input,
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-video-count-pick select,
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-video-sec-input,
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-video-scene-card-ops button,
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-video-scene-mini-field,
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-video-mood-chip:not(.is-active) {
+  background: rgba(255, 255, 255, 0.08);
+  border-color: rgba(255, 255, 255, 0.16);
+  color: #f1f5f9;
+}
+
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-video-sec-input input,
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-video-scene-mini-field input {
+  color: #f8fafc;
+}

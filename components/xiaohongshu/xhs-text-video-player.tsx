@@ -4,6 +4,7 @@ import { useEffect, useMemo, useRef, useState, type ReactNode, type TouchEvent, 
 import { ShareFat } from "@phosphor-icons/react";
 import {
   Bookmark,
+  Camera,
   ChevronLeft,
   ChevronUp,
   Disc3,
@@ -12,6 +13,7 @@ import {
   Loader2,
   MessageCircle,
   MoreHorizontal,
+  Music2,
   Pause,
   Play,
   Plus,
@@ -223,8 +225,25 @@ export function XhsTextVideoPlayer({
         <div className="xhs-tvp-scene-card" key={activeScene?.id}>
           <div className="xhs-tvp-scene-meta">
             <span>镜头 {activeSceneIndex + 1} / {script.scenes.length}</span>
+            {activeScene?.durationSec ? <span className="xhs-tvp-scene-dur">{activeScene.durationSec}s</span> : null}
             {activeScene?.stickerNote ? <em>{activeScene.stickerNote}</em> : null}
           </div>
+          {activeScene?.cameraAction || activeScene?.audioAmbience ? (
+            <div className="xhs-tvp-scene-tags">
+              {activeScene.cameraAction ? (
+                <span className="xhs-tvp-scene-tag is-cam">
+                  <Camera size={11} />
+                  {activeScene.cameraAction}
+                </span>
+              ) : null}
+              {activeScene.audioAmbience ? (
+                <span className="xhs-tvp-scene-tag is-audio">
+                  <Music2 size={11} />
+                  {activeScene.audioAmbience}
+                </span>
+              ) : null}
+            </div>
+          ) : null}
           <p className="xhs-tvp-visual-desc">
             <CheckPhoneBilingualText
               text={activeScene?.visualDesc || note.videoDescription || note.title}
@@ -403,9 +422,15 @@ export function XhsTextVideoPlayer({
                     }}
                   >
                     <div className="xhs-tvp-timeline-head">
-                      <span>镜头 {idx + 1}</span>
+                      <span>镜头 {idx + 1}{scene.durationSec ? ` · ${scene.durationSec}s` : ""}</span>
                       <time>{formatSec(scene.atSec)}</time>
                     </div>
+                    {scene.cameraAction || scene.audioAmbience ? (
+                      <div className="xhs-tvp-timeline-tags">
+                        {scene.cameraAction ? <span>🎬 {scene.cameraAction}</span> : null}
+                        {scene.audioAmbience ? <span>🎵 {scene.audioAmbience}</span> : null}
+                      </div>
+                    ) : null}
                     <p>{scene.visualDesc}</p>
                     <em>“{scene.subtitle}”</em>
                   </button>

@@ -476,27 +476,33 @@ export function createUserXiaohongshuNote(
   input: XiaohongshuUserPostInput,
   profile: XiaohongshuUserProfile,
   options?: {
+    type?: "post" | "video";
+    videoDescription?: string;
+    videoScript?: import("./xiaohongshu-v2-types").XhsTextVideoScript;
     visibility?: import("./xiaohongshu-v2-types").XhsNoteVisibility;
     commentPermission?: import("./xiaohongshu-v2-types").XhsNoteCommentPermission;
   },
 ): import("./xiaohongshu-v2-types").XhsNoteV2 {
   const now = new Date().toISOString();
   const activeAccount = typeof window !== "undefined" ? getActiveXhsUserAccount() : null;
+  const noteType = options?.type === "video" ? "video" : "post";
   const imageAssetIds = (input.images && input.images.length > 0)
     ? input.images.map(img => img.assetId).filter((id): id is string => Boolean(id))
     : (input.image?.assetId ? [input.image.assetId] : undefined);
   const primaryImage = input.images?.[0] || input.image;
   return {
-    id: makeId("xhs_user_note"),
-    type: "post",
+    id: makeId(noteType === "video" ? "xhs_user_video" : "xhs_user_note"),
+    type: noteType,
     source: "user",
     authorId: activeAccount?.id || "user",
     ...(activeAccount ? { authorAccountId: activeAccount.id, authorXhsId: activeAccount.xhsId } : {}),
     authorName: activeAccount?.nickname || profile.nickname || "我",
-    title: cleanText(input.title, 80) || cleanMultiline(input.body, 120).slice(0, 24) || "新的笔记",
+    title: cleanText(input.title, 80) || cleanMultiline(input.body, 120).slice(0, 24) || (noteType === "video" ? "新的视频笔记" : "新的笔记"),
     body: cleanMultiline(input.body, 3000),
-    coverIcon: (imageAssetIds && imageAssetIds.length > 0) || input.image?.assetId ? "▧" : "✎",
-    tone: "ivory",
+    ...(noteType === "video" && options?.videoDescription ? { videoDescription: cleanMultiline(options.videoDescription, 500) } : {}),
+    ...(noteType === "video" && options?.videoScript ? { videoScript: options.videoScript } : {}),
+    coverIcon: noteType === "video" ? "▶" : (imageAssetIds && imageAssetIds.length > 0) || input.image?.assetId ? "▧" : "✎",
+    tone: noteType === "video" ? "graphite" : "ivory",
     tags: normalizeTags(input.tags),
     likeCount: 0,
     saveCount: 0,
@@ -508,7 +514,7 @@ export function createUserXiaohongshuNote(
     comments: [],
     imageAssetId: primaryImage?.assetId,
     imageAssetIds: imageAssetIds && imageAssetIds.length > 0 ? imageAssetIds : undefined,
-    imageDescription: cleanMultiline(primaryImage?.description, 500) || undefined,
+    imageDescription: noteType === "post" ? (cleanMultiline(primaryImage?.description, 500) || undefined) : undefined,
     imageWidth: optionalPositiveNumber(primaryImage?.width),
     imageHeight: optionalPositiveNumber(primaryImage?.height),
     ...(options?.visibility ? { visibility: options.visibility } : {}),
