@@ -124,6 +124,12 @@ import {
 import { parseOfflineResponse, extractThinkingTag, type ParsedOfflineResponse } from "./chat-offline-storage";
 import { throwIfAborted } from "./abort-utils";
 import { armShortcutContinuation, SHORTCUT_VISION_OFF_NOTE, type ShortcutContinuationHandle, type ShortcutContinuationStyle } from "./shortcut-continuation-client";
+import {
+    buildXhsHotTrendsPromptBlock,
+    isCharacterInXhsWorld,
+    resolveCurrentXhsOwnerUserId,
+    resolveXhsWorldviewIdForOwner,
+} from "./xiaohongshu-v2-storage";
 
 
 
@@ -2222,6 +2228,24 @@ export async function buildChatPromptMessages(
                 content: `<mapLocationContext>\n${mapLocCtx}\n</mapLocationContext>`,
                 _debugMeta: { marker: "facing_map_location" },
             });
+        }
+        // 小红书当前世界实时热搜背景（严格先校验角色参与该小红书世界；兼容默认与自定义预设，不升预设版本）
+        if (!promptProfile && memConfig.shortTermAllowedSources?.xiaohongshu !== false) {
+            const xhsOwnerId = targetRawUserId || resolveCurrentXhsOwnerUserId();
+            const xhsWorldviewId = resolveXhsWorldviewIdForOwner(xhsOwnerId);
+            if (isCharacterInXhsWorld(xhsWorldviewId, character.id)) {
+                const xhsHotTrendsBg = buildXhsHotTrendsPromptBlock(xhsWorldviewId, {
+                    limit: 5,
+                    mode: "chat_background",
+                });
+                if (xhsHotTrendsBg) {
+                    llmMessages.push({
+                        role: "system",
+                        content: xhsHotTrendsBg,
+                        _debugMeta: { marker: "xhs_hot_trends_background" },
+                    });
+                }
+            }
         }
     }
     // 当前状态用一条直白提示兜底；具体拉黑/解除事件已写入私聊短期记忆。

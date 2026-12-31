@@ -62,6 +62,7 @@ import type {
 import {
   ensureNpcAccountProfileOnDemand,
   generateCharacterXhsProfileOnDemand,
+  generateImportantNpcCommentsForCharacterPost,
   generateXhsDmReplyV2,
   generateXhsFanGroupRepliesV2,
   generateUserVideoScriptWithAI,
@@ -77,10 +78,12 @@ import {
   canAccountViewNote,
   emitXhsV2Updated,
   isCharacterInOwnerXhsWorld,
+  loadXhsAutoActivityConfig,
   loadXhsCoreBucket,
   resolveCurrentXhsOwnerUserId,
   resolveXhsWorldviewIdForOwner,
 } from "./xiaohongshu-v2-storage";
+import { pickXhsBrowseNoteWithRelationBoost } from "./xiaohongshu-relation-bridge";
 import type {
   XhsAccountProfile,
   XhsCustomWorldview,
@@ -1602,7 +1605,55 @@ export function startXhsCharacterPostTask(params: {
         ctx.ownerUserId,
       );
 
-      return { posted: true, noteId: characterPost.id, commentCount: characterPost.comments.length };
+      // 关系网重要 NPC 优先现身主要角色帖子评论区（严格受开关、权限与合理概率控制）
+      let extraImportantNpcComments = 0;
+      const autoCfg = loadXhsAutoActivityConfig(ctx.worldviewId);
+      const triggerProb = params.isImmediate
+        ? 75
+        : Math.min(85, Math.max(45, autoCfg.npcCommentProb + 15));
+      if (autoCfg.prioritizeRelationNetwork !== false && Math.random() * 100 < triggerProb) {
+        try {
+          const npcComments = await generateImportantNpcCommentsForCharacterPost({
+            ownerUserId: ctx.ownerUserId,
+            worldviewId: ctx.worldviewId,
+            authorCharacter: character,
+            note: characterPost,
+            maxCount: 2,
+          });
+          if (npcComments.length > 0) {
+            const latestAfterPost = loadXiaohongshuState(ctx.ownerUserId);
+            const livePost = latestAfterPost.notes.find(n => n.id === characterPost.id);
+            if (livePost) {
+              const existingIds = new Set(livePost.comments.map(c => c.id));
+              const appended = npcComments.filter(c => !existingIds.has(c.id));
+              if (appended.length > 0) {
+                extraImportantNpcComments = appended.length;
+                const updatedPost: XiaohongshuNote = {
+                  ...livePost,
+                  comments: [...livePost.comments, ...appended],
+                  commentCount: livePost.commentCount + appended.length,
+                  updatedAt: new Date().toISOString(),
+                };
+                saveXiaohongshuState(
+                  {
+                    ...latestAfterPost,
+                    notes: latestAfterPost.notes.map(n => (n.id === livePost.id ? updatedPost : n)),
+                  },
+                  ctx.ownerUserId,
+                );
+              }
+            }
+          }
+        } catch (err) {
+          console.warn("[XiaohongshuBg] Important NPC post comments skipped:", err);
+        }
+      }
+
+      return {
+        posted: true,
+        noteId: characterPost.id,
+        commentCount: characterPost.comments.length + extraImportantNpcComments,
+      };
     },
   });
 }
@@ -1617,6 +1668,7 @@ export function startXhsCharacterBrowseTask(params: {
   seePostProb: number;
   authorReplyProb: number;
   npcCommentProb: number;
+  prioritizeRelationNetwork?: boolean;
   /** 批次 4 权限与黑名单校验钩子（预留硬拦截入口） */
   canCharacterSeeNote?: (note: XiaohongshuNote, characterId: string) => boolean;
   canCharacterCommentNote?: (note: XiaohongshuNote, characterId: string) => boolean;
@@ -1661,13 +1713,22 @@ export function startXhsCharacterBrowseTask(params: {
           return true;
         });
 
-      // 按「刷到帖子概率」抽选本次可见的目标笔记
-      const seenNotes = recentCandidates.filter(() => Math.random() * 100 < params.seePostProb);
-      if (seenNotes.length === 0) return { likedCount: 0, commentedCount: 0 };
+      // 按「刷到帖子概率 + 角色关系网优先权重」抽选本次可见的目标笔记
+      const prioritizeRelation =
+        params.prioritizeRelationNetwork !== undefined
+          ? params.prioritizeRelationNetwork
+          : loadXhsAutoActivityConfig(ctx.worldviewId).prioritizeRelationNetwork !== false;
+      const picked = pickXhsBrowseNoteWithRelationBoost({
+        viewerCharId: character.id,
+        candidates: recentCandidates,
+        baseSeePostProb: params.seePostProb,
+        prioritizeRelation,
+      });
+      if (!picked) return { likedCount: 0, commentedCount: 0 };
 
       let likedCount = 0;
       let commentedCount = 0;
-      const targetNote = seenNotes[0];
+      const targetNote = picked.note;
 
       // 判断是否达到评论概率与评论权限（硬拦截）
       const canComment =

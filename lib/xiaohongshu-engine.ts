@@ -54,13 +54,20 @@ import { resolveCharacterXiaohongshuDisplayName } from "./xiaohongshu-character-
 import { buildXhsStickerPromptHint } from "./xiaohongshu-stickers";
 import { formatXhsWorldviewContext } from "./xiaohongshu-v2-engine";
 import {
+  buildXhsHotTrendsPromptBlock,
   canAccountCommentNote,
   canAccountViewNote,
   collectAllXhsAccountDisplayNames,
+  loadXhsAutoActivityConfig,
   loadXhsCoreBucket,
   resolveCurrentXhsOwnerUserId,
   resolveXhsWorldviewIdForOwner,
 } from "./xiaohongshu-v2-storage";
+import {
+  buildImportantNpcHintsForCharacterPost,
+  buildXhsFeedRelationContextHint,
+  buildXhsPairRelationPromptHint,
+} from "./xiaohongshu-relation-bridge";
 
 type ParsedBlock = {
   title: string;
@@ -94,6 +101,8 @@ type XiaohongshuNpcMacroContext = {
   userName?: string;
   userXiaohongshuName?: string;
   extraReservedNames?: string[];
+  /** 本次明确允许现身评论区的「角色」APP 关系网重要 NPC 网名（不列入禁止冒用名单） */
+  allowImportantNpcNames?: string[];
 };
 
 function cleanReservedName(value: unknown): string {
@@ -104,10 +113,15 @@ function cleanReservedName(value: unknown): string {
 }
 
 function collectXiaohongshuReservedNames(context: XiaohongshuNpcMacroContext = {}): string[] {
+  const allowedImportantSet = new Set(
+    (context.allowImportantNpcNames ?? []).map(n => cleanReservedName(n).toLowerCase()).filter(Boolean),
+  );
   const names: string[] = [];
   const add = (value: unknown) => {
     const name = cleanReservedName(value);
-    if (name && !names.includes(name)) names.push(name);
+    if (!name) return;
+    if (allowedImportantSet.has(name.toLowerCase())) return;
+    if (!names.includes(name)) names.push(name);
   };
 
   loadCharacters().forEach((character) => {
@@ -159,18 +173,23 @@ function buildXiaohongshuNpcPrompt(
   const guard = expandXiaohongshuNpcMacros(guardTemplate, context).trim();
   const body = expandXiaohongshuNpcMacros(prompt, context).trim();
   let worldviewBlock = "";
+  let hotTrendsBlock = "";
   let stickerHint = "";
   if (typeof window !== "undefined") {
     try {
-      const core = loadXhsCoreBucket();
+      const ownerUserId = resolveCurrentXhsOwnerUserId();
+      const worldviewId = resolveXhsWorldviewIdForOwner(ownerUserId);
+      const core = loadXhsCoreBucket(ownerUserId);
       worldviewBlock = formatXhsWorldviewContext(core.worldview);
+      hotTrendsBlock = buildXhsHotTrendsPromptBlock(worldviewId, { limit: 6, mode: "xhs_internal" });
       stickerHint = buildXhsStickerPromptHint();
     } catch {
       worldviewBlock = "";
+      hotTrendsBlock = "";
       stickerHint = "";
     }
   }
-  return [worldviewBlock, stickerHint, guard, body].filter(Boolean).join("\n\n");
+  return [worldviewBlock, hotTrendsBlock, stickerHint, guard, body].filter(Boolean).join("\n\n");
 }
 
 // 解析层剪枝：保留名单守卫只是提示词约束，模型不听话时仍会产出冒用
@@ -1112,8 +1131,10 @@ async function resolveCharacterAssemblerInput(
     .map(id => loadRegexes().find(regex => regex.id === id))
     .filter(Boolean) as RegexConfig[];
   const ownerUserId = resolveCurrentXhsOwnerUserId();
+  const worldviewId = resolveXhsWorldviewIdForOwner(ownerUserId);
   const core = loadXhsCoreBucket(ownerUserId);
   const worldviewBlock = formatXhsWorldviewContext(core.worldview);
+  const hotTrendsBlock = buildXhsHotTrendsPromptBlock(worldviewId, { limit: 6, mode: "xhs_internal" });
   const userIdentity =
     loadUserIdentities().find(item => item.id === ownerUserId)
     ?? getActiveChatActor().ownerIdentity
@@ -1123,14 +1144,14 @@ async function resolveCharacterAssemblerInput(
     targetUserId: targetUserEntityId,
     allowedUserIds: targetUserEntityId ? [targetUserEntityId] : undefined,
   });
-  const wbActivationContext = [prepared.wbActivationContext, worldviewBlock].filter(Boolean).join("\n\n");
+  const wbActivationContext = [prepared.wbActivationContext, worldviewBlock, hotTrendsBlock].filter(Boolean).join("\n\n");
   const memConfig = loadMemoryConfig();
   const [memories, coreMemories] = await Promise.all([
     retrieveMemoriesForPrompt(characterId, wbActivationContext, memConfig).catch(() => []),
     retrieveCoreMemoriesForPrompt(characterId, memConfig).catch(() => []),
   ]);
   const stickerHint = buildXhsStickerPromptHint(character.id);
-  const prependWorldview = (text?: string) => (text ? [worldviewBlock, stickerHint, text].filter(Boolean).join("\n\n") : "");
+  const prependWorldview = (text?: string) => (text ? [worldviewBlock, hotTrendsBlock, stickerHint, text].filter(Boolean).join("\n\n") : "");
   const input: AssemblerInput = {
     character,
     history: [],
@@ -1240,13 +1261,22 @@ export async function generateXiaohongshuCharacterActivity(
   const visibleNotes = typeof window !== "undefined"
     ? notes.filter(n => canAccountViewNote(wvId, n, { characterId }))
     : notes;
-  const userNames = getUserXiaohongshuNamesFromNotes(visibleNotes);
-  const context = userNames.length > 0
+  const prioritizeRelation = typeof window !== "undefined"
+    ? loadXhsAutoActivityConfig(wvId).prioritizeRelationNetwork !== false
+    : true;
+  const { orderedNotes, hintBlock: feedRelationHint } = buildXhsFeedRelationContextHint(
+    characterId,
+    visibleNotes,
+    prioritizeRelation,
+  );
+  const userNames = getUserXiaohongshuNamesFromNotes(orderedNotes);
+  const baseContext = userNames.length > 0
     ? prependXiaohongshuUserIdentityHint(
-        formatXiaohongshuFeedContext(visibleNotes),
+        formatXiaohongshuFeedContext(orderedNotes),
         buildXiaohongshuUserIdentityHint({ characterId, xiaohongshuNames: userNames }),
       )
-    : formatXiaohongshuFeedContext(visibleNotes);
+    : formatXiaohongshuFeedContext(orderedNotes);
+  const context = feedRelationHint ? [feedRelationHint, baseContext].filter(Boolean).join("\n\n") : baseContext;
   const resolved = await resolveCharacterAssemblerInput(characterId, ["xiaohongshu", "activity"], {
     feedContext: context,
   }, settings);
@@ -1286,10 +1316,12 @@ export async function generateXiaohongshuCharacterReactionToUserPost(
       return null;
     }
   }
-  const context = prependXiaohongshuUserIdentityHint(
+  const relationHint = buildXhsPairRelationPromptHint(characterId, note);
+  const basePostContext = prependXiaohongshuUserIdentityHint(
     formatXiaohongshuUserPostContext(note),
     buildXiaohongshuUserIdentityHint({ characterId, xiaohongshuNames: getUserXiaohongshuNamesFromNote(note) }),
   );
+  const context = relationHint ? [relationHint, basePostContext].join("\n\n") : basePostContext;
   const resolved = await resolveCharacterAssemblerInput(characterId, ["xiaohongshu", "reaction"], {
     userPostContext: context,
   }, settings);
@@ -1330,12 +1362,28 @@ export async function generateXiaohongshuNpcReplyToUserComment(
     userComment.authorType === "user" ? userComment.authorName : "",
     targetComment?.authorType === "user" ? targetComment.authorName : "",
   ].map(cleanReservedName).filter(Boolean)));
+  let importantNpcHints = "";
+  let npcAccountByName = new Map<string, { id: string; nickname: string }>();
+  if (typeof window !== "undefined" && note.source === "character") {
+    const ownerUserId = resolveCurrentXhsOwnerUserId();
+    const wvId = resolveXhsWorldviewIdForOwner(ownerUserId);
+    if (loadXhsAutoActivityConfig(wvId).prioritizeRelationNetwork !== false && Math.random() < 0.55) {
+      const built = buildImportantNpcHintsForCharacterPost(wvId, ownerUserId, note);
+      importantNpcHints = built.hintsBlock;
+      npcAccountByName = built.npcAccountByName;
+    }
+  }
   const prompt = [
     buildXiaohongshuNpcPrompt(
       settings,
       settings.npcCommentReplyPrompt.trim() || DEFAULT_XIAOHONGSHU_NPC_COMMENT_REPLY_PROMPT,
-      { userXiaohongshuName: userNames[0], extraReservedNames: userNames },
+      {
+        userXiaohongshuName: userNames[0],
+        extraReservedNames: userNames,
+        allowImportantNpcNames: Array.from(npcAccountByName.keys()),
+      },
     ),
+    importantNpcHints,
     "",
     "<xiaohongshu_comment_context>",
     commentContext,
@@ -1351,7 +1399,14 @@ export async function generateXiaohongshuNpcReplyToUserComment(
     { characterName: "小红书NPC评论回复" },
     { appId: "xiaohongshu", appTags: ["xiaohongshu", "npc_comment_reply"], skipOutputRegex: true },
   );
-  return parseWithDebug(raw, output => parseXiaohongshuNpcCommentReply(output, note.id, userComment.id), "无法解析小红书评论回复");
+  const parsed = parseWithDebug(raw, output => parseXiaohongshuNpcCommentReply(output, note.id, userComment.id), "无法解析小红书评论回复");
+  if (npcAccountByName.size > 0) {
+    parsed.comments = parsed.comments.map((c) => {
+      const acc = npcAccountByName.get(c.authorName.trim().toLowerCase());
+      return acc ? { ...c, authorName: acc.nickname, authorAccountId: acc.id } : c;
+    });
+  }
+  return parsed;
 }
 
 export async function generateXiaohongshuNpcMoreComments(
@@ -1368,12 +1423,28 @@ export async function generateXiaohongshuNpcMoreComments(
   if (!apiConfig) throw new ChatEngineError("未配置全局默认 API。");
   const commentContext = formatXiaohongshuNoteCommentContext(note);
   const userNames = getUserXiaohongshuNamesFromNote(note);
+  let importantNpcHints = "";
+  let npcAccountByName = new Map<string, { id: string; nickname: string }>();
+  if (typeof window !== "undefined" && note.source === "character") {
+    const ownerUserId = resolveCurrentXhsOwnerUserId();
+    const wvId = resolveXhsWorldviewIdForOwner(ownerUserId);
+    if (loadXhsAutoActivityConfig(wvId).prioritizeRelationNetwork !== false) {
+      const built = buildImportantNpcHintsForCharacterPost(wvId, ownerUserId, note);
+      importantNpcHints = built.hintsBlock;
+      npcAccountByName = built.npcAccountByName;
+    }
+  }
   const prompt = [
     buildXiaohongshuNpcPrompt(
       settings,
       (settings.npcMoreCommentsPrompt ?? "").trim() || DEFAULT_XIAOHONGSHU_NPC_MORE_COMMENTS_PROMPT,
-      { userXiaohongshuName: userNames[0], extraReservedNames: userNames },
+      {
+        userXiaohongshuName: userNames[0],
+        extraReservedNames: userNames,
+        allowImportantNpcNames: Array.from(npcAccountByName.keys()),
+      },
     ),
+    importantNpcHints,
     "",
     "<xiaohongshu_note_comment_context>",
     commentContext,
@@ -1389,7 +1460,14 @@ export async function generateXiaohongshuNpcMoreComments(
     { characterName: "小红书NPC更多评论" },
     { appId: "xiaohongshu", appTags: ["xiaohongshu", "npc_more_comments"], skipOutputRegex: true },
   );
-  return parseWithDebug(raw, parseXiaohongshuNpcMoreComments, "无法解析小红书评论内容");
+  const parsed = parseWithDebug(raw, parseXiaohongshuNpcMoreComments, "无法解析小红书评论内容");
+  if (npcAccountByName.size > 0) {
+    parsed.comments = parsed.comments.map((c) => {
+      const acc = npcAccountByName.get(c.authorName.trim().toLowerCase());
+      return acc ? { ...c, authorName: acc.nickname, authorAccountId: acc.id } : c;
+    });
+  }
+  return parsed;
 }
 
 export async function generateXiaohongshuNpcDmReply(input: {
@@ -1441,10 +1519,12 @@ export async function generateXiaohongshuCharacterReplyToUserComment(
     userComment.authorType === "user" ? userComment.authorName : "",
     targetComment?.authorType === "user" ? targetComment.authorName : "",
   ]);
-  const commentContext = prependXiaohongshuUserIdentityHint(
+  const relationHint = buildXhsPairRelationPromptHint(characterId, note, userComment);
+  const baseCommentContext = prependXiaohongshuUserIdentityHint(
     formatXiaohongshuCommentContext(note, userComment, targetComment),
     buildXiaohongshuUserIdentityHint({ characterId, xiaohongshuNames: userNames }),
   );
+  const commentContext = relationHint ? [relationHint, baseCommentContext].join("\n\n") : baseCommentContext;
   const resolved = await resolveCharacterAssemblerInput(characterId, ["xiaohongshu", "comment"], {
     commentContext,
   }, settings);
@@ -1485,10 +1565,12 @@ export async function generateXiaohongshuCharacterMentionReply(
     userComment.authorType === "user" ? userComment.authorName : "",
     targetComment?.authorType === "user" ? targetComment.authorName : "",
   ]);
-  const mentionContext = prependXiaohongshuUserIdentityHint(
+  const relationHint = buildXhsPairRelationPromptHint(characterId, note, userComment);
+  const baseMentionContext = prependXiaohongshuUserIdentityHint(
     formatXiaohongshuMentionContext(note, userComment, character, targetComment),
     buildXiaohongshuUserIdentityHint({ characterId, xiaohongshuNames: userNames }),
   );
+  const mentionContext = relationHint ? [relationHint, baseMentionContext].join("\n\n") : baseMentionContext;
   const resolved = await resolveCharacterAssemblerInput(characterId, ["xiaohongshu", "mention"], {
     mentionContext,
   }, settings);
@@ -1733,7 +1815,8 @@ export function applyNpcCommentReply(note: XiaohongshuNote, reaction: ParsedXiao
     .map(comment => makeXiaohongshuComment({
       noteId: note.id,
       authorType: "npc",
-      authorId: "npc",
+      authorId: comment.authorAccountId || "npc",
+      ...(comment.authorAccountId ? { authorAccountId: comment.authorAccountId } : {}),
       authorName: comment.authorName,
       text: comment.text,
       replyTo: comment.replyTo,
@@ -1767,7 +1850,8 @@ export function applyNpcMoreComments(note: XiaohongshuNote, reaction: ParsedXiao
         ...makeXiaohongshuComment({
           noteId: note.id,
           authorType: "npc",
-          authorId: makeXiaohongshuNpcId(comment.authorName),
+          authorId: comment.authorAccountId || makeXiaohongshuNpcId(comment.authorName),
+          ...(comment.authorAccountId ? { authorAccountId: comment.authorAccountId } : {}),
           authorName: comment.authorName,
           text: comment.text,
           replyTo: comment.replyTo,

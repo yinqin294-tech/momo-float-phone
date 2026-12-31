@@ -8,6 +8,7 @@ import {
   Compass,
   Eye,
   Heart,
+  Link2,
   MessageSquare,
   MessageSquareDashed,
   Radio,
@@ -225,6 +226,24 @@ export function XhsInteractionSettingsPage({
                 onChange={(checked) => {
                   update({ enabled: checked });
                   onNotice?.(checked ? "已开启小红书定时自动活跃" : "已关闭小红书定时自动活跃");
+                }}
+              />
+            </div>
+          </div>
+          <div className="menu-item">
+            <SettingsIcon icon={Link2} color={CONTENT_APP_ACCENTS.chat} />
+            <div className="menu-label-group">
+              <span className="menu-label">优先联动角色关系网</span>
+              <span className="menu-desc">
+                刷帖优先看到有关系的角色帖子并注入双方关系；主角色发帖/补评时优先安排关联重要 NPC 现身评论区
+              </span>
+            </div>
+            <div className="menu-right">
+              <Toggle
+                checked={config.prioritizeRelationNetwork !== false}
+                onChange={(checked) => {
+                  update({ prioritizeRelationNetwork: checked });
+                  onNotice?.(checked ? "已开启角色关系网联动" : "已关闭角色关系网联动");
                 }}
               />
             </div>

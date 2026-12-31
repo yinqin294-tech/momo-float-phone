@@ -70,6 +70,7 @@ import {
   type XhsWorldviewConfig,
 } from "./xiaohongshu-v2-types";
 import {
+  buildXhsHotTrendsPromptBlock,
   canCharacterHostLiveInWorld,
   deriveWorldviewIdFromConfig,
   dmThreadMatchesPair,
@@ -87,6 +88,7 @@ import {
   loadXhsAutoActivityConfig,
   loadXhsUserPrivateBucket,
   loadXhsWorldConfig,
+  loadXhsWorldHotTrends,
   loadXhsWorldRegistry,
   loadXhsWorldSchedule,
   loadXhsWorldSocialRaw,
@@ -109,6 +111,7 @@ import {
 } from "./xiaohongshu-v2-world";
 
 export {
+  buildXhsHotTrendsPromptBlock,
   canCharacterHostLiveInWorld,
   getCharacterLiveOverrideInWorld,
   inferCharacterLiveWillingnessFallback,
@@ -119,6 +122,7 @@ export {
   loadXhsAutoActivityConfig,
   loadXhsUserPrivateBucket,
   loadXhsWorldConfig,
+  loadXhsWorldHotTrends,
   loadXhsWorldRegistry,
   loadXhsWorldSchedule,
   normalizeXhsAutoActivityConfig,
@@ -2533,10 +2537,10 @@ export function findMatchingCharacterForXhsActor(
 } | null {
   if (!Array.isArray(charactersList) || charactersList.length === 0) return null;
 
-  // 若精确 accountId 已命中一个未掉马的隐藏马甲，绝不重定向回角色大号（防剧透）
+  // 若精确 accountId 已命中一个未掉马的隐藏马甲，或命中关系网重要 NPC 轻量账号，绝不重定向回角色大号
   if (params.accountId) {
     const directAcc = accountsBucket.accounts[params.accountId];
-    if (directAcc && isXhsAccountHiddenMask(directAcc)) {
+    if (directAcc && (isXhsAccountHiddenMask(directAcc) || directAcc.linkedNpcCharacterId || directAcc.id.startsWith("xhs_rel_npc_"))) {
       return null;
     }
     if (directAcc?.linkedCharacterId) {
@@ -2667,6 +2671,7 @@ export function cleanupDuplicateCharacterCloneNpcs(
     for (const acc of Object.values(accountsBucket.accounts)) {
       if (acc.kind !== "npc") continue;
       if (acc.linkedCharacterId) continue;
+      if (acc.linkedNpcCharacterId || acc.id.startsWith("xhs_rel_npc_")) continue;
       if (isXhsAccountHiddenMask(acc)) continue;
       const matched = nameToCharacter.get(normalizeXhsMatchName(acc.nickname));
       if (!matched) continue;
@@ -2906,8 +2911,8 @@ export function findXhsAccountForActor(
 ): XhsAccountProfile | null {
   if (params.accountId && accountsBucket.accounts[params.accountId]) {
     const direct = accountsBucket.accounts[params.accountId];
-    // 隐藏马甲直接返回原账号，绝不穿透；若不小心命中历史假克隆 NPC，交由下方角色匹配拦截
-    if (direct.kind !== "npc") return direct;
+    // 隐藏马甲与关系网重要 NPC 轻量账号直接返回原账号，绝不穿透；若不小心命中历史假克隆 NPC，交由下方角色匹配拦截
+    if (direct.kind !== "npc" || direct.linkedNpcCharacterId || direct.id.startsWith("xhs_rel_npc_")) return direct;
     const matchedCharForNpc = findMatchingCharacterForXhsActor(
       ownerUserId,
       { authorName: direct.nickname },
@@ -2921,7 +2926,7 @@ export function findXhsAccountForActor(
   }
   if (params.authorId && accountsBucket.accounts[params.authorId]) {
     const byAuthId = accountsBucket.accounts[params.authorId];
-    if (byAuthId.kind !== "npc") return byAuthId;
+    if (byAuthId.kind !== "npc" || byAuthId.linkedNpcCharacterId || byAuthId.id.startsWith("xhs_rel_npc_")) return byAuthId;
     const matchedChar = findMatchingCharacterForXhsActor(
       ownerUserId,
       { authorName: byAuthId.nickname },

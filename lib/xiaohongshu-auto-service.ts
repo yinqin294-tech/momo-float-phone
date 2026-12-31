@@ -249,6 +249,7 @@ async function tickXhsAutoActivity(): Promise<void> {
           commentProb: config.commentProb,
           authorReplyProb: config.authorReplyProb,
           npcCommentProb: config.npcCommentProb,
+          prioritizeRelationNetwork: config.prioritizeRelationNetwork !== false,
           canCharacterSeeNote: effectiveHooks.canCharacterSeeNote,
           canCharacterCommentNote: effectiveHooks.canCharacterCommentNote,
         });

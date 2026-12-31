@@ -60,6 +60,9 @@ import {
   appendDmMessageV2,
   appendFanGroupMessagesV2,
   appendNotesToXhsHotTrend,
+  buildXhsHotTrendsPromptBlock,
+  canAccountCommentNote,
+  canAccountViewNote,
   collectAllXhsAccountDisplayNames,
   computeXhsWorldviewHash,
   findMatchingCharacterForXhsActor,
@@ -80,11 +83,17 @@ import {
   recallDmMessageV2,
   resolveCurrentXhsOwnerUserId,
   resolveXhsAccountAvatar,
+  resolveXhsWorldviewIdForOwner,
   saveXhsHotTrends,
   syncFanGroupActivitySnapshotV2,
   upsertGeneratedCharacterXhsBundle,
   upsertGeneratedNpcAccountAndNotes,
 } from "./xiaohongshu-v2-storage";
+import {
+  ensureLightweightXhsAccountForImportantNpc,
+  listImportantNpcsForCharacterInXhs,
+} from "./xiaohongshu-relation-bridge";
+import type { XiaohongshuComment, XiaohongshuNote } from "./xiaohongshu-types";
 import {
   DEFAULT_XHS_CUSTOM_WORLDVIEW,
   type XhsAccountProfile,
@@ -1715,7 +1724,9 @@ export async function generateXhsDmReplyV2(params: {
   const isCharacterPeer = Boolean(peer.linkedCharacterId);
   const isOtherUserPeer = isOtherUserXhsAccount(peer, ownerUserId);
   const isHiddenMask = isXhsAccountHiddenMask(peer, ownerUserId);
+  const worldviewId = resolveXhsWorldviewIdForOwner(ownerUserId);
   const worldviewBlock = formatXhsWorldviewContext(core.worldview);
+  const hotTrendsBlock = buildXhsHotTrendsPromptBlock(worldviewId, { limit: 6, mode: "xhs_internal" });
   const stickerHint = buildXhsStickerPromptHint(peer.linkedCharacterId);
 
   // 记录调用前对方最后一条消息 ID，若生成期间用户切到目标 user 手动发了新消息，则放弃落盘防抢答冲突
@@ -1743,6 +1754,7 @@ export async function generateXhsDmReplyV2(params: {
       "<xiaohongshu_cross_user_dm_proxy>",
       `你正在以同世界下小红书用户「${peer.nickname}」的本人视角回复站内私信。`,
       worldviewBlock,
+      ...(hotTrendsBlock ? [hotTrendsBlock] : []),
       stickerHint,
       personaLines,
       "",
@@ -1785,6 +1797,7 @@ export async function generateXhsDmReplyV2(params: {
       "<xiaohongshu_dm_reply_v2>",
       "你正在以 {{char}} 的身份回复小红书站内私信。",
       worldviewBlock,
+      ...(hotTrendsBlock ? [hotTrendsBlock] : []),
       stickerHint,
       "",
       `你当前使用的小红书账号：${peer.nickname}（小红书号：${peer.xhsId}，IP：${peer.ipLocation}）`,
@@ -1837,6 +1850,7 @@ export async function generateXhsDmReplyV2(params: {
     const sysPrompt = [
       npcDmBasePrompt,
       worldviewBlock,
+      ...(hotTrendsBlock ? [hotTrendsBlock] : []),
       stickerHint,
       `你的资料：昵称「${peer.nickname}」，小红书号 ${peer.xhsId}，IP ${peer.ipLocation}，简介「${peer.bio}」，标签：${peer.tags.join("、") || "日常"}。`,
       livePersonaHint,
@@ -1982,7 +1996,9 @@ export async function generateXhsFanGroupRepliesV2(params: {
 
   const ownerAcc = accounts.accounts[group.ownerAccountId];
   const activeUser = getActiveXhsUserAccount(ownerUserId);
+  const worldviewId = resolveXhsWorldviewIdForOwner(ownerUserId);
   const worldviewBlock = formatXhsWorldviewContext(core.worldview);
+  const hotTrendsBlock = buildXhsHotTrendsPromptBlock(worldviewId, { limit: 6, mode: "xhs_internal" });
   const recentLines = group.messages.slice(-20).map((m) => {
     if (m.recalled) return `[${m.senderName}] （撤回了一条消息）`;
     if (m.activityKind === "chain") {
@@ -2019,6 +2035,7 @@ export async function generateXhsFanGroupRepliesV2(params: {
   const fanSysPrompt = [
     npcFanGroupPrompt,
     worldviewBlock,
+    hotTrendsBlock,
     stickerHint,
     initialActivityContext.hasActive
       ? `${DEFAULT_GROUP_ACTIVITY_PROTOCOL_TEXT}\n\n${initialActivityContext.contextText}`
@@ -2138,6 +2155,7 @@ export async function generateXhsFanGroupRepliesV2(params: {
         "<xiaohongshu_fan_group_speak>",
         `你正在以 {{char}} 的身份在小红书粉丝群「${group.name}」里看消息并冒泡发言。`,
         worldviewBlock,
+        hotTrendsBlock,
         buildXhsStickerPromptHint(linkedChar.id),
         charActivityBlock,
         `你当前在群里的账号：${charAccountToSpeak.nickname}（${isMasked ? "隐藏马甲，严禁主动自爆真名" : ownerAcc?.id === charAccountToSpeak.id ? "本群群主" : "群成员"}）`,
@@ -2388,4 +2406,153 @@ export async function generateUserVideoScriptWithAI(params: {
     scenes,
     durationSec: Math.max(4, Math.round(cursor)),
   };
+}
+
+// ── 关系网重要 NPC 现身主要角色帖子评论区（复用或按需创建当前世界池轻量账号） ──
+
+export async function generateImportantNpcCommentsForCharacterPost(params: {
+  ownerUserId?: string;
+  worldviewId?: string;
+  authorCharacter: Character;
+  note: XiaohongshuNote;
+  maxCount?: number;
+}): Promise<XiaohongshuComment[]> {
+  const ownerUserId = params.ownerUserId || resolveCurrentXhsOwnerUserId();
+  const worldviewId = params.worldviewId || resolveXhsWorldviewIdForOwner(ownerUserId);
+  const { authorCharacter, note } = params;
+  const maxCount = Math.max(1, Math.min(2, params.maxCount ?? 2));
+
+  // 严守批次 4B 权限硬拦截：仅当匿名/NPC 可见且可评时触发
+  if (
+    !canAccountViewNote(worldviewId, note, { isNpc: true })
+    || !canAccountCommentNote(worldviewId, note, { isNpc: true })
+  ) {
+    return [];
+  }
+
+  const existingNames = note.comments.map(c => c.authorName);
+  const existingAccIds = note.comments.map(c => c.authorAccountId || c.authorId);
+  const candidates = listImportantNpcsForCharacterInXhs(worldviewId, authorCharacter.id, {
+    excludeNames: existingNames,
+    excludeAccountIds: existingAccIds,
+  });
+  if (candidates.length === 0) return [];
+
+  // 随机抽取 1~maxCount 位尚未出镜的重要 NPC（主要 NPC 已排在前面）
+  const pool = candidates.slice(0, Math.min(4, candidates.length));
+  const pickedCount = Math.min(pool.length, Math.random() < 0.45 && maxCount >= 2 ? 2 : 1);
+  const picked = pool.slice(0, pickedCount);
+
+  const accountByCandidate = picked.map((cand) => ({
+    cand,
+    account: ensureLightweightXhsAccountForImportantNpc(
+      ownerUserId,
+      cand.npcCharacter,
+      cand.relationLabel,
+      authorCharacter.name,
+    ),
+  }));
+
+  const core = loadXhsCoreBucket(ownerUserId);
+  const worldviewBlock = formatXhsWorldviewContext(core.worldview);
+  const hotTrendsBlock = buildXhsHotTrendsPromptBlock(worldviewId, { limit: 6, mode: "xhs_internal" });
+  const stickerHint = buildXhsStickerPromptHint();
+
+  const existingCommentsPreview = note.comments
+    .slice(-6)
+    .map(c => `- ${c.authorName}：${c.text}`)
+    .join("\n");
+
+  const npcRosterLines = accountByCandidate.map(({ cand, account }, idx) => {
+    const brief = cand.brief ? `；人设/说话风格：${cand.brief}` : "";
+    return `${idx + 1}. 评论者网名「${account.nickname}」（身份：${authorCharacter.name}的「${cand.relationLabel}」${brief}）`;
+  });
+
+  const taskInstruction = [
+    "<xiaohongshu_important_npc_post_comments>",
+    `主要角色「${authorCharacter.name}」（小红书昵称：${note.authorName}）刚刚发布了一篇小红书笔记，TA 现实生活圈里的以下重要熟人/配角刷到了这条笔记，准备在评论区留言互动：`,
+    worldviewBlock,
+    hotTrendsBlock,
+    stickerHint,
+    "",
+    "笔记内容：",
+    `- 标题：${note.title}`,
+    `- 正文：${note.body.slice(0, 400)}`,
+    note.tags.length > 0 ? `- 标签：${note.tags.join("、")}` : "",
+    note.imageDescription ? `- 配图画面：${note.imageDescription.slice(0, 180)}` : "",
+    note.videoDescription ? `- 视频画面：${note.videoDescription.slice(0, 180)}` : "",
+    existingCommentsPreview ? `已有评论参考：\n${existingCommentsPreview}` : "",
+    "",
+    "待发言的重要熟人/配角清单：",
+    ...npcRosterLines,
+    "",
+    "要求：",
+    "- 为清单中的每一位分别生成 1 条真实、口语化、有熟人默契与生活感的短评论（8~65字），严格符合各自与发帖人的关系称呼、身份定位与性格语气；",
+    "- 禁止写官话、客服腔、生硬自我介绍（不要写成“作为你的助理我觉得…”），也禁止引用原文夸夸；",
+    "- 可自然使用清单内的 [表情包:名称]；",
+    "- 只输出严格 JSON 对象，不要 Markdown 代码块或任何解释：",
+    '{"comments":[{"nickname":"完全照抄清单中的评论者网名","text":"评论正文"}]}',
+    "{{xiaohongshuBilingualInstruction}}",
+    "</xiaohongshu_important_npc_post_comments>",
+  ].filter(Boolean).join("\n");
+
+  const assembled = await assembleXhsPresetTaskPayload({
+    ownerUserId,
+    virtualActorName: `小红书熟人评论:${authorCharacter.name}`,
+    taskIdentifier: "xhs_v2_important_npc_comments",
+    taskName: "▸ 小红书 v2 · 重要NPC评论互动",
+    taskTags: ["xiaohongshu", "npc_comment_reply"],
+    taskInstruction,
+    extraWorldBookContext: `小红书 ${authorCharacter.name} ${note.title} ${picked.map(p => p.npcCharacter.name).join(" ")}`,
+  });
+
+  const raw = await sendLLMRequest(
+    assembled.apiConfig,
+    assembled.preset,
+    assembled.messages,
+    assembled.regexes,
+    { characterName: `小红书熟人NPC:${authorCharacter.name}`, userName: assembled.userName },
+    { appId: "xiaohongshu", appTags: ["xiaohongshu", "npc_comment_reply"], skipOutputRegex: true },
+  );
+
+  const parsed = parseLooseJsonObject(raw);
+  const rawComments = Array.isArray(parsed.comments) ? parsed.comments : [];
+  const results: XiaohongshuComment[] = [];
+  const usedIds = new Set<string>();
+
+  for (let i = 0; i < rawComments.length; i += 1) {
+    const item = rawComments[i];
+    if (!item || typeof item !== "object") continue;
+    const rec = item as Record<string, unknown>;
+    const text = cleanMultiline(rec.text ?? rec.content, 360);
+    if (!text) continue;
+    const rawNick = cleanText(rec.nickname ?? rec.authorName ?? rec.name, 40).toLowerCase();
+    const matched =
+      accountByCandidate.find(
+        entry =>
+          !usedIds.has(entry.account.id)
+          && (
+            entry.account.nickname.toLowerCase() === rawNick
+            || entry.cand.npcCharacter.name.toLowerCase() === rawNick
+          ),
+      )
+      ?? accountByCandidate.find(entry => !usedIds.has(entry.account.id));
+    if (!matched) continue;
+    usedIds.add(matched.account.id);
+
+    const isFormalChar = matched.account.kind === "character_main" && Boolean(matched.account.linkedCharacterId);
+    results.push(
+      makeXiaohongshuComment({
+        noteId: note.id,
+        authorType: isFormalChar ? "character" : "npc",
+        authorId: isFormalChar ? matched.account.linkedCharacterId! : matched.account.id,
+        authorAccountId: matched.account.id,
+        authorName: matched.account.nickname,
+        text,
+        unread: false,
+      }),
+    );
+  }
+
+  return results;
 }

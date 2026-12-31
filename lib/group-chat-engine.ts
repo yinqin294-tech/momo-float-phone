@@ -88,6 +88,12 @@ import { findEnabledToolForSchema, getEnabledTools } from "./tool-storage";
 import { formatToolsForPrompt, formatGroupToolsForPrompt, formatToolSchema } from "./tool-prompt";
 import { parseToolCalls, parseToolFetches, executeToolCalls, formatToolResults, type ToolCall } from "./tool-executor";
 import { stripStateAndInnerForPrompt } from "./prompt-sanitizer";
+import {
+    buildXhsHotTrendsPromptBlock,
+    isCharacterInXhsWorld,
+    resolveCurrentXhsOwnerUserId,
+    resolveXhsWorldviewIdForOwner,
+} from "./xiaohongshu-v2-storage";
 import { buildGroupRosterMacro } from "./group-admin";
 import { parseOfflineResponse, extractThinkingTag, type ParsedOfflineResponse } from "./chat-offline-storage";
 import { buildProviderRequest, nativeToolProtocolForConfig, toLlmRequestMessages, type LlmRequestMessage, type LlmToolCall } from "./llm-provider-adapter";
@@ -738,6 +744,24 @@ async function buildGroupChatPromptMessages(
                 role: "system",
                 content: `${buildCalendarReminderPromptRule(now)}\n- 群聊中由提出或敲定该约定的角色在自己发言末尾附带上述标记即可，系统会自动同步记到参与成员与用户的日历备忘录里。`,
             });
+        }
+        // 小红书当前世界实时热搜背景（仅当群内全部参演角色均参与当前小红书世界且未关闭小红书记忆源时注入）
+        if (loadMemoryConfig().shortTermAllowedSources?.xiaohongshu !== false) {
+            const xhsGroupOwnerId = targetRawUid || sessionOwnerUserId || resolveCurrentXhsOwnerUserId();
+            const xhsWorldviewId = resolveXhsWorldviewIdForOwner(xhsGroupOwnerId);
+            if (members.length > 0 && members.every(m => isCharacterInXhsWorld(xhsWorldviewId, m.character.id))) {
+                const xhsHotTrendsBg = buildXhsHotTrendsPromptBlock(xhsWorldviewId, {
+                    limit: 5,
+                    mode: "chat_background",
+                });
+                if (xhsHotTrendsBg) {
+                    llmMessages.push({
+                        role: "system",
+                        content: xhsHotTrendsBg,
+                        _debugMeta: { marker: "xhs_hot_trends_background" },
+                    });
+                }
+            }
         }
         const groupActivityOwnerUserId = targetRawUid || sessionOwnerUserId || null;
         const groupActivityContext = buildGroupActivityPromptContext(

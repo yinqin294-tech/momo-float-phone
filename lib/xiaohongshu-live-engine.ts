@@ -36,6 +36,7 @@ import {
 import { getProactiveScheduleBlock } from "./life-engine-storage";
 import { recordXiaohongshuLiveWatchDecisionEvent } from "./xiaohongshu-memory";
 import {
+  buildXhsHotTrendsPromptBlock,
   canCharacterHostLiveInWorld,
   collectAllXhsAccountDisplayNames,
   findMatchingCharacterForXhsActor,
@@ -306,6 +307,7 @@ export async function generateLivePlazaRoomsWithAI(
   const reservedSet = new Set(reservedNames.map(n => n.toLowerCase()));
 
   const worldviewId = resolveXhsWorldviewIdForOwner(ownerUserId);
+  const hotTrendsBlock = buildXhsHotTrendsPromptBlock(worldviewId, { limit: 6, mode: "xhs_internal" });
   // 刷新广场前先结算过期直播间（不额外烧 LLM，保护围观态）
   settleExpiredLiveRooms(worldviewId);
 
@@ -331,6 +333,7 @@ export async function generateLivePlazaRoomsWithAI(
   const taskInstruction = [
     livePlazaPrompt,
     worldviewBlock,
+    hotTrendsBlock,
     "<xiaohongshu_npc_identity_guard>",
     "以下名字属于真实用户或角色，普通 NPC 主播严禁冒用：",
     reservedNames.length > 0 ? reservedNames.map(n => `- ${n}`).join("\n") : "- 暂无",
@@ -627,7 +630,9 @@ export async function generateLiveDanmakuBatchWithAI(params: {
   const ownerUserId = params.ownerUserId || resolveCurrentXhsOwnerUserId();
   const core = loadXhsCoreBucket(ownerUserId);
   const accountsBucket = loadXhsAccountsBucket(ownerUserId);
+  const worldviewId = resolveXhsWorldviewIdForOwner(ownerUserId);
   const worldviewBlock = formatXhsWorldviewContext(core.worldview);
+  const hotTrendsBlock = buildXhsHotTrendsPromptBlock(worldviewId, { limit: 6, mode: "xhs_internal" });
   const reservedNames = collectAllXhsAccountDisplayNames(ownerUserId);
   const reservedSet = new Set(reservedNames.map(n => n.toLowerCase()));
   const broadcastType: XhsLiveBroadcastType = params.room.broadcastType === "audio" ? "audio" : "video";
@@ -660,6 +665,7 @@ export async function generateLiveDanmakuBatchWithAI(params: {
   const taskInstruction = [
     liveDanmakuPrompt,
     worldviewBlock,
+    hotTrendsBlock,
     npcPersonaBlock,
     "<xiaohongshu_npc_identity_guard>",
     "以下名字为真实用户或角色，普通路人观众严禁冒用：",
@@ -821,6 +827,7 @@ export async function generateLiveDanmakuBatchWithAI(params: {
         "<xiaohongshu_live_character_dropin>",
         "你刷小红书时刷到了 {{user}} 正在开的实时直播间！",
         worldviewBlock,
+        hotTrendsBlock,
         `直播间标题：《${params.room.title}》（分区：${params.room.category}，主题：${params.room.themePrompt}）`,
         params.hostRecentLine ? `主播 {{user}} 刚刚说：“${params.hostRecentLine}”` : "",
         params.hostActionLine ? `主播刚刚动作：${params.hostActionLine}` : "",
@@ -993,7 +1000,9 @@ export async function generateWatchRoomHostResponseWithAI(params: {
 }> {
   const ownerUserId = params.ownerUserId || resolveCurrentXhsOwnerUserId();
   const core = loadXhsCoreBucket(ownerUserId);
+  const worldviewId = resolveXhsWorldviewIdForOwner(ownerUserId);
   const worldviewBlock = formatXhsWorldviewContext(core.worldview);
+  const hotTrendsBlock = buildXhsHotTrendsPromptBlock(worldviewId, { limit: 6, mode: "xhs_internal" });
   const broadcastType: XhsLiveBroadcastType = params.room.broadcastType === "audio" ? "audio" : "video";
   const recentLog = params.room.danmaku.slice(-10).map(d => `[${d.senderName}] ${d.text}`).join("\n");
   const userActionDesc = params.userGift
@@ -1012,6 +1021,7 @@ export async function generateWatchRoomHostResponseWithAI(params: {
       "<xiaohongshu_live_watch_host_reply>",
       `你正在小红书开实时${broadcastType === "audio" ? "语音电台" : "视频"}直播，扮演直播间主播 {{char}} 回应观众互动。`,
       worldviewBlock,
+      hotTrendsBlock,
       `直播间：《${params.room.title}》（分区：${params.room.category}，氛围：${params.room.themePrompt}）`,
       params.room.stageCaption ? `当前画面/氛围：${params.room.stageCaption}` : "",
       `当前互动：${userActionDesc}`,
@@ -1072,6 +1082,7 @@ export async function generateWatchRoomHostResponseWithAI(params: {
       "<xiaohongshu_live_watch_npc_host_reply>",
       `你是小红书${broadcastType === "audio" ? "语音电台" : "视频"}主播「${params.room.hostNickname}」，正在直播《${params.room.title}》（分区：${params.room.category}，氛围：${params.room.themePrompt}）。`,
       worldviewBlock,
+      hotTrendsBlock,
       personaBlock,
       params.room.stageCaption ? `当前画面/氛围：${params.room.stageCaption}` : "",
       `刚刚：${userActionDesc}`,
@@ -1157,7 +1168,9 @@ export async function generateLiveMicGuestWithAI(params: {
 }): Promise<{ slot: XhsLiveMicSlot; openingLine: string }> {
   const ownerUserId = params.ownerUserId || resolveCurrentXhsOwnerUserId();
   const core = loadXhsCoreBucket(ownerUserId);
+  const worldviewId = resolveXhsWorldviewIdForOwner(ownerUserId);
   const worldviewBlock = formatXhsWorldviewContext(core.worldview);
+  const hotTrendsBlock = buildXhsHotTrendsPromptBlock(worldviewId, { limit: 6, mode: "xhs_internal" });
   const allChars = loadCharacters();
 
   // 若指定角色或随机 40% 命中参与角色，抽中角色上麦（可能披马甲，给用户留出掉马契机！）
@@ -1177,6 +1190,7 @@ export async function generateLiveMicGuestWithAI(params: {
       "<xiaohongshu_live_mic_guest>",
       `你在 {{user}} 的小红书直播间《${params.room.title}》里被抽中上麦连麦了！`,
       worldviewBlock,
+      ...(hotTrendsBlock ? [hotTrendsBlock] : []),
       `你的上麦身份：${identity.nickname}（${identity.isHiddenMask ? "隐藏马甲，严禁自爆真名，但你的语气、口癖或背景音细节可能会让人隐约觉得耳熟" : "公开账号"}）`,
       "请输出你刚接通语音连麦时的第一句话（自然、有活人感、带一点突然被点名上麦的真实反应，20~70字）。",
       '只输出严格 JSON：{"openingLine":"连麦开场白"}',
@@ -1230,6 +1244,7 @@ export async function generateLiveMicGuestWithAI(params: {
     "<xiaohongshu_live_mic_npc>",
     `你是小红书直播间《${params.room.title}》刚被主播抽中上麦连麦的观众。`,
     worldviewBlock,
+    ...(hotTrendsBlock ? [hotTrendsBlock] : []),
     "<xiaohongshu_npc_identity_guard>",
     "以下名字为真实用户或角色，严禁冒用：",
     reservedNames.length > 0 ? reservedNames.map(n => `- ${n}`).join("\n") : "- 暂无",
@@ -1740,6 +1755,7 @@ export async function notifyFollowersOnUserLiveStartWithAI(params: {
   const watchWeightProb = autoCfg.liveWatchProb;
   const core = loadXhsCoreBucket(ownerUserId);
   const worldviewBlock = formatXhsWorldviewContext(core.worldview);
+  const hotTrendsBlock = buildXhsHotTrendsPromptBlock(worldviewId, { limit: 6, mode: "xhs_internal" });
   const activeGifts = getEffectiveXhsGifts(ownerUserId, { includeHidden: false });
   const giftListStr = activeGifts.length > 0
     ? activeGifts.map(g => `${g.id}:${g.name}(${g.coins}币)`).join("、")
@@ -1801,6 +1817,7 @@ export async function notifyFollowersOnUserLiveStartWithAI(params: {
       "<xiaohongshu_user_live_start_decision>",
       `你关注的小红书账号「${initialRoom.hostNickname}」（{{user}}）刚刚开启了${initialRoom.broadcastType === "audio" ? "语音电台" : "视频"}直播！`,
       worldviewBlock,
+      ...(hotTrendsBlock ? [hotTrendsBlock] : []),
       `直播间标题：《${initialRoom.title}》（分区：${initialRoom.category}，主题：${initialRoom.themePrompt}）`,
       `当前你的账号身份：${charLiveId.nickname}（${charLiveId.isHiddenMask ? "隐藏马甲，严禁自爆真名" : "公开账号"}）`,
       `用户偏好的进房观看活跃度参考：${watchWeightProb}%（仅作氛围参考，最终必须服从 {{char}} 的真实人设、当下心情与关系亲疏）。`,

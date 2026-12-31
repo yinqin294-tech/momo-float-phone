@@ -223,7 +223,7 @@ export type ParsedXiaohongshuCharacterMentionReply = {
 };
 
 export type ParsedXiaohongshuNpcCommentReply = {
-  comments: Array<Pick<XiaohongshuComment, "authorName" | "text" | "replyTo" | "replyToCommentId">>;
+  comments: Array<Pick<XiaohongshuComment, "authorName" | "authorAccountId" | "text" | "replyTo" | "replyToCommentId">>;
 };
 
 export type ParsedXiaohongshuNpcDmReply = {

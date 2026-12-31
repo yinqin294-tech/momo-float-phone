@@ -222,6 +222,7 @@ export function normalizeXhsAutoActivityConfig(raw?: unknown): XhsAutoActivityCo
     authorReplyProb: clampInt(rec.authorReplyProb, 0, 100, d.authorReplyProb),
     npcCommentProb: clampInt(rec.npcCommentProb, 0, 100, d.npcCommentProb),
     liveWatchProb: clampInt(rec.liveWatchProb, 0, 100, d.liveWatchProb),
+    prioritizeRelationNetwork: rec.prioritizeRelationNetwork !== false,
   };
 }
 
@@ -644,6 +645,79 @@ export function isCharacterInXhsWorld(worldviewId: string, characterId: string):
   if (!characterId) return false;
   const cfg = loadXhsWorldConfig(worldviewId);
   return !cfg.excludedCharacterIds.includes(characterId);
+}
+
+/** 读取指定小红书共享世界内容桶中的热搜词条（按热度降序、排名升序） */
+export function loadXhsWorldHotTrends(worldviewId: string): XhsHotTrend[] {
+  if (typeof window === "undefined") return [];
+  const safeId = normalizeWorldviewId(worldviewId);
+  try {
+    const raw = kvGet(worldBucketKey(safeId, "content"));
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as { hotTrends?: unknown };
+    if (!Array.isArray(parsed.hotTrends) || parsed.hotTrends.length === 0) return [];
+    return (parsed.hotTrends as XhsHotTrend[])
+      .filter((t): t is XhsHotTrend => Boolean(t && typeof t === "object" && typeof t.keyword === "string" && t.keyword.trim()))
+      .slice()
+      .sort((a, b) => {
+        const heatDiff = (Number(b.heatValue) || 0) - (Number(a.heatValue) || 0);
+        if (heatDiff !== 0) return heatDiff;
+        return (Number(a.rank) || 999) - (Number(b.rank) || 999);
+      });
+  } catch {
+    return [];
+  }
+}
+
+export type XhsHotTrendsPromptBlockOptions = {
+  /** 注入词条上限：小红书站内默认 6（建议 5~8），聊天室背景默认 5 */
+  limit?: number;
+  /** xhs_internal=小红书站内精简榜（排名+词条+标签+短导语）；chat_background=聊天室超精简背景词条 */
+  mode?: "xhs_internal" | "chat_background";
+};
+
+/**
+ * 构造当前世界「小红书实时热搜」轻量提示词块：
+ * - 无热搜时返回空字符串，绝不注入空块；
+ * - chat_background 模式仅输出 Top 5 极简词条标题，并明确声明为背景环境参考，避免角色生硬播报热搜。
+ */
+export function buildXhsHotTrendsPromptBlock(
+  worldviewId: string,
+  options?: XhsHotTrendsPromptBlockOptions,
+): string {
+  const mode = options?.mode ?? "xhs_internal";
+  const defaultLimit = mode === "chat_background" ? 5 : 6;
+  const limit = Math.max(1, Math.min(10, Math.round(options?.limit ?? defaultLimit)));
+  const trends = loadXhsWorldHotTrends(worldviewId).slice(0, limit);
+  if (trends.length === 0) return "";
+
+  if (mode === "chat_background") {
+    const lines = trends.map((t, idx) => {
+      const kw = t.keyword.trim().replace(/^#+|#+$/g, "").slice(0, 28);
+      return `${idx + 1}. ${kw}`;
+    });
+    return [
+      "<xhs_hot_trends_background>",
+      "当前世界小红书热搜（仅作公共背景环境信息：只有当用户主动提起相关话题或对话自然契合时才顺带提及，切勿生硬播报或无端背诵热搜榜）：",
+      ...lines,
+      "</xhs_hot_trends_background>",
+    ].join("\n");
+  }
+
+  const lines = trends.map((t, idx) => {
+    const kw = t.keyword.trim().replace(/^#+|#+$/g, "").slice(0, 28);
+    const badge = t.badge ? ` [${t.badge}]` : "";
+    const summary = typeof t.summary === "string" && t.summary.trim()
+      ? ` — ${t.summary.trim().replace(/\s+/g, " ").slice(0, 34)}`
+      : "";
+    return `${idx + 1}. #${kw}#${badge}${summary}`;
+  });
+  return [
+    "<xhs_hot_trends>",
+    "当前世界小红书实时热搜榜（可作为冲浪语境、吃瓜玩梗或话题灵感，贴合人设自然提及即可，不必强行硬蹭）：",
+    ...lines,
+    "</xhs_hot_trends>",
+  ].join("\n");
 }
 
 export function setCharacterParticipationInXhsWorld(

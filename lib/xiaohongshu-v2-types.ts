@@ -110,6 +110,8 @@ export type XhsAccountProfile = {
   ownerUserId: string;
   /** 仅 character_main / character_alt 绑定真实角色卡 ID */
   linkedCharacterId?: string;
+  /** 仅「角色」APP 关系网关联的重要 NPC / 配角轻量账号使用，防止被重复克隆清理器误删 */
+  linkedNpcCharacterId?: string;
   nickname: string;
   avatar: string;
   /** 用户本地上传头像持久化到 IndexedDB 的资产 ID（避免 KV 存大体积 base64） */
@@ -599,6 +601,8 @@ export type XhsAutoActivityConfig = {
   npcCommentProb: number;
   /** 6. 收到关注对象开播提醒后进房观看的概率权重（0~100，供批次 3 直播开播通知读取） */
   liveWatchProb: number;
+  /** 优先联动「角色」APP 关系网（默认开启）：刷帖优先看到有关系的角色帖子并注入双方关系，发帖/补评时优先安排关联的重要 NPC 现身评论区 */
+  prioritizeRelationNetwork?: boolean;
 };
 
 export const DEFAULT_XHS_AUTO_ACTIVITY_CONFIG: XhsAutoActivityConfig = {
@@ -618,6 +622,7 @@ export const DEFAULT_XHS_AUTO_ACTIVITY_CONFIG: XhsAutoActivityConfig = {
   authorReplyProb: 60,
   npcCommentProb: 50,
   liveWatchProb: 65,
+  prioritizeRelationNetwork: true,
 };
 
 export type XhsAutoPostSchedule = {
