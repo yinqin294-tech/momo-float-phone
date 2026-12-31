@@ -9,6 +9,7 @@ import { RealityBridgeScheduler } from "@/components/reality-bridge-scheduler";
 import { MediaMaintenanceScheduler } from "@/components/media-maintenance-scheduler";
 import { WorldTimelineScheduler } from "@/components/world-timeline-scheduler";
 import { WorldStoryToast } from "@/components/world-story-toast";
+import { XiaohongshuAutoScheduler } from "@/components/xiaohongshu/xhs-auto-scheduler";
 import { DesktopShell } from "./desktop-shell";
 import { OfflinePushRevampAnnouncement } from "./offline-push-revamp-announcement";
 import { UpdateWelcomeAnnouncement } from "./update-welcome-announcement";
@@ -331,6 +332,7 @@ export function MainApp() {
             <RealityBridgeScheduler />
             <MediaMaintenanceScheduler />
             <WorldTimelineScheduler />
+            <XiaohongshuAutoScheduler />
             <WorldStoryToast />
           </MusicProvider>
         </main>

@@ -2873,3 +2873,47 @@
 :root[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .ga-modal-dialog .ga-checkbox-row {
   color: #cbd5e1;
 }
+
+/* 批次 1/2 小红书共享世界白名单、跨 user 私信 AI 代回控制条 & 互动设置页：全主题与 obsidian 高对比度适配（滚动区零 backdrop-filter） */
+.phone-shell[data-ui-style="liquid-glass"] .xhs-interaction-settings-shell .menu-group {
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-world-whitelist-hint {
+  color: rgba(226, 232, 240, 0.78);
+}
+
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-world-whitelist-ops button,
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-interaction-batch-btns button {
+  background: rgba(255, 255, 255, 0.1);
+  border-color: rgba(255, 255, 255, 0.2);
+  color: #f1f5f9;
+}
+
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-v3-cross-user-bar {
+  background: rgba(255, 77, 109, 0.16);
+  border-bottom-color: rgba(255, 255, 255, 0.14);
+  color: #f1f5f9;
+}
+
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-v3-cross-user-toggle {
+  background: rgba(255, 255, 255, 0.1);
+  border-color: rgba(255, 255, 255, 0.22);
+  color: #f1f5f9;
+}
+
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-v3-cross-user-toggle.is-on {
+  background: rgba(255, 77, 109, 0.28);
+  border-color: rgba(255, 117, 143, 0.65);
+  color: #ffd1dc;
+}
+
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-interaction-entry-btn > em {
+  background: rgba(255, 77, 109, 0.24);
+  color: #ffd1dc;
+}
+
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-interaction-grid-item {
+  color: #f1f5f9;
+}

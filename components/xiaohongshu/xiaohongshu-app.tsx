@@ -132,6 +132,7 @@ import { XhsSocialGraphModal } from "./xhs-social-graph-modal";
 import { XhsEconomyWalletModal } from "./xhs-economy-wallet-modal";
 import { XhsLivePlaza } from "./xhs-live-plaza";
 import { XhsLiveRoomView } from "./xhs-live-room-view";
+import { XhsInteractionSettingsPage } from "./xhs-interaction-settings-page";
 import { XhsGenderIcon, XhsGenderPill, resolveXhsGenderKind } from "./xhs-gender-badge";
 import {
   DEFAULT_XIAOHONGSHU_SETTINGS,
@@ -730,6 +731,7 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
   const [selectedTab, setSelectedTab] = useState<XiaohongshuTabId>("home");
   const [homeFeedTab, setHomeFeedTab] = useState<XiaohongshuHomeFeedTab>("discover");
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [interactionSettingsOpen, setInteractionSettingsOpen] = useState(false);
   const [profileOpen, setProfileOpen] = useState(false);
   const [composeOpen, setComposeOpen] = useState(false);
   const [worldviewOpen, setWorldviewOpen] = useState(false);
@@ -3747,16 +3749,32 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
 
             <div className="xhs-profile-edit-body">
               <div className="xhs-profile-edit-field">
-                <span className="xhs-profile-edit-section-title">INTERACTION <em>角色互动概率</em></span>
-                <input
-                  className="xhs-profile-edit-pill"
-                  type="number"
-                  min={0}
-                  max={100}
-                  value={settingsDraft.sendToCharacterProbability}
-                  placeholder="发给角色的概率 (0–100)"
-                  onChange={event => setSettingsDraft(prev => ({ ...prev, sendToCharacterProbability: Number(event.target.value) }))}
-                />
+                <span className="xhs-profile-edit-section-title">INTERACTION <em>定时自动活跃与互动概率</em></span>
+                <button
+                  type="button"
+                  className="xhs-v2-ghost-btn xhs-interaction-entry-btn"
+                  onClick={() => {
+                    setSettingsOpen(false);
+                    setInteractionSettingsOpen(true);
+                  }}
+                >
+                  <Sparkles size={14} />
+                  <span>
+                    小红书互动设置（定时发帖 / 自动刷帖 / 6 项概率 / 立即发帖）
+                  </span>
+                  <em>{worldConfig.autoActivity?.enabled ? "已开启" : "已关闭"}</em>
+                </button>
+                <div style={{ marginTop: 8 }}>
+                  <input
+                    className="xhs-profile-edit-pill"
+                    type="number"
+                    min={0}
+                    max={100}
+                    value={settingsDraft.sendToCharacterProbability}
+                    placeholder="手动发帖后发给角色的概率 (0–100)"
+                    onChange={event => setSettingsDraft(prev => ({ ...prev, sendToCharacterProbability: Number(event.target.value) }))}
+                  />
+                </div>
               </div>
 
               <div className="xhs-profile-edit-field">
@@ -4445,6 +4463,19 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
           initialTab={walletModalTab}
           onClose={() => setWalletModalTab(null)}
           onUpdated={() => syncV2BucketsFromStorage(ownerUserId)}
+          onNotice={onNotice}
+        />
+      ) : null}
+
+      {interactionSettingsOpen ? (
+        <XhsInteractionSettingsPage
+          ownerUserId={ownerUserId}
+          worldviewId={worldConfig.worldviewId}
+          characters={characters}
+          onBack={() => {
+            setInteractionSettingsOpen(false);
+            syncV2BucketsFromStorage(ownerUserId);
+          }}
           onNotice={onNotice}
         />
       ) : null}

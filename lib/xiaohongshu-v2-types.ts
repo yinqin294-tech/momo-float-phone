@@ -504,6 +504,83 @@ export type XhsWorldRegistry = {
   updatedAt: string;
 };
 
+export type XhsAutoActivityConfig = {
+  /** 总开关：出厂默认关闭（防老用户升级后不知情消耗 Token）；手动发帖反应与「立即发帖」不受影响 */
+  enabled: boolean;
+  /** 参与定时自动发笔记的角色 ID 列表（受 excludedCharacterIds 约束） */
+  autoPostCharacterIds: string[];
+  /** 参与定时自动刷小红书（巡检信息流点赞/评论）的角色 ID 列表（受 excludedCharacterIds 约束） */
+  autoBrowseCharacterIds: string[];
+  /** 最短自动发帖间隔（分钟，默认 180 = 3 小时，范围 5~2880） */
+  postIntervalMinMinutes: number;
+  /** 最长自动发帖间隔（分钟，默认 720 = 12 小时，范围 10~4320） */
+  postIntervalMaxMinutes: number;
+  /** 自动刷小红书巡检间隔（分钟，默认 30，范围 2~360） */
+  browseIntervalMinutes: number;
+  /** 首条评论延迟（秒，默认 90，范围 5~600） */
+  firstCommentDelaySec: number;
+  /** 后续评论间隔（秒，默认 45，范围 5~300） */
+  commentGapSec: number;
+  /** NPC 互动延迟（分钟，默认 10，范围 1~60） */
+  npcReactionDelayMin: number;
+  /** 角色回复 NPC 评论延迟（秒，默认 8，范围 1~60） */
+  replyDelaySec: number;
+  /** 1. 其他角色刷到该帖子的概率（0~100） */
+  seePostProb: number;
+  /** 2. 其他角色点赞的概率（0~100） */
+  likeProb: number;
+  /** 3. 其他角色评论/回复的概率（0~100） */
+  commentProb: number;
+  /** 4. 发帖角色回复评论的概率（0~100） */
+  authorReplyProb: number;
+  /** 5. 其他 NPC（路人）评论/回复的概率（0~100） */
+  npcCommentProb: number;
+  /** 6. 收到关注对象开播提醒后进房观看的概率权重（0~100，供批次 3 直播开播通知读取） */
+  liveWatchProb: number;
+};
+
+export const DEFAULT_XHS_AUTO_ACTIVITY_CONFIG: XhsAutoActivityConfig = {
+  enabled: false,
+  autoPostCharacterIds: [],
+  autoBrowseCharacterIds: [],
+  postIntervalMinMinutes: 180,
+  postIntervalMaxMinutes: 720,
+  browseIntervalMinutes: 30,
+  firstCommentDelaySec: 90,
+  commentGapSec: 45,
+  npcReactionDelayMin: 10,
+  replyDelaySec: 8,
+  seePostProb: 55,
+  likeProb: 70,
+  commentProb: 45,
+  authorReplyProb: 60,
+  npcCommentProb: 50,
+  liveWatchProb: 65,
+};
+
+export type XhsAutoPostSchedule = {
+  characterId: string;
+  lastPostAt: number;
+  nextPostAt: number;
+};
+
+export type XhsPendingInteractionTask = {
+  id: string;
+  kind: "char_browse" | "char_reply" | "npc_comment";
+  noteId?: string;
+  characterId?: string;
+  fireAt: number;
+};
+
+export type XhsWorldScheduleBucket = {
+  worldviewId: string;
+  postSchedules: Record<string, XhsAutoPostSchedule>;
+  lastBrowseAtByCharId: Record<string, number>;
+  lastGlobalAutoRunAt: number;
+  pendingTasks: XhsPendingInteractionTask[];
+  updatedAt: string;
+};
+
 export type XhsWorldConfigBucket = {
   worldviewId: string;
   name: string;
@@ -515,6 +592,8 @@ export type XhsWorldConfigBucket = {
    * - 用户在设置面板取消勾选某角色（如古风/修仙角色）即加入此排除列表，全站搜号/广场/评论/直播/定时活跃立即隔离。
    */
   excludedCharacterIds: string[];
+  /** 世界级小红书定时自动活跃与互动概率配置（同服共享，防止多 user 重复触发） */
+  autoActivity?: XhsAutoActivityConfig;
   updatedAt: string;
 };
 

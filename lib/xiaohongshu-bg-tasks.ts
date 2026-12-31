@@ -94,7 +94,9 @@ export type XhsBgTaskKind =
   | "dm_v2"
   | "dm_legacy"
   | "fan_group"
-  | "live_plaza";
+  | "live_plaza"
+  | "auto_post"
+  | "auto_browse";
 
 export type XhsBgTaskStatus = "running" | "success" | "error";
 
@@ -315,6 +317,14 @@ export function xhsBgFanGroupKey(ownerUserId: string, groupId: string): string {
 
 export function xhsBgLivePlazaKey(ownerUserId: string): string {
   return `${ownerUserId}:live:plaza:refresh`;
+}
+
+export function xhsBgAutoPostKey(worldviewId: string, characterId: string): string {
+  return `world:${worldviewId}:auto:post:${characterId}`;
+}
+
+export function xhsBgAutoBrowseKey(worldviewId: string, characterId: string): string {
+  return `world:${worldviewId}:auto:browse:${characterId}`;
 }
 
 // ── React Hooks（基于 useSyncExternalStore 不可变快照） ──────────────────────
@@ -1406,5 +1416,291 @@ export function startXhsLivePlazaRefreshTask(params: {
     label: "刷新直播广场",
     formatSuccessSummary: rooms => `已刷新 ${rooms.length} 个正在热播的直播间`,
     executor: async ctx => generateLivePlazaRoomsWithAI(ctx.ownerUserId),
+  });
+}
+
+// ── 13. 批次 2：角色定时 / 立即发小红书笔记 & 自动刷小红书互动任务 ─────────────
+
+export function startXhsCharacterPostTask(params: {
+  ownerUserId?: string;
+  worldviewId?: string;
+  characterId: string;
+  characterName?: string;
+  isImmediate?: boolean;
+  /** 批次 4 权限与黑名单校验钩子 */
+  canCharacterSeeNote?: (note: XiaohongshuNote, characterId: string) => boolean;
+}): Promise<{ posted: boolean; noteId?: string; commentCount: number }> {
+  const ownerUserId = params.ownerUserId || resolveCurrentXhsOwnerUserId();
+  const worldviewId = params.worldviewId || resolveXhsWorldviewIdForOwner(ownerUserId);
+  const taskKey = xhsBgAutoPostKey(worldviewId, params.characterId);
+  const labelName = params.characterName || "角色";
+
+  return runXhsBgTask({
+    taskKey,
+    kind: "auto_post",
+    ownerUserId,
+    label: params.isImmediate ? `${labelName}立即发笔记` : `${labelName}发布小红书`,
+    silentSuccessNotice: !params.isImmediate,
+    formatSuccessSummary: res => (res.posted ? `「${labelName}」发了一条新小红书笔记` : undefined),
+    executor: async (ctx) => {
+      if (!isCharacterInOwnerXhsWorld(ctx.ownerUserId, params.characterId)) {
+        return { posted: false, commentCount: 0 };
+      }
+      const character = loadCharacters().find(c => c.id === params.characterId);
+      if (!character) return { posted: false, commentCount: 0 };
+
+      const snapshot = loadXiaohongshuState(ctx.ownerUserId);
+      const visibleNotes = params.canCharacterSeeNote
+        ? snapshot.notes.filter(n => params.canCharacterSeeNote!(n, character.id))
+        : snapshot.notes;
+
+      const activity = await generateXiaohongshuCharacterActivity(
+        character.id,
+        visibleNotes.slice(0, 24),
+        snapshot.settings,
+      );
+      if (!activity) return { posted: false, commentCount: 0 };
+
+      const fresh = loadXiaohongshuState(ctx.ownerUserId);
+      const characterPost = createCharacterPostFromActivity(character, activity);
+      if (!characterPost) {
+        return { posted: false, commentCount: 0 };
+      }
+
+      recordXiaohongshuPostEvent({
+        characterId: character.id,
+        characterName: character.name,
+        note: characterPost,
+      });
+      recordCharacterThreadCommentEvents(character, characterPost, characterPost, characterPost.comments);
+      touchCharacterMemory(character);
+
+      saveXiaohongshuState(
+        {
+          ...fresh,
+          notes: [characterPost, ...fresh.notes],
+        },
+        ctx.ownerUserId,
+      );
+
+      return { posted: true, noteId: characterPost.id, commentCount: characterPost.comments.length };
+    },
+  });
+}
+
+export function startXhsCharacterBrowseTask(params: {
+  ownerUserId?: string;
+  worldviewId?: string;
+  characterId: string;
+  characterName?: string;
+  likeProb: number;
+  commentProb: number;
+  seePostProb: number;
+  authorReplyProb: number;
+  npcCommentProb: number;
+  /** 批次 4 权限与黑名单校验钩子（预留硬拦截入口） */
+  canCharacterSeeNote?: (note: XiaohongshuNote, characterId: string) => boolean;
+  canCharacterCommentNote?: (note: XiaohongshuNote, characterId: string) => boolean;
+}): Promise<{ likedCount: number; commentedCount: number }> {
+  const ownerUserId = params.ownerUserId || resolveCurrentXhsOwnerUserId();
+  const worldviewId = params.worldviewId || resolveXhsWorldviewIdForOwner(ownerUserId);
+  const taskKey = xhsBgAutoBrowseKey(worldviewId, params.characterId);
+  const labelName = params.characterName || "角色";
+
+  return runXhsBgTask({
+    taskKey,
+    kind: "auto_browse",
+    ownerUserId,
+    label: `${labelName}正在刷小红书`,
+    silentSuccessNotice: true,
+    executor: async (ctx) => {
+      if (!isCharacterInOwnerXhsWorld(ctx.ownerUserId, params.characterId)) {
+        return { likedCount: 0, commentedCount: 0 };
+      }
+      const character = loadCharacters().find(c => c.id === params.characterId);
+      if (!character) return { likedCount: 0, commentedCount: 0 };
+
+      const snapshot = loadXiaohongshuState(ctx.ownerUserId);
+      const recentCandidates = snapshot.notes
+        .slice(0, 20)
+        .filter((note) => {
+          if (params.canCharacterSeeNote && !params.canCharacterSeeNote(note, character.id)) {
+            return false;
+          }
+          // 已经评论过的笔记跳过，防止刷屏重复评论
+          const alreadyCommented = note.comments.some(
+            c => c.authorType === "character" && c.authorId === character.id,
+          );
+          if (alreadyCommented) return false;
+          // 自己发的笔记留给作者回评逻辑，不作为「其他角色刷到」
+          if (note.source === "character" && note.authorId === character.id) {
+            return false;
+          }
+          return true;
+        });
+
+      // 按「刷到帖子概率」抽选本次可见的目标笔记
+      const seenNotes = recentCandidates.filter(() => Math.random() * 100 < params.seePostProb);
+      if (seenNotes.length === 0) return { likedCount: 0, commentedCount: 0 };
+
+      let likedCount = 0;
+      let commentedCount = 0;
+      const targetNote = seenNotes[0];
+
+      // 判断是否达到评论概率与评论权限
+      const canComment = !params.canCharacterCommentNote || params.canCharacterCommentNote(targetNote, character.id);
+      const willComment = canComment && Math.random() * 100 < params.commentProb;
+      const willLike = Math.random() * 100 < params.likeProb;
+
+      if (!willComment && !willLike) {
+        return { likedCount: 0, commentedCount: 0 };
+      }
+
+      if (willComment) {
+        const reaction = await generateXiaohongshuCharacterReactionToUserPost(
+          character.id,
+          targetNote,
+          snapshot.settings,
+        );
+        if (reaction?.comment?.trim()) {
+          const fresh = loadXiaohongshuState(ctx.ownerUserId);
+          const liveNote = fresh.notes.find(n => n.id === targetNote.id);
+          if (liveNote) {
+            const applied = applyCharacterReaction(liveNote, character, {
+              ...reaction,
+              liked: willLike || reaction.liked,
+            });
+            const addedComment = findAddedCharacterComment(liveNote, applied.note, character);
+            if (addedComment) {
+              commentedCount += 1;
+              if (willLike || reaction.liked) likedCount += 1;
+              recordXiaohongshuCommentEvent({
+                characterId: character.id,
+                characterName: character.name,
+                note: liveNote,
+                comment: addedComment,
+                liked: willLike || reaction.liked,
+                saved: reaction.saved,
+              });
+              recordCharacterThreadCommentEvents(character, liveNote, applied.note, applied.threadComments);
+              touchCharacterMemory(character);
+            }
+            saveXiaohongshuState(
+              {
+                ...fresh,
+                notes: fresh.notes.map(n => (n.id === liveNote.id ? applied.note : n)),
+                notifications: [...applied.notifications, ...fresh.notifications],
+              },
+              ctx.ownerUserId,
+            );
+          }
+        }
+      } else if (willLike) {
+        // 仅点赞：零 LLM 开销直接增量落盘并写通知
+        const fresh = loadXiaohongshuState(ctx.ownerUserId);
+        const liveNote = fresh.notes.find(n => n.id === targetNote.id);
+        if (liveNote) {
+          const displayName = resolveCharacterXiaohongshuDisplayName(character);
+          const nextNote: XiaohongshuNote = {
+            ...liveNote,
+            likeCount: liveNote.likeCount + 1,
+            recentLikeNames: Array.from(new Set([displayName, ...liveNote.recentLikeNames])).slice(0, 2),
+            updatedAt: new Date().toISOString(),
+          };
+          const notice = liveNote.source === "user"
+            ? makeXiaohongshuNotification({
+                type: "like",
+                noteId: liveNote.id,
+                actorName: displayName,
+                text: `${displayName} 赞了你的笔记`,
+                count: 1,
+                thumbnailText: liveNote.title,
+                unread: true,
+              })
+            : null;
+          saveXiaohongshuState(
+            {
+              ...fresh,
+              notes: fresh.notes.map(n => (n.id === liveNote.id ? nextNote : n)),
+              notifications: notice ? [notice, ...fresh.notifications] : fresh.notifications,
+            },
+            ctx.ownerUserId,
+          );
+          likedCount += 1;
+        }
+      }
+
+      // 原帖作者回评或路人 NPC 补评（遵循 authorReplyProb / npcCommentProb）
+      if (commentedCount > 0 && targetNote.source === "character" && targetNote.authorId !== character.id) {
+        const postAuthor = loadCharacters().find(c => c.id === targetNote.authorId);
+        if (
+          postAuthor
+          && isCharacterInOwnerXhsWorld(ctx.ownerUserId, postAuthor.id)
+          && Math.random() * 100 < params.authorReplyProb
+        ) {
+          const fresh2 = loadXiaohongshuState(ctx.ownerUserId);
+          const liveNote2 = fresh2.notes.find(n => n.id === targetNote.id);
+          const latestComment = liveNote2?.comments[liveNote2.comments.length - 1];
+          if (liveNote2 && latestComment) {
+            try {
+              const replyRes = await generateXiaohongshuCharacterReplyToUserComment(
+                postAuthor.id,
+                liveNote2,
+                latestComment,
+                undefined,
+                fresh2.settings,
+              );
+              if (replyRes?.comment?.trim()) {
+                const fresh3 = loadXiaohongshuState(ctx.ownerUserId);
+                const liveNote3 = fresh3.notes.find(n => n.id === targetNote.id);
+                if (liveNote3) {
+                  const appliedReply = applyCharacterCommentReply(liveNote3, postAuthor, replyRes, latestComment.id);
+                  saveXiaohongshuState(
+                    {
+                      ...fresh3,
+                      notes: fresh3.notes.map(n => (n.id === liveNote3.id ? appliedReply.note : n)),
+                      notifications: [...appliedReply.notifications, ...fresh3.notifications],
+                    },
+                    ctx.ownerUserId,
+                  );
+                }
+              }
+            } catch (err) {
+              console.warn("[XiaohongshuAuto] Author reply skipped:", err);
+            }
+          }
+        }
+      } else if (commentedCount > 0 && Math.random() * 100 < params.npcCommentProb) {
+        const freshNpc = loadXiaohongshuState(ctx.ownerUserId);
+        const liveNoteNpc = freshNpc.notes.find(n => n.id === targetNote.id);
+        const latestComment = liveNoteNpc?.comments[liveNoteNpc.comments.length - 1];
+        if (liveNoteNpc && latestComment) {
+          try {
+            const npcReply = await generateXiaohongshuNpcReplyToUserComment(
+              liveNoteNpc,
+              latestComment,
+              freshNpc.settings,
+            );
+            const freshAfterNpc = loadXiaohongshuState(ctx.ownerUserId);
+            const targetAfterNpc = freshAfterNpc.notes.find(n => n.id === targetNote.id);
+            if (targetAfterNpc) {
+              const appliedNpc = applyNpcCommentReply(targetAfterNpc, npcReply, latestComment.id);
+              saveXiaohongshuState(
+                {
+                  ...freshAfterNpc,
+                  notes: freshAfterNpc.notes.map(n => (n.id === targetAfterNpc.id ? appliedNpc.note : n)),
+                  notifications: [...appliedNpc.notifications, ...freshAfterNpc.notifications],
+                },
+                ctx.ownerUserId,
+              );
+            }
+          } catch (err) {
+            console.warn("[XiaohongshuAuto] NPC follow-up comment skipped:", err);
+          }
+        }
+      }
+
+      return { likedCount, commentedCount };
+    },
   });
 }

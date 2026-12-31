@@ -10,10 +10,12 @@
 import { kvGet, kvKeysWithPrefix, kvSet, registerDynamicPrefix } from "./kv-db";
 import type { XiaohongshuNotification } from "./xiaohongshu-types";
 import {
+  DEFAULT_XHS_AUTO_ACTIVITY_CONFIG,
   DEFAULT_XHS_LIVE_PREFERENCES,
   XHS_DEFAULT_WORLDVIEW_ID,
   type XhsAccountProfile,
   type XhsAccountsBucket,
+  type XhsAutoActivityConfig,
   type XhsContentBucket,
   type XhsCoreBucket,
   type XhsCustomWorldview,
@@ -29,6 +31,7 @@ import {
   type XhsV2UpdateEventDetail,
   type XhsWorldConfigBucket,
   type XhsWorldRegistry,
+  type XhsWorldScheduleBucket,
   type XhsWorldviewConfig,
 } from "./xiaohongshu-v2-types";
 
@@ -38,7 +41,7 @@ export const XHS_V2_UPDATED_EVENT_NAME = "xiaohongshu-v2-updated";
 
 registerDynamicPrefix(XHS_V2_WORLD_PREFIX);
 
-export type XhsWorldBucketName = "config" | "accounts" | "content" | "social" | "live";
+export type XhsWorldBucketName = "config" | "accounts" | "content" | "social" | "live" | "schedule";
 
 export function worldBucketKey(worldviewId: string, bucket: XhsWorldBucketName): string {
   const safeId = normalizeWorldviewId(worldviewId);
@@ -184,6 +187,43 @@ export function saveXhsWorldRegistry(registry: XhsWorldRegistry): XhsWorldRegist
   return next;
 }
 
+function clampInt(raw: unknown, min: number, max: number, fallback: number): number {
+  const n = typeof raw === "number" ? raw : Number(raw);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, Math.round(n)));
+}
+
+export function normalizeXhsAutoActivityConfig(raw?: unknown): XhsAutoActivityConfig {
+  const rec = raw && typeof raw === "object" && !Array.isArray(raw)
+    ? (raw as Record<string, unknown>)
+    : {};
+  const d = DEFAULT_XHS_AUTO_ACTIVITY_CONFIG;
+  const minMin = clampInt(rec.postIntervalMinMinutes, 5, 2880, d.postIntervalMinMinutes);
+  const maxMin = Math.max(minMin, clampInt(rec.postIntervalMaxMinutes, 10, 4320, d.postIntervalMaxMinutes));
+  return {
+    enabled: rec.enabled === true,
+    autoPostCharacterIds: Array.isArray(rec.autoPostCharacterIds)
+      ? Array.from(new Set(rec.autoPostCharacterIds.map(String).filter(Boolean)))
+      : [],
+    autoBrowseCharacterIds: Array.isArray(rec.autoBrowseCharacterIds)
+      ? Array.from(new Set(rec.autoBrowseCharacterIds.map(String).filter(Boolean)))
+      : [],
+    postIntervalMinMinutes: minMin,
+    postIntervalMaxMinutes: maxMin,
+    browseIntervalMinutes: clampInt(rec.browseIntervalMinutes, 2, 360, d.browseIntervalMinutes),
+    firstCommentDelaySec: clampInt(rec.firstCommentDelaySec, 5, 600, d.firstCommentDelaySec),
+    commentGapSec: clampInt(rec.commentGapSec, 5, 300, d.commentGapSec),
+    npcReactionDelayMin: clampInt(rec.npcReactionDelayMin, 1, 60, d.npcReactionDelayMin),
+    replyDelaySec: clampInt(rec.replyDelaySec, 1, 60, d.replyDelaySec),
+    seePostProb: clampInt(rec.seePostProb, 0, 100, d.seePostProb),
+    likeProb: clampInt(rec.likeProb, 0, 100, d.likeProb),
+    commentProb: clampInt(rec.commentProb, 0, 100, d.commentProb),
+    authorReplyProb: clampInt(rec.authorReplyProb, 0, 100, d.authorReplyProb),
+    npcCommentProb: clampInt(rec.npcCommentProb, 0, 100, d.npcCommentProb),
+    liveWatchProb: clampInt(rec.liveWatchProb, 0, 100, d.liveWatchProb),
+  };
+}
+
 export function createDefaultWorldConfigBucket(
   worldviewId: string,
   customWorld?: XhsCustomWorldview,
@@ -196,6 +236,7 @@ export function createDefaultWorldConfigBucket(
     mode: isDefault ? "default" : "custom",
     ...(customWorld && !isDefault ? { customWorld } : {}),
     excludedCharacterIds: [],
+    autoActivity: { ...DEFAULT_XHS_AUTO_ACTIVITY_CONFIG },
     updatedAt: new Date().toISOString(),
   };
 }
@@ -216,6 +257,7 @@ export function loadXhsWorldConfig(worldviewId: string): XhsWorldConfigBucket {
       excludedCharacterIds: Array.isArray(parsed.excludedCharacterIds)
         ? Array.from(new Set(parsed.excludedCharacterIds.map(String).filter(Boolean)))
         : [],
+      autoActivity: normalizeXhsAutoActivityConfig(parsed.autoActivity),
       updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : defaults.updatedAt,
     };
   } catch {
@@ -232,6 +274,7 @@ export function saveXhsWorldConfig(
     ...config,
     worldviewId: safeId,
     excludedCharacterIds: Array.from(new Set((config.excludedCharacterIds ?? []).filter(Boolean))),
+    autoActivity: normalizeXhsAutoActivityConfig(config.autoActivity),
     updatedAt: new Date().toISOString(),
   };
   if (typeof window !== "undefined") {
@@ -246,6 +289,76 @@ export function saveXhsWorldConfig(
     };
     saveXhsWorldRegistry(reg);
     emitXhsV2ScopedUpdate({ scope: "world", worldviewId: safeId, bucket: "config" });
+  }
+  return next;
+}
+
+export function loadXhsAutoActivityConfig(worldviewId: string): XhsAutoActivityConfig {
+  return normalizeXhsAutoActivityConfig(loadXhsWorldConfig(worldviewId).autoActivity);
+}
+
+export function saveXhsAutoActivityConfig(
+  worldviewId: string,
+  patch: Partial<XhsAutoActivityConfig>,
+): XhsAutoActivityConfig {
+  const cfg = loadXhsWorldConfig(worldviewId);
+  const merged = normalizeXhsAutoActivityConfig({
+    ...normalizeXhsAutoActivityConfig(cfg.autoActivity),
+    ...patch,
+  });
+  saveXhsWorldConfig(worldviewId, {
+    ...cfg,
+    autoActivity: merged,
+  });
+  return merged;
+}
+
+export function createDefaultWorldScheduleBucket(worldviewId: string): XhsWorldScheduleBucket {
+  return {
+    worldviewId: normalizeWorldviewId(worldviewId),
+    postSchedules: {},
+    lastBrowseAtByCharId: {},
+    lastGlobalAutoRunAt: 0,
+    pendingTasks: [],
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+export function loadXhsWorldSchedule(worldviewId: string): XhsWorldScheduleBucket {
+  const safeId = normalizeWorldviewId(worldviewId);
+  if (typeof window === "undefined") return createDefaultWorldScheduleBucket(safeId);
+  try {
+    const raw = kvGet(worldBucketKey(safeId, "schedule"));
+    if (!raw) return createDefaultWorldScheduleBucket(safeId);
+    const parsed = JSON.parse(raw) as Partial<XhsWorldScheduleBucket>;
+    return {
+      worldviewId: safeId,
+      postSchedules: parsed.postSchedules && typeof parsed.postSchedules === "object" ? parsed.postSchedules : {},
+      lastBrowseAtByCharId:
+        parsed.lastBrowseAtByCharId && typeof parsed.lastBrowseAtByCharId === "object"
+          ? parsed.lastBrowseAtByCharId
+          : {},
+      lastGlobalAutoRunAt: typeof parsed.lastGlobalAutoRunAt === "number" ? parsed.lastGlobalAutoRunAt : 0,
+      pendingTasks: Array.isArray(parsed.pendingTasks) ? parsed.pendingTasks : [],
+      updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : new Date().toISOString(),
+    };
+  } catch {
+    return createDefaultWorldScheduleBucket(safeId);
+  }
+}
+
+export function saveXhsWorldSchedule(
+  worldviewId: string,
+  schedule: XhsWorldScheduleBucket,
+): XhsWorldScheduleBucket {
+  const safeId = normalizeWorldviewId(worldviewId);
+  const next: XhsWorldScheduleBucket = {
+    ...schedule,
+    worldviewId: safeId,
+    updatedAt: new Date().toISOString(),
+  };
+  if (typeof window !== "undefined") {
+    kvSet(worldBucketKey(safeId, "schedule"), JSON.stringify(next));
   }
   return next;
 }
