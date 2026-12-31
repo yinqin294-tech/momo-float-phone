@@ -32,7 +32,11 @@ import {
   generateXiaohongshuNpcReplyToUserComment,
   XiaohongshuGenerationError,
 } from "./xiaohongshu-engine";
-import { generateLivePlazaRoomsWithAI } from "./xiaohongshu-live-engine";
+import {
+  generateLivePlazaRoomsWithAI,
+  notifyFollowersOnUserLiveStartWithAI,
+  type XhsUserLiveNotifyFollowersResult,
+} from "./xiaohongshu-live-engine";
 import {
   recordXiaohongshuCommentEvent,
   recordXiaohongshuFollowUserEvent,
@@ -95,6 +99,7 @@ export type XhsBgTaskKind =
   | "dm_legacy"
   | "fan_group"
   | "live_plaza"
+  | "live_notify_followers"
   | "auto_post"
   | "auto_browse";
 
@@ -317,6 +322,10 @@ export function xhsBgFanGroupKey(ownerUserId: string, groupId: string): string {
 
 export function xhsBgLivePlazaKey(ownerUserId: string): string {
   return `${ownerUserId}:live:plaza:refresh`;
+}
+
+export function xhsBgUserLiveNotifyKey(worldviewId: string, roomId: string): string {
+  return `world:${worldviewId}:live:notify:${roomId}`;
 }
 
 export function xhsBgAutoPostKey(worldviewId: string, characterId: string): string {
@@ -1416,6 +1425,35 @@ export function startXhsLivePlazaRefreshTask(params: {
     label: "刷新直播广场",
     formatSuccessSummary: rooms => `已刷新 ${rooms.length} 个正在热播的直播间`,
     executor: async ctx => generateLivePlazaRoomsWithAI(ctx.ownerUserId),
+  });
+}
+
+// ── 12b. 用户开播一次性「通知关注角色 & 观看决策」（弹幕实时轮询仍严禁接入此中心） ─
+
+export function startXhsUserLiveNotifyFollowersTask(params: {
+  ownerUserId?: string;
+  activeUserAccountId?: string | null;
+  roomId: string;
+}): Promise<XhsUserLiveNotifyFollowersResult> {
+  const ownerUserId = params.ownerUserId || resolveCurrentXhsOwnerUserId();
+  const worldviewId = resolveXhsWorldviewIdForOwner(ownerUserId);
+  const taskKey = xhsBgUserLiveNotifyKey(worldviewId, params.roomId);
+
+  return runXhsBgTask({
+    taskKey,
+    kind: "live_notify_followers",
+    ownerUserId,
+    activeUserAccountId: params.activeUserAccountId,
+    label: "推送开播提醒给关注角色",
+    silentSuccessNotice: true,
+    formatSuccessSummary: res =>
+      res.watchedCount > 0 ? `${res.watchedCount} 位关注你的角色已进入直播间` : undefined,
+    executor: async ctx =>
+      notifyFollowersOnUserLiveStartWithAI({
+        ownerUserId: ctx.ownerUserId,
+        worldviewId: ctx.worldviewId,
+        roomId: params.roomId,
+      }),
   });
 }
 

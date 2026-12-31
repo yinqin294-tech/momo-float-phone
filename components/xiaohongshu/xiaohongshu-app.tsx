@@ -821,6 +821,18 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
   }, 0);
   const followUnreadCount = state.notifications.filter(item => item.unread && item.type === "follow").length;
   const commentUnreadCount = state.notifications.filter(item => item.unread && item.type === "comment").length;
+  const liveStartNotifications = useMemo(
+    () =>
+      state.notifications
+        .filter((item) => {
+          if (item.type !== "live_start" || !item.unread) return false;
+          if (!item.roomId) return false;
+          const room = liveBucket.rooms.find(r => r.id === item.roomId);
+          return Boolean(room && room.status === "live");
+        })
+        .slice(0, 4),
+    [state.notifications, liveBucket.rooms],
+  );
   const dmNotifications = state.notifications.filter(item => item.type === "dm");
   const dmThreads = useMemo<XiaohongshuDmThread[]>(() => {
     const groups = new Map<string, XiaohongshuNotification[]>();
@@ -1398,6 +1410,24 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
   function notificationMatchesMessagePanel(notice: XiaohongshuNotification, panel: XiaohongshuMessagePanel): boolean {
     if (panel === "engagement") return notice.type === "like" || notice.type === "save";
     return notice.type === panel;
+  }
+
+  function handleDismissLiveStartNotice(noticeId: string) {
+    setState((current) => {
+      const nextNotifs = current.notifications.map(n => (n.id === noticeId ? { ...n, unread: false } : n));
+      return saveXiaohongshuState({ ...current, notifications: nextNotifs }, ownerUserId);
+    });
+  }
+
+  function handleWatchLiveFromNotice(notice: XiaohongshuNotification) {
+    handleDismissLiveStartNotice(notice.id);
+    if (!notice.roomId) return;
+    const room = liveBucket.rooms.find(r => r.id === notice.roomId);
+    if (!room || room.status !== "live") {
+      onNotice?.("这场直播已经结束了");
+      return;
+    }
+    setActiveLiveRoomId(room.id);
   }
 
   function handleOpenMessagePanel(panel: XiaohongshuMessagePanel) {
@@ -2842,6 +2872,34 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
         </header>
       ) : null}
 
+      {!activeLiveRoom && liveStartNotifications.length > 0 ? (
+        <div className="xhs-live-start-banner" role="status" aria-live="polite">
+          <div className="xhs-live-start-banner-main">
+            <span className="xhs-live-dot-pulse" aria-hidden="true" />
+            <div className="xhs-live-start-banner-copy">
+              <strong>{liveStartNotifications[0].actorName} 开播了</strong>
+              <span>{liveStartNotifications[0].text}</span>
+            </div>
+          </div>
+          <div className="xhs-live-start-banner-ops">
+            <button
+              type="button"
+              className="xhs-v2-ghost-btn"
+              onClick={() => handleDismissLiveStartNotice(liveStartNotifications[0].id)}
+            >
+              忽略
+            </button>
+            <button
+              type="button"
+              className="xhs-v2-primary-btn"
+              onClick={() => handleWatchLiveFromNotice(liveStartNotifications[0])}
+            >
+              进去看
+            </button>
+          </div>
+        </div>
+      ) : null}
+
       {!activeLiveRoom && (runningCount > 0 || latestNotice) ? (
         <div className="xhs-bg-pill-dock" aria-live="polite">
           {runningCount > 0 ? (
@@ -3256,6 +3314,15 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
                   syncV2BucketsFromStorage(ownerUserId);
                   setActiveLiveRoomId(room.id);
                 }}
+                onOpenHostProfile={(room) => {
+                  void openAnyActorProfile({
+                    accountId: room.hostAccountId,
+                    authorType: room.hostCharacterId ? "character" : "npc",
+                    authorId: room.hostCharacterId || room.hostAccountId,
+                    authorName: room.hostNickname,
+                    contextSnippet: `直播间《${room.title}》`,
+                  });
+                }}
                 onOpenWallet={(tab) => setWalletModalTab(tab || "recharge")}
                 onDataChanged={() => syncV2BucketsFromStorage(ownerUserId)}
                 onNotice={onNotice}
@@ -3387,6 +3454,44 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
                   <span>关注 / 互关 / 粉丝</span>
                 </button>
               </div>
+
+              {liveStartNotifications.length > 0 ? (
+                <div className="xhs-live-start-msg-list">
+                  <div className="xhs-message-section-title">
+                    <strong>关注开播提醒</strong>
+                    <span>{liveStartNotifications.length} 场正在直播</span>
+                  </div>
+                  {liveStartNotifications.map((notice) => (
+                    <div key={notice.id} className="xhs-live-start-msg-card">
+                      <XhsAvatar
+                        className="cp-xhs-thread-avatar"
+                        src={getNotificationAvatar(notice.actorName, notice.id)}
+                        name={notice.actorName}
+                      />
+                      <div className="xhs-live-start-msg-copy">
+                        <strong>{notice.actorName} 正在直播</strong>
+                        <span>{notice.text}</span>
+                      </div>
+                      <div className="xhs-live-start-msg-ops">
+                        <button
+                          type="button"
+                          className="xhs-v2-ghost-btn"
+                          onClick={() => handleDismissLiveStartNotice(notice.id)}
+                        >
+                          忽略
+                        </button>
+                        <button
+                          type="button"
+                          className="xhs-v2-primary-btn"
+                          onClick={() => handleWatchLiveFromNotice(notice)}
+                        >
+                          进去看
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              ) : null}
 
               <div className="xhs-message-section-title">
                 <strong>私信</strong>

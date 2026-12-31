@@ -26,6 +26,7 @@ import type { Character } from "@/lib/character-types";
 import { compressAndSaveXhsImage } from "@/lib/xiaohongshu-media";
 import {
   startXhsLivePlazaRefreshTask,
+  startXhsUserLiveNotifyFollowersTask,
   useXhsBgTask,
   xhsBgLivePlazaKey,
 } from "@/lib/xiaohongshu-bg-tasks";
@@ -33,6 +34,8 @@ import {
   createUserHostLiveRoomV2,
   loadXhsAccountsBucket,
   resolveXhsActorAvatar,
+  resolveXhsWorldviewIdForOwner,
+  settleExpiredLiveRooms,
 } from "@/lib/xiaohongshu-v2-storage";
 import type {
   XhsAccountProfile,
@@ -53,6 +56,7 @@ type Props = {
   chatUserAvatarUrl?: string;
   activeUserAccount: XhsAccountProfile | null;
   onEnterRoom: (room: XhsLiveRoomV2) => void;
+  onOpenHostProfile?: (room: XhsLiveRoomV2) => void;
   onOpenWallet: (tab?: "recharge" | "withdraw" | "ledger") => void;
   onDataChanged: () => void;
   onNotice?: (message: string) => void;
@@ -89,10 +93,20 @@ export function XhsLivePlaza({
   chatUserAvatarUrl,
   activeUserAccount,
   onEnterRoom,
+  onOpenHostProfile,
   onOpenWallet,
   onDataChanged,
   onNotice,
 }: Props) {
+  // 进入直播广场时自动轻量结算已过期的 watch_host 直播间（不额外调用 LLM，不踢出正在围观的房间）
+  useEffect(() => {
+    const worldviewId = resolveXhsWorldviewIdForOwner(ownerUserId);
+    const res = settleExpiredLiveRooms(worldviewId, liveBucket.activeRoomId);
+    if (res.settledCount > 0) {
+      onDataChanged();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [ownerUserId]);
   const effectiveAccounts = useMemo(
     () => accountsBucket ?? loadXhsAccountsBucket(ownerUserId),
     [accountsBucket, ownerUserId],
@@ -137,7 +151,16 @@ export function XhsLivePlaza({
   );
 
   const recentEndedRooms = useMemo(
-    () => liveBucket.rooms.filter(r => r.status === "ended" && r.summaryReport).slice(0, 5),
+    () => liveBucket.rooms.filter(r => r.status === "ended" && r.mode === "user_host" && r.summaryReport).slice(0, 5),
+    [liveBucket.rooms],
+  );
+
+  const endedWatchRooms = useMemo(
+    () =>
+      liveBucket.rooms
+        .filter(r => r.status === "ended" && r.mode === "watch_host")
+        .sort((a, b) => (b.endedAt || b.startedAt).localeCompare(a.endedAt || a.startedAt))
+        .slice(0, 8),
     [liveBucket.rooms],
   );
 
@@ -207,6 +230,12 @@ export function XhsLivePlaza({
     handleClearStageImage();
     onDataChanged();
     onEnterRoom(room);
+    // 一次性后台通知关注了当前用户的角色（由角色按人设与关系自主决定进去看或暂不观看）
+    void startXhsUserLiveNotifyFollowersTask({
+      ownerUserId,
+      activeUserAccountId: activeUserAccount?.id ?? null,
+      roomId: room.id,
+    }).catch(() => {});
   };
 
   return (
@@ -386,6 +415,63 @@ export function XhsLivePlaza({
           })}
         </div>
       )}
+
+      {/* 已结束的直播（过期或刷新归档的外部直播间，支持点进主播主页） */}
+      {endedWatchRooms.length > 0 ? (
+        <div className="xhs-live-history-section xhs-live-ended-plaza-section">
+          <div className="xhs-live-section-bar">
+            <div className="xhs-live-section-title">
+              <Radio size={14} />
+              <strong>已结束的直播</strong>
+            </div>
+            <span className="xhs-live-history-hint">{endedWatchRooms.length} 场归档</span>
+          </div>
+          <div className="xhs-live-history-list">
+            {endedWatchRooms.map((room) => {
+              const durationMin = Math.max(
+                1,
+                Math.round(
+                  (room.summaryReport?.durationSec
+                    ?? (room.endedAt ? (Date.parse(room.endedAt) - Date.parse(room.startedAt)) / 1000 : 1800))
+                  / 60,
+                ),
+              );
+              const top1 = room.summaryReport?.topContributor ?? room.contributors?.[0];
+              const resolvedHostAvatar = resolveXhsActorAvatar(
+                {
+                  type: room.hostCharacterId ? "character" : "npc",
+                  id: room.hostCharacterId || room.hostAccountId,
+                  accountId: room.hostAccountId,
+                  name: room.hostNickname,
+                  avatar: room.hostAvatar,
+                },
+                effectiveAccounts,
+                characters,
+                { imageMap, chatUserAvatarUrl },
+              );
+              return (
+                <button
+                  key={room.id}
+                  type="button"
+                  className="xhs-live-history-row xhs-live-ended-row"
+                  onClick={() => onOpenHostProfile?.(room)}
+                >
+                  <img src={resolvedHostAvatar} alt="" className="xhs-live-ended-avatar" />
+                  <div className="xhs-live-history-copy">
+                    <strong>{room.title}</strong>
+                    <span>
+                      {room.hostNickname} · 播了 {durationMin} 分钟 · 峰值 {formatViewerCount(room.peakViewerCount || room.viewerCount)} 人
+                      {top1 ? ` · 榜一 ${top1.nickname}` : ""}
+                    </span>
+                    {room.endSummary ? <p className="xhs-live-ended-summary">{room.endSummary}</p> : null}
+                  </div>
+                  <em>去主页</em>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      ) : null}
 
       {/* 最近关播战报回顾 */}
       {recentEndedRooms.length > 0 ? (

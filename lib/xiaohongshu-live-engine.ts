@@ -33,20 +33,30 @@ import {
   assembleXhsPresetTaskPayload,
   formatXhsWorldviewContext,
 } from "./xiaohongshu-v2-engine";
+import { getProactiveScheduleBlock } from "./life-engine-storage";
+import { recordXiaohongshuLiveWatchDecisionEvent } from "./xiaohongshu-memory";
 import {
+  canCharacterHostLiveInWorld,
   collectAllXhsAccountDisplayNames,
   findMatchingCharacterForXhsActor,
+  getActiveXhsUserAccount,
   getCharacterXhsRosterEntry,
   getLiveRoomByIdV2,
   isCharacterInOwnerXhsWorld,
   isXhsAccountHiddenMask,
+  listFollowerCharacterIdsForUserAccount,
   loadXhsAccountsBucket,
+  loadXhsAutoActivityConfig,
   loadXhsCoreBucket,
   loadXhsLiveBucket,
   loadXhsLivePreferences,
+  mergeLiveContributorsV2,
+  notifyFollowersOfLiveStart,
   pickXhsDefaultAvatar,
   resolveCurrentXhsOwnerUserId,
+  resolveXhsWorldviewIdForOwner,
   saveXhsLiveBucket,
+  settleExpiredLiveRooms,
   upsertLiveRoomV2,
   upsertNpcAccountLivePersona,
 } from "./xiaohongshu-v2-storage";
@@ -295,11 +305,14 @@ export async function generateLivePlazaRoomsWithAI(
   const reservedNames = collectAllXhsAccountDisplayNames(ownerUserId);
   const reservedSet = new Set(reservedNames.map(n => n.toLowerCase()));
 
-  // 挑选最多 2 位「参与当前世界 + 已公开小红书大号」的角色作为可能在线开播的主播（绝不把未参与世界或纯隐藏马甲角色当公开主播剧透）
+  const worldviewId = resolveXhsWorldviewIdForOwner(ownerUserId);
+  // 刷新广场前先结算过期直播间（不额外烧 LLM，保护围观态）
+  settleExpiredLiveRooms(worldviewId);
+
+  // 严格只从「参与当前世界 + 公开大号 + 允许开播（手动覆盖不为 never 且人设意愿不为 never）」的角色中挑选候选
   const publicCharCandidates = allChars
-    .filter(c => isCharacterInOwnerXhsWorld(ownerUserId, c.id))
     .map(c => ({ char: c, roster: getCharacterXhsRosterEntry(ownerUserId, c.id, accountsBucket) }))
-    .filter(item => Boolean(item.roster.publicAccount))
+    .filter(item => canCharacterHostLiveInWorld(worldviewId, item.char, item.roster.publicAccount))
     .slice(0, 2);
 
   const charHintLines = publicCharCandidates.map(
@@ -516,17 +529,59 @@ export async function generateLivePlazaRoomsWithAI(
       danmaku,
       contributors: [],
       micSlots: [],
+      plannedDurationMin: 25 + Math.floor(Math.random() * 66),
       startedAt: now,
     });
   }
 
-  // 合并进 live bucket（保留用户历史开播与正在进行的房间及 preferences）
+  // 合并进 live bucket（保留用户历史开播与已结束归档，刷新时把旧 watch_host 直播自然归档，不再永远挂着老房间）
   const liveBucket = loadXhsLiveBucket(ownerUserId);
+  const archivedPrevious = liveBucket.rooms
+    .filter(r => r.mode === "watch_host" && r.status === "live")
+    .map((room) => {
+      const startedMs = Date.parse(room.startedAt);
+      const durationSec = Number.isFinite(startedMs) ? Math.max(120, Math.round((Date.now() - startedMs) / 1000)) : 1800;
+      const top1 = [...(room.contributors ?? [])].sort((a, b) => b.totalCoins - a.totalCoins)[0];
+      const peak = Math.max(room.peakViewerCount || 0, room.viewerCount || 0);
+      const endSummary =
+        room.endSummary
+        || `本场「${room.category}」直播已结束，最高 ${peak} 人在线${top1 ? `，榜一「${top1.nickname}」贡献 ${top1.totalCoins} 薯币` : ""}。`;
+      return {
+        ...room,
+        status: "ended" as const,
+        endedAt: now,
+        endedReason: "expired" as const,
+        endSummary,
+        summaryReport: room.summaryReport ?? {
+          durationSec,
+          peakViewerCount: peak,
+          totalLikes: room.likeCount || 0,
+          earnedBeans: room.earnedBeans || 0,
+          withdrawableCny: Math.round(((room.earnedBeans || 0) * 0.5) / 10 * 100) / 100,
+          newFollowersCount: room.newFollowersCount || 0,
+          ...(top1 ? { topContributor: top1 } : {}),
+          highlightHeadline: `${room.hostNickname}下播回顾`,
+          highlightSummary: endSummary,
+          involvedCharacterIds: room.hostCharacterId ? [room.hostCharacterId] : [],
+          endedAt: now,
+        },
+      };
+    });
   const preserved = liveBucket.rooms.filter(r => r.mode === "user_host" || r.status === "ended");
   saveXhsLiveBucket(ownerUserId, {
     ...liveBucket,
-    rooms: [...createdRooms, ...preserved].slice(0, 24),
+    rooms: [...createdRooms, ...preserved, ...archivedPrevious].slice(0, 32),
   });
+
+  // 向同世界下关注了新开播主播的 user 私有桶投递非打断式「开播提醒」通知
+  for (const room of createdRooms) {
+    notifyFollowersOfLiveStart({
+      worldviewId,
+      room,
+      hostAccountId: room.hostAccountId,
+      hostCharacterId: room.hostCharacterId,
+    });
+  }
   return createdRooms;
 }
 
@@ -1637,4 +1692,282 @@ export async function generateLiveStageSnapshot(params: {
       errorMessage: err instanceof Error ? err.message : "镜头抓拍失败",
     };
   }
+}
+
+// ── 批次 3：用户开播 → 通知关注用户的角色并由其自主决定「进去看 / 暂不观看」 ──
+
+export const DEFAULT_XHS_LIVE_WATCH_DECISION_RULE_TEXT = [
+  "<xiaohongshu_v2_live_watch_decision>",
+  "收到关注对象的小红书开播提醒时，请结合 {{char}} 当下人设、与主播的关系、情绪与是否忙碌自主决定：",
+  "- decision=\"watch\"（进去看）：自然发 1~2 条弹幕并按真实财力决定是否送礼（绝不 OOC 狂刷，隐藏马甲绝不自爆真名）；",
+  "- decision=\"skip\"（暂不观看）：给出简短真实理由，方便后续下播私信或聊天自然提起。",
+  "</xiaohongshu_v2_live_watch_decision>",
+].join("\n");
+
+export type XhsUserLiveNotifyFollowersResult = {
+  roomId: string;
+  notifiedCount: number;
+  watchedCount: number;
+  skippedCount: number;
+};
+
+export async function notifyFollowersOnUserLiveStartWithAI(params: {
+  ownerUserId: string;
+  worldviewId: string;
+  roomId: string;
+}): Promise<XhsUserLiveNotifyFollowersResult> {
+  const { ownerUserId, worldviewId, roomId } = params;
+  const initialRoom = getLiveRoomByIdV2(ownerUserId, roomId);
+  if (!initialRoom || initialRoom.status !== "live" || initialRoom.mode !== "user_host") {
+    return { roomId, notifiedCount: 0, watchedCount: 0, skippedCount: 0 };
+  }
+
+  const activeUserAcc = getActiveXhsUserAccount(ownerUserId);
+  const hostAccountId = initialRoom.hostAccountId || activeUserAcc?.id || `u_${ownerUserId}_main`;
+
+  // 1) 同世界下关注了当前用户账号的其他真实 user 账号：投递非打断式 live_start 通知
+  notifyFollowersOfLiveStart({
+    worldviewId,
+    room: initialRoom,
+    hostAccountId,
+    excludeOwnerUserId: ownerUserId,
+  });
+
+  // 2) 筛选「参与当前世界 + 关注了当前用户账号」的角色（最多 4 位防止一次并发过多）
+  const followerCharIds = listFollowerCharacterIdsForUserAccount(worldviewId, hostAccountId);
+  const allChars = loadCharacters();
+  const autoCfg = loadXhsAutoActivityConfig(worldviewId);
+  const watchWeightProb = autoCfg.liveWatchProb;
+  const core = loadXhsCoreBucket(ownerUserId);
+  const worldviewBlock = formatXhsWorldviewContext(core.worldview);
+  const activeGifts = getEffectiveXhsGifts(ownerUserId, { includeHidden: false });
+  const giftListStr = activeGifts.length > 0
+    ? activeGifts.map(g => `${g.id}:${g.name}(${g.coins}币)`).join("、")
+    : "（当前暂无上架礼物，本次不要触发送礼）";
+
+  const candidates = followerCharIds
+    .map(id => allChars.find(c => c.id === id))
+    .filter((c): c is Character => Boolean(c))
+    .slice(0, 4);
+
+  if (candidates.length === 0) {
+    return { roomId, notifiedCount: 0, watchedCount: 0, skippedCount: 0 };
+  }
+
+  const nowIso = new Date().toISOString();
+  let watchedCount = 0;
+  let skippedCount = 0;
+
+  for (const character of candidates) {
+    // 每次推进前先确认房间未被删除
+    const currentRoomCheck = getLiveRoomByIdV2(ownerUserId, roomId);
+    if (!currentRoomCheck) break;
+
+    // 已经对本场做过决策的跳过
+    if (currentRoomCheck.characterWatchDecisions?.some(d => d.characterId === character.id)) {
+      continue;
+    }
+
+    // 检查作息免打扰（睡觉/不可触达日程直接自然判 skip）
+    const scheduleBlock = getProactiveScheduleBlock(character.id, new Date());
+    if (scheduleBlock.blocked) {
+      const reason = scheduleBlock.reason || "此刻正在休息或忙碌，错过了开播提醒";
+      skippedCount += 1;
+      const latest = getLiveRoomByIdV2(ownerUserId, roomId);
+      if (latest) {
+        upsertLiveRoomV2(ownerUserId, {
+          ...latest,
+          hostWatchersNotifiedAt: latest.hostWatchersNotifiedAt || nowIso,
+          characterWatchDecisions: [
+            ...(latest.characterWatchDecisions ?? []),
+            { characterId: character.id, decision: "skip", reason, decidedAt: new Date().toISOString() },
+          ],
+        });
+      }
+      recordXiaohongshuLiveWatchDecisionEvent({
+        characterId: character.id,
+        characterName: character.name,
+        hostNickname: initialRoom.hostNickname,
+        roomTitle: initialRoom.title,
+        decision: "skip",
+        reason,
+        ownerUserId,
+      });
+      continue;
+    }
+
+    const charLiveId = resolveCharacterLiveIdentity(ownerUserId, character, false);
+    const taskInstruction = [
+      "<xiaohongshu_user_live_start_decision>",
+      `你关注的小红书账号「${initialRoom.hostNickname}」（{{user}}）刚刚开启了${initialRoom.broadcastType === "audio" ? "语音电台" : "视频"}直播！`,
+      worldviewBlock,
+      `直播间标题：《${initialRoom.title}》（分区：${initialRoom.category}，主题：${initialRoom.themePrompt}）`,
+      `当前你的账号身份：${charLiveId.nickname}（${charLiveId.isHiddenMask ? "隐藏马甲，严禁自爆真名" : "公开账号"}）`,
+      `用户偏好的进房观看活跃度参考：${watchWeightProb}%（仅作氛围参考，最终必须服从 {{char}} 的真实人设、当下心情与关系亲疏）。`,
+      "",
+      "请自主决定 decision 为 \"watch\"（进去看）或 \"skip\"（暂不观看）：",
+      "- 若决定 watch：输出 1~2 条贴合人设的短弹幕 danmaku；并按你的真实财力与消费观决定是否刷 1 个礼物（sendGift + giftId 从 " + giftListStr + " 选择，严禁 OOC 狂刷高价礼）；",
+      "- 若决定 skip：danmaku 留空数组，sendGift 为 false，填写一句自然简短的 reason（如正在忙/晚点再联系/不太爱凑热闹），方便之后私信或聊天提起。",
+      "",
+      "只输出严格 JSON 对象，不要 Markdown 代码块或任何解释：",
+      '{"decision":"watch | skip","reason":"简短内心或客观理由","danmaku":["弹幕1"],"sendGift":false,"giftId":"","giftMessage":""}',
+      "{{xiaohongshuBilingualInstruction}}",
+      "</xiaohongshu_user_live_start_decision>",
+    ].join("\n");
+
+    try {
+      const assembled = await assembleXhsCharacterTaskPayload({
+        characterId: character.id,
+        ownerUserId,
+        taskIdentifier: "xhs_v2_live_watch_decision",
+        taskName: "▸ 小红书 v2 · 开播提醒观看决策",
+        taskTags: ["xiaohongshu", "xhs_live", "xhs_live_watch_decision"],
+        builtinRuleIdentifier: "xiaohongshu_v2_live_watch_decision",
+        fallbackRuleText: DEFAULT_XHS_LIVE_WATCH_DECISION_RULE_TEXT,
+        taskInstruction,
+        extraWorldBookContext: `小红书开播提醒 ${initialRoom.hostNickname} ${initialRoom.title}`,
+      });
+
+      const raw = await sendLLMRequest(
+        assembled.apiConfig,
+        assembled.preset,
+        assembled.messages,
+        assembled.regexes,
+        { characterName: `小红书开播决策:${character.name}`, userName: assembled.userName },
+        { appId: "xiaohongshu", appTags: ["xiaohongshu", "xhs_live_watch_decision"], skipOutputRegex: true },
+      );
+
+      const parsed = parseLooseJsonObject(raw);
+      const decision: "watch" | "skip" = String(parsed.decision || "").trim().toLowerCase() === "watch" ? "watch" : "skip";
+      const reason = cleanText(parsed.reason, 120) || (decision === "watch" ? "刷到开播提醒顺手进来看看" : "此刻不太方便看直播");
+      const decidedAt = new Date().toISOString();
+
+      // 落盘前重读最新房间：若用户已关播（status !== "live"），严禁进房写脏，只保留决策记录
+      const latestRoom = getLiveRoomByIdV2(ownerUserId, roomId);
+      if (!latestRoom) break;
+
+      const nextDecisions = [
+        ...(latestRoom.characterWatchDecisions ?? []),
+        { characterId: character.id, decision, reason, decidedAt },
+      ];
+
+      if (decision === "watch" && latestRoom.status === "live") {
+        watchedCount += 1;
+        const addedDanmaku: XhsLiveDanmakuItem[] = [];
+        const giftAdditions: Array<{
+          accountId: string;
+          nickname: string;
+          avatar: string;
+          wealthLevel: number;
+          coins: number;
+        }> = [];
+        let earnedBeansDelta = 0;
+
+        addedDanmaku.push({
+          id: makeId("dmk"),
+          kind: charLiveId.wealthLevel >= 18 ? "enter_vip" : "system",
+          senderAccountId: charLiveId.accountId,
+          senderName: charLiveId.nickname,
+          wealthLevel: charLiveId.wealthLevel,
+          text: charLiveId.wealthLevel >= 18 ? "收到开播提醒驾临直播间" : `${charLiveId.nickname} 收到开播提醒进入直播间`,
+          createdAt: decidedAt,
+        });
+
+        const charDmks = Array.isArray(parsed.danmaku)
+          ? parsed.danmaku.map(s => cleanText(s, 120)).filter(Boolean).slice(0, 2)
+          : [];
+        for (const line of charDmks) {
+          addedDanmaku.push({
+            id: makeId("dmk"),
+            kind: "chat",
+            senderAccountId: charLiveId.accountId,
+            senderName: charLiveId.nickname,
+            wealthLevel: charLiveId.wealthLevel,
+            text: line,
+            createdAt: decidedAt,
+          });
+        }
+
+        if (parsed.sendGift === true && activeGifts.length > 0) {
+          const chargeRes = chargeCharacterRealAccountForLiveGift({
+            ownerUserId,
+            characterId: character.id,
+            desiredGiftId: cleanText(parsed.giftId, 64),
+            hostNickname: latestRoom.hostNickname,
+          });
+          if (chargeRes.ok && chargeRes.gift) {
+            const g = chargeRes.gift;
+            creditHostBeansForLiveGift({
+              ownerUserId,
+              beans: g.coins,
+              senderName: charLiveId.nickname,
+              giftName: g.name,
+              count: 1,
+            });
+            earnedBeansDelta += g.coins;
+            addedDanmaku.push({
+              id: makeId("dmk"),
+              kind: "gift",
+              senderAccountId: charLiveId.accountId,
+              senderName: charLiveId.nickname,
+              wealthLevel: charLiveId.wealthLevel,
+              text: cleanText(parsed.giftMessage, 80) || `送出 ${g.icon} ${g.name}`,
+              giftId: g.id,
+              giftName: g.name,
+              giftIcon: g.icon,
+              ...(g.imageAssetId ? { giftImageAssetId: g.imageAssetId } : {}),
+              giftCoins: g.coins,
+              giftCount: 1,
+              createdAt: decidedAt,
+            });
+            giftAdditions.push({
+              accountId: charLiveId.accountId,
+              nickname: charLiveId.nickname,
+              avatar: charLiveId.avatar,
+              wealthLevel: charLiveId.wealthLevel,
+              coins: g.coins,
+            });
+          }
+        }
+
+        const nextViewerCount = latestRoom.viewerCount + 1;
+        upsertLiveRoomV2(ownerUserId, {
+          ...latestRoom,
+          hostWatchersNotifiedAt: latestRoom.hostWatchersNotifiedAt || nowIso,
+          characterWatchDecisions: nextDecisions,
+          viewerCount: nextViewerCount,
+          peakViewerCount: Math.max(latestRoom.peakViewerCount, nextViewerCount),
+          earnedBeans: latestRoom.earnedBeans + earnedBeansDelta,
+          danmaku: [...latestRoom.danmaku, ...addedDanmaku],
+          contributors: mergeLiveContributorsV2(latestRoom.contributors, giftAdditions),
+        });
+      } else {
+        skippedCount += 1;
+        upsertLiveRoomV2(ownerUserId, {
+          ...latestRoom,
+          hostWatchersNotifiedAt: latestRoom.hostWatchersNotifiedAt || nowIso,
+          characterWatchDecisions: nextDecisions,
+        });
+      }
+
+      recordXiaohongshuLiveWatchDecisionEvent({
+        characterId: character.id,
+        characterName: character.name,
+        hostNickname: initialRoom.hostNickname,
+        roomTitle: initialRoom.title,
+        decision: decision === "watch" && latestRoom.status === "live" ? "watch" : "skip",
+        reason: decision === "watch" && latestRoom.status !== "live" ? "点开时直播刚刚结束了" : reason,
+        ownerUserId,
+      });
+    } catch (err) {
+      console.warn("[XiaohongshuLive] Follower watch decision skipped:", character.name, err);
+    }
+  }
+
+  return {
+    roomId,
+    notifiedCount: candidates.length,
+    watchedCount,
+    skippedCount,
+  };
 }

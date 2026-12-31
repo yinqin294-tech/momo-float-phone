@@ -599,6 +599,8 @@ type ParsedGeneratedAccountSpec = {
   likedAndSavedCount: number;
   wealthLevel: number;
   hasFanGroup: boolean;
+  liveWillingness?: "willing" | "rare" | "never";
+  liveWillingnessReason?: string;
   maskReason?: string;
   notes: Array<{
     type: "post" | "video";
@@ -674,6 +676,11 @@ function normalizeGeneratedAccountSpec(raw: unknown, fallbackNickname: string): 
     likedAndSavedCount,
     wealthLevel: Math.max(1, Math.min(60, parseNonNegativeInt(rec.wealthLevel, 6))),
     hasFanGroup: Boolean(rec.hasFanGroup === true && followerCount >= 1000),
+    liveWillingness:
+      rec.liveWillingness === "willing" || rec.liveWillingness === "rare" || rec.liveWillingness === "never"
+        ? rec.liveWillingness
+        : undefined,
+    liveWillingnessReason: cleanText(rec.liveWillingnessReason, 120) || undefined,
     maskReason: cleanText(rec.maskReason, 160) || undefined,
     notes,
   };
@@ -800,6 +807,8 @@ export async function generateCharacterXhsProfileOnDemand(params: {
     '    "likedAndSavedCount": 8900,',
     '    "wealthLevel": 18,',
     '    "hasFanGroup": false,',
+    '    "liveWillingness": "willing | rare | never（结合性格/职业/社恐低调程度客观决定是否会开直播）",',
+    '    "liveWillingnessReason": "简短人设理由（如社恐不爱露脸/爱分享日常）",',
     '    "notes": [',
     '      {',
     '        "type": "post",',
@@ -899,6 +908,8 @@ export async function generateCharacterXhsProfileOnDemand(params: {
       likedAndSavedCount: pubSpec.likedAndSavedCount,
       wealthLevel: pubSpec.wealthLevel,
       hasFanGroup: pubSpec.hasFanGroup,
+      ...(pubSpec.liveWillingness ? { liveWillingness: pubSpec.liveWillingness } : {}),
+      ...(pubSpec.liveWillingnessReason ? { liveWillingnessReason: pubSpec.liveWillingnessReason } : {}),
       identityMask: {
         isHidden: false,
         exposedToUser: true,

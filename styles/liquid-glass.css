@@ -2952,3 +2952,24 @@
 .phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-interaction-grid-item {
   color: #f1f5f9;
 }
+
+/* 批次 3：已结束直播归档与开播提醒卡片在 obsidian 暗色下高对比度适配（零 backdrop-filter） */
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-live-ended-summary {
+  color: rgba(226, 232, 240, 0.72);
+}
+
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-live-start-banner,
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-live-start-msg-card {
+  background: rgba(255, 77, 109, 0.14);
+  border-color: rgba(255, 117, 143, 0.36);
+}
+
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-live-start-banner-copy strong,
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-live-start-msg-copy strong {
+  color: #f8fafc;
+}
+
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-live-start-banner-copy span,
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-live-start-msg-copy span {
+  color: rgba(226, 232, 240, 0.78);
+}

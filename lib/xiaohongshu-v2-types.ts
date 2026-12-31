@@ -127,6 +127,9 @@ export type XhsAccountProfile = {
   wealthLevel: number;
   /** 角色 / NPC 是否满足粉丝量级(≥1000)且人设本身有营业意愿开设粉丝群 */
   hasFanGroup?: boolean;
+  /** 角色开播人设意愿：willing=愿意开播，rare=偶尔，never=社恐/低调/厌镜头不开播 */
+  liveWillingness?: "willing" | "rare" | "never";
+  liveWillingnessReason?: string;
   identityMask?: XhsIdentityMask;
   /** NPC 主播持久化直播人设 */
   livePersona?: XhsNpcLivePersona;
@@ -452,10 +455,28 @@ export type XhsLiveRoomV2 = {
   stageSceneChangedCount?: number;
   /** 主播人设摘要（供直播间信息条与多轮对话复用） */
   hostPersonaSummary?: string;
+  /** 计划直播时长（分钟，通常 25~90 分钟，到期自动结算归档） */
+  plannedDurationMin?: number;
+  /** 自动/手动关播后的轻量回顾摘要 */
+  endSummary?: string;
+  endedReason?: "manual" | "expired";
+  /** 用户开播后已触发关注角色通知的时间戳 */
+  hostWatchersNotifiedAt?: string;
+  /** 收到开播提醒的角色自主观看决策记录 */
+  characterWatchDecisions?: XhsLiveWatchDecision[];
   summaryReport?: XhsLiveSummaryReport;
   startedAt: string;
   endedAt?: string;
 };
+
+export type XhsLiveWatchDecision = {
+  characterId: string;
+  decision: "watch" | "skip";
+  reason?: string;
+  decidedAt: string;
+};
+
+export type XhsCharacterLiveOverride = "auto" | "allow" | "never";
 
 export type XhsLiveRoomRecord = XhsLiveRoomV2;
 
@@ -594,6 +615,8 @@ export type XhsWorldConfigBucket = {
   excludedCharacterIds: string[];
   /** 世界级小红书定时自动活跃与互动概率配置（同服共享，防止多 user 重复触发） */
   autoActivity?: XhsAutoActivityConfig;
+  /** 角色是否会开直播的手动覆盖（auto=跟随人设，allow=允许开播，never=永不开播） */
+  characterLiveOverride?: Record<string, XhsCharacterLiveOverride>;
   updatedAt: string;
 };
 

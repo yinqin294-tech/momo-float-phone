@@ -317,9 +317,14 @@ function normalizeNotification(raw: unknown): XiaohongshuNotification | null {
   const text = cleanMultiline(record.text, 600);
   const actorName = cleanText(record.actorName ?? record.actor_name, 60);
   if (!text || !actorName) return null;
-  const type = record.type === "save" || record.type === "comment" || record.type === "dm" || record.type === "follow"
-    ? record.type
-    : "like";
+  const type =
+    record.type === "save"
+    || record.type === "comment"
+    || record.type === "dm"
+    || record.type === "follow"
+    || record.type === "live_start"
+      ? record.type
+      : "like";
   const createdAt = typeof record.createdAt === "string" ? record.createdAt : new Date().toISOString();
   const parsedCount = numberOr(
     record.count ?? record.actorCount ?? record.actor_count,
@@ -329,6 +334,8 @@ function normalizeNotification(raw: unknown): XiaohongshuNotification | null {
     id: cleanText(record.id, 160) || makeId("xhs_notice"),
     type,
     noteId: cleanText(record.noteId ?? record.note_id, 160) || undefined,
+    roomId: cleanText(record.roomId ?? record.room_id, 160) || undefined,
+    actorAccountId: cleanText(record.actorAccountId ?? record.actor_account_id, 160) || undefined,
     actorName,
     text,
     count: type === "like" || type === "save" ? Math.max(1, Math.round(parsedCount)) : undefined,

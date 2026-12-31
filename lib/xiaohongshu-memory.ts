@@ -380,6 +380,35 @@ export function clearXiaohongshuProjectionEvents(): void {
   }
 }
 
+export function recordXiaohongshuLiveWatchDecisionEvent(input: {
+  characterId: string;
+  characterName: string;
+  hostNickname: string;
+  roomTitle: string;
+  decision: "watch" | "skip";
+  reason?: string;
+  ownerUserId?: string;
+  timestamp?: string;
+}): void {
+  const timestamp = input.timestamp || new Date().toISOString();
+  const time = formatChatTimestamp(timestamp);
+  const characterName = cleanEventText(input.characterName, 80) || "角色";
+  const hostNickname = cleanEventText(input.hostNickname, 60) || "对方";
+  const roomTitle = cleanEventText(input.roomTitle, 80) || "直播间";
+  const reason = cleanEventText(input.reason, 180);
+  const actionText =
+    input.decision === "watch"
+      ? `收到“${hostNickname}”的小红书开播提醒后，决定点进直播间《${roomTitle}》围观互动`
+      : `收到“${hostNickname}”的小红书开播提醒《${roomTitle}》，但当时选择暂不观看`;
+
+  upsertEvent(input.characterId, {
+    id: `xiaohongshu_live_watch_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    timestamp,
+    ...resolveOwnershipForXhsMemory(input.characterId, input.ownerUserId),
+    content: `[小红书 ${time}] ${characterName}${actionText}${reason ? `（原因：${reason}）` : ""}。`,
+  });
+}
+
 export function loadXiaohongshuProjectionEntries(
   characterId: string,
   options?: { afterTimestamp?: string },

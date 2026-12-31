@@ -16,6 +16,7 @@ import {
   type XhsAccountProfile,
   type XhsAccountsBucket,
   type XhsAutoActivityConfig,
+  type XhsCharacterLiveOverride,
   type XhsContentBucket,
   type XhsCoreBucket,
   type XhsCustomWorldview,
@@ -237,8 +238,21 @@ export function createDefaultWorldConfigBucket(
     ...(customWorld && !isDefault ? { customWorld } : {}),
     excludedCharacterIds: [],
     autoActivity: { ...DEFAULT_XHS_AUTO_ACTIVITY_CONFIG },
+    characterLiveOverride: {},
     updatedAt: new Date().toISOString(),
   };
+}
+
+function normalizeCharacterLiveOverrideMap(raw: unknown): Record<string, XhsCharacterLiveOverride> {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const result: Record<string, XhsCharacterLiveOverride> = {};
+  for (const [charId, val] of Object.entries(raw as Record<string, unknown>)) {
+    if (!charId) continue;
+    if (val === "allow" || val === "never" || val === "auto") {
+      result[charId] = val;
+    }
+  }
+  return result;
 }
 
 export function loadXhsWorldConfig(worldviewId: string): XhsWorldConfigBucket {
@@ -258,6 +272,7 @@ export function loadXhsWorldConfig(worldviewId: string): XhsWorldConfigBucket {
         ? Array.from(new Set(parsed.excludedCharacterIds.map(String).filter(Boolean)))
         : [],
       autoActivity: normalizeXhsAutoActivityConfig(parsed.autoActivity),
+      characterLiveOverride: normalizeCharacterLiveOverrideMap(parsed.characterLiveOverride),
       updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : defaults.updatedAt,
     };
   } catch {
@@ -275,6 +290,7 @@ export function saveXhsWorldConfig(
     worldviewId: safeId,
     excludedCharacterIds: Array.from(new Set((config.excludedCharacterIds ?? []).filter(Boolean))),
     autoActivity: normalizeXhsAutoActivityConfig(config.autoActivity),
+    characterLiveOverride: normalizeCharacterLiveOverrideMap(config.characterLiveOverride),
     updatedAt: new Date().toISOString(),
   };
   if (typeof window !== "undefined") {
@@ -361,6 +377,266 @@ export function saveXhsWorldSchedule(
     kvSet(worldBucketKey(safeId, "schedule"), JSON.stringify(next));
   }
   return next;
+}
+
+/** 读取/写入单个角色在当前世界的开播手动覆盖（auto / allow / never） */
+export function getCharacterLiveOverrideInWorld(
+  worldviewId: string,
+  characterId: string,
+): XhsCharacterLiveOverride {
+  const cfg = loadXhsWorldConfig(worldviewId);
+  return cfg.characterLiveOverride?.[characterId] ?? "auto";
+}
+
+export function setCharacterLiveOverrideInWorld(
+  worldviewId: string,
+  characterId: string,
+  override: XhsCharacterLiveOverride,
+): XhsWorldConfigBucket {
+  const cfg = loadXhsWorldConfig(worldviewId);
+  const nextMap: Record<string, XhsCharacterLiveOverride> = { ...(cfg.characterLiveOverride ?? {}) };
+  if (override === "auto") delete nextMap[characterId];
+  else nextMap[characterId] = override;
+  return saveXhsWorldConfig(worldviewId, {
+    ...cfg,
+    characterLiveOverride: nextMap,
+  });
+}
+
+/**
+ * 启发式兜底推断老存档角色的开播意愿：
+ * - 显式带有社恐、低调、厌镜头、不爱露面、神秘、内向、高冷、古风/修仙隐世等关键词 → "never"；
+ * - 显式带有主播、网红、艺人、歌手、偶像、爱分享、外向、话痨、博主等关键词 → "willing"；
+ * - 其余默认 → "rare"。
+ */
+export function inferCharacterLiveWillingnessFallback(params: {
+  personality?: string;
+  persona?: string;
+  bio?: string;
+  tags?: string[];
+  verifiedTitle?: string;
+}): "willing" | "rare" | "never" {
+  const text = [
+    params.personality || "",
+    params.persona || "",
+    params.bio || "",
+    params.verifiedTitle || "",
+    ...(params.tags ?? []),
+  ].join(" ");
+  if (/社恐|极度低调|低调|厌镜头|不露脸|不爱社交|孤僻|寡言|高冷|生人勿近|注重隐私|保密|卧底|特工|暗杀|杀手|隐世|闭关|冷漠|厌世/.test(text)) {
+    return "never";
+  }
+  if (/主播|网红|博主|偶像|爱豆|歌手|艺人|明星|乐队|DJ|电台|外向|话痨|社牛|自来熟|爱分享|脱口秀|coser|穿搭/.test(text)) {
+    return "willing";
+  }
+  return "rare";
+}
+
+/** 综合判定某角色在当前世界是否可以出现在直播广场开播 */
+export function canCharacterHostLiveInWorld(
+  worldviewId: string,
+  character: { id: string; personality?: string; persona?: string },
+  publicAccount: XhsAccountProfile | null | undefined,
+): boolean {
+  if (!isCharacterInXhsWorld(worldviewId, character.id)) return false;
+  if (!publicAccount) return false;
+  const override = getCharacterLiveOverrideInWorld(worldviewId, character.id);
+  if (override === "never") return false;
+  if (override === "allow") return true;
+  const effectiveWillingness =
+    publicAccount.liveWillingness
+    ?? inferCharacterLiveWillingnessFallback({
+      personality: character.personality,
+      persona: character.persona,
+      bio: publicAccount.bio,
+      tags: publicAccount.tags,
+      verifiedTitle: publicAccount.verifiedTitle,
+    });
+  return effectiveWillingness !== "never";
+}
+
+/** 广播主播开播提醒给同世界下所有关注了该主播账号的真实 user 私有桶（非打断式卡片） */
+export function notifyFollowersOfLiveStart(params: {
+  worldviewId: string;
+  room: XhsLiveRoomRecord;
+  hostAccountId: string;
+  hostCharacterId?: string;
+  excludeOwnerUserId?: string;
+}): number {
+  if (typeof window === "undefined") return 0;
+  const safeWorldId = normalizeWorldviewId(params.worldviewId);
+  const worldSocial = loadXhsWorldSocialRaw(safeWorldId);
+  let accounts: Record<string, XhsAccountProfile> = {};
+  try {
+    const rawAcc = kvGet(worldBucketKey(safeWorldId, "accounts"));
+    if (rawAcc) accounts = (JSON.parse(rawAcc) as Partial<XhsAccountsBucket>).accounts ?? {};
+  } catch { /* ignore */ }
+
+  const matchTargetIds = new Set<string>([params.hostAccountId]);
+  if (params.hostCharacterId) {
+    matchTargetIds.add(`char_${params.hostCharacterId}_main`);
+    matchTargetIds.add(`char_ref:${params.hostCharacterId}`);
+    matchTargetIds.add(params.hostCharacterId);
+  }
+
+  const targetOwnerIds = new Set<string>();
+  for (const edge of worldSocial.followEdges) {
+    if (!matchTargetIds.has(edge.followeeAccountId)) continue;
+    const followerAcc = accounts[edge.followerAccountId];
+    if (!followerAcc || (followerAcc.kind !== "user_main" && followerAcc.kind !== "user_alt")) continue;
+    if (!followerAcc.ownerUserId || followerAcc.ownerUserId === params.excludeOwnerUserId) continue;
+    targetOwnerIds.add(followerAcc.ownerUserId);
+  }
+
+  const now = new Date().toISOString();
+  let sentCount = 0;
+  for (const targetOwnerId of targetOwnerIds) {
+    pushNotificationToOwnerPrivateBucket(targetOwnerId, {
+      id: `xhs_live_start_${params.room.id}_${targetOwnerId}`,
+      type: "live_start",
+      roomId: params.room.id,
+      actorAccountId: params.hostAccountId,
+      actorName: params.room.hostNickname,
+      text: `正在${params.room.broadcastType === "audio" ? "语音电台" : "视频"}直播：《${params.room.title}》`,
+      thumbnailText: params.room.category || "LIVE",
+      unread: true,
+      createdAt: now,
+    });
+    sentCount += 1;
+  }
+  return sentCount;
+}
+
+/** 查询在当前世界中关注了某个用户账号的「参与世界 + 公开」角色 ID 列表 */
+export function listFollowerCharacterIdsForUserAccount(
+  worldviewId: string,
+  userAccountId: string,
+): string[] {
+  const safeWorldId = normalizeWorldviewId(worldviewId);
+  const worldSocial = loadXhsWorldSocialRaw(safeWorldId);
+  let accounts: Record<string, XhsAccountProfile> = {};
+  try {
+    const rawAcc = kvGet(worldBucketKey(safeWorldId, "accounts"));
+    if (rawAcc) accounts = (JSON.parse(rawAcc) as Partial<XhsAccountsBucket>).accounts ?? {};
+  } catch { /* ignore */ }
+
+  const charIds = new Set<string>();
+  for (const edge of worldSocial.followEdges) {
+    if (edge.followeeAccountId !== userAccountId) continue;
+    const src = edge.followerAccountId;
+    if (src.startsWith("char_ref:")) {
+      const cid = src.slice("char_ref:".length);
+      if (cid && isCharacterInXhsWorld(safeWorldId, cid)) charIds.add(cid);
+      continue;
+    }
+    const acc = accounts[src];
+    if (acc?.linkedCharacterId && isCharacterInXhsWorld(safeWorldId, acc.linkedCharacterId)) {
+      charIds.add(acc.linkedCharacterId);
+    }
+  }
+  return Array.from(charIds);
+}
+
+/**
+ * 自动扫描并结算当前世界下已到期的 watch_host 直播间：
+ * - 不调用 LLM（零额外额度消耗），基于热度峰值、榜一与最近弹幕轻量生成 endSummary 与 summaryReport；
+ * - 严格跳过用户当前正在围观的房间（activeViewingRoomId），绝不强行踢出；
+ * - 若有房间被结算，写入世界 live 桶并派发 world 级更新事件。
+ */
+export function settleExpiredLiveRooms(
+  worldviewId: string,
+  activeViewingRoomId?: string | null,
+): { settledCount: number; rooms: XhsLiveRoomRecord[] } {
+  const safeWorldId = normalizeWorldviewId(worldviewId);
+  if (typeof window === "undefined") return { settledCount: 0, rooms: [] };
+  let rawBucket: { activeRoomId: string | null; rooms: XhsLiveRoomRecord[]; updatedAt: string } = {
+    activeRoomId: null,
+    rooms: [],
+    updatedAt: new Date().toISOString(),
+  };
+  try {
+    const raw = kvGet(worldBucketKey(safeWorldId, "live"));
+    if (raw) rawBucket = { ...rawBucket, ...JSON.parse(raw) };
+  } catch { /* ignore */ }
+
+  if (!Array.isArray(rawBucket.rooms) || rawBucket.rooms.length === 0) {
+    return { settledCount: 0, rooms: [] };
+  }
+
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  let settledCount = 0;
+
+  const nextRooms = rawBucket.rooms.map((room) => {
+    if (room.status !== "live") return room;
+    // 用户自播由用户手动下播；正在围观的房间绝不强行踢出
+    if (room.mode === "user_host") return room;
+    if (activeViewingRoomId && room.id === activeViewingRoomId) return room;
+
+    const startedMs = Date.parse(room.startedAt);
+    const plannedMin =
+      typeof room.plannedDurationMin === "number" && Number.isFinite(room.plannedDurationMin)
+        ? Math.max(15, Math.min(240, room.plannedDurationMin))
+        : 45;
+    if (!Number.isFinite(startedMs) || nowMs - startedMs < plannedMin * 60_000) {
+      return room;
+    }
+
+    settledCount += 1;
+    const durationSec = Math.max(60, Math.round((nowMs - startedMs) / 1000));
+    const top1 = [...(room.contributors ?? [])].sort((a, b) => b.totalCoins - a.totalCoins)[0];
+    const peak = Math.max(room.peakViewerCount || 0, room.viewerCount || 0);
+    const recentHighlightLine = [...(room.danmaku ?? [])]
+      .reverse()
+      .find(d => d.kind === "host_speech" || d.kind === "chat")?.text;
+    const endSummary =
+      room.endSummary
+      || `本场「${room.category}」直播共持续 ${Math.max(1, Math.round(durationSec / 60))} 分钟，最高 ${peak} 人在线${top1 ? `，榜一大佬「${top1.nickname}」贡献 ${top1.totalCoins} 薯币` : ""}${recentHighlightLine ? `；临下播聊到「${recentHighlightLine.slice(0, 24)}」` : ""}。`;
+
+    return {
+      ...room,
+      status: "ended" as const,
+      endedAt: nowIso,
+      endedReason: "expired" as const,
+      endSummary,
+      summaryReport: room.summaryReport ?? {
+        durationSec,
+        peakViewerCount: peak,
+        totalLikes: room.likeCount || 0,
+        earnedBeans: room.earnedBeans || 0,
+        withdrawableCny: Math.round(((room.earnedBeans || 0) * 0.5) / 10 * 100) / 100,
+        newFollowersCount: room.newFollowersCount || 0,
+        ...(top1
+          ? {
+              topContributor: {
+                accountId: top1.accountId,
+                nickname: top1.nickname,
+                totalCoins: top1.totalCoins,
+                wealthLevel: top1.wealthLevel,
+              },
+            }
+          : {}),
+        highlightHeadline: `${room.hostNickname}下播回顾`,
+        highlightSummary: endSummary,
+        involvedCharacterIds: room.hostCharacterId ? [room.hostCharacterId] : [],
+        endedAt: nowIso,
+      },
+    };
+  });
+
+  if (settledCount > 0) {
+    kvSet(
+      worldBucketKey(safeWorldId, "live"),
+      JSON.stringify({
+        ...rawBucket,
+        rooms: nextRooms,
+        updatedAt: nowIso,
+      }),
+    );
+    emitXhsV2ScopedUpdate({ scope: "world", worldviewId: safeWorldId, bucket: "live" });
+  }
+
+  return { settledCount, rooms: nextRooms };
 }
 
 /** 判定某角色是否参与指定小红书世界（默认全参与，仅当在 excludedCharacterIds 中时被隔离） */

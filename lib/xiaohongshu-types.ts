@@ -92,12 +92,15 @@ export type XiaohongshuSettings = {
   sendToCharacterProbability: number;
 };
 
-export type XiaohongshuNotificationType = "like" | "save" | "comment" | "dm" | "follow";
+export type XiaohongshuNotificationType = "like" | "save" | "comment" | "dm" | "follow" | "live_start";
 
 export type XiaohongshuNotification = {
   id: string;
   type: XiaohongshuNotificationType;
   noteId?: string;
+  /** 开播提醒通知绑定的直播间 ID */
+  roomId?: string;
+  actorAccountId?: string;
   actorName: string;
   text: string;
   count?: number;

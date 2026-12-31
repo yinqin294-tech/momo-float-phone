@@ -11029,3 +11029,129 @@ button.xhs-bg-pill:active {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+
+/* ===== 批次 3：已结束的直播归档列表 & 非打断式关注开播提醒卡片 ===== */
+.xhs-live-ended-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  text-align: left;
+}
+
+.xhs-live-ended-avatar {
+  width: 40px;
+  height: 40px;
+  border-radius: 50%;
+  object-fit: cover;
+  flex: 0 0 auto;
+  border: 1.5px solid rgba(148, 163, 184, 0.35);
+  filter: grayscale(0.25);
+}
+
+.xhs-live-ended-summary {
+  margin: 3px 0 0;
+  font-size: 11px;
+  line-height: 1.4;
+  color: rgba(15, 23, 42, 0.56);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.xhs-live-start-banner {
+  margin: 6px 12px 2px;
+  padding: 9px 12px;
+  border-radius: 14px;
+  border: 1px solid rgba(255, 36, 66, 0.22);
+  background: rgba(255, 36, 66, 0.06);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.xhs-live-start-banner-main {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.xhs-live-start-banner-copy {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.xhs-live-start-banner-copy strong {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--xhs-text, #1f2329);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.xhs-live-start-banner-copy span {
+  font-size: 11px;
+  color: rgba(15, 23, 42, 0.62);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.xhs-live-start-banner-ops,
+.xhs-live-start-msg-ops {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.xhs-live-start-banner-ops button,
+.xhs-live-start-msg-ops button {
+  padding: 5px 10px;
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+
+.xhs-live-start-msg-list {
+  margin-bottom: 10px;
+}
+
+.xhs-live-start-msg-card {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  margin: 0 12px 8px;
+  border-radius: 14px;
+  border: 1px solid rgba(255, 36, 66, 0.18);
+  background: rgba(255, 36, 66, 0.05);
+}
+
+.xhs-live-start-msg-copy {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.xhs-live-start-msg-copy strong {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--xhs-text, #1f2329);
+}
+
+.xhs-live-start-msg-copy span {
+  font-size: 11.5px;
+  color: rgba(15, 23, 42, 0.62);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

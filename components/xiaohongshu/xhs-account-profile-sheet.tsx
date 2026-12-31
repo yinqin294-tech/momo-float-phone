@@ -22,15 +22,19 @@ import {
   blockXhsAccount,
   canAccountHaveFanGroup,
   createFanGroupV2,
+  getCharacterLiveOverrideInWorld,
+  inferCharacterLiveWillingnessFallback,
   isXhsAccountBlocked,
   isXhsAccountHiddenMask,
   listNotesByAccountId,
   loadXhsSocialBucket,
   markXhsAccountMaskExposed,
   resolveXhsAccountAvatar,
+  resolveXhsWorldviewIdForOwner,
+  setCharacterLiveOverrideInWorld,
   unblockXhsAccount,
 } from "@/lib/xiaohongshu-v2-storage";
-import type { XhsAccountProfile, XhsNoteV2 } from "@/lib/xiaohongshu-v2-types";
+import type { XhsAccountProfile, XhsCharacterLiveOverride, XhsNoteV2 } from "@/lib/xiaohongshu-v2-types";
 import { XhsGenderPill } from "./xhs-gender-badge";
 
 type XhsAccountProfileSheetProps = {
@@ -107,6 +111,40 @@ export function XhsAccountProfileSheet({
   // 严禁对未掉马的隐藏马甲展示「重新生成」或真实角色归属，彻底杜绝穿帮剧透
   const canShowRegenerate = Boolean(linkedCharacter && !hiddenMask && onRegenerateCharacter);
   const canShowDebugExpose = Boolean(debugRevealMasks && hiddenMask && linkedCharacter);
+  const canConfigureLiveWillingness = Boolean(linkedCharacter && !hiddenMask);
+  const worldviewId = resolveXhsWorldviewIdForOwner(ownerUserId);
+  const [liveOverride, setLiveOverride] = useState<XhsCharacterLiveOverride>(() =>
+    linkedCharacter ? getCharacterLiveOverrideInWorld(worldviewId, linkedCharacter.id) : "auto",
+  );
+  const effectiveInferredWillingness = useMemo(() => {
+    if (!linkedCharacter) return "rare" as const;
+    return (
+      account.liveWillingness
+      ?? inferCharacterLiveWillingnessFallback({
+        personality: linkedCharacter.personality,
+        persona: linkedCharacter.persona,
+        bio: account.bio,
+        tags: account.tags,
+        verifiedTitle: account.verifiedTitle,
+      })
+    );
+  }, [linkedCharacter, account.liveWillingness, account.bio, account.tags, account.verifiedTitle]);
+
+  function handleCycleLiveOverride() {
+    if (!linkedCharacter) return;
+    const order: XhsCharacterLiveOverride[] = ["auto", "allow", "never"];
+    const next = order[(order.indexOf(liveOverride) + 1) % order.length];
+    setCharacterLiveOverrideInWorld(worldviewId, linkedCharacter.id, next);
+    setLiveOverride(next);
+    onAccountUpdated?.();
+    const label =
+      next === "auto"
+        ? `跟随人设（${effectiveInferredWillingness === "never" ? "不开播" : effectiveInferredWillingness === "willing" ? "愿意开播" : "偶尔开播"}）`
+        : next === "allow"
+          ? "允许开播"
+          : "永不开播";
+    onNotice?.(`已将「${linkedCharacter.name}」的直播设置调整为：${label}`);
+  }
   const showFanGroupEntry = Boolean(
     !isOwnAccount
     && !isBlocked
@@ -186,6 +224,23 @@ export function XhsAccountProfileSheet({
                     aria-hidden="true"
                   />
                   <div className="xhs-v3-more-menu xhs-fsp-more-menu">
+                    {canConfigureLiveWillingness && linkedCharacter ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setMenuOpen(false);
+                          handleCycleLiveOverride();
+                        }}
+                      >
+                        <Users size={13} />
+                        直播意愿：
+                        {liveOverride === "auto"
+                          ? `跟随人设(${effectiveInferredWillingness === "never" ? "不开" : effectiveInferredWillingness === "willing" ? "会播" : "偶尔"})`
+                          : liveOverride === "allow"
+                            ? "允许开播"
+                            : "永不开播"}
+                      </button>
+                    ) : null}
                     {canShowRegenerate && linkedCharacter ? (
                       <button
                         type="button"
