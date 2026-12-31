@@ -2909,9 +2909,44 @@
   color: #ffd1dc;
 }
 
-.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-interaction-entry-btn > em {
-  background: rgba(255, 77, 109, 0.24);
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-interaction-entry-card,
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-settings-prob-row {
+  background: rgba(255, 255, 255, 0.06);
+  border-color: rgba(255, 255, 255, 0.14);
+  color: #f1f5f9;
+}
+
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-interaction-entry-copy span,
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-settings-prob-copy span,
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-interaction-entry-right {
+  color: rgba(226, 232, 240, 0.72);
+}
+
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-settings-prob-copy strong {
+  color: #f1f5f9;
+}
+
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-interaction-entry-right em {
+  background: rgba(255, 255, 255, 0.12);
+  color: #e2e8f0;
+}
+
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-interaction-entry-right em.is-on {
+  background: rgba(255, 77, 109, 0.26);
   color: #ffd1dc;
+}
+
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-settings-prob-input-wrap {
+  background: rgba(255, 255, 255, 0.1);
+  border-color: rgba(255, 255, 255, 0.2);
+}
+
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-settings-prob-input-wrap input {
+  color: #ffffff;
+}
+
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-settings-prob-input-wrap span {
+  color: rgba(226, 232, 240, 0.75);
 }
 
 .phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-interaction-grid-item {

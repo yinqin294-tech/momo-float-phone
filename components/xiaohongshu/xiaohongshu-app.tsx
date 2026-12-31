@@ -8,6 +8,7 @@ import {
   Bookmark,
   ChevronDown,
   ChevronLeft,
+  ChevronRight,
   Coins,
   Flame,
   Globe2,
@@ -3752,28 +3753,42 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
                 <span className="xhs-profile-edit-section-title">INTERACTION <em>定时自动活跃与互动概率</em></span>
                 <button
                   type="button"
-                  className="xhs-v2-ghost-btn xhs-interaction-entry-btn"
+                  className="xhs-interaction-entry-card"
                   onClick={() => {
                     setSettingsOpen(false);
                     setInteractionSettingsOpen(true);
                   }}
                 >
-                  <Sparkles size={14} />
-                  <span>
-                    小红书互动设置（定时发帖 / 自动刷帖 / 6 项概率 / 立即发帖）
+                  <span className="xhs-interaction-entry-icon" aria-hidden="true">
+                    <Sparkles size={16} />
                   </span>
-                  <em>{worldConfig.autoActivity?.enabled ? "已开启" : "已关闭"}</em>
+                  <div className="xhs-interaction-entry-copy">
+                    <strong>小红书互动设置</strong>
+                    <span>定时发帖 · 自动刷帖 · 6 项概率 · 立即发帖</span>
+                  </div>
+                  <div className="xhs-interaction-entry-right">
+                    <em className={worldConfig.autoActivity?.enabled ? "is-on" : ""}>
+                      {worldConfig.autoActivity?.enabled ? "已开启" : "已关闭"}
+                    </em>
+                    <ChevronRight size={15} />
+                  </div>
                 </button>
-                <div style={{ marginTop: 8 }}>
-                  <input
-                    className="xhs-profile-edit-pill"
-                    type="number"
-                    min={0}
-                    max={100}
-                    value={settingsDraft.sendToCharacterProbability}
-                    placeholder="手动发帖后发给角色的概率 (0–100)"
-                    onChange={event => setSettingsDraft(prev => ({ ...prev, sendToCharacterProbability: Number(event.target.value) }))}
-                  />
+                <div className="xhs-settings-prob-row">
+                  <div className="xhs-settings-prob-copy">
+                    <strong>手动发帖触发角色概率</strong>
+                    <span>你主动发布笔记后，通知参与角色赶来互动的概率</span>
+                  </div>
+                  <div className="xhs-settings-prob-input-wrap">
+                    <input
+                      type="number"
+                      min={0}
+                      max={100}
+                      value={settingsDraft.sendToCharacterProbability}
+                      aria-label="手动发帖触发角色概率（百分比）"
+                      onChange={event => setSettingsDraft(prev => ({ ...prev, sendToCharacterProbability: Number(event.target.value) }))}
+                    />
+                    <span>%</span>
+                  </div>
                 </div>
               </div>
 
