@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ChangeEvent, type TouchEvent, type UIEvent, type WheelEvent } from "react";
+import { Component, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ChangeEvent, type ReactNode, type TouchEvent, type UIEvent, type WheelEvent } from "react";
 import { ShareFat } from "@phosphor-icons/react";
 import {
   AtSign,
@@ -108,6 +108,7 @@ import {
   loadXhsLiveBucket,
   loadXhsSocialBucket,
   notifyOtherUserAccountOwnerIfNeeded,
+  repairAndRemigrateXhsLegacyData,
   resolveCurrentXhsOwnerUserId,
   resolveXhsAccountAvatar,
   resolveXhsActorAvatar,
@@ -319,6 +320,44 @@ function hashString(value: string): number {
 
 function pickDefaultAvatar(seed: string): string {
   return DEFAULT_XHS_AVATARS[hashString(seed || "npc") % DEFAULT_XHS_AVATARS.length];
+}
+
+class XhsNoteDetailErrorBoundary extends Component<
+  { noteKey: string; onBack: () => void; children: ReactNode },
+  { hasError: boolean; message: string }
+> {
+  constructor(props: { noteKey: string; onBack: () => void; children: ReactNode }) {
+    super(props);
+    this.state = { hasError: false, message: "" };
+  }
+
+  static getDerivedStateFromError(error: unknown) {
+    return {
+      hasError: true,
+      message: error instanceof Error ? error.message : String(error ?? "渲染异常"),
+    };
+  }
+
+  componentDidUpdate(prevProps: { noteKey: string }) {
+    if (prevProps.noteKey !== this.props.noteKey && this.state.hasError) {
+      this.setState({ hasError: false, message: "" });
+    }
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div className="cp-xhs-scroll cp-xhs-scroll--detail xhs-detail-page" style={{ padding: "88px 20px 32px", textAlign: "center" }}>
+          <p style={{ fontSize: 15, fontWeight: 700, marginBottom: 8 }}>该篇笔记加载异常</p>
+          <p style={{ fontSize: 12.5, opacity: 0.7, marginBottom: 16 }}>{this.state.message || "数据结构不完整，已安全降级保护"}</p>
+          <button type="button" className="xhs-v2-primary-btn" onClick={this.props.onBack}>
+            返回列表
+          </button>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
 }
 
 function XhsAvatar({ className, src, name }: { className: string; src?: string | null; name: string }) {
@@ -906,8 +945,6 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
     [activeDmThreadV2, accountsBucket],
   );
   const isMessageSubpage = selectedTab === "messages" && (Boolean(messagePanel) || Boolean(selectedDmThread) || Boolean(activeDmThreadV2));
-  const selectedAuthorAccount = selectedNote ? makeAccountFromNote(selectedNote) : null;
-  const selectedAuthorFollowing = isFollowingAccount(selectedAuthorAccount);
 
   selectedDmThreadIdRef.current = selectedDmThreadId;
 
@@ -1006,7 +1043,7 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
     [noteManageTargetId, state.notes],
   );
   const selectedNoteVisibleComments = useMemo(
-    () => (selectedNote ? selectedNote.comments.filter(c => !isCommentBlockedBySet(c, blockedAccountSet, accountsBucket)) : []),
+    () => (selectedNote ? (Array.isArray(selectedNote.comments) ? selectedNote.comments : []).filter(c => !isCommentBlockedBySet(c, blockedAccountSet, accountsBucket)) : []),
     [selectedNote, blockedAccountSet, accountsBucket],
   );
   const discoverNotes = useMemo(() => visibleNotes.filter(note => note.type === "post" && note.feedScope !== "nearby" && !hiddenFeedNoteIds.has(note.id)).sort((a, b) => b.createdAt.localeCompare(a.createdAt)), [hiddenFeedNoteIds, visibleNotes]);
@@ -1025,6 +1062,8 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
     if (!accId) return true;
     return ownAccountIdSet.has(accId);
   };
+  const selectedAuthorAccount = selectedNote ? makeAccountFromNote(selectedNote) : null;
+  const selectedAuthorFollowing = isFollowingAccount(selectedAuthorAccount);
   const followedNotes = useMemo(() => visibleNotes.filter(note => !isNoteAuthoredByCurrentOwner(note) && !hiddenFeedNoteIds.has(note.id) && followedAccountKeys.has(noteAuthorKey(note))).sort((a, b) => b.createdAt.localeCompare(a.createdAt)), [followedAccountKeys, hiddenFeedNoteIds, visibleNotes, ownAccountIdSet]);
   const videoNotes = useMemo(() => visibleNotes.filter(note => note.type === "video" && !hiddenFeedNoteIds.has(note.id)).sort((a, b) => b.createdAt.localeCompare(a.createdAt)), [hiddenFeedNoteIds, visibleNotes]);
   const activeHomeNotes = homeFeedTab === "follow" ? followedNotes : homeFeedTab === "video" ? videoNotes : discoverNotes;
@@ -3169,7 +3208,9 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
               </div>
             </div>
           </div>
-        ) : selectedNote ? selectedNote.type === "video" ? (
+        ) : selectedNote ? (
+          <XhsNoteDetailErrorBoundary noteKey={selectedNote.id} onBack={() => setSelectedNoteId(null)}>
+          {selectedNote.type === "video" ? (
           <XhsTextVideoPlayer
             note={selectedNote as XhsNoteV2}
             hasPrevious={activeVideoNoteIndex > 0}
@@ -3473,6 +3514,8 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
               </div> : null}
             </div>
           </div>
+          )}
+          </XhsNoteDetailErrorBoundary>
         ) : (
         <div ref={mainScrollRef} className={`cp-xhs-scroll ${selectedTab === "profile" ? "cp-xhs-scroll--profile" : ""}`} onScroll={handleMainScroll}>
           {selectedTab === "home" ? (
@@ -4427,6 +4470,28 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
                           }}
                         />
                       </div>
+                      <button
+                        type="button"
+                        className="xhs-v2-ghost-btn"
+                        style={{ marginTop: 8 }}
+                        onClick={() => {
+                          const res = repairAndRemigrateXhsLegacyData(ownerUserId);
+                          syncV2BucketsFromStorage(ownerUserId);
+                          const parts: string[] = [];
+                          if (res.recoveredAccounts > 0) parts.push(`找回账号 ${res.recoveredAccounts} 个`);
+                          if (res.recoveredCharacters > 0) parts.push(`恢复角色档案 ${res.recoveredCharacters} 位`);
+                          if (res.recoveredNotes > 0) parts.push(`补回笔记 ${res.recoveredNotes} 篇`);
+                          if (res.repairedCores > 0 || res.syncedUserAccounts) parts.push("已同步当前世界账号指针");
+                          onNotice?.(
+                            parts.length > 0
+                              ? `无损补迁移完成：${parts.join("，")}`
+                              : "扫描完成：当前世界账号与角色档案均已完整，无需补迁",
+                          );
+                        }}
+                      >
+                        <RotateCw size={14} />
+                        从旧存档无损补迁移并修复账号/角色
+                      </button>
                       <button
                         type="button"
                         className="xhs-v2-ghost-btn"

@@ -7,7 +7,7 @@
 // 3. 隐藏马甲双态掉马：区分 exposedPublicly（公开自爆）与 exposedToUserIds（私下对特定 viewerUserId 掉马，绝不跨 user 剧透）；
 // 4. 老存档幂等无损迁移：扫描全部旧 xhs:v2:<ownerUserId>:* 桶合并入世界池，保留旧键只读不删，支持导入旧备份自动再迁移。
 
-import { kvGet, kvKeysWithPrefix, kvSet, registerDynamicPrefix } from "./kv-db";
+import { isKvHydrated, kvGet, kvKeysWithPrefix, kvSet, registerDynamicPrefix } from "./kv-db";
 import type { XiaohongshuNotification } from "./xiaohongshu-types";
 import {
   DEFAULT_XHS_AUTO_ACTIVITY_CONFIG,
@@ -935,10 +935,37 @@ function mergeIdentityMasks(
  * - 旧键 xhs:v2:<ownerUserId>:{accounts,content,social,live} 保持只读不删作为回滚基线；
  * - 若导入了旧备份（其中不存在 world:registry 或存在新的未迁移 ownerUserId），会自动触发补迁移。
  */
-export function ensureLegacyOwnersMigratedToWorldPool(): void {
-  if (typeof window === "undefined" || migrationRunning) return;
+export type XhsLegacyRepairReport = {
+  scannedOwners: number;
+  recoveredAccounts: number;
+  recoveredCharacters: number;
+  recoveredNotes: number;
+  repairedCores: number;
+};
+
+/**
+ * 扫描所有旧 ownerUserId 桶以及各世界池，按真实数据完整性幂等无损合入目标世界池：
+ * 1. 严禁在 KV 未 hydrate 完成前执行或写 migratedOwnerUserIds（根治抢跑空迁移）；
+ * 2. 即便某 ownerUserId 已被标记为 migrated，若检测到其目标世界池缺失该 owner 的账号或已生成角色档案，
+ *    自动触发无损补迁（支持 forceRescan=true 手动全量自愈）；
+ * 3. 严禁删除任何旧键 xhs:v2:<ownerUserId>:*。
+ */
+export function ensureLegacyOwnersMigratedToWorldPool(options?: {
+  forceRescan?: boolean;
+  targetOwnerUserId?: string;
+}): XhsLegacyRepairReport {
+  const report: XhsLegacyRepairReport = {
+    scannedOwners: 0,
+    recoveredAccounts: 0,
+    recoveredCharacters: 0,
+    recoveredNotes: 0,
+    repairedCores: 0,
+  };
+  if (typeof window === "undefined" || migrationRunning) return report;
+  if (!isKvHydrated()) return report;
+
   const allKeys = kvKeysWithPrefix("xhs:v2:");
-  if (allKeys.length === 0) return;
+  if (allKeys.length === 0) return report;
 
   // 提取所有旧 ownerUserId（排除 world:*）
   const ownerIds = new Set<string>();
@@ -953,12 +980,63 @@ export function ensureLegacyOwnersMigratedToWorldPool(): void {
       ownerIds.add(ownerId);
     }
   }
-  if (ownerIds.size === 0) return;
+  if (ownerIds.size === 0) return report;
 
   const registry = loadXhsWorldRegistry();
   const migratedSet = new Set(registry.migratedOwnerUserIds);
-  const pendingOwners = Array.from(ownerIds).filter(id => !migratedSet.has(id));
-  if (pendingOwners.length === 0) return;
+
+  // 不仅看一次性 migratedOwnerUserIds 标记，还按真实数据完整性检查是否漏迁/错位落桶
+  const pendingOwners: string[] = [];
+  for (const ownerId of Array.from(ownerIds)) {
+    if (options?.forceRescan || !migratedSet.has(ownerId)) {
+      pendingOwners.push(ownerId);
+      continue;
+    }
+    // 轻量完整性探测：若旧 accounts 桶里存在账号，而当前 worldviewId 的世界池缺少任一旧 user/角色账号，则自动补迁
+    try {
+      const oldAccRaw = kvGet(`xhs:v2:${ownerId}:accounts`);
+      if (!oldAccRaw) continue;
+      const oldAccParsed = JSON.parse(oldAccRaw) as Partial<XhsAccountsBucket>;
+      const oldAccountsObj = oldAccParsed.accounts && typeof oldAccParsed.accounts === "object" ? oldAccParsed.accounts : null;
+      if (!oldAccountsObj || Object.keys(oldAccountsObj).length === 0) continue;
+
+      let core: Partial<XhsCoreBucket> | null = null;
+      const coreRaw = kvGet(`xhs:v2:${ownerId}:core`);
+      if (coreRaw) core = JSON.parse(coreRaw);
+      const wvId = core?.activeWorldviewId
+        ? normalizeWorldviewId(core.activeWorldviewId)
+        : deriveWorldviewIdFromConfig(core?.worldview);
+
+      const worldAccRaw = kvGet(worldBucketKey(wvId, "accounts"));
+      if (!worldAccRaw) {
+        pendingOwners.push(ownerId);
+        continue;
+      }
+      const worldAccParsed = JSON.parse(worldAccRaw) as Partial<XhsAccountsBucket>;
+      const worldAccountsObj = worldAccParsed.accounts && typeof worldAccParsed.accounts === "object" ? worldAccParsed.accounts : {};
+      const missingAny = Object.values(oldAccountsObj).some((acc) => {
+        if (!acc || !acc.id) return false;
+        if (acc.kind === "user_main" || acc.kind === "user_alt") {
+          return !worldAccountsObj[acc.id];
+        }
+        if (acc.linkedCharacterId && (acc.kind === "character_main" || acc.kind === "character_alt")) {
+          const hasById = Boolean(worldAccountsObj[acc.id]);
+          const hasSameChar = Object.values(worldAccountsObj).some(
+            w => w.kind === acc.kind && w.linkedCharacterId === acc.linkedCharacterId,
+          );
+          return !hasById && !hasSameChar;
+        }
+        return false;
+      });
+      if (missingAny) {
+        pendingOwners.push(ownerId);
+      }
+    } catch {
+      // ignore probe errors
+    }
+  }
+  if (pendingOwners.length === 0) return report;
+  report.scannedOwners = pendingOwners.length;
 
   migrationRunning = true;
   try {
@@ -1049,6 +1127,8 @@ export function ensureLegacyOwnersMigratedToWorldPool(): void {
             };
           } else {
             worldAccounts.accounts[targetId] = normalizedAcc;
+            report.recoveredAccounts += 1;
+            report.recoveredCharacters += 1;
           }
         } else if (normalizedAcc.kind === "npc") {
           const existingNpc = existingById ?? Object.values(worldAccounts.accounts).find(
@@ -1074,7 +1154,39 @@ export function ensureLegacyOwnersMigratedToWorldPool(): void {
             occupiedBy && occupiedBy !== normalizedAcc.id
               ? { ...normalizedAcc, xhsId: `${normalizedAcc.xhsId.slice(0, 18)}_${ownerId.slice(-4)}` }
               : normalizedAcc;
+          if (!worldAccounts.accounts[finalAcc.id]) {
+            report.recoveredAccounts += 1;
+          }
           worldAccounts.accounts[finalAcc.id] = finalAcc;
+        }
+      }
+
+      // 同步修复 core.activeUserAccountId / userAccountIds 与 activeWorldviewId 的指向一致性
+      if (core) {
+        const ownUserAccIds = Object.values(worldAccounts.accounts)
+          .filter(a => (a.kind === "user_main" || a.kind === "user_alt") && a.ownerUserId === ownerId)
+          .map(a => a.id);
+        const mergedUserIds = Array.from(new Set([...(core.userAccountIds ?? []), ...ownUserAccIds]));
+        const nextActiveId =
+          core.activeUserAccountId && worldAccounts.accounts[core.activeUserAccountId]
+            ? core.activeUserAccountId
+            : (ownUserAccIds[0] ?? core.activeUserAccountId ?? null);
+        const coreNeedsRepair =
+          core.activeWorldviewId !== worldviewId
+          || nextActiveId !== core.activeUserAccountId
+          || mergedUserIds.length !== (core.userAccountIds?.length ?? 0)
+          || (!core.registered && ownUserAccIds.length > 0);
+        if (coreNeedsRepair) {
+          const repairedCore: Partial<XhsCoreBucket> = {
+            ...core,
+            registered: core.registered || ownUserAccIds.length > 0,
+            activeWorldviewId: worldviewId,
+            activeUserAccountId: nextActiveId,
+            userAccountIds: mergedUserIds,
+            updatedAt: now,
+          };
+          kvSet(`xhs:v2:${ownerId}:core`, JSON.stringify(repairedCore));
+          report.repairedCores += 1;
         }
       }
 
@@ -1148,6 +1260,7 @@ export function ensureLegacyOwnersMigratedToWorldPool(): void {
         const prev = noteById.get(note.id);
         if (!prev) {
           noteById.set(note.id, cleanNote);
+          report.recoveredNotes += 1;
         } else {
           // 合并评论去重
           const seenCommentIds = new Set(prev.comments.map(c => c.id));
@@ -1290,4 +1403,110 @@ export function ensureLegacyOwnersMigratedToWorldPool(): void {
   } finally {
     migrationRunning = false;
   }
+  return report;
+}
+
+/**
+ * 跨世界观自动补建/同步当前用户账号：
+ * 当用户切换世界观或进入任意 worldviewId 时，若当前世界池缺少该用户的 activeUserAccountId，
+ * 自动从其他世界池或旧 xhs:v2:<ownerUserId>:accounts 桶无损同步一份账号资料到当前世界池，
+ * 彻底杜绝编辑资料掉回 rednote_user 占位或保存报「账号不存在。」。
+ */
+export function ensureOwnerUserAccountsInWorldPool(
+  ownerUserId: string,
+  targetWorldviewId: string,
+): { synced: boolean; accountsBucket: XhsAccountsBucket } {
+  const safeWorldId = normalizeWorldviewId(targetWorldviewId);
+  let targetBucket: XhsAccountsBucket = {
+    accounts: {},
+    xhsIdIndex: {},
+    characterAccountIds: {},
+    characterGeneratedAt: {},
+    updatedAt: new Date().toISOString(),
+  };
+  try {
+    const raw = kvGet(worldBucketKey(safeWorldId, "accounts"));
+    if (raw) targetBucket = { ...targetBucket, ...JSON.parse(raw) };
+  } catch { /* ignore */ }
+
+  if (typeof window === "undefined" || !isKvHydrated() || !ownerUserId) {
+    return { synced: false, accountsBucket: targetBucket };
+  }
+
+  let core: Partial<XhsCoreBucket> | null = null;
+  try {
+    const rawCore = kvGet(`xhs:v2:${ownerUserId}:core`);
+    if (rawCore) core = JSON.parse(rawCore);
+  } catch { /* ignore */ }
+
+  if (!core?.registered) {
+    return { synced: false, accountsBucket: targetBucket };
+  }
+
+  const wantedIds = Array.from(
+    new Set([
+      ...(core.activeUserAccountId ? [core.activeUserAccountId] : []),
+      ...(Array.isArray(core.userAccountIds) ? core.userAccountIds : []),
+    ].filter(Boolean)),
+  );
+  const missingIds = wantedIds.filter(id => !targetBucket.accounts[id]);
+  if (missingIds.length === 0 && wantedIds.length > 0) {
+    return { synced: false, accountsBucket: targetBucket };
+  }
+
+  // 从旧桶 + 所有其他世界池中搜集该 ownerUserId 的已有用户账号
+  const foundUserAccounts = new Map<string, XhsAccountProfile>();
+  const scanBucketRaw = (raw: string | null) => {
+    if (!raw) return;
+    try {
+      const parsed = JSON.parse(raw) as Partial<XhsAccountsBucket>;
+      if (!parsed.accounts || typeof parsed.accounts !== "object") return;
+      for (const acc of Object.values(parsed.accounts)) {
+        if (!acc || !acc.id) continue;
+        if ((acc.kind === "user_main" || acc.kind === "user_alt") && acc.ownerUserId === ownerUserId) {
+          const prev = foundUserAccounts.get(acc.id);
+          if (!prev || (acc.updatedAt || "") > (prev.updatedAt || "")) {
+            foundUserAccounts.set(acc.id, acc);
+          }
+        }
+      }
+    } catch { /* ignore */ }
+  };
+
+  scanBucketRaw(kvGet(`xhs:v2:${ownerUserId}:accounts`));
+  for (const key of kvKeysWithPrefix(XHS_V2_WORLD_PREFIX)) {
+    if (key.endsWith(":accounts") && key !== worldBucketKey(safeWorldId, "accounts")) {
+      scanBucketRaw(kvGet(key));
+    }
+  }
+
+  let changed = false;
+  for (const acc of Array.from(foundUserAccounts.values())) {
+    if (!targetBucket.accounts[acc.id]) {
+      targetBucket.accounts[acc.id] = acc;
+      changed = true;
+    }
+  }
+
+  if (changed) {
+    const xhsIdIndex: Record<string, string> = {};
+    const characterAccountIds: Record<string, string[]> = {};
+    for (const acc of Object.values(targetBucket.accounts)) {
+      if (acc.xhsId) xhsIdIndex[acc.xhsId.toLowerCase()] = acc.id;
+      if (acc.linkedCharacterId && (acc.kind === "character_main" || acc.kind === "character_alt")) {
+        const list = characterAccountIds[acc.linkedCharacterId] ?? [];
+        if (!list.includes(acc.id)) list.push(acc.id);
+        characterAccountIds[acc.linkedCharacterId] = list;
+      }
+    }
+    targetBucket = {
+      ...targetBucket,
+      xhsIdIndex,
+      characterAccountIds,
+      updatedAt: new Date().toISOString(),
+    };
+    kvSet(worldBucketKey(safeWorldId, "accounts"), JSON.stringify(targetBucket));
+  }
+
+  return { synced: changed, accountsBucket: targetBucket };
 }
