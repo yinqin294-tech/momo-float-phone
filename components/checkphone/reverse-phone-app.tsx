@@ -151,7 +151,7 @@ function InspectionPage({ screen, scope, characterId, onBack, onScreen, onToast,
     const controlledTab = screen.section === "cart" || screen.section === "orders" || screen.section === "favorites" || screen.section === "home"
       ? screen.section
       : undefined;
-    const focusedOrderId = screen.itemId?.startsWith("order:") ? screen.itemId.slice(6) : undefined;
+    const focusedOrderId = screen.itemId?.startsWith("order:") ? screen.itemId.slice(6) : null;
     return (
       <div className="rp-embedded-host">
         <ShoppingApp
@@ -214,11 +214,16 @@ function InspectionPage({ screen, scope, characterId, onBack, onScreen, onToast,
     );
   }
   if (screen.app === "finance") {
+    const controlledFinanceTab =
+      screen.section === "bank" || screen.section === "iou" || screen.section === "market" || screen.section === "company"
+        ? screen.section
+        : "bank";
     return (
       <div className="rp-embedded-host">
         <FinanceApp
           key={`rp-finance:${inspectedAccountId}:${characterId}`}
           onClose={onBack}
+          initialTab={controlledFinanceTab}
           lockedAccountId={inspectedAccountId}
           isReverseInspection
           extraActionSlot={

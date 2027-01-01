@@ -297,6 +297,7 @@ export function FinanceApp({
                 <button
                   key={key}
                   type="button"
+                  data-rp-target={`finance:tab:${key}`}
                   onClick={() => setActiveTab(key)}
                   className="py-2 rounded-2xl ts-12 font-bold flex items-center justify-center gap-1 border"
                   style={{
@@ -315,6 +316,7 @@ export function FinanceApp({
 
         {/* ── 可滚动主体内容 ── */}
         <div
+          data-rp-scroll="finance"
           className="flex-1 min-h-0 overflow-y-auto px-4 pt-3"
           style={{ paddingBottom: "calc(16px + env(safe-area-inset-bottom, 0px))" }}
         >

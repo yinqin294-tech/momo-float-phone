@@ -394,6 +394,7 @@ export function RealAccountWalletView({
 
   return (
     <div
+      data-rp-scroll="wallet"
       className="h-full overflow-y-auto relative"
       style={{ paddingBottom: "calc(20px + env(safe-area-inset-bottom, 0px))" }}
     >
@@ -676,6 +677,7 @@ export function RealAccountWalletView({
           <section className="grid grid-cols-2 gap-2">
             <button
               type="button"
+              data-rp-target="wallet:subcards"
               onClick={() => setShowSubCards(true)}
               className="rounded-2xl bg-[var(--c-card)] py-2 px-3 flex items-center justify-center gap-2 border border-[var(--c-card-border)] ts-12 font-semibold text-[var(--c-text-title)]"
             >
@@ -684,6 +686,7 @@ export function RealAccountWalletView({
             </button>
             <button
               type="button"
+              data-rp-target="wallet:monthly"
               onClick={() => setShowMonthly(true)}
               className="rounded-2xl bg-[var(--c-card)] py-2 px-3 flex items-center justify-center gap-2 border border-[var(--c-card-border)] ts-12 font-semibold text-[var(--c-text-title)]"
             >
@@ -935,7 +938,7 @@ export function RealAccountWalletView({
 
       {/* ── 下半部分流水卡片（与其他模块统一的圆润方形完整四边框，跟随页面自然滑动） ── */}
       <div className="px-4 pb-2">
-        <section className="rounded-3xl bg-[var(--c-card)] flex flex-col border border-[var(--c-card-border)] overflow-hidden">
+        <section data-rp-target="wallet:ledger" className="rounded-3xl bg-[var(--c-card)] flex flex-col border border-[var(--c-card-border)] overflow-hidden">
           <div className="px-4 py-3 flex items-center justify-between gap-2 shrink-0 border-b border-[color-mix(in_srgb,var(--c-card-border)_45%,transparent)]">
             <h2 className="ts-14 font-bold text-[var(--c-text-title)]">账单流水</h2>
             <span className="ts-11 text-[var(--c-text)] opacity-55">

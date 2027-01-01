@@ -285,12 +285,14 @@ export function ShoppingApp({
   useEffect(() => {
     if (!reverseInspection) return;
     if (reverseInspection.controlledTab) {
-      setSelectedTab(reverseInspection.controlledTab);
-      setSelectedProductId(null);
-      setSelectedStoreId(null);
+      const nextTab = reverseInspection.controlledTab;
+      setSelectedTab(prev => (prev === nextTab ? prev : nextTab));
+      setSelectedProductId(prev => (prev === null ? prev : null));
+      setSelectedStoreId(prev => (prev === null ? prev : null));
     }
     if (reverseInspection.focusedOrderId !== undefined) {
-      setFocusedOrderId(reverseInspection.focusedOrderId ?? null);
+      const nextFocused = reverseInspection.focusedOrderId ?? null;
+      setFocusedOrderId(prev => (prev === nextFocused ? prev : nextFocused));
     }
   }, [reverseInspection?.controlledTab, reverseInspection?.focusedOrderId]);
 
@@ -1853,8 +1855,8 @@ export function ShoppingApp({
                 key={activeShopAccountId}
                 accountId={activeShopAccountId}
                 readOnly={isReverseMode}
-                initialOrderId={focusedOrderId}
-                onOrderDetailOpenChange={id => setFocusedOrderId(id)}
+                initialOrderId={isReverseMode ? (reverseInspection?.focusedOrderId ?? null) : focusedOrderId}
+                onOrderDetailOpenChange={isReverseMode ? undefined : setFocusedOrderId}
               />
             )}
             {legacyOrders.length > 0 && !focusedOrderId && (

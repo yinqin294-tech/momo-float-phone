@@ -2,7 +2,15 @@ import { loadCharacters } from "./character-storage";
 import { normalizeBilingualTextInput, splitBilingualText } from "./bilingual-text";
 import { previewMessagesForApi, sendLLMRequest } from "./chat-engine";
 import { getChatMessagePreview, loadChatMessages, loadChatSessions, type ChatMessage, type ChatSession } from "./chat-storage";
-import { getActiveUserEntityId, getActiveUserIdentity, loadChatScope } from "./chat-scope-storage";
+import {
+  getActiveUserEntityId,
+  getActiveUserIdentity,
+  loadChatScope,
+  resolveStrictCharacterBoundUserId,
+  resolveStrictCharacterBoundUserIdentity,
+} from "./chat-scope-storage";
+import { resolveSessionOwnership } from "./data-access";
+import { makeUserEntityId } from "./entity-id";
 import {
   CHECKPHONE_APP_SPECS,
   type CheckPhoneAssetsPayload,
@@ -115,6 +123,34 @@ function resolveCheckPhoneConfigs(characterId: string): {
   return { apiConfig, preset, worldBooks, regexes };
 }
 
+/** 查手机严格解析该角色手机里对应的目标用户：优先显式绑定用户，绝不因前台切人串户。 */
+function resolveCheckPhoneTargetUser(characterId: string): {
+  isExplicitlyBound: boolean;
+  userId: string | null;
+  userEntityId: string | null;
+  identity: ReturnType<typeof resolveUserIdentity>;
+} {
+  const boundId = resolveStrictCharacterBoundUserId(characterId, "chat");
+  if (boundId) {
+    const boundIdentity = resolveStrictCharacterBoundUserIdentity(characterId, "chat");
+    return {
+      isExplicitlyBound: true,
+      userId: boundId,
+      userEntityId: makeUserEntityId(boundId),
+      identity: boundIdentity ?? resolveUserIdentity(characterId, "checkphone"),
+    };
+  }
+  const activeIdentity = getActiveUserIdentity();
+  const fallbackIdentity = activeIdentity ?? resolveUserIdentity(characterId, "checkphone");
+  const fallbackId = fallbackIdentity?.id ?? null;
+  return {
+    isExplicitlyBound: false,
+    userId: fallbackId,
+    userEntityId: fallbackId ? makeUserEntityId(fallbackId) : getActiveUserEntityId(),
+    identity: fallbackIdentity,
+  };
+}
+
 async function buildCheckPhoneManifestMessages(
   characterId: string,
   preset: PresetConfig | null,
@@ -124,8 +160,9 @@ async function buildCheckPhoneManifestMessages(
   const character = loadCharacters().find((item) => item.id === characterId);
   if (!character) throw new Error("角色不存在");
 
-  const targetUserId = getActiveUserEntityId();
-  const userIdentity = getActiveUserIdentity() ?? resolveUserIdentity(characterId, "checkphone");
+  const targetUser = resolveCheckPhoneTargetUser(characterId);
+  const targetUserId = targetUser.userEntityId;
+  const userIdentity = targetUser.identity;
   const settings = loadCheckPhoneSettings();
   const memConfig = loadMemoryConfig();
   const { recentBlocks, wbActivationContext, unifiedRecentItems } = prepareShortTermContext(characterId, "checkphone", {
@@ -1063,11 +1100,16 @@ function extractRealMoments(characterId: string, userName: string): CheckPhoneCh
 }
 
 function buildRealCheckPhoneChatPayload(characterId: string): CheckPhoneChatPayload {
-  const accountId = loadChatScope().chatAccountId ?? null;
+  const targetUser = resolveCheckPhoneTargetUser(characterId);
+  const accountId = targetUser.isExplicitlyBound ? null : (loadChatScope().chatAccountId ?? null);
   const sessions = loadChatSessions().filter(session => (session.chatAccountId ?? null) === accountId);
-  const user = resolveUserIdentity(characterId, "checkphone");
+  const user = targetUser.identity;
   const userName = user?.name ?? "用户";
-  const directSession = sessions.find((session) => !session.isGroup && session.contactId === characterId);
+  const directCandidates = sessions.filter((session) => !session.isGroup && session.contactId === characterId);
+  const directSession = targetUser.userEntityId
+    ? directCandidates.find(session => resolveSessionOwnership(session).ownerUserIds.includes(targetUser.userEntityId!))
+      ?? (!targetUser.isExplicitlyBound ? directCandidates[0] : undefined)
+    : directCandidates[0];
   const conversations = extractDirectConversation(directSession, characterId, userName);
   const groups = extractRealGroups(sessions, characterId, userName);
   const momentsFeed = extractRealMoments(characterId, userName);
@@ -1075,7 +1117,7 @@ function buildRealCheckPhoneChatPayload(characterId: string): CheckPhoneChatPayl
     headerTitle: "聊天",
     headerSubtitle: "真实互动与补充内容",
     userRemark: directSession?.characterRemarkForUser?.trim() || undefined,
-    userRemarkKey: JSON.stringify([accountId, user?.id ?? null]),
+    userRemarkKey: JSON.stringify([accountId, targetUser.userId ?? user?.id ?? null]),
     conversations,
     groups,
     momentsFeed,
@@ -1110,7 +1152,7 @@ function mergeChatPayload(
 ): CheckPhoneChatPayload {
   const characters = loadCharacters();
   const characterName = characters.find((item) => item.id === characterId)?.name ?? "";
-  const userName = resolveUserIdentity(characterId, "checkphone")?.name ?? "用户";
+  const userName = resolveCheckPhoneTargetUser(characterId).identity?.name ?? "用户";
   // 只拦用户名（防伪造）和角色自己的名字（防自聊）；其他角色卡不再一刀切拉黑，
   // 否则生成的同世界配角（也是角色卡）永远进不了补充会话/动态/联系人
   const blockedNpcOnlyNames = new Set<string>(
@@ -1227,17 +1269,20 @@ async function buildCheckPhoneAppMessages(
   const character = loadCharacters().find((item) => item.id === characterId);
   if (!character) throw new Error("角色不存在");
 
-  const userIdentity = resolveUserIdentity(characterId, "checkphone");
+  const targetUser = resolveCheckPhoneTargetUser(characterId);
+  const targetUserId = targetUser.userEntityId;
+  const userIdentity = targetUser.identity;
   const settings = loadCheckPhoneSettings();
   const memConfig = loadMemoryConfig();
   const { recentBlocks, wbActivationContext, unifiedRecentItems } = prepareShortTermContext(characterId, "checkphone", {
     userName: userIdentity?.name ?? "用户",
     history: [],
+    targetUserId,
   });
 
   const [memories, coreMemories] = await Promise.all([
-    retrieveMemoriesForPrompt(characterId, wbActivationContext, memConfig).catch(() => null),
-    retrieveCoreMemoriesForPrompt(characterId, memConfig).catch(() => null),
+    retrieveMemoriesForPrompt(characterId, wbActivationContext, memConfig, { targetUserId }).catch(() => null),
+    retrieveCoreMemoriesForPrompt(characterId, memConfig, { targetUserId }).catch(() => null),
   ]);
 
   const batchAppIds = options?.batchAppIds?.length ? options.batchAppIds : [appId];
@@ -1252,6 +1297,7 @@ async function buildCheckPhoneAppMessages(
     worldBooks,
     regexes,
     userIdentity,
+    targetUserId,
     appId: "checkphone",
     appTags,
     scheduleSummary: buildCalendarScheduleMarker("character", characterId, getWeekStartIso(new Date())),

@@ -11,7 +11,7 @@ import {characterPhoneChatViewKey,loadCharacterPhoneChatView,saveCharacterPhoneD
 import {loadCharacters} from "@/lib/character-storage";
 import {resolveChatCharacterAvatar} from "@/lib/chat-storage";
 import {loadUserIdentities,resolveUserIdentity} from "@/lib/settings-storage";
-import {ACTIVE_USER_UPDATED_EVENT,getActiveChatActor} from "@/lib/chat-scope-storage";
+import {ACTIVE_USER_UPDATED_EVENT,getActiveChatActor,resolveStrictCharacterBoundUserIdentity} from "@/lib/chat-scope-storage";
 import {PRIVACY_SETTINGS_UPDATED_EVENT} from "@/lib/privacy-settings";
 import {extractRawUserId} from "@/lib/entity-id";
 import {loadCharacterMomentsProfile,CHARACTER_MOMENTS_PROFILE_UPDATED} from "@/lib/character-moments-profile";
@@ -40,18 +40,30 @@ export function CharacterPhoneChatPage({character,onBack,onOpenShopProduct}:{cha
   const bump=()=>setPrivacyTick(v=>v+1);
   window.addEventListener(PRIVACY_SETTINGS_UPDATED_EVENT,bump);
   window.addEventListener(ACTIVE_USER_UPDATED_EVENT,bump);
-  return()=>{window.removeEventListener(PRIVACY_SETTINGS_UPDATED_EVENT,bump);window.removeEventListener(ACTIVE_USER_UPDATED_EVENT,bump);};
+  window.addEventListener("settings-bindings-updated",bump);
+  window.addEventListener("user-identities-updated",bump);
+  return()=>{
+   window.removeEventListener(PRIVACY_SETTINGS_UPDATED_EVENT,bump);
+   window.removeEventListener(ACTIVE_USER_UPDATED_EVENT,bump);
+   window.removeEventListener("settings-bindings-updated",bump);
+   window.removeEventListener("user-identities-updated",bump);
+  };
  },[]);
+ const boundUser=resolveStrictCharacterBoundUserIdentity(character.id,"chat");
  const activeActor=getActiveChatActor();
- const user=activeActor.identity??resolveUserIdentity(character.id,"checkphone"),identities=loadUserIdentities(),chars=loadCharacters();
+ const user=boundUser??activeActor.identity??resolveUserIdentity(character.id,"checkphone"),identities=loadUserIdentities(),chars=loadCharacters();
  const conversations=characterPhoneContacts(character,snapshot?.payload),active=conversations.find(item=>item.id===activeId),group=snapshot?.payload.groups.find(item=>item.id===groupId);
  const name=active?.remark?.trim()||active?.name||group?.name||character.name;
  const peerAvatar=(item:CheckPhoneChatConversation)=>{
   if(item.privacyLevel==="fuzzy")return undefined;
   if(item.peerType==="user"){
-   if(item.isCurrentUser)return user?.avatarUrl;
    const rawUid=item.peerUserId?extractRawUserId(item.peerUserId):null;
-   return rawUid?identities.find(entry=>entry.id===rawUid)?.avatarUrl:undefined;
+   if(rawUid){
+    const matched=identities.find(entry=>entry.id===rawUid);
+    if(matched?.avatarUrl)return matched.avatarUrl;
+   }
+   if(item.isCurrentUser)return user?.avatarUrl;
+   return undefined;
   }
   return resolveChatCharacterAvatar(chars.find(char=>char.id===item.peerCharacterId));
  };

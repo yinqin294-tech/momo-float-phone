@@ -534,7 +534,7 @@ export function FinanceBankTab({
       </section>
 
       {/* ── 银行卡与活期存取（不限卡数，支持黑卡/白金/标准，点击卡片可查详情） ── */}
-      <section className="rounded-3xl bg-[var(--c-card)] border border-[var(--c-card-border)] p-4 flex flex-col gap-2.5">
+      <section data-rp-target="finance:cards" className="rounded-3xl bg-[var(--c-card)] border border-[var(--c-card-border)] p-4 flex flex-col gap-2.5">
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-1.5 ts-14 font-bold text-[var(--c-text-title)]">
             <CreditCard size={15} className="text-[var(--c-icon-active)]" />
@@ -678,6 +678,7 @@ export function FinanceBankTab({
           >
             <button
               type="button"
+              data-rp-target={`finance:card:${card.id}`}
               onClick={() => setDetailCard(card)}
               className="w-full flex items-start justify-between gap-2 text-left"
             >

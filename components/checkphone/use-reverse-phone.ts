@@ -96,22 +96,123 @@ export function useReversePhone(scope: ReverseScope, host: RefObject<HTMLDivElem
   }
   const selector = (value: string) => value.replace(/["\\]/g, "\\$&");
   async function settle(signal: AbortSignal) { await delay(180, signal); }
-  async function tap(target: string, signal: AbortSignal, sessionTarget = false) {
+  async function tapPoint(nx: number, ny: number, signal: AbortSignal) {
+    throwIfAborted(signal);
+    const container = host.current;
+    if (!container) return;
+    const width = container.clientWidth || container.getBoundingClientRect().width || 360;
+    const height = container.clientHeight || container.getBoundingClientRect().height || 640;
+    const x = Math.max(18, Math.min(width - 18, width * nx));
+    const y = Math.max(18, Math.min(height - 18, height * ny));
+    setTouch({ x, y, visible: true, pressed: false });
+    await delay(320, signal);
+    setTouch({ x, y, visible: true, pressed: true });
+    await delay(170, signal);
+    setTouch({ x, y, visible: true, pressed: false });
+    await delay(130, signal);
+  }
+  async function tap(target: string, signal: AbortSignal, sessionTarget = false): Promise<boolean> {
     throwIfAborted(signal);
     const element = host.current?.querySelector<HTMLElement>(sessionTarget ? `[data-reverse-session="${selector(target)}"]` : `[data-rp-target="${selector(target)}"], [data-reverse-target="${selector(target)}"]`);
-    if (!element) return;
+    if (!element) return false;
     const parent = host.current!.getBoundingClientRect();
     let rect = element.getBoundingClientRect();
+    if (rect.width === 0 && rect.height === 0) return false;
     if (rect.top < parent.top + 60 || rect.bottom > parent.bottom - 90) {
       setTouch({ x: parent.width * .64, y: parent.height * .66, visible: true, pressed: true });
       element.scrollIntoView({ block: "center", behavior: "smooth" });
       setTouch({ x: parent.width * .64, y: parent.height * .35, visible: true, pressed: true });
-      await delay(450, signal); rect = element.getBoundingClientRect();
+      await delay(460, signal); rect = element.getBoundingClientRect();
     }
-    setTouch({ x: (rect.left - parent.left + rect.width / 2) * ((host.current?.clientWidth || parent.width) / parent.width), y: (rect.top - parent.top + rect.height / 2) * ((host.current?.clientHeight || parent.height) / parent.height), visible: true, pressed: false });
-    await delay(350, signal); setTouch(value => ({ ...value, pressed: true }));
+    const scaleX = (host.current?.clientWidth || parent.width) / (parent.width || 1);
+    const scaleY = (host.current?.clientHeight || parent.height) / (parent.height || 1);
+    const x = Math.max(18, Math.min((host.current?.clientWidth || parent.width) - 18, (rect.left - parent.left + rect.width / 2) * scaleX));
+    const y = Math.max(18, Math.min((host.current?.clientHeight || parent.height) - 18, (rect.top - parent.top + rect.height / 2) * scaleY));
+    setTouch({ x, y, visible: true, pressed: false });
+    await delay(340, signal); setTouch(value => ({ ...value, pressed: true }));
     await delay(170, signal); setTouch(value => ({ ...value, pressed: false }));
     await delay(120, signal);
+    return true;
+  }
+  async function tapOrPoint(target: string, fallback: { x: number; y: number }, signal: AbortSignal) {
+    const hit = await tap(target, signal);
+    if (!hit) await tapPoint(fallback.x, fallback.y, signal);
+  }
+  function findScrollableContainer(preferredSelector?: string): HTMLElement | null {
+    const root = host.current?.querySelector<HTMLElement>(".rp-phone-content");
+    if (!root) return null;
+    if (preferredSelector) {
+      const candidates = [...root.querySelectorAll<HTMLElement>(preferredSelector)];
+      const scrollable = candidates.find(el => el.clientHeight > 60 && el.scrollHeight > el.clientHeight + 16);
+      if (scrollable) return scrollable;
+      if (candidates[0]) return candidates[0];
+    }
+    let best: HTMLElement | null = null;
+    let bestOverflow = 16;
+    for (const el of root.querySelectorAll<HTMLElement>("*")) {
+      const overflow = el.scrollHeight - el.clientHeight;
+      if (el.clientHeight < 100 || overflow <= bestOverflow) continue;
+      const style = window.getComputedStyle(el);
+      if (style.overflowY === "auto" || style.overflowY === "scroll") {
+        best = el;
+        bestOverflow = overflow;
+      }
+    }
+    return best;
+  }
+  async function browseScroll(
+    preferredSelector: string | undefined,
+    signal: AbortSignal,
+    options: { steps?: number; stepRatio?: number; returnTop?: boolean; xRatio?: number } = {},
+  ) {
+    throwIfAborted(signal);
+    const container = host.current;
+    if (!container) return;
+    const width = container.clientWidth || container.getBoundingClientRect().width || 360;
+    const height = container.clientHeight || container.getBoundingClientRect().height || 640;
+    const scrollEl = findScrollableContainer(preferredSelector);
+    const steps = Math.max(1, options.steps ?? 2);
+    const ratio = options.stepRatio ?? 0.58;
+    const x = width * (options.xRatio ?? 0.72);
+    if (!scrollEl || scrollEl.scrollHeight <= scrollEl.clientHeight + 24) {
+      // 页面内容不足一屏时，也做一次轻微的浏览停顿滑动手势，保证有真实触点与翻看节奏
+      setTouch({ x, y: height * 0.62, visible: true, pressed: true });
+      await delay(140, signal);
+      setTouch({ x, y: height * 0.44, visible: true, pressed: true });
+      await delay(360, signal);
+      setTouch(value => ({ ...value, visible: false, pressed: false }));
+      return;
+    }
+    const maxTop = Math.max(0, scrollEl.scrollHeight - scrollEl.clientHeight);
+    const delta = Math.max(120, Math.round(scrollEl.clientHeight * ratio));
+    for (let i = 0; i < steps; i++) {
+      throwIfAborted(signal);
+      const nextTop = Math.min(maxTop, scrollEl.scrollTop + delta);
+      if (nextTop <= scrollEl.scrollTop + 4) break;
+      setTouch({ x, y: height * 0.68, visible: true, pressed: true });
+      await delay(110, signal);
+      scrollEl.scrollTo({ top: nextTop, behavior: "smooth" });
+      setTouch({ x, y: height * 0.34, visible: true, pressed: true });
+      await delay(460, signal);
+      setTouch(value => ({ ...value, pressed: false }));
+      await delay(240, signal);
+    }
+    if (options.returnTop && scrollEl.scrollTop > 20) {
+      throwIfAborted(signal);
+      setTouch({ x, y: height * 0.34, visible: true, pressed: true });
+      await delay(110, signal);
+      scrollEl.scrollTo({ top: 0, behavior: "smooth" });
+      setTouch({ x, y: height * 0.68, visible: true, pressed: true });
+      await delay(440, signal);
+    }
+    setTouch(value => ({ ...value, visible: false, pressed: false }));
+  }
+  async function thinkBrief(label: string, signal: AbortSignal, ms = 680) {
+    throwIfAborted(signal);
+    setSpeech("");
+    setLoading(label);
+    setTouch(value => ({ ...value, visible: false, pressed: false }));
+    await delay(ms, signal);
   }
   async function scrollChat(messageIds: string[], signal: AbortSignal) {
     const scroll = host.current?.querySelector<HTMLElement>('[data-reverse-chat-scroll]');
@@ -370,8 +471,10 @@ export function useReversePhone(scope: ReverseScope, host: RefObject<HTMLDivElem
       tasks.splice(index + 1, 0, ...next.filter(item => !tasks.some(existing => existing.id === item.id))); await persist({ ...latest.current!, tasks });
     } else if (task.app === "wallet" || task.app === "finance") {
       const app = task.app;
-      await tap(`app:${app}`, signal);
-      setScreen({ app }); await settle(signal);
+      await tapOrPoint(`app:${app}`, { x: 0.5, y: 0.45 }, signal);
+      setScreen({ app, ...(app === "finance" ? { section: "bank" } : {}) });
+      await delay(380, signal);
+      await browseScroll(app === "wallet" ? '[data-rp-scroll="wallet"]' : '[data-rp-scroll="finance"]', signal, { steps: 2, returnTop: true });
       const inspectedScope = latest.current?.scope ?? scope;
       const userFin = loadReverseUserFinanceSummaryForScope(inspectedScope);
       const charFunds = loadReverseCharacterFundsSummary(character.id, character.name);
@@ -393,7 +496,7 @@ export function useReversePhone(scope: ReverseScope, host: RefObject<HTMLDivElem
         被查用户: inspectedScope.userName,
         用户钱包现金: userFin.cash,
         用户可见银行活期总额: userFin.visibleDemandTotal,
-        用户可见银行卡: userFin.visibleCards.map(c => ({ 银行: c.bankName, 卡名: c.alias || c.cardLabel, 尾号: c.tail4, 活期余额: c.demandBalance })),
+        用户可见银行卡: userFin.visibleCards.map(c => ({ id: c.id, 银行: c.bankName, 卡名: c.alias || c.cardLabel, 尾号: c.tail4, 活期余额: c.demandBalance })),
         用户定期存单: userFin.activeTerms,
         用户近期账单: userFin.recentLedger.slice(0, 8),
         我的钱包零钱: charFunds.walletCash,
@@ -402,10 +505,60 @@ export function useReversePhone(scope: ReverseScope, host: RefObject<HTMLDivElem
         允许我主动向用户转账: allowTransfer,
       };
       const result = await section(character, task, app, data, signal);
+      await showSpeech(result.reaction, signal, `${task.id}:speech`);
+
+      // 分段翻看在意的具体区域（钱包账单/副卡/银行卡条；金融中心银行卡/借条/股市/公司）
+      for (const [index, step] of (result.steps ?? []).slice(0, 3).entries()) {
+        throwIfAborted(signal);
+        const target = step.target.trim();
+        if (!target) continue;
+        if (app === "wallet") {
+          const fallbackPos =
+            target === "wallet:subcards" ? { x: 0.28, y: 0.48 }
+              : target === "wallet:monthly" ? { x: 0.72, y: 0.48 }
+                : target === "wallet:bank" ? { x: 0.5, y: 0.34 }
+                  : { x: 0.5, y: 0.72 };
+          await tapOrPoint(target, fallbackPos, signal);
+          if (target === "wallet:ledger") {
+            await browseScroll('[data-rp-scroll="wallet"]', signal, { steps: 1, stepRatio: 0.5 });
+          }
+          await thinkBrief(target === "wallet:subcards" ? "Ta正在查看副卡动态…" : target === "wallet:ledger" ? "Ta正在翻看账单流水…" : "Ta正在查看钱包明细…", signal, 680);
+          await showSpeech(step.speech, signal, `${task.id}:step:${index}`);
+        } else {
+          if (target.startsWith("finance:tab:")) {
+            const tabKey = target.slice("finance:tab:".length);
+            if (["bank", "iou", "market", "company"].includes(tabKey)) {
+              const tabPosMap: Record<string, { x: number; y: number }> = {
+                bank: { x: 0.16, y: 0.24 },
+                iou: { x: 0.39, y: 0.24 },
+                market: { x: 0.62, y: 0.24 },
+                company: { x: 0.85, y: 0.24 },
+              };
+              await tapOrPoint(target, tabPosMap[tabKey], signal);
+              setScreen({ app: "finance", section: tabKey });
+              await delay(360, signal);
+              await browseScroll('[data-rp-scroll="finance"]', signal, { steps: 1, stepRatio: 0.52 });
+              await thinkBrief(tabKey === "iou" ? "Ta正在查看借条记录…" : tabKey === "market" ? "Ta正在查看持仓行情…" : tabKey === "company" ? "Ta正在查看公司资产…" : "Ta正在查看银行明细…", signal, 700);
+              await showSpeech(step.speech, signal, `${task.id}:step:${index}`);
+            }
+          } else {
+            await tapOrPoint(target, { x: 0.5, y: 0.58 }, signal);
+            await browseScroll('[data-rp-scroll="finance"]', signal, { steps: 1, stepRatio: 0.45 });
+            await thinkBrief("Ta正在查看银行卡与存单…", signal, 680);
+            await showSpeech(step.speech, signal, `${task.id}:step:${index}`);
+          }
+        }
+      }
+
       if (result.transfer && result.transfer.amount > 0) {
         if (allowTransfer) {
+          if (app === "finance") {
+            setScreen({ app: "finance", section: "bank" });
+            await delay(280, signal);
+          }
           const requestedChannel = result.transfer.amount > charFunds.largeTransferThreshold ? "bank_card" : result.transfer.channel;
-          await tap(`transfer:${requestedChannel}`, signal);
+          await tapOrPoint(`transfer:${requestedChannel}`, requestedChannel === "bank_card" ? { x: 0.72, y: 0.36 } : { x: 0.28, y: 0.36 }, signal);
+          await thinkBrief(`Ta正在给你转账 ${formatCnyInt(result.transfer.amount)}…`, signal, 650);
           const tr = await transferReverseCharacterToUser({
             character,
             scope: inspectedScope,
@@ -420,17 +573,21 @@ export function useReversePhone(scope: ReverseScope, host: RefObject<HTMLDivElem
           });
           if (tr.ok) {
             await event("action", tr.summaryText, `${latest.current!.id}:${task.id}:transfer`);
+            setLoading("");
             setToast(`${character.name}给你转了 ${formatCnyInt(tr.amount)}`);
+            await delay(900, signal);
           } else {
+            setLoading("");
             await event("control", `我想向${inspectedScope.userName}转账 ${formatCnyInt(result.transfer.amount)}，但未通过校验：${tr.error || "余额不足"}。`, `${latest.current!.id}:${task.id}:transfer_fail`);
           }
         }
       }
       throwIfAborted(signal);
-      await showSpeech(result.reaction, signal, `${task.id}:speech`);
+      await tapOrPoint("back", { x: 0.08, y: 0.06 }, signal);
     } else if (task.app === "mail") {
-      await tap("app:mail", signal);
-      setScreen({ app: "mail" }); await settle(signal);
+      await tapOrPoint("app:mail", { x: 0.38, y: 0.35 }, signal);
+      setScreen({ app: "mail" }); await delay(420, signal);
+      await browseScroll('[data-rp-scroll="mail"], .mail-scroll-body', signal, { steps: 1, stepRatio: 0.45, returnTop: true });
       const inspectedScope = latest.current?.scope ?? scope;
       const mailSummary = await loadReverseUserMailSummaryForScope(inspectedScope);
       const allowedTargets = new Set(mailSummary.threads.map(t => `mail:${t.id}`));
@@ -468,11 +625,15 @@ export function useReversePhone(scope: ReverseScope, host: RefObject<HTMLDivElem
         const normalizedTarget = step.target.startsWith("mail:") ? step.target : `mail:${step.target}`;
         if (!allowedTargets.has(normalizedTarget)) continue;
         throwIfAborted(signal);
-        setScreen({ app: "mail" }); await settle(signal);
-        await tap(normalizedTarget, signal);
+        setScreen({ app: "mail" }); await delay(260, signal);
+        await tapOrPoint(normalizedTarget, { x: 0.5, y: 0.32 + Math.min(index, 3) * 0.12 }, signal);
         setScreen({ app: "mail", itemId: normalizedTarget });
-        await delay(1400, signal);
+        await delay(460, signal);
+        await browseScroll('[data-rp-scroll="mail"], .mail-detail-body', signal, { steps: 1, stepRatio: 0.55 });
+        await thinkBrief("Ta正在阅读这封邮件…", signal, 760);
         await showSpeech(step.speech, signal, `${task.id}:step:${index}`);
+        await tapOrPoint("back", { x: 0.08, y: 0.06 }, signal);
+        setScreen({ app: "mail" }); await delay(220, signal);
       }
       const mailReplies = (
         result.mailReplies?.length
@@ -493,12 +654,14 @@ export function useReversePhone(scope: ReverseScope, host: RefObject<HTMLDivElem
           );
           continue;
         }
+        await tapOrPoint(`mail:${targetThread.id}`, { x: 0.5, y: 0.34 }, signal);
         setScreen({
           app: "mail",
           itemId: `mail:${targetThread.id}`,
           mailDraft: { body: proposal.body, typing: true },
         });
-        await delay(1100, signal);
+        await thinkBrief(`Ta正在替你撰写回信给${targetThread.counterpartyName}…`, signal, 950);
+        await tapOrPoint("mail:send", { x: 0.82, y: 0.78 }, signal);
         const opId = `${latest.current!.id}:${task.id}:mail_reply:${replyIdx}`;
         const replyRes = await executeReverseMailProxyReply({
           character,
@@ -511,6 +674,7 @@ export function useReversePhone(scope: ReverseScope, host: RefObject<HTMLDivElem
           background: isBackground,
         });
         if (replyRes.ok) {
+          setLoading("");
           setScreen({ app: "mail", itemId: `mail:${targetThread.id}` });
           await delay(900, signal);
           await event(
@@ -519,7 +683,9 @@ export function useReversePhone(scope: ReverseScope, host: RefObject<HTMLDivElem
             opId,
           );
           setToast(`${character.name}代替你回复了「${replyRes.recipientName}」的邮件`);
+          await tapOrPoint("back", { x: 0.08, y: 0.06 }, signal);
         } else {
+          setLoading("");
           setScreen({ app: "mail", itemId: `mail:${targetThread.id}` });
           await event(
             "control",
@@ -529,8 +695,9 @@ export function useReversePhone(scope: ReverseScope, host: RefObject<HTMLDivElem
         }
       }
       setScreen({ app: "mail" }); await settle(signal);
+      await tapOrPoint("back", { x: 0.08, y: 0.06 }, signal);
     } else if (task.app === "xiaohongshu") {
-      await tap("app:xiaohongshu", signal);
+      await tapOrPoint("app:xiaohongshu", { x: 0.62, y: 0.35 }, signal);
       let xhsViewSeq = 1;
       const pushXhsView = (patch: Omit<XhsControlledView, "seq">) => {
         xhsViewSeq += 1;
@@ -548,7 +715,8 @@ export function useReversePhone(scope: ReverseScope, host: RefObject<HTMLDivElem
         viewingAccountId: null,
         socialGraphTab: null,
       });
-      await settle(signal);
+      await delay(420, signal);
+      await browseScroll('[data-rp-scroll="xhs"], .cp-xhs-scroll', signal, { steps: 2, stepRatio: 0.55, returnTop: true });
 
       const inspectedScope = latest.current?.scope ?? scope;
       const xhsSummary = loadReverseUserXhsSummaryForScope(character.id, inspectedScope, { background: isBackground });
@@ -591,53 +759,89 @@ export function useReversePhone(scope: ReverseScope, host: RefObject<HTMLDivElem
         const result = await section(character, task, "xiaohongshu", data, signal);
         await showSpeech(result.reaction, signal, `${task.id}:speech`);
 
-        // 1) 按 steps 联动嵌入式小红书页面逐项翻看（带定时截帧回放）
+        // 1) 按 steps 联动嵌入式小红书页面逐项翻看（补齐真实模拟触点 + 平滑滑看 + 左下角分段思考态）
         for (const [index, step] of (result.steps ?? []).slice(0, 8).entries()) {
           throwIfAborted(signal);
           const target = step.target.trim();
           let matchedView: Omit<XhsControlledView, "seq"> | null = null;
+          let preTapTarget: string | null = null;
+          let preTapFallback = { x: 0.5, y: 0.5 };
+          let thinkLabel = "Ta正在查看小红书…";
+
           if (target === "profile") {
             matchedView = { tab: "profile", profileTab: "notes", noteId: null, dmThreadId: null, fanGroupId: null, viewingAccountId: null, socialGraphTab: null };
+            preTapTarget = "xhs:tab:profile";
+            preTapFallback = { x: 0.88, y: 0.94 };
+            thinkLabel = "Ta正在查看你的主页…";
           } else if (target === "messages") {
             matchedView = { tab: "messages", noteId: null, dmThreadId: null, fanGroupId: null, viewingAccountId: null, socialGraphTab: null };
+            preTapTarget = "xhs:tab:messages";
+            preTapFallback = { x: 0.69, y: 0.94 };
+            thinkLabel = "Ta正在查看消息与私信…";
           } else if (target === "social:following") {
             matchedView = { tab: "profile", noteId: null, dmThreadId: null, fanGroupId: null, viewingAccountId: null, socialGraphTab: "following" };
+            preTapTarget = "social:following";
+            preTapFallback = { x: 0.22, y: 0.34 };
+            thinkLabel = "Ta正在查看你的关注列表…";
           } else if (target === "social:blocked") {
             matchedView = { tab: "profile", noteId: null, dmThreadId: null, fanGroupId: null, viewingAccountId: null, socialGraphTab: "blocked" };
+            preTapTarget = "social:blocked";
+            preTapFallback = { x: 0.25, y: 0.42 };
+            thinkLabel = "Ta正在查看你的黑名单…";
           } else if (target.startsWith("note:")) {
             const noteId = target.slice(5);
             if (xhsSummary.whitelist.noteIds.has(noteId)) {
               matchedView = { tab: "home", noteId, dmThreadId: null, fanGroupId: null, viewingAccountId: null, socialGraphTab: null };
+              preTapTarget = `note:${noteId}`;
+              preTapFallback = { x: index % 2 === 0 ? 0.28 : 0.72, y: 0.44 };
+              thinkLabel = "Ta正在看这篇笔记和评论…";
             }
           } else if (target.startsWith("dm:")) {
             const threadId = target.slice(3);
             if (xhsSummary.whitelist.dmThreadIds.has(threadId)) {
               matchedView = { tab: "messages", noteId: null, dmThreadId: threadId, fanGroupId: null, viewingAccountId: null, socialGraphTab: null };
+              preTapTarget = `dm:${threadId}`;
+              preTapFallback = { x: 0.5, y: 0.48 };
+              thinkLabel = "Ta正在翻看这段私信聊天…";
             }
           } else if (target.startsWith("group:")) {
             const groupId = target.slice(6);
             if (xhsSummary.whitelist.fanGroupIds.has(groupId)) {
               matchedView = { tab: "messages", noteId: null, dmThreadId: null, fanGroupId: groupId, viewingAccountId: null, socialGraphTab: null };
+              preTapTarget = "xhs:fangroups";
+              preTapFallback = { x: 0.28, y: 0.28 };
+              thinkLabel = "Ta正在查看粉丝群聊天…";
             }
           } else if (target.startsWith("account:")) {
             const accId = target.slice(8);
             if (xhsSummary.whitelist.accountIds.has(accId)) {
               matchedView = { tab: "profile", noteId: null, dmThreadId: null, fanGroupId: null, viewingAccountId: accId, socialGraphTab: null };
+              preTapFallback = { x: 0.45, y: 0.36 };
+              thinkLabel = "Ta正在查看对方主页…";
             }
           }
           if (!matchedView) continue;
+          if (preTapTarget) {
+            await tapOrPoint(preTapTarget, preTapFallback, signal);
+          } else {
+            await tapPoint(preTapFallback.x, preTapFallback.y, signal);
+          }
           pushXhsView(matchedView);
-          await delay(1200, signal);
+          await delay(460, signal);
+          await browseScroll('[data-rp-scroll="xhs"], .cp-xhs-scroll', signal, { steps: 1, stepRatio: 0.55 });
+          await thinkBrief(thinkLabel, signal, 760);
           await showSpeech(step.speech, signal, `${task.id}:step:${index}`);
         }
 
-        // 2) 依次幂等执行最多 4 个小红书真实写操作并实时联动刷新画面
+        // 2) 依次幂等执行最多 4 个小红书真实写操作并实时联动刷新画面（不强迫执行，xhsActions 为空时直接跳过）
         const actions = (result.xhsActions ?? []).slice(0, MAX_REVERSE_XHS_WRITE_ACTIONS);
         for (const [actIdx, action] of actions.entries()) {
           throwIfAborted(signal);
           const preView = resolveControlledViewForXhsAction(action, xhsSummary);
           pushXhsView(preView);
-          await delay(900, signal);
+          await delay(450, signal);
+          await thinkBrief("Ta正在小红书上操作…", signal, 640);
+          await tapPoint(action.kind === "toggle_like" || action.kind === "toggle_save" ? 0.72 : 0.55, action.kind === "edit_profile" ? 0.38 : 0.84, signal);
           const opId = `${latest.current!.id}:${task.id}:xhs_act:${actIdx}`;
           const execRes = await executeReverseXhsAction({
             character,
@@ -648,6 +852,7 @@ export function useReversePhone(scope: ReverseScope, host: RefObject<HTMLDivElem
             background: isBackground,
           });
           if (execRes.ok) {
+            setLoading("");
             if (execRes.controlledViewPatch) {
               pushXhsView(execRes.controlledViewPatch);
             } else {
@@ -660,12 +865,14 @@ export function useReversePhone(scope: ReverseScope, host: RefObject<HTMLDivElem
               await showSpeech(action.speech, signal, `${task.id}:xhs_act_speech:${actIdx}`);
             }
           } else if (execRes.denied) {
+            setLoading("");
             await event(
               "control",
               `我想在${inspectedScope.userName}的小红书执行操作，但${execRes.error || "对应权限已关闭"}。`,
               `${opId}:denied`,
             );
           } else if (execRes.error) {
+            setLoading("");
             await event(
               "control",
               `我想在${inspectedScope.userName}的小红书执行操作，但未能生效：${execRes.error}`,
@@ -675,6 +882,7 @@ export function useReversePhone(scope: ReverseScope, host: RefObject<HTMLDivElem
         }
 
         if (result.farewell) {
+          await tapOrPoint("xhs:tab:profile", { x: 0.88, y: 0.94 }, signal);
           pushXhsView({
             tab: "profile",
             profileTab: "notes",
@@ -684,10 +892,11 @@ export function useReversePhone(scope: ReverseScope, host: RefObject<HTMLDivElem
             viewingAccountId: null,
             socialGraphTab: null,
           });
-          await delay(600, signal);
+          await delay(480, signal);
           await showSpeech(result.farewell, signal, `${task.id}:xhs_farewell`);
         }
       }
+      await tapOrPoint("back", { x: 0.08, y: 0.06 }, signal);
       setScreen({ app: "xiaohongshu" }); await settle(signal);
     } else if (task.app) {
       const app = task.app; await tap(`app:${app}`, signal);
@@ -723,15 +932,27 @@ export function useReversePhone(scope: ReverseScope, host: RefObject<HTMLDivElem
       for (const [index, step] of (result.steps ?? []).entries()) {
         if (!allowed.has(step.target)) continue;
         throwIfAborted(signal);
-        let section = sectionName;
-        if (["cart", "orders", "favorites", "history", "bookmarks"].includes(step.target)) section = step.target;
-        else if (step.target.startsWith("cart:")) section = "cart";
-        else if (step.target.startsWith("order:")) section = "orders";
-        else if (step.target.startsWith("entry:")) section = browser.find(item => item.id === step.target.slice(6))?.kind ?? section;
-        setScreen({ app, section }); await settle(signal); await tap(step.target, signal);
-        if (!step.target.startsWith("book:") && step.target.includes(":")) setScreen({ app, section, itemId: step.target });
-        await delay(2000, signal); await showSpeech(step.speech, signal, `${task.id}:step:${index}`);
-        setScreen({ app, section });
+        let nextSection = sectionName;
+        if (["cart", "orders", "favorites", "history", "bookmarks"].includes(step.target)) nextSection = step.target;
+        else if (step.target.startsWith("cart:")) nextSection = "cart";
+        else if (step.target.startsWith("order:")) nextSection = "orders";
+        else if (step.target.startsWith("entry:")) nextSection = browser.find(item => item.id === step.target.slice(6))?.kind ?? nextSection;
+        setScreen({ app, section: nextSection }); await delay(260, signal);
+        await tap(step.target, signal);
+        const entersDetail = !step.target.startsWith("book:") && step.target.includes(":");
+        if (entersDetail) {
+          setScreen({ app, section: nextSection, itemId: step.target });
+          await delay(460, signal);
+          await thinkBrief(app === "shopping" && step.target.startsWith("order:") ? "Ta正在查看订单详情…" : "Ta正在查看详情…", signal, 640);
+        } else {
+          await delay(460, signal);
+        }
+        await showSpeech(step.speech, signal, `${task.id}:step:${index}`);
+        if (entersDetail) {
+          await tap("back", signal);
+          setScreen({ app, section: nextSection });
+          await delay(240, signal);
+        }
       }
       if (app === "shopping" && result.payCartIds?.length) {
         const ids = result.payCartIds;

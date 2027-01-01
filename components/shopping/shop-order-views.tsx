@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
@@ -20,8 +20,9 @@ import {
 } from "lucide-react";
 
 import { parseAccountId, USER_ACCOUNT_ID } from "@/lib/account-types";
-import { ACTIVE_USER_UPDATED_EVENT, getActiveUserEntityId } from "@/lib/chat-scope-storage";
+import { ACTIVE_USER_UPDATED_EVENT, getActiveUserEntityId, resolveStrictCharacterBoundUserId } from "@/lib/chat-scope-storage";
 import { createCharacterObserver, evaluateRecordVisibility } from "@/lib/data-access";
+import { makeUserEntityId } from "@/lib/entity-id";
 import { PRIVACY_SETTINGS_UPDATED_EVENT } from "@/lib/privacy-settings";
 import { respondToCharPayForMeRequest } from "@/lib/shop-char-life-engine";
 import {
@@ -173,17 +174,35 @@ export function ShopOrderViews({
   const [anomalyCustomReason, setAnomalyCustomReason] = useState("");
   const [anomalyDelayHours, setAnomalyDelayHours] = useState("24");
 
+  const onOrderDetailOpenChangeRef = useRef(onOrderDetailOpenChange);
+  onOrderDetailOpenChangeRef.current = onOrderDetailOpenChange;
+  const lastReconciledOrderRef = useRef<string | null>(null);
+
+  const selectOrderByUser = useCallback((nextId: string | null) => {
+    setSelectedOrderId(nextId);
+    onOrderDetailOpenChangeRef.current?.(nextId);
+  }, []);
+
   useEffect(() => {
-    setSelectedOrderId(initialOrderId);
+    setSelectedOrderId(prev => {
+      if (prev === initialOrderId) return prev;
+      return initialOrderId;
+    });
+    if (initialOrderId) {
+      setSubView("detail");
+    }
   }, [initialOrderId]);
 
   useEffect(() => {
-    onOrderDetailOpenChange?.(selectedOrderId);
-    if (selectedOrderId) {
-      reconcileShopOrdersLazily(accountId);
-      setVersion(v => v + 1);
+    if (!selectedOrderId) {
+      lastReconciledOrderRef.current = null;
+      return;
     }
-  }, [selectedOrderId, accountId, onOrderDetailOpenChange]);
+    if (lastReconciledOrderRef.current === `${accountId}:${selectedOrderId}`) return;
+    lastReconciledOrderRef.current = `${accountId}:${selectedOrderId}`;
+    reconcileShopOrdersLazily(accountId);
+    setVersion(v => v + 1);
+  }, [selectedOrderId, accountId]);
 
   // 惰性刷新订单（绝不使用 setInterval 轮询）
   useEffect(() => {
@@ -193,10 +212,12 @@ export function ShopOrderViews({
     window.addEventListener(SHOP_UPDATED_EVENT, onUpdated);
     window.addEventListener(ACTIVE_USER_UPDATED_EVENT, onUpdated);
     window.addEventListener(PRIVACY_SETTINGS_UPDATED_EVENT, onUpdated);
+    window.addEventListener("settings-bindings-updated", onUpdated);
     return () => {
       window.removeEventListener(SHOP_UPDATED_EVENT, onUpdated);
       window.removeEventListener(ACTIVE_USER_UPDATED_EVENT, onUpdated);
       window.removeEventListener(PRIVACY_SETTINGS_UPDATED_EVENT, onUpdated);
+      window.removeEventListener("settings-bindings-updated", onUpdated);
     };
   }, [accountId]);
 
@@ -212,7 +233,9 @@ export function ShopOrderViews({
     if (!readOnly || parsedAccount.kind !== "character" || !parsedAccount.characterId) {
       return accountData.orders;
     }
-    const observer = createCharacterObserver(parsedAccount.characterId, getActiveUserEntityId());
+    const boundUserId = resolveStrictCharacterBoundUserId(parsedAccount.characterId, "checkphone");
+    const contextUserEntity = boundUserId ? makeUserEntityId(boundUserId) : getActiveUserEntityId();
+    const observer = createCharacterObserver(parsedAccount.characterId, contextUserEntity);
     const out: ShopOrder[] = [];
     for (const ord of accountData.orders) {
       const decision = evaluateRecordVisibility(
@@ -402,10 +425,11 @@ export function ShopOrderViews({
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px" }}>
           <button
             type="button"
+            data-reverse-target="back"
             onClick={() => {
               if (subView !== "detail") setSubView("detail");
               else {
-                setSelectedOrderId(null);
+                selectOrderByUser(null);
                 setFeedback(null);
               }
             }}
@@ -971,14 +995,15 @@ export function ShopOrderViews({
             return (
               <div
                 key={order.id}
+                data-rp-target={`order:${order.id}`}
                 role="button"
                 tabIndex={0}
                 className="shop-card"
-                onClick={() => { setSelectedOrderId(order.id); setSubView("detail"); setFeedback(null); }}
+                onClick={() => { selectOrderByUser(order.id); setSubView("detail"); setFeedback(null); }}
                 onKeyDown={e => {
                   if (e.key === "Enter" || e.key === " ") {
                     e.preventDefault();
-                    setSelectedOrderId(order.id);
+                    selectOrderByUser(order.id);
                     setSubView("detail");
                   }
                 }}

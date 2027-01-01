@@ -1,7 +1,7 @@
 import {loadCharacters} from "./character-storage";
 import {getCharacterWorldGroup} from "./character-world-storage";
-import {getActiveChatActor,getActiveUserEntityId,loadChatScope} from "./chat-scope-storage";
-import {createOrGetSession,hydrateChatStorage,loadChatMessages,loadChatSessionsForObserver,pushChatMessage,getChatMessagePreview} from "./chat-storage";
+import {getActiveChatActor,getActiveUserEntityId,loadChatScope,resolveStrictCharacterBoundUserId} from "./chat-scope-storage";
+import {createOrGetSession,findOrCreateCharacterSessionForOwner,hydrateChatStorage,loadChatMessages,loadChatSessionsForObserver,pushChatMessage,getChatMessagePreview} from "./chat-storage";
 import {chatDb} from "./chat-db";
 import {loadApiConfigs,loadBindingConfig,loadUserIdentities,resolveBinding,resolveUserIdentity} from "./settings-storage";
 import {createCharacterObserver} from "./data-access";
@@ -16,15 +16,40 @@ import type {CheckPhoneChatConversation,CheckPhoneChatPayload,CheckPhoneSnapshot
 export const PHONE_CHAT_CHANGED="character-phone-chat-updated";
 const id=()=>globalThis.crypto.randomUUID();
 const norm=(name:string)=>name.normalize("NFKC").replace(/\s/g,"").toLowerCase();
+export function resolveCharacterPhonePrimaryUser(ownerId:string){
+ const identities=loadUserIdentities();
+ const boundUserId=resolveStrictCharacterBoundUserId(ownerId,"chat");
+ if(boundUserId){
+  const boundIdentity=identities.find(item=>item.id===boundUserId)??null;
+  return {
+   isExplicitlyBound:true,
+   userId:boundUserId,
+   userEntityId:makeUserEntityId(boundUserId),
+   identity:boundIdentity,
+   // 角色显式绑定用户时，严格读取该角色 ↔ 绑定用户的主号私聊会话，不受前台切人或他人小号串户影响
+   chatAccountId:null as string|null,
+  };
+ }
+ const activeActor=getActiveChatActor();
+ const fallbackIdentity=activeActor.identity??resolveUserIdentity(ownerId,"checkphone");
+ const fallbackId=activeActor.ownerUserId??fallbackIdentity?.id??null;
+ return {
+  isExplicitlyBound:false,
+  userId:fallbackId,
+  userEntityId:activeActor.ownerUserEntityId??(fallbackId?makeUserEntityId(fallbackId):getActiveUserEntityId()),
+  identity:fallbackIdentity,
+  chatAccountId:loadChatScope().chatAccountId??null,
+ };
+}
 export function characterPhoneContacts(owner:Character,payload?:CheckPhoneChatPayload|null):CheckPhoneChatConversation[]{
  const chars=loadCharacters(),world=getCharacterWorldGroup(owner.id),identities=loadUserIdentities();
- const activeActor=getActiveChatActor();
- const activeUserEntity=activeActor.ownerUserEntityId??getActiveUserEntityId();
- const currentUser=activeActor.identity??resolveUserIdentity(owner.id,"checkphone");
- const account=loadChatScope().chatAccountId;
+ const primaryUser=resolveCharacterPhonePrimaryUser(owner.id);
+ const activeUserEntity=primaryUser.userEntityId;
+ const currentUser=primaryUser.identity;
+ const account=primaryUser.chatAccountId;
  const old=payload?.conversations??[];
 
- // 阶段 B1 多用户隔离：统一经角色视角观察者入口读取会话，只包含该角色参与且按隐私允许的记录
+ // 阶段 B1 多用户隔离：统一经角色视角观察者入口读取会话，优先锁定该角色显式绑定用户，绝不因前台切人串户
  const observer=createCharacterObserver(owner.id,activeUserEntity);
  const visibleDirectEntries=loadChatSessionsForObserver(observer)
   .filter(({session})=>!session.isGroup&&session.contactId===owner.id);
@@ -75,7 +100,7 @@ export function characterPhoneContacts(owner:Character,payload?:CheckPhoneChatPa
      : {}),
    }));
   const displayName=isCurrent
-   ?(currentUser?.name||ownerIdentity?.name||"用户")
+   ?(ownerIdentity?.name||currentUser?.name||"用户")
    :(ownerIdentity?.name||session.userNickname||"用户");
   userRows.push({
    ...userOld,
@@ -95,13 +120,13 @@ export function characterPhoneContacts(owner:Character,payload?:CheckPhoneChatPa
   });
  }
 
- // 若当前操作用户与该角色尚未建立私聊会话，仍保留入口行供代发/发起对话
+ // 若该角色的绑定用户（或未绑定时的当前用户）尚未建立私聊会话，仍保留置顶入口行供代发/发起对话
  if(!hasCurrentUserRow){
-  const userKey=JSON.stringify([account??null,activeActor.ownerUserId??currentUser?.id??null]);
+  const userKey=JSON.stringify([account??null,primaryUser.userId??null]);
   const userOld=old.find(item=>item.peerType==="user"&&item.peerUserKey===userKey);
   userRows.unshift({
    ...userOld,
-   id:userOld?.id??`phone_user_${activeActor.ownerUserId??currentUser?.id??"default"}_${account??"main"}`,
+   id:userOld?.id??`phone_user_${primaryUser.userId??"default"}_${account??"main"}`,
    peerType:"user",
    peerUserKey:userKey,
    peerUserId:activeUserEntity??undefined,
@@ -186,7 +211,13 @@ export async function appendCharacterPhoneMessage(owner:Character,conversationId
  if(existing)return snapshot;
  const at=new Date().toISOString();let messageId=`phone_${operationId}:out`;
  if(conversation.peerType==="user"){
-  const session=createOrGetSession(owner.id,loadChatScope().chatAccountId??null);
+  const primaryUser=resolveCharacterPhonePrimaryUser(owner.id);
+  const targetOwnerEntity=conversation.peerUserId||primaryUser.userEntityId;
+  const session=primaryUser.chatAccountId
+   ? createOrGetSession(owner.id,primaryUser.chatAccountId)
+   : targetOwnerEntity
+     ? findOrCreateCharacterSessionForOwner(owner.id,{ownerUserId:targetOwnerEntity})
+     : createOrGetSession(owner.id,null);
   let message=loadChatMessages(session.id).find(m=>m.mediaData?.characterPhoneOperationId===operationId);
   if(!message)message=pushChatMessage({sessionId:session.id,role:"assistant",senderName:owner.name,content:text.trim(),mediaData:{characterPhoneOperationId:operationId}});
   await chatDb.messages.put(message);messageId=message.id;

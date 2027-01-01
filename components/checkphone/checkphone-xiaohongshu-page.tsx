@@ -32,6 +32,7 @@ import {
   listCharacterAccountsInWorld,
   type XhsProxyActionEvent,
 } from "@/lib/xiaohongshu-perspective";
+import { resolveStrictCharacterBoundUserId } from "@/lib/chat-scope-storage";
 import {
   XHS_V2_UPDATED_EVENT,
   loadXhsWorldConfig,
@@ -91,12 +92,16 @@ export function CheckPhoneXiaohongshuPage({
   character,
   onBack,
 }: CheckPhoneXiaohongshuPageProps) {
-  const observerOwnerUserId = useMemo(() => resolveCurrentXhsOwnerUserId(), []);
+  const [refreshTick, setRefreshTick] = useState(0);
+  // 严格优先锁定该角色显式绑定用户，避免前台切换主用户时角色手机小红书串到其他用户世界
+  const observerOwnerUserId = useMemo(() => {
+    void refreshTick;
+    return resolveStrictCharacterBoundUserId(character.id, "chat") || resolveCurrentXhsOwnerUserId();
+  }, [character.id, refreshTick]);
   const worldviewId = useMemo(
     () => resolveXhsWorldviewIdForOwner(observerOwnerUserId),
     [observerOwnerUserId],
   );
-  const [refreshTick, setRefreshTick] = useState(0);
   const [noticeText, setNoticeText] = useState<string | null>(null);
   const [legacySnapshot, setLegacySnapshot] = useState<CheckPhoneSnapshot<CheckPhoneXiaohongshuPayload> | null>(null);
   const [legacyModalOpen, setLegacyModalOpen] = useState(false);
@@ -134,11 +139,17 @@ export function CheckPhoneXiaohongshuPage({
     [character.id, worldviewId, observerOwnerUserId],
   );
 
-  // 订阅世界池与角色私有桶刷新，确保建档/加世界后自动进入
+  // 订阅世界池、角色私有桶与绑定配置刷新，确保建档/加世界/改绑定后自动同步
   useEffect(() => {
     const onUpdated = () => setRefreshTick(t => t + 1);
     window.addEventListener(XHS_V2_UPDATED_EVENT, onUpdated);
-    return () => window.removeEventListener(XHS_V2_UPDATED_EVENT, onUpdated);
+    window.addEventListener("settings-bindings-updated", onUpdated);
+    window.addEventListener("user-identities-updated", onUpdated);
+    return () => {
+      window.removeEventListener(XHS_V2_UPDATED_EVENT, onUpdated);
+      window.removeEventListener("settings-bindings-updated", onUpdated);
+      window.removeEventListener("user-identities-updated", onUpdated);
+    };
   }, []);
 
   // 读取该角色是否存在历史旧版静态快照（仅用于顶部 ⋯ 菜单挂出只读回顾入口）

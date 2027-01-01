@@ -26,8 +26,12 @@ import {
 } from "lucide-react";
 
 import type { Character } from "@/lib/character-types";
-import { ACTIVE_USER_UPDATED_EVENT, getActiveChatActor } from "@/lib/chat-scope-storage";
-import { extractRawCharId, makeCharEntityId } from "@/lib/entity-id";
+import {
+  ACTIVE_USER_UPDATED_EVENT,
+  getActiveChatActor,
+  resolveStrictCharacterBoundUserId,
+} from "@/lib/chat-scope-storage";
+import { extractRawCharId, makeCharEntityId, makeUserEntityId } from "@/lib/entity-id";
 import {
   canTriggerInstantMailReply,
   generateMailReplyForThread,
@@ -269,8 +273,16 @@ export function MailApp({
     ? "0px"
     : "max(var(--safe-area-bottom, 0px), env(safe-area-inset-bottom, 0px))";
 
+  const resolveCheckPhoneContextUserAccountId = useCallback((): string => {
+    if (mode === "checkphone" && character?.id) {
+      const boundUid = resolveStrictCharacterBoundUserId(character.id, "checkphone");
+      if (boundUid) return makeUserEntityId(boundUid);
+    }
+    return resolveActiveUserMailAccountId();
+  }, [mode, character?.id]);
+
   const [activeUserAccountId, setActiveUserAccountId] = useState<string>(() =>
-    reverseInspection?.lockedMailAccountId || resolveActiveUserMailAccountId(),
+    reverseInspection?.lockedMailAccountId || resolveCheckPhoneContextUserAccountId(),
   );
   const mailboxOwnerAccountId = useMemo(
     () =>
@@ -485,11 +497,11 @@ export function MailApp({
     });
   }, []);
 
-  // 监听活跃用户切换（严格多用户隔离：切人时重置一切当前视图；反查锁定模式不受全局切号影响）
+  // 监听活跃用户切换（严格多用户隔离：切人时重置一切当前视图；查手机角色若有显式绑定用户则严格锁死该绑定用户不串户；反查锁定模式不受全局切号影响）
   useEffect(() => {
     if (isReverseMode) return;
     const onActiveUserChanged = () => {
-      const nextId = resolveActiveUserMailAccountId();
+      const nextId = isCheckPhoneMode ? resolveCheckPhoneContextUserAccountId() : resolveActiveUserMailAccountId();
       setActiveUserAccountId(prev => {
         if (prev !== nextId) {
           setSelectedThread(null);
@@ -508,13 +520,16 @@ export function MailApp({
       );
       setContacts(loadDirectoryForMode(nextId));
     };
+    onActiveUserChanged();
     window.addEventListener(ACTIVE_USER_UPDATED_EVENT, onActiveUserChanged);
     window.addEventListener("user-identities-updated", onActiveUserChanged);
+    window.addEventListener("settings-bindings-updated", onActiveUserChanged);
     return () => {
       window.removeEventListener(ACTIVE_USER_UPDATED_EVENT, onActiveUserChanged);
       window.removeEventListener("user-identities-updated", onActiveUserChanged);
+      window.removeEventListener("settings-bindings-updated", onActiveUserChanged);
     };
-  }, [isReverseMode, isCheckPhoneMode, checkPhoneCharId, checkPhoneCharName, loadDirectoryForMode]);
+  }, [isReverseMode, isCheckPhoneMode, checkPhoneCharId, checkPhoneCharName, loadDirectoryForMode, resolveCheckPhoneContextUserAccountId]);
 
   // 反查手机模式下响应引擎聚焦的邮件线索（只读展开，便于回放快照捕捉完整邮件与代回过程）
   useEffect(() => {
@@ -598,11 +613,12 @@ export function MailApp({
     return () => window.removeEventListener(MAIL_UPDATED_EVENT, onMailUpdated);
   }, [activeUserAccountId, refreshMailbox, refreshSelectedThread, selectedThread?.id]);
 
-  // 构造查手机模式下的代发埋点（user_as_char）
+  // 构造查手机模式下的代发埋点（user_as_char）：优先按该角色锁定视角用户名称署名，避免前台切人串名
   const buildCheckPhoneProxyMeta = useCallback((): MailProxyMeta | undefined => {
     if (!isCheckPhoneMode) return undefined;
+    const boundProfile = ensureMailAccountProfile(activeUserAccountId);
     const actor = getActiveChatActor();
-    const actorName = actor.ownerIdentity?.name?.trim() || actor.identity?.name?.trim() || "我";
+    const actorName = boundProfile.displayName?.trim() || actor.ownerIdentity?.name?.trim() || actor.identity?.name?.trim() || "我";
     return {
       mode: "user_as_char",
       actualActorEntityId: activeUserAccountId,
@@ -1230,6 +1246,7 @@ export function MailApp({
         {/* 线索正文滚动区（适配 iOS 底部安全区） */}
         <div
           ref={detailScrollRef}
+          data-rp-scroll="mail"
           className="mail-scroll-body mail-detail-body flex-1 min-h-0 overflow-y-auto px-4 pt-3.5 space-y-3"
           style={{ paddingBottom: isReverseMode ? "28px" : `calc(${bottomSafeInset} + 28px)` }}
         >
@@ -1403,7 +1420,7 @@ export function MailApp({
           {/* 底部快速回复区（反查模式下展示角色实时代回输入态，否则展示正常回复操作） */}
           {isReverseMode ? (
             reverseInspection?.typingReply && reverseInspection.draftReply ? (
-              <div className="rounded-2xl border border-amber-500/35 bg-amber-50/90 p-3.5 space-y-2 shadow-sm">
+              <div data-rp-target="mail:send" className="rounded-2xl border border-amber-500/35 bg-amber-50/90 p-3.5 space-y-2 shadow-sm">
                 <div className="flex items-center justify-between gap-2">
                   <span className="ts-12 font-semibold text-amber-800 flex items-center gap-1.5">
                     <LoaderCircle size={13} className="animate-spin text-amber-600" />
@@ -1675,6 +1692,7 @@ export function MailApp({
 
         {/* 邮件线索列表（适配 iOS 底部安全区） */}
         <div
+          data-rp-scroll="mail"
           className="mail-scroll-body flex-1 min-h-0 overflow-y-auto"
           style={{ paddingBottom: isReverseMode ? "24px" : `calc(${bottomSafeInset} + 88px)` }}
         >

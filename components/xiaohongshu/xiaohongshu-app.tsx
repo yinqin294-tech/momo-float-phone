@@ -609,7 +609,7 @@ function NoteCard({
 }) {
   const variant = getNoteCardVariant(note);
   return (
-    <button type="button" className={`cp-xhs-note-card cp-xhs-note-card--${variant}`} onClick={onOpen}>
+    <button type="button" data-rp-target={`note:${note.id}`} className={`cp-xhs-note-card cp-xhs-note-card--${variant}`} onClick={onOpen}>
       <NoteImage
         note={note}
         imageMap={imageMap}
@@ -3397,6 +3397,7 @@ export function XiaohongshuApp({
         <header className="cp-xhs-appbar xhs-appbar">
           <button
             type="button"
+            data-reverse-target="back"
             className="cp-float-back"
             onClick={isMessageSubpage ? () => {
               setMessagePanel(null);
@@ -3831,9 +3832,9 @@ export function XiaohongshuApp({
             }
           />
         ) : (
-          <div ref={detailScrollRef} className="cp-xhs-scroll cp-xhs-scroll--detail xhs-detail-page">
+          <div ref={detailScrollRef} data-rp-scroll="xhs" className="cp-xhs-scroll cp-xhs-scroll--detail xhs-detail-page">
             <div className="cp-xhs-note-detail-header">
-              <button type="button" className="cp-xhs-detail-back" onClick={() => setSelectedNoteId(null)} aria-label="返回">
+              <button type="button" data-reverse-target="back" className="cp-xhs-detail-back" onClick={() => setSelectedNoteId(null)} aria-label="返回">
                 <ChevronLeft size={24} strokeWidth={2.1} />
               </button>
               <button
@@ -4031,7 +4032,7 @@ export function XiaohongshuApp({
           )}
           </XhsNoteDetailErrorBoundary>
         ) : (
-        <div ref={mainScrollRef} className={`cp-xhs-scroll ${selectedTab === "profile" ? "cp-xhs-scroll--profile" : ""}`} onScroll={handleMainScroll}>
+        <div ref={mainScrollRef} data-rp-scroll="xhs" className={`cp-xhs-scroll ${selectedTab === "profile" ? "cp-xhs-scroll--profile" : ""}`} onScroll={handleMainScroll}>
           {selectedTab === "home" ? (
             homeFeedTab === "live" ? (
               <XhsLivePlaza
@@ -4171,6 +4172,7 @@ export function XiaohongshuApp({
               <div className="xhs-v3-msg-quick-bar">
                 <button
                   type="button"
+                  data-rp-target="xhs:fangroups"
                   className="xhs-v3-msg-fg-btn"
                   onClick={() => {
                     setFanGroupInitialId(null);
@@ -4251,6 +4253,7 @@ export function XiaohongshuApp({
                     <div key={thread.id} className="xhs-thread-row-wrap">
                       <button
                         type="button"
+                        data-rp-target={`dm:${thread.id}`}
                         className="cp-xhs-thread-card"
                         onClick={() => setActiveDmThreadV2Id(thread.id)}
                       >
@@ -4394,7 +4397,7 @@ export function XiaohongshuApp({
                 </div>
                 <div className="cp-xhs-profile-actions">
                   <div className="cp-xhs-profile-stats">
-                    <button type="button" className="xhs-v3-stat-btn" onClick={() => setSocialGraphTab("following")}>
+                    <button type="button" data-rp-target="social:following" className="xhs-v3-stat-btn" onClick={() => setSocialGraphTab("following")}>
                       <strong>{formatCount(profileStats.followingCount)}</strong><span>关注</span>
                     </button>
                     <button type="button" className="xhs-v3-stat-btn" onClick={() => setSocialGraphTab("followers")}>
@@ -4433,6 +4436,7 @@ export function XiaohongshuApp({
                   ) : (
                     <button
                       type="button"
+                      data-rp-target="social:blocked"
                       className="xhs-profile-tool-btn"
                       onClick={() => setSocialGraphTab("blocked")}
                     >
@@ -4511,6 +4515,7 @@ export function XiaohongshuApp({
             <button
               key={tab.id}
               type="button"
+              data-rp-target={`xhs:tab:${tab.id}`}
               className={`cp-xhs-tab ${active ? "is-active" : ""}`}
               onClick={() => setSelectedTab(tab.id)}
             >
