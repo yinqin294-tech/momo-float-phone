@@ -3356,6 +3356,19 @@ export function XiaohongshuApp({
   }
 
   if (!isCharacterPerspective && !coreBucket.registered) {
+    if (isReverseEmbedded) {
+      return (
+        <section className="xhs-app cp-xhs-module xhs-app--embedded xhs-app--embedded-reverse xhs-reverse-unregistered">
+          <div className="xhs-reverse-unregistered-card">
+            <strong>尚未开通小红书</strong>
+            <p>该用户身份尚未在小红书完成注册，暂无可查看内容。</p>
+            <button type="button" className="xhs-v2-primary-btn" onClick={requestClose}>
+              返回桌面
+            </button>
+          </div>
+        </section>
+      );
+    }
     return (
       <XhsOnboardingView
         ownerUserId={ownerUserId}

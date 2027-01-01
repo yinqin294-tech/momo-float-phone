@@ -11992,23 +11992,68 @@ button.xhs-bg-pill:active {
   --cp-appbar-safe-top: 0px;
   --cp-appbar-safe-top-tight: 0px;
   --safe-area-top: 0px;
+  --safe-area-bottom: 0px;
   --page-header-safe-top: 0px;
+  --phone-titlebar-safe-top: 0px;
+}
+
+.xhs-app--embedded-reverse::before {
+  height: var(--xhs-page-header-row-height, 42px);
+}
+
+.xhs-app--embedded-reverse .cp-xhs-appbar,
+.xhs-app--embedded-reverse .cp-xhs-thread-appbar,
+.xhs-app--embedded-reverse .cp-xhs-profile-topbar {
+  margin-top: 0;
 }
 
 .xhs-app--embedded-reverse .cp-xhs-tabbar,
 .xhs-app--embedded-reverse .xhs-tabbar {
   padding-bottom: 6px;
+  min-height: 48px;
 }
 
 .xhs-app--embedded-reverse .xhs-detail-bottom-bar,
 .xhs-app--embedded-reverse .xhs-dm-input-bar,
-.xhs-app--embedded-reverse .xhs-profile-edit-footer {
+.xhs-app--embedded-reverse .xhs-profile-edit-footer,
+.xhs-app--embedded-reverse .xhs-video-comments-sheet {
   padding-bottom: 10px;
 }
 
 .xhs-app--embedded-reverse .xhs-interaction-settings-shell .page-header,
 .xhs-app--embedded-reverse .page-shell-header {
   padding-top: 8px;
+}
+
+.xhs-reverse-unregistered {
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+}
+
+.xhs-reverse-unregistered-card {
+  width: min(320px, 100%);
+  padding: 22px 18px;
+  border-radius: 18px;
+  background: var(--c-panel, #ffffff);
+  border: 1px solid var(--c-card-border, rgba(15, 23, 42, 0.08));
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+}
+
+.xhs-reverse-unregistered-card strong {
+  font-size: 15px;
+  color: var(--c-text-title, #2c3440);
+}
+
+.xhs-reverse-unregistered-card p {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.6;
+  color: var(--c-text, #646a73);
 }
 
 /* ============================================================================

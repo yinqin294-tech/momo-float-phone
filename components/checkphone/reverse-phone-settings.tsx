@@ -40,7 +40,7 @@ function ReverseSettingsContents({ scope, initialCharacterId, initialApp, initia
       ? section === "automation" ? { ...current, automation: { ...current.automation, [key]: value } as import("@/lib/reverse-phone-types").ReverseAutomation } : { ...current, unified: { ...current.unified, [section]: { ...current.unified[section], [key]: value } } }
       : { ...current, characters: { ...current.characters, [owner]: inheritReverseOption(current.characters[owner] ?? {}, section, key, value) } });
   }
-  function permission(section: "chat" | "mail" | "shopping" | "wallet" | "finance" | "browser", key: string, title: string) {
+  function permission(section: "chat" | "mail" | "xiaohongshu" | "shopping" | "wallet" | "finance" | "browser", key: string, title: string) {
     const raw = (override[section] as Record<string, unknown> | undefined)?.[key];
     const enabled = (effective[section] as Record<string, unknown>)[key] === true;
     return <label className="rp-setting" key={key}><span>{title}</span>{owner === "unified"
@@ -87,6 +87,15 @@ function ReverseSettingsContents({ scope, initialCharacterId, initialApp, initia
           {permission("chat", "assets", "允许查看资产")}{permission("chat", "balance", "允许他修改我的资产余额")}
         </>}
         {app === "mail" && <>{permission("mail", "reply", "允许角色代替我回复邮件")}<p className="rp-muted">角色仅查看你当前账号邮箱中具有真实往来价值的近期邮件（自动过滤系统账单与 VIP 推广）；开启后，角色可按人设用你的邮箱代替你回复对方，并会在邮件详情与查岗记录中保留「由 TA 代回」埋点。</p></>}
+        {app === "xiaohongshu" && <>
+          {permission("xiaohongshu", "editProfile", "允许修改我的资料")}
+          {permission("xiaohongshu", "publishNote", "允许替我发布图文/视频笔记")}
+          {permission("xiaohongshu", "comment", "允许替我发表评论 / 回复")}
+          {permission("xiaohongshu", "follow", "允许替我关注 / 取关")}
+          {permission("xiaohongshu", "message", "允许替我回复私聊 / 群聊")}
+          {permission("xiaohongshu", "dangerous", "允许执行高危操作（删除评论、删除私聊、拉黑/取消拉黑、退出或解散群聊）")}
+          <p className="rp-muted">仅向显式绑定到当前用户的角色开放真实小红书生态。开启后角色会按自身人设、性格与当下情绪自由发挥（克制温和型只看不乱动，占有欲或醋意强烈时可真实互动甚至执行高危操作）；你的薯币钱包全程只读锁定，绝不动用或消费你的薯币。</p>
+        </>}
         {app === "shopping" && <>{permission("shopping", "cart", "允许查看购物车")}{permission("shopping", "orders", "允许查看订单")}<p className="rp-muted">查看购物车时，角色可按人设用自己的真实资产替你买单，绝不动用你的资金。</p></>}
         {app === "wallet" && <>{permission("wallet", "transfer", "允许角色主动向我转账")}<p className="rp-muted">角色仅可查看你的钱包现金与账单流水，无法转走你的钱；开启后角色可用自己的钱顺手给你转零花钱。</p></>}
         {app === "finance" && <>{permission("finance", "transfer", "允许角色通过银行卡/钱包向我转账")}<p className="rp-muted">角色仅可查看你的普通银行卡与定期存单，未解锁的私房卡默认隐藏，也无法操作取款或改密。</p></>}

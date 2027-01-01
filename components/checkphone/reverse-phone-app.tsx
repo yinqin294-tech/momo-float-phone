@@ -5,13 +5,15 @@ import { isAbortError } from "@/lib/abort-utils";
 import { bgSetTimeout } from "@/lib/bg-timer";
 import { useEffect, useMemo, useRef, useState } from "react";
 import dynamic from "next/dynamic";
-import { BookOpen, Globe, Landmark, LockKeyhole, Mail, MessageCircle, ShoppingBag, Settings, History, ChevronLeft, Wallet } from "lucide-react";
+import { BookHeart, BookOpen, Globe, Landmark, LockKeyhole, Mail, MessageCircle, ShoppingBag, Settings, History, ChevronLeft, Wallet } from "lucide-react";
 import { loadCharacters } from "@/lib/character-storage";
 import { payReverseCart, resolveReverseUserAccountId, resolveReverseUserMailAccountId } from "@/lib/reverse-phone-actions";
 import { loadBooks } from "@/lib/reading-storage";
 import { getThemeAssetMap, readThemeProfile } from "@/lib/theme-storage";
-import { appendReverseReplay, loadReverseSession, loadReverseSettings, loadUserBrowser, resolveReversePermissions, reverseId, reverseScope, isReverseRecordUnread } from "@/lib/reverse-phone-storage";
+import { appendReverseReplay, checkReverseCharacterBinding, loadReverseSession, loadReverseSettings, loadUserBrowser, resolveReversePermissions, reverseId, reverseScope, isReverseRecordUnread } from "@/lib/reverse-phone-storage";
 import { REVERSE_APPS, type ReverseSession, type ReverseApp, type ReverseScope } from "@/lib/reverse-phone-types";
+import { loadXhsCoreBucket, resolveXhsWorldviewIdForOwner } from "@/lib/xiaohongshu-v2-storage";
+import type { XhsActorPerspective } from "@/lib/xiaohongshu-v2-types";
 import { ReversePhoneReplay, freezeReverseFrame } from "./reverse-phone-replay";
 import { ReversePhoneHistory } from "./reverse-phone-history";
 import { useReverseRecords } from "./use-reverse-records";
@@ -24,10 +26,78 @@ import "@/styles/reverse-phone.css";
 
 const PhoneChatApp = dynamic(() => import("@/components/chat/phone-chat-app").then(module => module.PhoneChatApp), { ssr: false });
 const MailApp = dynamic(() => import("@/components/mail/mail-app").then(module => module.MailApp), { ssr: false });
+const XiaohongshuApp = dynamic(() => import("@/components/xiaohongshu/xiaohongshu-app").then(module => module.XiaohongshuApp), { ssr: false });
 const ShoppingApp = dynamic(() => import("@/components/shopping/shopping-app").then(module => module.ShoppingApp), { ssr: false });
 const WalletPanel = dynamic(() => import("@/components/chat/wallet-panel").then(module => module.WalletPanel), { ssr: false });
 const FinanceApp = dynamic(() => import("@/components/finance/finance-app").then(module => module.FinanceApp), { ssr: false });
-const ICONS = { chat: MessageCircle, mail: Mail, shopping: ShoppingBag, wallet: Wallet, finance: Landmark, browser: Globe, reading: BookOpen };
+const ICONS = { chat: MessageCircle, mail: Mail, xiaohongshu: BookHeart, shopping: ShoppingBag, wallet: Wallet, finance: Landmark, browser: Globe, reading: BookOpen };
+
+/** 反查手机嵌入式小红书 V2 宿主：严格锁死显式绑定用户，绝不退化默认用户或跨 user 读数。 */
+function ReverseXiaohongshuHost({
+  characterId,
+  scope,
+  screen,
+  onBack,
+  onToast,
+}: {
+  characterId: string;
+  scope: ReverseScope;
+  screen: ReverseScreen;
+  onBack: () => void;
+  onToast?: (msg: string) => void;
+}) {
+  const binding = checkReverseCharacterBinding(characterId, scope);
+  const boundUserId = binding.ok ? binding.boundUserId : null;
+  const xhsCore = useMemo(() => (boundUserId ? loadXhsCoreBucket(boundUserId) : null), [boundUserId]);
+  const worldviewId = useMemo(
+    () => (boundUserId ? resolveXhsWorldviewIdForOwner(boundUserId) : null),
+    [boundUserId],
+  );
+  const perspective = useMemo<XhsActorPerspective | null>(() => {
+    if (!boundUserId || !worldviewId) return null;
+    return {
+      kind: "user",
+      ownerUserId: boundUserId,
+      worldviewId,
+      accountId: xhsCore?.activeUserAccountId || undefined,
+    };
+  }, [boundUserId, worldviewId, xhsCore?.activeUserAccountId]);
+
+  if (!binding.ok || !boundUserId || !perspective) {
+    return (
+      <section className="rp-panel rp-locked">
+        <LockKeyhole size={42} />
+        <h2>无法访问小红书</h2>
+        <p>{binding.reason || "该角色未绑定到当前用户，请先切回对应用户或在绑定设置中修改。"}</p>
+        <button type="button" className="rp-primary" onClick={onBack}>返回桌面</button>
+      </section>
+    );
+  }
+
+  if (!xhsCore?.registered) {
+    return (
+      <section className="rp-panel rp-locked">
+        <BookHeart size={42} />
+        <h2>尚未开通小红书</h2>
+        <p>{scope.userName} 还没有在当前账号下注册小红书，暂无可查看内容。</p>
+        <button type="button" className="rp-primary" onClick={onBack}>返回桌面</button>
+      </section>
+    );
+  }
+
+  return (
+    <div className="rp-embedded-host rp-embedded-host--xhs">
+      <XiaohongshuApp
+        key={`rp-xhs:${boundUserId}:${characterId}`}
+        perspective={perspective}
+        embedded="reverse"
+        controlledView={screen.xhsView}
+        onClose={onBack}
+        onNotice={onToast}
+      />
+    </div>
+  );
+}
 
 function Avatar({ src, name }: { src?: string | null; name: string }) {
   return <span className="rp-avatar">{src ? <img src={src} alt={name} onError={event => { event.currentTarget.style.display = "none"; }} /> : name.slice(0, 1)}</span>;
@@ -64,6 +134,17 @@ function InspectionPage({ screen, scope, characterId, onBack, onScreen, onToast,
           }}
         />
       </div>
+    );
+  }
+  if (screen.app === "xiaohongshu") {
+    return (
+      <ReverseXiaohongshuHost
+        characterId={characterId}
+        scope={scope}
+        screen={screen}
+        onBack={onBack}
+        onToast={onToast}
+      />
     );
   }
   if (screen.app === "shopping") {
@@ -176,16 +257,30 @@ function InspectionPage({ screen, scope, characterId, onBack, onScreen, onToast,
 
 export function ReversePhoneApp({ initialCharacterId, resumeSessionId, autoContinue = false, initialReplayId, initialPanel, background = false, onFinished, onClose }: { initialCharacterId?: string; resumeSessionId?: string; autoContinue?: boolean; initialReplayId?:string; initialPanel?:"history"; background?:boolean; onFinished?:(record:ReverseSession)=>void; onClose: () => void }) {
   const [scope] = useState<ReverseScope>(() => (resumeSessionId ? loadReverseSession(resumeSessionId, false)?.scope : null) ?? reverseScope()), host = useRef<HTMLDivElement>(null);
-  const run = useReversePhone(scope, host, initialCharacterId, undefined, resumeSessionId, { autoContinue, background });
+  const run = useReversePhone(scope, host, initialCharacterId, undefined, resumeSessionId, { autoContinue, background, enforceStrictBinding: true });
   const inspectedScope = run.session?.scope ?? scope;
   const captureBusy=useRef(false);
   const [replayId,setReplayId]=useState<string|undefined>(initialReplayId); const started=useRef(false),finished=useRef(false);
   const [panel, setPanel] = useState<"settings" | "browser" | "history" | null>(initialPanel??null);
+  const [bindingTick, setBindingTick] = useState(0);
   const [theme] = useState(readThemeProfile), [assets, setAssets] = useState<Record<string, string>>({});
-  const characters = loadCharacters(), character = characters.find(item => item.id === (run.running ? run.session?.characterId : run.characterId));
+  const characters = loadCharacters(), activeCharId = run.running ? (run.session?.characterId ?? run.characterId) : run.characterId, character = characters.find(item => item.id === activeCharId);
   const settings = loadReverseSettings(scope);
   const records = useReverseRecords(scope);
-  useEffect(() => { let live = true; void getThemeAssetMap([theme.wallpaperAssetId, ...(["chat","shopping","reading"] as const).map(app=>theme.iconSkins[app])].filter((id): id is string => !!id)).then(value => { if (live) setAssets(value); }); return () => { live = false; }; }, [theme]);
+  useEffect(() => {
+    const refreshBinding = () => setBindingTick(tick => tick + 1);
+    window.addEventListener("settings-bindings-updated", refreshBinding);
+    window.addEventListener("user-identities-updated", refreshBinding);
+    return () => {
+      window.removeEventListener("settings-bindings-updated", refreshBinding);
+      window.removeEventListener("user-identities-updated", refreshBinding);
+    };
+  }, []);
+  const bindingCheck = useMemo(() => {
+    void bindingTick;
+    return checkReverseCharacterBinding(activeCharId, inspectedScope);
+  }, [activeCharId, inspectedScope, bindingTick]);
+  useEffect(() => { let live = true; void getThemeAssetMap([theme.wallpaperAssetId, ...(["chat","xiaohongshu","shopping","reading"] as const).map(app=>theme.iconSkins[app])].filter((id): id is string => !!id)).then(value => { if (live) setAssets(value); }); return () => { live = false; }; }, [theme]);
   useEffect(() => { if (!run.toast) return; const timer = setTimeout(() => run.setToast(""), 2600); return () => clearTimeout(timer); }, [run.toast]);
   useEffect(()=>{
     if(run.running)started.current=true;
@@ -226,15 +321,21 @@ export function ReversePhoneApp({ initialCharacterId, resumeSessionId, autoConti
                   <div className="rp-app-grid">
                     {(Object.keys(REVERSE_APPS) as ReverseApp[]).map(app => {
                       const Icon = app === "favorites" ? null : ICONS[app];
-                      const skin = app === "chat" || app === "shopping" || app === "reading" ? theme.iconSkins[app] : undefined;
+                      const skin = app === "chat" || app === "xiaohongshu" || app === "shopping" || app === "reading" ? theme.iconSkins[app] : undefined;
                       return (
                         <button className={`rp-app-icon rp-icon-${app}`} data-rp-target={`app:${app}`} key={app}
                           onClick={() => {
                             if (app === "browser") setPanel("browser");
-                            else if (app === "favorites" || app === "mail" || app === "shopping" || app === "wallet" || app === "finance") {
+                            else if (app === "xiaohongshu") {
+                              if (!bindingCheck.ok) {
+                                run.setToast(bindingCheck.reason || "该角色未绑定到当前用户，请先切回对应用户或在绑定设置中修改。");
+                                return;
+                              }
+                              run.setScreen({ app: "xiaohongshu" });
+                            } else if (app === "favorites" || app === "mail" || app === "shopping" || app === "wallet" || app === "finance") {
                               run.setScreen({ app });
                             } else {
-                              run.setToast("选择角色后，点击下方开始查岗。邮箱、购物、钱包、金融中心与浏览器可直接进入。");
+                              run.setToast("选择已绑定当前用户的角色后，点击下方开始查岗。小红书、邮箱、购物、钱包、金融中心与浏览器可直接进入。");
                             }
                           }}>
                           {Icon ? (
@@ -257,8 +358,8 @@ export function ReversePhoneApp({ initialCharacterId, resumeSessionId, autoConti
             </div>
             <footer className="rp-bottom">
               {run.running ? <div className="rp-actions"><button onClick={() => void run.skip(true)}>不要看这个</button><button className="rp-primary" onClick={() => void run.stop()}>抢回手机</button></div>
-                : resumable ? <><p className="rp-muted">{run.error || "上次查岗已暂停，已完成的操作会保留。"}</p><div className="rp-actions"><button className="rp-primary" onClick={() => void run.execute()}>{run.error ? "重试这部分" : "继续查岗"}</button><button onClick={() => void run.skip()}>跳过这部分</button><button onClick={() => void run.stop()}>结束查岗</button></div></>
-                  : <><label className="rp-role-picker"><Avatar src={character?.avatar} name={character?.name ?? "Ta"} /><select aria-label="查岗角色" value={run.characterId} onChange={event => run.setCharacterId(event.target.value)}>{characters.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}</select><button className="rp-primary" disabled={!character} onClick={() => void run.start()}>请他查岗</button></label>{run.error && <p role="alert">{run.error}</p>}{!run.session && records.some(item => ["paused", "running"].includes(item.status)) && <button className="rp-muted" onClick={() => setPanel("history")}>查看未完成的查岗</button>}</>}
+                : resumable ? <><p className="rp-muted">{run.error || "上次查岗已暂停，已完成的操作会保留。"}</p><div className="rp-actions"><button className="rp-primary" disabled={!bindingCheck.ok} onClick={() => void run.execute()}>{run.error ? "重试这部分" : "继续查岗"}</button><button onClick={() => void run.skip()}>跳过这部分</button><button onClick={() => void run.stop()}>结束查岗</button></div>{!bindingCheck.ok && bindingCheck.reason && <p className="rp-binding-alert" role="alert">{bindingCheck.reason}</p>}</>
+                  : <><label className="rp-role-picker"><Avatar src={character?.avatar} name={character?.name ?? "Ta"} /><select aria-label="查岗角色" value={run.characterId} onChange={event => run.setCharacterId(event.target.value)}>{characters.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}</select><button className="rp-primary" disabled={!character || !bindingCheck.ok} onClick={() => void run.start()}>请他查岗</button></label>{!bindingCheck.ok && bindingCheck.reason ? <p className="rp-binding-alert" role="alert">{bindingCheck.reason}</p> : run.error ? <p role="alert">{run.error}</p> : null}{!run.session && records.some(item => ["paused", "running"].includes(item.status)) && <button className="rp-muted" onClick={() => setPanel("history")}>查看未完成的查岗</button>}</>}
             </footer>
           </>}
   </div>;

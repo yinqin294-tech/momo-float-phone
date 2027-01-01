@@ -3,6 +3,7 @@ import type { ChatScopeState } from "./chat-scope-storage";
 export const REVERSE_APPS = {
   chat: "聊天",
   mail: "邮箱",
+  xiaohongshu: "小红书",
   shopping: "购物",
   wallet: "钱包",
   finance: "金融中心",
@@ -12,10 +13,25 @@ export const REVERSE_APPS = {
 } as const;
 export type ReverseApp = keyof typeof REVERSE_APPS;
 export type AccessMode = "open" | "locked" | "hidden";
+export type ReverseXiaohongshuPermissions = {
+  /** 1. 允许修改我的资料 */
+  editProfile: boolean;
+  /** 2. 允许替我发布图文/视频笔记 */
+  publishNote: boolean;
+  /** 3. 允许替我发表评论 / 回复 */
+  comment: boolean;
+  /** 4. 允许替我关注 / 取关 */
+  follow: boolean;
+  /** 5. 允许替我回复私聊 / 群聊 */
+  message: boolean;
+  /** 6. 允许执行高危操作（删除评论、删除私聊、拉黑/取消拉黑、退出或解散群聊） */
+  dangerous: boolean;
+};
 export type ReversePermissions = {
   modes: Record<ReverseApp, AccessMode>;
   chat: { targets: string[] | null; reply: boolean; remark: boolean; assets: boolean; balance: boolean };
   mail: { reply: boolean };
+  xiaohongshu: ReverseXiaohongshuPermissions;
   shopping: { cart: boolean; orders: boolean };
   wallet: { transfer: boolean };
   finance: { transfer: boolean };
@@ -31,6 +47,7 @@ export type ReverseOverride = {
   modes?: Partial<ReversePermissions["modes"]>;
   chat?: Partial<ReversePermissions["chat"]>;
   mail?: Partial<ReversePermissions["mail"]>;
+  xiaohongshu?: Partial<ReverseXiaohongshuPermissions>;
   shopping?: Partial<ReversePermissions["shopping"]>;
   wallet?: Partial<ReversePermissions["wallet"]>;
   finance?: Partial<ReversePermissions["finance"]>;

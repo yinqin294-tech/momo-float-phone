@@ -16,8 +16,9 @@ import { hydrateReadingStorage, loadBooks } from "@/lib/reading-storage";
 import { formatCnyInt } from "@/lib/account-storage";
 import { executeReverseMailProxyReply, loadReverseCharacterFundsSummary, loadReverseShoppingViewForScope, loadReverseUserFinanceSummaryForScope, loadReverseUserMailSummaryForScope, recoverReversePayments, reverseAllowedSessions, reverseCharacterFunds, sendReverseMessage, renameReverseContact, transferReverseCharacterToUser, payReverseCart } from "@/lib/reverse-phone-actions";
 import { requestReverseSection, requestReverseChat } from "@/lib/reverse-phone-engine";
-import { allowedReverseApps, appendReverseEvent, assertReverseScope, createReverseSession, loadReverseSession, loadReverseSessionSummaries, loadReverseSettings, loadUserBrowser, rememberReverseSession, resolveReversePermissions, reverseId, saveReverseSession } from "@/lib/reverse-phone-storage";
+import { allowedReverseApps, appendReverseEvent, assertReverseScope, checkReverseCharacterBinding, createReverseSession, loadReverseSession, loadReverseSessionSummaries, loadReverseSettings, loadUserBrowser, rememberReverseSession, resolveReversePermissions, reverseId, saveReverseSession } from "@/lib/reverse-phone-storage";
 import { REVERSE_APPS, type ChatDecision, type ReverseApp, type ReverseChatControl, type ReverseResult, type ReverseScope, type ReverseSession, type ReverseTask } from "@/lib/reverse-phone-types";
+import type { XhsControlledView } from "@/lib/xiaohongshu-perspective";
 
 export type ReverseScreen = {
   app: "desktop" | ReverseApp;
@@ -26,8 +27,9 @@ export type ReverseScreen = {
   itemId?: string;
   chat?: ReverseChatControl;
   mailDraft?: { body: string; typing?: boolean };
+  xhsView?: XhsControlledView;
 };
-type ReverseRunOptions = { background?: boolean; invitationOnly?: boolean; autoContinue?: boolean; onAccepted?: (sessionId: string) => void };
+type ReverseRunOptions = { background?: boolean; enforceStrictBinding?: boolean; invitationOnly?: boolean; autoContinue?: boolean; onAccepted?: (sessionId: string) => void };
 export function useReversePhone(scope: ReverseScope, host: RefObject<HTMLDivElement | null>, initialCharacterId?: string, inviteSessionId?: string, resumeSessionId?: string, options: ReverseRunOptions = {}) {
   const delay = options.background ? bgDelay : abortableDelay;
   const [characterId, setCharacterId] = useState(initialCharacterId ?? loadCharacters()[0]?.id ?? "");
@@ -195,14 +197,15 @@ export function useReversePhone(scope: ReverseScope, host: RefObject<HTMLDivElem
   }
   async function playTask(task: ReverseTask, signal: AbortSignal) {
     const character = actor(), p = permissions();
-    assertReverseScope(scope, { background: isBackground, characterId: character.id }); throwIfAborted(signal);
+    assertReverseScope(scope, { background: isBackground, characterId: character.id, strictBinding: Boolean(options.enforceStrictBinding) }); throwIfAborted(signal);
     if(latest.current?.origin==="stealth"&&!reverseAuthorizationActive(resolveReverseAutomation(character.id,scope),Date.now()))throw new Error("自主查岗授权已关闭或到期。");
     currentTask.current = task;
     if (task.kind !== "desktop" && task.app && p.modes[task.app] === "hidden") { await taskState(task.id, "skipped"); return; }
     if (task.kind === "app") { setScreen({ app: "desktop" }); await settle(signal); }
     if (task.kind === "desktop") {
       setScreen({ app: "desktop" }); await settle(signal);
-      const apps = allowedReverseApps(character.id, scope);
+      // 批次 4 暂未解除 reverse-phone-engine.ts 小红书禁令与 AI 执行器，先排除 xiaohongshu 排程（批次 5 正式接通）
+      const apps = allowedReverseApps(character.id, scope).filter(app => app !== "xiaohongshu");
       await event("view", `我看到了${scope.userName}的手机桌面。`, `${task.id}:view`);
       const result = await section(character, task, "desktop", { 用户: scope.userName, 应用: apps.map(id => ({ id, name: REVERSE_APPS[id] })) }, signal);
       await showSpeech(result.reaction, signal, `${task.id}:speech`);
@@ -519,6 +522,10 @@ export function useReversePhone(scope: ReverseScope, host: RefObject<HTMLDivElem
         }
       }
       setScreen({ app: "mail" }); await settle(signal);
+    } else if (task.app === "xiaohongshu") {
+      // 批次 4 占位兜底：避免历史/手动任务误入 reading 分支；批次 5 将在此接通完整小红书 AI 决策与执行闭环
+      await taskState(task.id, "skipped");
+      return;
     } else if (task.app) {
       const app = task.app; await tap(`app:${app}`, signal);
       const sectionName = app === "shopping" ? (p.shopping.cart ? "cart" : p.shopping.orders ? "orders" : "favorites") : app === "browser" ? (p.browser.history ? "history" : "bookmarks") : "shelf";
@@ -614,7 +621,7 @@ export function useReversePhone(scope: ReverseScope, host: RefObject<HTMLDivElem
       leased=await acquireReverseLease(scope,latest.current!.id,leaseToken);
       if(!leased)throw new Error("手机正在由另一场查岗使用，请稍后继续。");
       cancelHeartbeat=bgSetInterval(()=>{void acquireReverseLease(scope,latest.current!.id,leaseToken).then(ok=>{if(!ok)control.abort();}).catch(()=>control.abort());},30000);
-      assertReverseScope(scope, { background: isBackground, characterId: latest.current!.characterId }); await hydrateChatStorage();
+      assertReverseScope(scope, { background: isBackground, characterId: latest.current!.characterId, strictBinding: Boolean(options.enforceStrictBinding) }); await hydrateChatStorage();
       if (!options.invitationOnly) {
         await hydrateReadingStorage();
         for (const receipt of await recoverReversePayments(scope, latest.current!.id, { background: isBackground, characterId: latest.current!.characterId })) await event("action", receipt.text, receipt.id);
@@ -642,6 +649,12 @@ export function useReversePhone(scope: ReverseScope, host: RefObject<HTMLDivElem
     preparing.current = true; const version = ++interruption.current;
     try {
       const character = loadCharacters().find(item => item.id === characterId); if (!character) throw new Error("请选择查岗角色。");
+      if (options.enforceStrictBinding || isBackground) {
+        const binding = checkReverseCharacterBinding(character.id, scope);
+        if (!binding.ok) {
+          throw new Error(binding.reason || "该角色未绑定到当前用户，请先切回对应用户或在绑定设置中修改。");
+        }
+      }
       const value = { ...createReverseSession(character, scope), ...(withInvite && inviteSessionId ? { inviteSessionId } : {}) };
       farewell.current = ""; currentTask.current = value.tasks[0]; setSpeech(""); await persist(value); if (version === interruption.current && lifetime.current) await execute();
     } catch (cause) { setError(cause instanceof Error ? cause.message : "无法开始查岗。"); }

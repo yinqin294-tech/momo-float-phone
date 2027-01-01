@@ -45,7 +45,50 @@ export function reverseScope(): ReverseScope {
   return { ...scope, identityId: user?.id ?? null, userName: user?.name || "用户", userAvatar: user?.avatarUrl,
     key: JSON.stringify([scope.chatAccountId, user?.id ?? null]) };
 }
-export function assertReverseScope(scope: ReverseScope, options?: { background?: boolean; characterId?: string }) {
+export type ReverseCharacterBindingCheck = {
+  ok: boolean;
+  boundUserId: string | null;
+  boundUserName?: string;
+  reason?: string;
+};
+
+/**
+ * 严格多用户绑定校验（前台与后台偷查 100% 统一铁律）：
+ * - 校验所选角色是否通过 `resolveStrictCharacterBoundUserId(characterId, "checkphone")` 显式绑定到 `scope.identityId`；
+ * - 绝不退化回默认用户，也绝不跨 `ownerUserId` 读取任何数据。
+ */
+export function checkReverseCharacterBinding(
+  characterId: string | undefined | null,
+  scope: ReverseScope,
+): ReverseCharacterBindingCheck {
+  if (!characterId) {
+    return { ok: false, boundUserId: null, reason: "请先选择查岗角色。" };
+  }
+  if (!scope.identityId) {
+    return { ok: false, boundUserId: null, reason: "当前未识别到活跃用户身份，无法启动查岗或访问小红书。" };
+  }
+  const boundUserId = resolveStrictCharacterBoundUserId(characterId, "checkphone");
+  if (!boundUserId) {
+    return {
+      ok: false,
+      boundUserId: null,
+      reason: "该角色未绑定到当前用户，请先切回对应用户或在绑定设置中将角色绑定至当前用户。",
+    };
+  }
+  if (boundUserId !== scope.identityId) {
+    const boundUser = loadUserIdentities().find(item => item.id === boundUserId);
+    const boundUserName = boundUser?.name || boundUserId;
+    return {
+      ok: false,
+      boundUserId,
+      boundUserName,
+      reason: `该角色已绑定到「${boundUserName}」，与当前用户「${scope.userName}」不一致。请先切回对应用户或在绑定设置中修改。`,
+    };
+  }
+  return { ok: true, boundUserId, boundUserName: scope.userName };
+}
+
+export function assertReverseScope(scope: ReverseScope, options?: { background?: boolean; characterId?: string; strictBinding?: boolean }) {
   if (options?.background) {
     if (!scope.identityId) throw new Error("未绑定目标用户身份，已停止本次后台查岗。");
     const exists = loadUserIdentities().some(item => item.id === scope.identityId);
@@ -59,12 +102,19 @@ export function assertReverseScope(scope: ReverseScope, options?: { background?:
     return;
   }
   if (reverseScope().key !== scope.key) throw new Error("当前用户或聊天账号已切换，已停止本次查岗。");
+  if (options?.strictBinding && options.characterId) {
+    const check = checkReverseCharacterBinding(options.characterId, scope);
+    if (!check.ok) {
+      throw new Error(check.reason || "该角色未绑定到当前用户，无法继续本次查岗。");
+    }
+  }
 }
 export function defaultReversePermissions(): ReversePermissions {
   return {
-    modes: { chat: "open", mail: "open", shopping: "open", wallet: "open", finance: "open", browser: "open", reading: "open", favorites: "open" },
+    modes: { chat: "open", mail: "open", xiaohongshu: "open", shopping: "open", wallet: "open", finance: "open", browser: "open", reading: "open", favorites: "open" },
     chat: { targets: null, reply: true, remark: true, assets: true, balance: true },
     mail: { reply: true },
+    xiaohongshu: { editProfile: true, publishNote: true, comment: true, follow: true, message: true, dangerous: true },
     shopping: { cart: true, orders: true },
     wallet: { transfer: true },
     finance: { transfer: true },
@@ -75,7 +125,7 @@ function settingsKey(scope: ReverseScope) { return REVERSE_PREFIX + "settings:" 
 const recordObject = (value: unknown): Record<string, unknown> => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 function normalizeOverride(input: unknown): ReverseOverride {
   const value = recordObject(input), result: ReverseOverride = {};
-  for (const section of ["chat", "mail", "shopping", "wallet", "finance", "browser", "modes", "automation"] as const) {
+  for (const section of ["chat", "mail", "xiaohongshu", "shopping", "wallet", "finance", "browser", "modes", "automation"] as const) {
     const source = recordObject(value[section]), target: Record<string, unknown> = {};
     for (const [key, entry] of Object.entries(source)) {
       if (section === "modes") { if (key in REVERSE_APPS && ["open", "locked", "hidden"].includes(String(entry))) target[key] = entry; }
@@ -90,11 +140,13 @@ function normalizeOverride(input: unknown): ReverseOverride {
           ? ["reply", "remark", "assets", "balance"]
           : section === "mail"
             ? ["reply"]
-            : section === "shopping"
-              ? ["cart", "orders"]
-              : section === "wallet" || section === "finance"
-                ? ["transfer"]
-                : ["history", "bookmarks"];
+            : section === "xiaohongshu"
+              ? ["editProfile", "publishNote", "comment", "follow", "message", "dangerous"]
+              : section === "shopping"
+                ? ["cart", "orders"]
+                : section === "wallet" || section === "finance"
+                  ? ["transfer"]
+                  : ["history", "bookmarks"];
         if (keys.includes(key) && typeof entry === "boolean") target[key] = entry;
       }
     }
@@ -113,6 +165,7 @@ function normalizeSettings(raw: string | null): ReverseSettings {
       modes: { ...defaults.modes, ...unified.modes },
       chat: { ...defaults.chat, ...unified.chat },
       mail: { ...defaults.mail, ...unified.mail },
+      xiaohongshu: { ...defaults.xiaohongshu, ...unified.xiaohongshu },
       shopping: { ...defaults.shopping, ...unified.shopping },
       wallet: { ...defaults.wallet, ...unified.wallet },
       finance: { ...defaults.finance, ...unified.finance },
@@ -129,6 +182,7 @@ export function resolveReversePermissions(characterId: string, scope = reverseSc
     modes: { ...settings.unified.modes, ...override.modes },
     chat: { ...settings.unified.chat, ...override.chat },
     mail: { ...settings.unified.mail, ...override.mail },
+    xiaohongshu: { ...settings.unified.xiaohongshu, ...override.xiaohongshu },
     shopping: { ...settings.unified.shopping, ...override.shopping },
     wallet: { ...settings.unified.wallet, ...override.wallet },
     finance: { ...settings.unified.finance, ...override.finance },

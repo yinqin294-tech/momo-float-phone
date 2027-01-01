@@ -110,8 +110,59 @@
   height: 100%;
 }
 .rp-icon-mail > span { background: #fdecea; color: #d93025; }
+.rp-icon-xiaohongshu > span { background: #ffe8ed; color: #ff2442; }
 .rp-icon-wallet > span { background: #e6f2ed; color: #3c7c66; }
 .rp-icon-finance > span { background: #ece8f5; color: #5b558a; }
+
+/* 反查设置多应用标签换行，防止 9 项应用挤压 */
+.rp-settings .rp-tabs {
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.rp-settings .rp-tabs button {
+  flex: 0 1 auto;
+  min-width: 60px;
+  padding: 8px 10px;
+}
+
+/* 反查手机嵌入式小红书 V2 容器：严格贴合 .rp-stage，不加 contain: layout */
+.rp-embedded-host--xhs {
+  --safe-area-top: 0px;
+  --safe-area-bottom: 0px;
+  --page-header-safe-top: 0px;
+  --phone-titlebar-safe-top: 0px;
+  --cp-appbar-safe-top: 0px;
+  --cp-appbar-safe-top-tight: 0px;
+  background: var(--c-page-body-bg, #f5f5f5);
+}
+
+.rp-locked > button.rp-primary {
+  margin-top: 6px;
+  padding: 9px 18px;
+  border: 0;
+  border-radius: 10px;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+/* 前台严格多用户绑定拦截提示条 */
+.rp-binding-alert {
+  margin: 8px 0 0;
+  padding: 8px 11px;
+  border-radius: 10px;
+  background: #fef2f2;
+  border: 1px solid #fecaca;
+  color: #b91c1c !important;
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+[data-theme="dark"] .rp-binding-alert,
+.dark .rp-binding-alert {
+  background: rgba(185, 28, 28, 0.16);
+  border-color: rgba(248, 113, 113, 0.35);
+  color: #fca5a5 !important;
+}
 
 /* 反查安全区与邮箱代回埋点回放卡片 */
 .rp-scroll {
