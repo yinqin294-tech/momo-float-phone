@@ -2483,4 +2483,5 @@ export type XhsControlledView = {
 
 // ── 对外复导出便于单点引入 ───────────────────────────────────────────────────
 
-export { canUserCreateFanGroup, isOtherUserXhsAccount };
+export { canUserCreateFanGroup } from "./xiaohongshu-v2-storage";
+export { isOtherUserXhsAccount } from "./xiaohongshu-v2-world";
