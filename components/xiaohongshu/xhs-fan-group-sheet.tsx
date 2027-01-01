@@ -436,6 +436,7 @@ export function XhsFanGroupSheet({
                             stickerName={msg.stickerName}
                             stickerUrl={msg.stickerUrl}
                             stickerUrlMap={stickerUrlMap}
+                            tone={isMine ? "light" : "xiaohongshu"}
                             collapseBilingualTranslation={collapseBilingualTranslation}
                           />
                         </div>
@@ -451,6 +452,11 @@ export function XhsFanGroupSheet({
                         </button>
                       ) : null}
                     </div>
+                    {isMine ? (
+                      <div className="xhs-v3-fg-avatar-btn is-mine" aria-hidden="true">
+                        <img src={activeUserResolvedAvatar} alt="" />
+                      </div>
+                    ) : null}
                   </div>
                 );
               })}

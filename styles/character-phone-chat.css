@@ -522,6 +522,8 @@
   position: relative;
   display: flex;
   flex: none;
+  width: 100%;
+  box-sizing: border-box;
   padding: 8px 12px max(10px, env(safe-area-inset-bottom));
   background: var(--c-page-body-bg, #ffffff);
   border-top: 0.5px solid var(--c-border, rgba(0, 0, 0, 0.08));
@@ -658,4 +660,107 @@
   color: #8c3950;
   font-size: 12px;
   font-weight: 600;
+}
+
+/* ── 轻液态玻璃（ice / pearl / obsidian）专项修正：
+   根治 liquid-glass.css 对 .chat-app > .chat-tab-bar 的 left/right 偏移作用在
+   position: relative 上导致底栏右移超屏及遮挡列表最后一条会话；同步收敛单聊输入栏安全区。── */
+.phone-shell[data-ui-style="liquid-glass"] .character-phone-chat > .chat-tab-bar {
+  position: absolute;
+  left: 12px;
+  right: 12px;
+  width: auto;
+  max-width: calc(100% - 24px);
+  bottom: calc(var(--lg-safe-bottom, 0px) + var(--lg-nav-gap-bottom, 8px));
+  height: var(--lg-nav-height, 52px);
+  min-height: var(--lg-nav-height, 52px);
+  padding: 4px;
+  gap: 3px;
+  border-radius: var(--lg-nav-radius, 26px);
+  border: 0.5px solid var(--lg-edge);
+  background: var(--lg-float-bg);
+  backdrop-filter: blur(var(--lg-blur-float, 14px)) saturate(var(--lg-sat-float, 150%));
+  -webkit-backdrop-filter: blur(var(--lg-blur-float, 14px)) saturate(var(--lg-sat-float, 150%));
+  box-shadow:
+    inset 0 1px 0 var(--lg-hi-top),
+    inset 1px 0 0 var(--lg-hi-left),
+    inset 0 -1px 0 var(--lg-hi-bottom),
+    var(--lg-shadow-float);
+  align-items: center;
+  box-sizing: border-box;
+  z-index: 20;
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .character-phone-chat > .chat-tab-bar button {
+  height: 44px;
+  min-height: 44px;
+  padding: 3px 2px;
+  gap: 2px;
+  border-radius: 22px;
+  color: var(--lg-ink-sub);
+  font-size: 9.5px;
+  font-weight: 550;
+  transition: background-color 180ms ease, color 160ms ease, box-shadow 180ms ease, transform 120ms ease;
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .character-phone-chat > .chat-tab-bar button svg {
+  width: 18px;
+  height: 18px;
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .character-phone-chat > .chat-tab-bar button[aria-pressed="true"] {
+  background: var(--lg-pill-active-bg);
+  color: var(--lg-accent);
+  font-weight: 650;
+  box-shadow:
+    inset 0 1px 0 var(--lg-pill-active-edge),
+    inset 0 -1px 0 var(--lg-hi-bottom),
+    0 2px 8px rgba(15, 28, 52, 0.08);
+}
+
+/* 列表页滚动区补足底部留白，确保最后一条会话完整露在悬浮胶囊底栏上方 */
+.phone-shell[data-ui-style="liquid-glass"] .character-phone-chat .is-chat-list > .page-body {
+  padding-bottom: calc(var(--lg-nav-height, 52px) + var(--lg-safe-bottom, 0px) + var(--lg-nav-gap-bottom, 8px) + 22px) !important;
+  overscroll-behavior-y: contain;
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .character-phone-chat .character-phone-messages {
+  overscroll-behavior-y: contain;
+  padding-bottom: 18px;
+}
+
+/* 单聊页底部输入栏在液态玻璃下严守屏幕宽度不越界，并适配 3 套色调与底部安全区 */
+.phone-shell[data-ui-style="liquid-glass"] .character-phone-chat .character-phone-composer-wrap {
+  width: 100%;
+  max-width: 100%;
+  box-sizing: border-box;
+  background: var(--lg-float-bg, var(--c-page-body-bg));
+  border-top: 0.5px solid var(--lg-divider, rgba(0, 0, 0, 0.08));
+  padding-bottom: max(8px, var(--lg-safe-bottom, env(safe-area-inset-bottom, 0px)));
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .character-phone-chat .character-phone-composer {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 6px 12px 4px;
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .character-phone-chat .character-phone-composer input {
+  background: var(--lg-input-bg, var(--c-input));
+  border: 0.5px solid var(--lg-edge-soft, rgba(0, 0, 0, 0.08));
+  color: var(--lg-ink, var(--c-text-title));
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .character-phone-chat .phone-chat-search .chat-search-bar {
+  background: var(--lg-input-bg, var(--c-input));
+  border: 0.5px solid var(--lg-edge-soft, transparent);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .character-phone-chat .phone-chat-update-notice,
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .character-phone-chat .phone-chat-user-remark {
+  background: rgba(124, 183, 255, 0.14);
+  color: #cbd5e1;
+  border-bottom-color: rgba(255, 255, 255, 0.1);
 }

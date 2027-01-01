@@ -8,6 +8,7 @@ import {
   Film,
   ImagePlus,
   Loader2,
+  Minus,
   Music2,
   Play,
   Plus,
@@ -56,12 +57,22 @@ export function createInitialVideoComposeDraft(): XhsVideoComposeDraft {
   };
 }
 
+const MIN_SCENE_DURATION_SEC = 1;
+const MAX_SCENE_DURATION_SEC = 60;
+const DEFAULT_SCENE_DURATION_SEC = 4;
+
+function clampSceneDurationSec(raw: unknown, fallback = DEFAULT_SCENE_DURATION_SEC): number {
+  const parsed = typeof raw === "string" ? Number(raw.trim()) : Number(raw);
+  if (!Number.isFinite(parsed) || parsed <= 0) return fallback;
+  return Math.max(MIN_SCENE_DURATION_SEC, Math.min(MAX_SCENE_DURATION_SEC, Math.round(parsed)));
+}
+
 export function buildFinalizedVideoScript(draft: XhsVideoComposeDraft, fallbackAuthor: string): XhsTextVideoScript {
   let cursor = 0;
   const scenes: XhsTextVideoScene[] = draft.scenes
     .filter(s => s.visualDesc.trim() || s.subtitle.trim())
     .map((s, idx) => {
-      const dur = Math.max(2, Math.min(20, Math.round(Number(s.durationSec) || 4)));
+      const dur = clampSceneDurationSec(s.durationSec, DEFAULT_SCENE_DURATION_SEC);
       const atSec = Number(cursor.toFixed(1));
       cursor += dur;
       return {
@@ -80,15 +91,15 @@ export function buildFinalizedVideoScript(draft: XhsVideoComposeDraft, fallbackA
     scenes.push({
       id: "vsc_fallback_1",
       atSec: 0,
-      durationSec: 4,
+      durationSec: DEFAULT_SCENE_DURATION_SEC,
       visualDesc: draft.videoDescription.trim() || "镜头缓缓扫过眼前一幕",
       subtitle: draft.videoDescription.trim().slice(0, 60) || "记录此刻",
     });
-    cursor = 4;
+    cursor = DEFAULT_SCENE_DURATION_SEC;
   }
 
   return {
-    durationSec: Math.max(4, Math.round(cursor)),
+    durationSec: Math.max(MIN_SCENE_DURATION_SEC, Math.round(cursor)),
     bgmTitle: draft.bgmTitle.trim() || `原声 - ${fallbackAuthor}`,
     aspectMood: draft.aspectMood || "warm_film",
     scenes,
@@ -136,6 +147,7 @@ export function XhsVideoComposeEditor({
   const [aiError, setAiError] = useState("");
   const [coverGenerating, setCoverGenerating] = useState(false);
   const [previewOpen, setPreviewOpen] = useState(false);
+  const [durationDrafts, setDurationDrafts] = useState<Record<string, string>>({});
   const coverFileRef = useRef<HTMLInputElement | null>(null);
   const mountedRef = useRef(true);
 
@@ -161,6 +173,7 @@ export function XhsVideoComposeEditor({
         videoDescription: res.videoDescription,
         scenes: res.scenes,
       });
+      setDurationDrafts({});
       onApplyAiMetadata({
         title: res.title,
         body: res.body,
@@ -177,13 +190,66 @@ export function XhsVideoComposeEditor({
   }, [scriptTask?.status, scriptTask?.finishedAt, scriptTask?.consumed, taskKey]);
 
   const totalDurationSec = useMemo(
-    () => value.scenes.reduce((sum, s) => sum + Math.max(2, Math.min(20, Math.round(Number(s.durationSec) || 4))), 0),
-    [value.scenes],
+    () =>
+      value.scenes.reduce((sum, s) => {
+        const draftVal = durationDrafts[s.id];
+        if (draftVal !== undefined && draftVal.trim() !== "") {
+          const parsed = Number(draftVal.trim());
+          if (Number.isFinite(parsed) && parsed > 0) {
+            return sum + Math.max(MIN_SCENE_DURATION_SEC, Math.min(MAX_SCENE_DURATION_SEC, Math.round(parsed)));
+          }
+        }
+        return sum + clampSceneDurationSec(s.durationSec, DEFAULT_SCENE_DURATION_SEC);
+      }, 0),
+    [value.scenes, durationDrafts],
   );
 
   function updateScene(idx: number, patch: Partial<XhsTextVideoScene>) {
     const nextScenes = value.scenes.map((s, i) => (i === idx ? { ...s, ...patch } : s));
     onChange({ ...value, scenes: nextScenes });
+  }
+
+  function handleDurationDraftChange(idx: number, sceneId: string, raw: string) {
+    const digitsOnly = raw.replace(/[^\d]/g, "").slice(0, 3);
+    setDurationDrafts(prev => ({ ...prev, [sceneId]: digitsOnly }));
+    if (digitsOnly !== "") {
+      const parsed = Number(digitsOnly);
+      if (Number.isFinite(parsed) && parsed >= MIN_SCENE_DURATION_SEC && parsed <= MAX_SCENE_DURATION_SEC) {
+        updateScene(idx, { durationSec: Math.round(parsed) });
+      }
+    }
+  }
+
+  function handleDurationDraftBlur(idx: number, scene: XhsTextVideoScene) {
+    const draftVal = durationDrafts[scene.id];
+    const resolved = clampSceneDurationSec(
+      draftVal !== undefined ? draftVal : scene.durationSec,
+      DEFAULT_SCENE_DURATION_SEC,
+    );
+    updateScene(idx, { durationSec: resolved });
+    setDurationDrafts((prev) => {
+      if (!(scene.id in prev)) return prev;
+      const copy = { ...prev };
+      delete copy[scene.id];
+      return copy;
+    });
+  }
+
+  function adjustSceneDuration(idx: number, scene: XhsTextVideoScene, delta: number) {
+    const currentBase = clampSceneDurationSec(
+      durationDrafts[scene.id] !== undefined && durationDrafts[scene.id] !== ""
+        ? durationDrafts[scene.id]
+        : scene.durationSec,
+      DEFAULT_SCENE_DURATION_SEC,
+    );
+    const nextVal = Math.max(MIN_SCENE_DURATION_SEC, Math.min(MAX_SCENE_DURATION_SEC, currentBase + delta));
+    updateScene(idx, { durationSec: nextVal });
+    setDurationDrafts((prev) => {
+      if (!(scene.id in prev)) return prev;
+      const copy = { ...prev };
+      delete copy[scene.id];
+      return copy;
+    });
   }
 
   function addScene() {
@@ -194,7 +260,7 @@ export function XhsVideoComposeEditor({
     const next: XhsTextVideoScene = {
       id: `vsc_${Date.now()}_${value.scenes.length + 1}`,
       atSec: totalDurationSec,
-      durationSec: 4,
+      durationSec: DEFAULT_SCENE_DURATION_SEC,
       visualDesc: "",
       cameraAction: "",
       subtitle: "",
@@ -207,6 +273,15 @@ export function XhsVideoComposeEditor({
     if (value.scenes.length <= 1) {
       onNotice?.("至少保留 1 个分镜");
       return;
+    }
+    const targetId = value.scenes[idx]?.id;
+    if (targetId) {
+      setDurationDrafts((prev) => {
+        if (!(targetId in prev)) return prev;
+        const copy = { ...prev };
+        delete copy[targetId];
+        return copy;
+      });
     }
     onChange({ ...value, scenes: value.scenes.filter((_, i) => i !== idx) });
   }
@@ -388,7 +463,7 @@ export function XhsVideoComposeEditor({
             <div className="xhs-video-cover-btns">
               <button
                 type="button"
-                className="xhs-v2-ghost-btn"
+                className="xhs-video-cover-btn"
                 onClick={() => coverFileRef.current?.click()}
               >
                 <ImagePlus size={13} />
@@ -396,7 +471,7 @@ export function XhsVideoComposeEditor({
               </button>
               <button
                 type="button"
-                className="xhs-v2-ghost-btn"
+                className="xhs-video-cover-btn is-accent"
                 onClick={() => void handleGenerateCoverWithAI()}
                 disabled={coverGenerating}
               >
@@ -406,7 +481,7 @@ export function XhsVideoComposeEditor({
               {value.coverAssetId ? (
                 <button
                   type="button"
-                  className="xhs-v2-ghost-btn"
+                  className="xhs-video-cover-btn"
                   onClick={() => onChange({ ...value, coverAssetId: undefined, coverPreviewUrl: undefined })}
                 >
                   清除
@@ -450,103 +525,157 @@ export function XhsVideoComposeEditor({
 
       {/* 逐帧手写分镜列表 */}
       <div className="xhs-video-scenes-head">
-        <strong>分镜脚本（{value.scenes.length} 帧 · 共 {totalDurationSec}s）</strong>
+        <div className="xhs-video-scenes-title">
+          <span className="xhs-video-scenes-title-main">
+            <Film size={14} />
+            <strong>分镜脚本</strong>
+          </span>
+          <span className="xhs-video-scenes-badge">
+            {value.scenes.length} 帧 · 共 {totalDurationSec}s
+          </span>
+        </div>
         <div className="xhs-video-scenes-head-ops">
           <button
             type="button"
-            className="xhs-v2-ghost-btn"
+            className="xhs-video-tool-btn"
             onClick={() => setPreviewOpen(true)}
           >
             <Play size={12} />
-            即时预览
+            <span>即时预览</span>
           </button>
           <button
             type="button"
-            className="xhs-v2-ghost-btn"
+            className="xhs-video-tool-btn is-accent"
             onClick={addScene}
           >
             <Plus size={13} />
-            新增一帧
+            <span>新增一帧</span>
           </button>
         </div>
       </div>
 
       <div className="xhs-video-scenes-list">
-        {value.scenes.map((scene, idx) => (
-          <div key={scene.id} className="xhs-video-scene-card">
-            <div className="xhs-video-scene-card-head">
-              <strong>镜头 {idx + 1}</strong>
-              <div className="xhs-video-scene-card-ops">
-                <label className="xhs-video-sec-input">
-                  <input
-                    type="number"
-                    min={2}
-                    max={20}
-                    value={scene.durationSec ?? 4}
-                    onChange={e => updateScene(idx, { durationSec: Math.max(2, Math.min(20, Number(e.target.value) || 4)) })}
-                  />
-                  <span>秒</span>
-                </label>
-                <button
-                  type="button"
-                  onClick={() => moveScene(idx, -1)}
-                  disabled={idx === 0}
-                  aria-label="上移分镜"
-                >
-                  <ArrowUp size={13} />
-                </button>
-                <button
-                  type="button"
-                  onClick={() => moveScene(idx, 1)}
-                  disabled={idx === value.scenes.length - 1}
-                  aria-label="下移分镜"
-                >
-                  <ArrowDown size={13} />
-                </button>
-                <button
-                  type="button"
-                  className="is-danger"
-                  onClick={() => removeScene(idx)}
-                  aria-label="删除分镜"
-                >
-                  <Trash2 size={13} />
-                </button>
+        {value.scenes.map((scene, idx) => {
+          const durationInputValue =
+            durationDrafts[scene.id] !== undefined
+              ? durationDrafts[scene.id]
+              : String(scene.durationSec ?? DEFAULT_SCENE_DURATION_SEC);
+          const currentSecForBtn = clampSceneDurationSec(
+            durationInputValue !== "" ? durationInputValue : scene.durationSec,
+            DEFAULT_SCENE_DURATION_SEC,
+          );
+          return (
+            <div key={scene.id} className="xhs-video-scene-card">
+              <div className="xhs-video-scene-card-head">
+                <div className="xhs-video-scene-head-left">
+                  <span className="xhs-video-scene-pill">
+                    镜头 {String(idx + 1).padStart(2, "0")}
+                  </span>
+                  <div className="xhs-video-sec-stepper" aria-label={`镜头 ${idx + 1} 时长`}>
+                    <button
+                      type="button"
+                      className="xhs-video-sec-step-btn"
+                      onClick={() => adjustSceneDuration(idx, scene, -1)}
+                      disabled={currentSecForBtn <= MIN_SCENE_DURATION_SEC}
+                      aria-label="减少 1 秒"
+                    >
+                      <Minus size={11} />
+                    </button>
+                    <label className="xhs-video-sec-input">
+                      <input
+                        type="text"
+                        inputMode="numeric"
+                        pattern="[0-9]*"
+                        autoComplete="off"
+                        aria-label={`镜头 ${idx + 1} 秒数`}
+                        value={durationInputValue}
+                        placeholder="4"
+                        onChange={e => handleDurationDraftChange(idx, scene.id, e.target.value)}
+                        onBlur={() => handleDurationDraftBlur(idx, scene)}
+                      />
+                      <span>秒</span>
+                    </label>
+                    <button
+                      type="button"
+                      className="xhs-video-sec-step-btn"
+                      onClick={() => adjustSceneDuration(idx, scene, 1)}
+                      disabled={currentSecForBtn >= MAX_SCENE_DURATION_SEC}
+                      aria-label="增加 1 秒"
+                    >
+                      <Plus size={11} />
+                    </button>
+                  </div>
+                </div>
+                <div className="xhs-video-scene-card-ops">
+                  <button
+                    type="button"
+                    onClick={() => moveScene(idx, -1)}
+                    disabled={idx === 0}
+                    aria-label="上移分镜"
+                  >
+                    <ArrowUp size={13} />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => moveScene(idx, 1)}
+                    disabled={idx === value.scenes.length - 1}
+                    aria-label="下移分镜"
+                  >
+                    <ArrowDown size={13} />
+                  </button>
+                  <button
+                    type="button"
+                    className="is-danger"
+                    onClick={() => removeScene(idx)}
+                    aria-label="删除分镜"
+                  >
+                    <Trash2 size={13} />
+                  </button>
+                </div>
               </div>
-            </div>
 
-            <textarea
-              className="xhs-video-scene-textarea"
-              rows={2}
-              value={scene.visualDesc}
-              onChange={e => updateScene(idx, { visualDesc: e.target.value })}
-              placeholder="画面描写（这一帧镜头里发生了什么）..."
-            />
-            <input
-              className="xhs-video-scene-input"
-              value={scene.subtitle}
-              onChange={e => updateScene(idx, { subtitle: e.target.value })}
-              placeholder="台词 / 旁白字幕..."
-            />
-            <div className="xhs-video-scene-subgrid">
-              <div className="xhs-video-scene-mini-field">
-                <Camera size={12} />
-                <input
-                  value={scene.cameraAction || ""}
-                  onChange={e => updateScene(idx, { cameraAction: e.target.value })}
-                  placeholder="镜头/动作（如特写缓推）"
+              <div className="xhs-video-scene-field">
+                <span className="xhs-video-scene-field-label">画面描写</span>
+                <textarea
+                  className="xhs-video-scene-textarea"
+                  rows={2}
+                  value={scene.visualDesc}
+                  onChange={e => updateScene(idx, { visualDesc: e.target.value })}
+                  placeholder="这一帧镜头里发生了什么..."
                 />
               </div>
-              <div className="xhs-video-scene-mini-field">
-                <Music2 size={12} />
+
+              <div className="xhs-video-scene-field">
+                <span className="xhs-video-scene-field-label">台词 / 旁白字幕</span>
                 <input
-                  value={scene.audioAmbience || ""}
-                  onChange={e => updateScene(idx, { audioAmbience: e.target.value })}
-                  placeholder="音效/氛围（如雨声渐起）"
+                  className="xhs-video-scene-input"
+                  value={scene.subtitle}
+                  onChange={e => updateScene(idx, { subtitle: e.target.value })}
+                  placeholder="屏幕下方出现的字幕或人物台词..."
                 />
+              </div>
+
+              <div className="xhs-video-scene-subgrid">
+                <div className="xhs-video-scene-mini-field">
+                  <Camera size={12} />
+                  <input
+                    value={scene.cameraAction || ""}
+                    onChange={e => updateScene(idx, { cameraAction: e.target.value })}
+                    placeholder="运镜/动作（如特写缓推）"
+                  />
+                </div>
+                <div className="xhs-video-scene-mini-field">
+                  <Music2 size={12} />
+                  <input
+                    value={scene.audioAmbience || ""}
+                    onChange={e => updateScene(idx, { audioAmbience: e.target.value })}
+                    placeholder="音效/氛围（如雨声渐起）"
+                  />
+                </div>
               </div>
             </div>
-          </div>
-        ))}
+          );
+        })}
       </div>
 
       {/* 即时预览播放器覆盖层 */}

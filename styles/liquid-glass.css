@@ -2477,16 +2477,65 @@
   color: #0b1220;
 }
 
+/* Phase 3 私聊 & 粉丝群气泡：全色调（ice / pearl / obsidian）通透耐看且零滚动 backdrop-filter */
+.phone-shell[data-ui-style="liquid-glass"] .xhs-dm-thread-screen .cp-xhs-thread-appbar,
+.phone-shell[data-ui-style="liquid-glass"] .xhs-dm-thread-screen .cp-xhs-thread-composer {
+  background: var(--lg-float-bg);
+  border-color: var(--lg-divider);
+  color: var(--lg-ink);
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .xhs-dm-thread-screen .cp-xhs-thread-messages,
+.phone-shell[data-ui-style="liquid-glass"] .xhs-dm-thread-screen {
+  background: var(--lg-page-bg-solid);
+  color: var(--lg-ink);
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .xhs-dm-thread-screen .cp-xhs-thread-title-block strong {
+  color: var(--lg-ink);
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .xhs-dm-thread-screen .cp-xhs-thread-inputbar,
+.phone-shell[data-ui-style="liquid-glass"] .xhs-v3-fg-composer .cp-xhs-thread-inputbar {
+  background: var(--lg-input-bg);
+  border: 0.5px solid var(--lg-edge-soft);
+  color: var(--lg-ink);
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .xhs-dm-thread-screen .cp-xhs-thread-input-field,
+.phone-shell[data-ui-style="liquid-glass"] .xhs-v3-fg-composer .cp-xhs-thread-input-field {
+  color: var(--lg-ink);
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .xhs-dm-thread-screen .xhs-v3-bubble-wrap > .cp-xhs-chat-content.xhs-v3-chat-bubble.is-incoming,
+.phone-shell[data-ui-style="liquid-glass"] .xhs-v3-fg-bubble:not(.is-mine) {
+  background: var(--lg-card-bg);
+  border: 0.5px solid var(--lg-edge);
+  color: var(--lg-ink);
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  box-shadow:
+    inset 0 1px 0 var(--lg-hi-top),
+    var(--lg-shadow-card);
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .xhs-v3-msg-meta,
+.phone-shell[data-ui-style="liquid-glass"] .xhs-v3-fg-sender-name {
+  color: var(--lg-ink-muted);
+}
+
 /* Phase 3 Obsidian 暗色对比度专项（表情包面板、私信、粉丝群、黑名单） */
 .phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-sticker-picker,
 .phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-v3-msg-fg-btn,
 .phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-v3-dm-lock-bar,
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-dm-thread-screen .xhs-v3-bubble-wrap > .cp-xhs-chat-content.xhs-v3-chat-bubble.is-incoming,
 .phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-v3-fg-bubble:not(.is-mine),
 .phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-v3-more-menu,
 .phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-v3-dm-pill-btn {
-  background: rgba(255, 255, 255, 0.08);
+  background: rgba(255, 255, 255, 0.09);
   border-color: rgba(255, 255, 255, 0.14);
   color: var(--lg-ink);
+  box-shadow: none;
 }
 
 .phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-sticker-tile {
@@ -2631,9 +2680,10 @@
 }
 
 .phone-shell[data-ui-style="liquid-glass"] .xhs-fsp-content {
+  flex: 1 0 auto;
   background: var(--lg-page-bg-solid, #ffffff);
   color: var(--lg-ink);
-  padding-bottom: calc(24px + var(--lg-safe-bottom, 0px));
+  padding-bottom: calc(28px + var(--lg-safe-bottom, 0px));
 }
 
 .phone-shell[data-ui-style="liquid-glass"] .xhs-fsp-tabs {
@@ -3061,16 +3111,40 @@
   border-color: rgba(255, 255, 255, 0.14);
 }
 
+.phone-shell[data-ui-style="liquid-glass"] .xhs-video-ai-card,
+.phone-shell[data-ui-style="liquid-glass"] .xhs-video-meta-card,
+.phone-shell[data-ui-style="liquid-glass"] .xhs-video-scene-card {
+  background: var(--lg-card-bg);
+  border-color: var(--lg-edge);
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .xhs-video-scenes-title-main strong {
+  color: var(--lg-ink);
+}
+
+.phone-shell[data-ui-style="liquid-glass"] .xhs-video-scenes-badge,
+.phone-shell[data-ui-style="liquid-glass"] .xhs-video-tool-btn:not(.is-accent),
+.phone-shell[data-ui-style="liquid-glass"] .xhs-video-cover-btn:not(.is-accent),
+.phone-shell[data-ui-style="liquid-glass"] .xhs-video-sec-stepper {
+  background: var(--lg-input-bg);
+  border-color: var(--lg-edge-soft);
+  color: var(--lg-ink-sub);
+}
+
 .phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-video-ai-head strong,
 .phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-video-cover-ops strong,
 .phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-video-scenes-head strong,
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-video-scenes-title-main strong,
 .phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-video-scene-card-head strong {
   color: #f8fafc;
 }
 
 .phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-video-ai-head span,
 .phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-video-count-pick,
-.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-video-bgm-field label {
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-video-bgm-field label,
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-video-scene-field-label {
   color: rgba(226, 232, 240, 0.72);
 }
 
@@ -3078,7 +3152,10 @@
 .phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-video-scene-textarea,
 .phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-video-scene-input,
 .phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-video-count-pick select,
-.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-video-sec-input,
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-video-scenes-badge,
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-video-tool-btn:not(.is-accent),
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-video-cover-btn:not(.is-accent),
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-video-sec-stepper,
 .phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-video-scene-card-ops button,
 .phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-video-scene-mini-field,
 .phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-video-mood-chip:not(.is-active) {
@@ -3087,6 +3164,24 @@
   color: #f1f5f9;
 }
 
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-video-sec-step-btn {
+  background: rgba(255, 255, 255, 0.16);
+  color: #f8fafc;
+}
+
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-video-scene-pill {
+  background: rgba(255, 77, 109, 0.24);
+  color: #fda4af;
+}
+
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-video-tool-btn.is-accent,
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-video-cover-btn.is-accent {
+  background: rgba(255, 77, 109, 0.22);
+  border-color: rgba(255, 117, 143, 0.5);
+  color: #fecdd3;
+}
+
+.phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-video-sec-input,
 .phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-video-sec-input input,
 .phone-shell[data-ui-style="liquid-glass"][data-glass-tone="obsidian"] .xhs-video-scene-mini-field input {
   color: #f8fafc;

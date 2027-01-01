@@ -272,16 +272,6 @@ export function XhsDmThreadView({
         <div className="xhs-v3-dm-head-ops">
           <button
             type="button"
-            className="cp-xhs-thread-nav-button"
-            onClick={() => void handleTriggerReply()}
-            disabled={generating || permission.reason === "blocked"}
-            aria-label="等待对方回复"
-            title="让对方回复私信"
-          >
-            {generating ? <Loader2 size={19} className="cp-spin" /> : <Sparkles size={19} />}
-          </button>
-          <button
-            type="button"
             className="cp-xhs-thread-nav-button xhs-v3-dm-del-head-btn"
             onClick={() => setConfirmDeleteThreadOpen(true)}
             aria-label="删除会话"
@@ -347,9 +337,9 @@ export function XhsDmThreadView({
                       <img src={peerAvatar} alt="" className="cp-xhs-chat-avatar" />
                     </button>
                   ) : null}
-                  <div className="xhs-v3-bubble-wrap">
+                  <div className={`xhs-v3-bubble-wrap ${isOutgoing ? "is-outgoing" : "is-incoming"}`}>
                     <div
-                      className="cp-xhs-chat-content xhs-v3-chat-bubble"
+                      className={`cp-xhs-chat-content xhs-v3-chat-bubble ${isOutgoing ? "is-outgoing" : "is-incoming"}`}
                       onClick={() => {
                         setSelectedMsgIdForAction(prev => (prev === msg.id ? null : msg.id));
                       }}
@@ -363,6 +353,7 @@ export function XhsDmThreadView({
                         stickerName={msg.stickerName}
                         stickerUrl={msg.stickerUrl}
                         stickerUrlMap={stickerUrlMap}
+                        tone={isOutgoing ? "light" : "xiaohongshu"}
                         collapseBilingualTranslation={collapseBilingualTranslation}
                       />
                     </div>
