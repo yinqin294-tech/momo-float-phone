@@ -335,6 +335,61 @@ export function recordCharacterPhoneChatMemory(
   }]);
 }
 
+/**
+ * 用户在查角色手机内对小红书执行了实质代操作（改资料、发帖、赞藏、评/删评、私聊、群聊、关注/拉黑等）时，
+ * 逐条写入 `ai_phone_checkphone_events_<characterId>`，接入「查手机记录」管理与角色短期记忆。
+ * 铁律：严禁用于记录单纯浏览或切换/查看隐藏马甲。
+ */
+export function recordCheckPhoneXiaohongshuProxyAction(
+  characterId: string,
+  actionSummary: string,
+  options?: {
+    dedupeKey?: string;
+    timestamp?: string;
+  },
+): void {
+  if (!characterId || !actionSummary.trim() || typeof window === "undefined") return;
+  const timestamp = options?.timestamp || new Date().toISOString();
+  const formattedTime = formatPromptTimestamp(timestamp);
+  const id = options?.dedupeKey
+    ? `checkphone_xhs_proxy_${options.dedupeKey}`
+    : `checkphone_xhs_proxy_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+  const key = projectionStorageKey(characterId);
+  const current = loadProjectionEventsByKey(key);
+  if (current.some(entry => entry.id === id)) return;
+  const entry: CheckPhoneProjectionEntry = {
+    id,
+    appId: "xiaohongshu",
+    timestamp,
+    content: `${formattedTime ? `[查手机 ${formattedTime}]` : "[查手机]"} {{user}}用{{char}}的手机操作了小红书：${cleanEventText(actionSummary, 400)}`,
+  };
+  saveProjectionEventsByKey(key, [...current, entry]);
+}
+
+/**
+ * 用户在查角色手机内纯翻看小红书（未做任何实质写操作）时，每会话最多记录 1 条笼统偷看留痕。
+ * 铁律：文案严禁提及隐藏马甲或任何敏感身份信息。
+ */
+export function recordCheckPhoneXiaohongshuPeekEvent(
+  characterId: string,
+  sessionKey: string,
+  timestamp = new Date().toISOString(),
+): void {
+  if (!characterId || !sessionKey || typeof window === "undefined") return;
+  const key = projectionStorageKey(characterId);
+  const id = `checkphone_xhs_peek_${sessionKey}`;
+  const current = loadProjectionEventsByKey(key);
+  if (current.some(entry => entry.id === id)) return;
+  const formattedTime = formatPromptTimestamp(timestamp);
+  const entry: CheckPhoneProjectionEntry = {
+    id,
+    appId: "xiaohongshu",
+    timestamp,
+    content: `${formattedTime ? `[查手机 ${formattedTime}]` : "[查手机]"} {{user}}翻看了{{char}}手机里的小红书APP。`,
+  };
+  saveProjectionEventsByKey(key, [...current, entry]);
+}
+
 export function loadCheckPhoneProjectionEntries(
   characterId: string,
   options?: { afterTimestamp?: string },

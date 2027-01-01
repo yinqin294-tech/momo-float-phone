@@ -5299,7 +5299,14 @@ export function XiaohongshuApp({
               return;
             }
             syncV2BucketsFromStorage(ownerUserId);
-            onNotice?.(`已更新权限：${formatNoteVisibilityLabel(visibility)} · ${formatNoteCommentPermissionLabel(commentPermission)}`);
+            const permSummary = `${formatNoteVisibilityLabel(visibility)} · ${formatNoteCommentPermissionLabel(commentPermission)}`;
+            onProxyAction?.({
+              kind: "update_note_permissions",
+              noteId: managingNote.id,
+              title: managingNote.title || "无题",
+              summary: permSummary,
+            });
+            onNotice?.(`已更新权限：${permSummary}`);
           }}
           onRequestDelete={() => {
             const target = managingNote;

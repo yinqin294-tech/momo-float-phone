@@ -2460,7 +2460,8 @@ export type XhsProxyActionEvent =
   | { kind: "leave_fan_group"; groupId: string; groupName: string }
   | { kind: "dissolve_fan_group"; groupId: string; groupName: string }
   | { kind: "toggle_follow"; targetAccountId: string; targetName: string; following: boolean }
-  | { kind: "toggle_block"; targetAccountId: string; targetName: string; blocked: boolean };
+  | { kind: "toggle_block"; targetAccountId: string; targetName: string; blocked: boolean }
+  | { kind: "update_note_permissions"; noteId: string; title: string; summary: string };
 
 /**
  * 反查手机受控视图状态（由外层 AI 执行引擎实时驱动小红书界面回显）：
