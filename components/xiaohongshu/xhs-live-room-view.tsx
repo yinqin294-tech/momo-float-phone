@@ -99,6 +99,8 @@ type Props = {
   chatUserAvatarUrl?: string;
   characters: Character[];
   appVisible?: boolean;
+  /** 查角色手机 / 反查手机严格禁用打赏（防误扣角色/用户真钱） */
+  disableGifting?: boolean;
   onExit: () => void;
   onOpenWallet: (tab?: "recharge" | "withdraw" | "ledger") => void;
   onOpenActorProfile: (actor: ActorOpenInput) => void;
@@ -161,6 +163,7 @@ export function XhsLiveRoomView({
   chatUserAvatarUrl,
   characters,
   appVisible = true,
+  disableGifting = false,
   onExit,
   onOpenWallet,
   onOpenActorProfile,
@@ -2320,14 +2323,16 @@ export function XhsLiveRoomView({
                 </>
               ) : (
                 <>
-                  <button
-                    type="button"
-                    className="xhs-live-tool-circle is-gift"
-                    onClick={() => setGiftSheetOpen(true)}
-                    title="送礼物冲榜"
-                  >
-                    <Gift size={18} />
-                  </button>
+                  {!disableGifting ? (
+                    <button
+                      type="button"
+                      className="xhs-live-tool-circle is-gift"
+                      onClick={() => setGiftSheetOpen(true)}
+                      title="送礼物冲榜"
+                    >
+                      <Gift size={18} />
+                    </button>
+                  ) : null}
                   <button
                     type="button"
                     className="xhs-live-tool-circle is-like"

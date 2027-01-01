@@ -38,6 +38,8 @@ import { XhsGiftWorkshopModal, useXhsGiftImageMap } from "./xhs-gift-workshop-mo
 type Props = {
   ownerUserId: string;
   initialTab?: "recharge" | "withdraw" | "ledger";
+  /** 反查用户手机时只读锁定：严禁充值、提现与修改礼物工坊 */
+  readOnly?: boolean;
   onClose: () => void;
   onUpdated?: (economy: XhsEconomyBucket) => void;
   onNotice?: (message: string) => void;
@@ -58,11 +60,12 @@ function formatTimeShort(iso: string): string {
 export function XhsEconomyWalletModal({
   ownerUserId,
   initialTab = "recharge",
+  readOnly = false,
   onClose,
   onUpdated,
   onNotice,
 }: Props) {
-  const [tab, setTab] = useState<"recharge" | "withdraw" | "ledger">(initialTab);
+  const [tab, setTab] = useState<"recharge" | "withdraw" | "ledger">(readOnly ? "ledger" : initialTab);
   const [economy, setEconomy] = useState<XhsEconomyBucket>(() => {
     try {
       return loadXhsEconomyBucket(ownerUserId);
@@ -164,6 +167,10 @@ export function XhsEconomyWalletModal({
     : rechargeCny;
 
   const handleConfirmRecharge = () => {
+    if (readOnly) {
+      setErrorMsg("当前为只读查看模式，禁止充值或动用用户资金。");
+      return;
+    }
     setErrorMsg(null);
     setSuccessMsg(null);
     if (effectiveRechargeCny <= 0) {
@@ -193,6 +200,10 @@ export function XhsEconomyWalletModal({
   };
 
   const handleConfirmWithdraw = () => {
+    if (readOnly) {
+      setErrorMsg("当前为只读查看模式，禁止提现或动用用户资金。");
+      return;
+    }
     setErrorMsg(null);
     setSuccessMsg(null);
     if (withdrawableCny < 1) {
@@ -311,42 +322,46 @@ export function XhsEconomyWalletModal({
             </span>
           </div>
 
-          {/* Tab 切换 */}
-          <div className="xhs-v2-segment">
-            <button
-              type="button"
-              className={tab === "recharge" ? "is-active" : ""}
-              onClick={() => {
-                setTab("recharge");
-                setErrorMsg(null);
-                setSuccessMsg(null);
-              }}
-            >
-              薯币充值
-            </button>
-            <button
-              type="button"
-              className={tab === "withdraw" ? "is-active" : ""}
-              onClick={() => {
-                setTab("withdraw");
-                setErrorMsg(null);
-                setSuccessMsg(null);
-              }}
-            >
-              主播提现
-            </button>
-            <button
-              type="button"
-              className={tab === "ledger" ? "is-active" : ""}
-              onClick={() => {
-                setTab("ledger");
-                setErrorMsg(null);
-                setSuccessMsg(null);
-              }}
-            >
-              账单与礼物
-            </button>
-          </div>
+          {/* Tab 切换（只读模式下隐藏充值与提现操作） */}
+          {!readOnly ? (
+            <div className="xhs-v2-segment">
+              <button
+                type="button"
+                className={tab === "recharge" ? "is-active" : ""}
+                onClick={() => {
+                  setTab("recharge");
+                  setErrorMsg(null);
+                  setSuccessMsg(null);
+                }}
+              >
+                薯币充值
+              </button>
+              <button
+                type="button"
+                className={tab === "withdraw" ? "is-active" : ""}
+                onClick={() => {
+                  setTab("withdraw");
+                  setErrorMsg(null);
+                  setSuccessMsg(null);
+                }}
+              >
+                主播提现
+              </button>
+              <button
+                type="button"
+                className={tab === "ledger" ? "is-active" : ""}
+                onClick={() => {
+                  setTab("ledger");
+                  setErrorMsg(null);
+                  setSuccessMsg(null);
+                }}
+              >
+                账单与礼物
+              </button>
+            </div>
+          ) : (
+            <div className="xhs-eco-alert">只读模式：仅可查看余额与账单流水，禁止充值、提现或刷礼消费。</div>
+          )}
 
           {errorMsg ? <div className="xhs-eco-alert is-error">{errorMsg}</div> : null}
           {successMsg ? <div className="xhs-eco-alert is-success">{successMsg}</div> : null}

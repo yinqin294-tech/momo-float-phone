@@ -120,9 +120,34 @@ import {
   updateXhsNotePermissionsV2,
   updateXhsUserAccountProfile,
 } from "@/lib/xiaohongshu-v2-storage";
+import {
+  addCommentForPerspective,
+  canActorDeleteCommentForPerspective,
+  canActorDeleteNoteForPerspective,
+  deleteCommentForPerspective,
+  deleteDmThreadForPerspective,
+  deleteNoteForPerspective,
+  getOrCreateDmThreadForPerspective,
+  hideFeedNoteForPerspective,
+  isNoteAuthoredByPerspective,
+  loadXhsPerspectiveSnapshot,
+  markNotificationsReadForPerspective,
+  publishNoteForPerspective,
+  recordViewedNoteForPerspective,
+  resolveXhsPerspectiveContext,
+  toggleCommentVoteForPerspective,
+  toggleFollowAccountForPerspective,
+  toggleNoteLikeForPerspective,
+  toggleNoteSaveForPerspective,
+  updateActorAccountProfileForPerspective,
+  updateNotePermissionsForPerspective,
+  type XhsControlledView,
+  type XhsProxyActionEvent,
+} from "@/lib/xiaohongshu-perspective";
 import type {
   XhsAccountProfile,
   XhsAccountsBucket,
+  XhsActorPerspective,
   XhsContentBucket,
   XhsCoreBucket,
   XhsEconomyBucket,
@@ -176,6 +201,16 @@ type XiaohongshuAppProps = {
   visible?: boolean;
   onIdle?: () => void;
   onBusyChange?: (isBusy: boolean) => void;
+  /** 统一视角（默认当前激活 user；支持查角色手机 character 视角与反查手机锁定 user 视角） */
+  perspective?: XhsActorPerspective;
+  /** 嵌入式容器模式：checkphone=查角色手机；reverse=反查用户手机 */
+  embedded?: "checkphone" | "reverse";
+  /** 反查手机受控导航/高亮回显钩子 */
+  controlledView?: XhsControlledView | null;
+  /** 查角色手机实质写操作留痕回调（仅真实落盘写操作触发，浏览与切马甲严禁触发） */
+  onProxyAction?: (action: XhsProxyActionEvent) => void;
+  /** 查手机顶部 ⋯ 菜单附加只读项（如批次 3 的「查看历史旧快照」） */
+  extraHeaderMenuAction?: { label: string; subLabel?: string; onClick: () => void } | null;
 };
 type XiaohongshuProfileTab = "notes" | "comments" | "saved" | "liked";
 type XiaohongshuMessagePanel = "engagement" | "follow" | "comment";
@@ -785,16 +820,81 @@ function CommentList({
   );
 }
 
-export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBusyChange }: XiaohongshuAppProps) {
-  const [ownerUserId, setOwnerUserId] = useState<string>(() => resolveCurrentXhsOwnerUserId());
-  const [coreBucket, setCoreBucket] = useState<XhsCoreBucket>(() => loadXhsCoreBucket());
-  const [accountsBucket, setAccountsBucket] = useState<XhsAccountsBucket>(() => loadXhsAccountsBucket());
-  const [contentBucket, setContentBucket] = useState<XhsContentBucket>(() => loadXhsContentBucket());
-  const [socialBucket, setSocialBucket] = useState<XhsSocialBucket>(() => loadXhsSocialBucket());
-  const [liveBucket, setLiveBucket] = useState<XhsLiveBucket>(() => loadXhsLiveBucket());
-  const [economyBucket, setEconomyBucket] = useState<XhsEconomyBucket>(() => loadXhsEconomyBucket());
-  const [worldConfig, setWorldConfig] = useState(() => loadCurrentXhsWorldConfigForOwner());
-  const [state, setState] = useState<XiaohongshuState>(() => loadXiaohongshuState());
+export function XiaohongshuApp({
+  onClose,
+  onNotice,
+  visible = true,
+  onIdle,
+  onBusyChange,
+  perspective: externalPerspective,
+  embedded,
+  controlledView,
+  onProxyAction,
+  extraHeaderMenuAction,
+}: XiaohongshuAppProps) {
+  const initialOwnerId = externalPerspective
+    ? (externalPerspective.kind === "user" ? externalPerspective.ownerUserId : externalPerspective.observerOwnerUserId)
+    : resolveCurrentXhsOwnerUserId();
+  const [ownerUserId, setOwnerUserId] = useState<string>(() => initialOwnerId);
+  const effectivePerspective = useMemo<XhsActorPerspective>(
+    () => externalPerspective ?? { kind: "user", ownerUserId },
+    [externalPerspective, ownerUserId],
+  );
+  const isCharacterPerspective = effectivePerspective.kind === "character";
+  const isCheckphoneEmbedded = embedded === "checkphone";
+  const isReverseEmbedded = embedded === "reverse";
+  const walletMode: "full" | "readonly" | "hidden" =
+    isCheckphoneEmbedded || isCharacterPerspective
+      ? "hidden"
+      : isReverseEmbedded
+        ? "readonly"
+        : "full";
+
+  const [coreBucket, setCoreBucket] = useState<XhsCoreBucket>(() => loadXhsCoreBucket(initialOwnerId));
+  const [accountsBucket, setAccountsBucket] = useState<XhsAccountsBucket>(() =>
+    externalPerspective ? loadXhsPerspectiveSnapshot(externalPerspective).accountsBucket : loadXhsAccountsBucket(initialOwnerId),
+  );
+  const [contentBucket, setContentBucket] = useState<XhsContentBucket>(() =>
+    externalPerspective ? loadXhsPerspectiveSnapshot(externalPerspective).contentBucket : loadXhsContentBucket(initialOwnerId),
+  );
+  const [socialBucket, setSocialBucket] = useState<XhsSocialBucket>(() =>
+    externalPerspective ? loadXhsPerspectiveSnapshot(externalPerspective).socialBucket : loadXhsSocialBucket(initialOwnerId),
+  );
+  const [liveBucket, setLiveBucket] = useState<XhsLiveBucket>(() => loadXhsLiveBucket(initialOwnerId));
+  const [economyBucket, setEconomyBucket] = useState<XhsEconomyBucket>(() => loadXhsEconomyBucket(initialOwnerId));
+  const [worldConfig, setWorldConfig] = useState(() =>
+    externalPerspective ? loadXhsPerspectiveSnapshot(externalPerspective).worldConfig : loadCurrentXhsWorldConfigForOwner(initialOwnerId),
+  );
+  const [state, setState] = useState<XiaohongshuState>(() => {
+    const base = loadXiaohongshuState(initialOwnerId);
+    if (!externalPerspective) return base;
+    const snap = loadXhsPerspectiveSnapshot(externalPerspective);
+    const activeAcc = snap.context.activeAccount;
+    return {
+      ...base,
+      profile: activeAcc
+        ? {
+            nickname: activeAcc.nickname,
+            handle: activeAcc.xhsId,
+            ipLocation: activeAcc.ipLocation,
+            signature: activeAcc.bio,
+            gender: activeAcc.gender || "♀",
+            followingCount: snap.socialBucket.socialGraph.following.length,
+            followerCount: snap.socialBucket.socialGraph.followers.length,
+            likedAndSavedCount: snap.ownNotes.reduce((sum, n) => sum + n.likeCount + n.saveCount, 0),
+            avatar: activeAcc.avatar,
+            avatarAssetId: activeAcc.avatarAssetId,
+            coverImageAssetId: activeAcc.coverImageAssetId,
+          }
+        : base.profile,
+      notes: snap.contentBucket.notes,
+      feedHiddenNoteIds: snap.contentBucket.feedHiddenNoteIds,
+      notifications: snap.contentBucket.notifications,
+      userInteractions: snap.contentBucket.userInteractions,
+      socialGraph: snap.socialBucket.socialGraph,
+      updatedAt: snap.contentBucket.updatedAt,
+    };
+  });
   const [characters, setCharacters] = useState<Character[]>([]);
   const [selectedTab, setSelectedTab] = useState<XiaohongshuTabId>("home");
   const [homeFeedTab, setHomeFeedTab] = useState<XiaohongshuHomeFeedTab>("discover");
@@ -828,6 +928,8 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
   visibleRef.current = visible;
   const ownerUserIdRef = useRef(ownerUserId);
   ownerUserIdRef.current = ownerUserId;
+  const perspectiveRef = useRef<XhsActorPerspective>(effectivePerspective);
+  perspectiveRef.current = effectivePerspective;
   const navEpochRef = useRef(0);
   const selectedDmThreadIdRef = useRef<string | null>(null);
   const [error, setError] = useState("");
@@ -1001,32 +1103,36 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
   const blockedAccountSet = useMemo(() => new Set(socialBucket.blockedAccountIds ?? []), [socialBucket.blockedAccountIds]);
   const hiddenFeedNoteIds = useMemo(() => new Set(state.feedHiddenNoteIds), [state.feedHiddenNoteIds]);
   const followedAccountKeys = useMemo(() => new Set(state.socialGraph.following.map(accountKey)), [state.socialGraph.following]);
-  const currentViewerAccountId = coreBucket.activeUserAccountId || coreBucket.userAccountIds[0] || `u_${ownerUserId}_main`;
+  const resolvedPerspectiveCtx = useMemo(
+    () => resolveXhsPerspectiveContext(effectivePerspective, { characters, accountsBucket }),
+    [effectivePerspective, characters, accountsBucket],
+  );
+  const currentViewerAccountId = resolvedPerspectiveCtx.activeAccountId;
   const visibleNotes = useMemo(
     () =>
       state.notes.filter(
         note =>
           !isNoteBlockedBySet(note as XhsNoteV2, blockedAccountSet, accountsBucket)
-          && canAccountViewNote(worldConfig.worldviewId, note as XhsNoteV2, {
-            ownerUserId,
-            accountId: currentViewerAccountId,
-          }),
+          && canAccountViewNote(worldConfig.worldviewId, note as XhsNoteV2, resolvedPerspectiveCtx.viewerSpec),
       ),
-    [state.notes, blockedAccountSet, accountsBucket, worldConfig.worldviewId, ownerUserId, currentViewerAccountId],
+    [state.notes, blockedAccountSet, accountsBucket, worldConfig.worldviewId, resolvedPerspectiveCtx.viewerSpec],
   );
   const selectedNoteCanManage = useMemo(
-    () => Boolean(selectedNote && canUserDeleteNoteV2(ownerUserId, selectedNote)),
-    [ownerUserId, selectedNote],
+    () =>
+      Boolean(
+        selectedNote
+        && (externalPerspective
+          ? canActorDeleteNoteForPerspective(effectivePerspective, selectedNote)
+          : canUserDeleteNoteV2(ownerUserId, selectedNote)),
+      ),
+    [externalPerspective, effectivePerspective, ownerUserId, selectedNote],
   );
   const selectedNoteCommentBlockReason = useMemo(
     () =>
       selectedNote
-        ? getNoteCommentBlockReason(worldConfig.worldviewId, selectedNote, {
-            ownerUserId,
-            accountId: currentViewerAccountId,
-          })
+        ? getNoteCommentBlockReason(worldConfig.worldviewId, selectedNote, resolvedPerspectiveCtx.viewerSpec)
         : null,
-    [worldConfig.worldviewId, selectedNote, ownerUserId, currentViewerAccountId],
+    [worldConfig.worldviewId, selectedNote, resolvedPerspectiveCtx.viewerSpec],
   );
   const selectedNoteCanComment = selectedNoteCommentBlockReason === null;
   const selectedNoteCanLoadMoreNpcComments = useMemo(
@@ -1048,20 +1154,9 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
   );
   const discoverNotes = useMemo(() => visibleNotes.filter(note => note.type === "post" && note.feedScope !== "nearby" && !hiddenFeedNoteIds.has(note.id)).sort((a, b) => b.createdAt.localeCompare(a.createdAt)), [hiddenFeedNoteIds, visibleNotes]);
   const nearbyNotes = useMemo(() => visibleNotes.filter(note => note.type === "post" && note.feedScope === "nearby" && !hiddenFeedNoteIds.has(note.id)).sort((a, b) => b.createdAt.localeCompare(a.createdAt)), [hiddenFeedNoteIds, visibleNotes]);
-  const ownAccountIdSet = useMemo(() => {
-    const set = new Set<string>(coreBucket.userAccountIds);
-    if (coreBucket.activeUserAccountId) set.add(coreBucket.activeUserAccountId);
-    Object.values(accountsBucket.accounts).forEach((acc) => {
-      if (isOwnXhsAccountForUser(acc, ownerUserId)) set.add(acc.id);
-    });
-    return set;
-  }, [coreBucket.userAccountIds, coreBucket.activeUserAccountId, accountsBucket.accounts, ownerUserId]);
-  const isNoteAuthoredByCurrentOwner = (note: XiaohongshuNote): boolean => {
-    if (note.source !== "user") return false;
-    const accId = (note as XhsNoteV2).authorAccountId;
-    if (!accId) return true;
-    return ownAccountIdSet.has(accId);
-  };
+  const ownAccountIdSet = resolvedPerspectiveCtx.ownAccountIds;
+  const isNoteAuthoredByCurrentOwner = (note: XiaohongshuNote): boolean =>
+    isNoteAuthoredByPerspective(resolvedPerspectiveCtx, note, accountsBucket);
   const selectedAuthorAccount = selectedNote ? makeAccountFromNote(selectedNote) : null;
   const selectedAuthorFollowing = isFollowingAccount(selectedAuthorAccount);
   const followedNotes = useMemo(() => visibleNotes.filter(note => !isNoteAuthoredByCurrentOwner(note) && !hiddenFeedNoteIds.has(note.id) && followedAccountKeys.has(noteAuthorKey(note))).sort((a, b) => b.createdAt.localeCompare(a.createdAt)), [followedAccountKeys, hiddenFeedNoteIds, visibleNotes, ownAccountIdSet]);
@@ -1075,7 +1170,19 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
     const ids = profileTab === "comments"
       ? [
           ...state.userInteractions.commentedNoteIds,
-          ...state.notes.filter(note => note.comments.some(comment => comment.authorType === "user")).map(note => note.id),
+          ...state.notes
+            .filter(note =>
+              note.comments.some((comment) => {
+                if (isCharacterPerspective) {
+                  return (
+                    (comment.authorAccountId && ownAccountIdSet.has(comment.authorAccountId))
+                    || (comment.authorType === "character" && comment.authorId === resolvedPerspectiveCtx.characterId)
+                  );
+                }
+                return comment.authorType === "user" && (!comment.authorAccountId || ownAccountIdSet.has(comment.authorAccountId));
+              }),
+            )
+            .map(note => note.id),
         ]
       : profileTab === "saved"
         ? [
@@ -1092,7 +1199,7 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
     return state.notes
       .filter(note => idSet.has(note.id))
       .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
-  }, [myNotes, profileTab, state.notes, state.userInteractions]);
+  }, [myNotes, profileTab, state.notes, state.userInteractions, isCharacterPerspective, ownAccountIdSet, resolvedPerspectiveCtx.characterId]);
   const homeColumns = useMemo(() => splitColumns(activeHomeNotes), [activeHomeNotes]);
   const nearbyColumns = useMemo(() => splitColumns(nearbyNotes), [nearbyNotes]);
   const profileColumns = useMemo(() => splitColumns(profileNotes), [profileNotes]);
@@ -1106,8 +1213,8 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
     ? {
         transform:
           videoDragDirection === "next"
-            ? `translate3d(0, calc(${videoDragOffset}px + 100vh), 0)`
-            : `translate3d(0, calc(${videoDragOffset}px - 100vh), 0)`,
+            ? `translate3d(0, calc(${videoDragOffset}px + 100%), 0)`
+            : `translate3d(0, calc(${videoDragOffset}px - 100%), 0)`,
         transition: videoDragSettling ? "transform 190ms cubic-bezier(0.2, 0.82, 0.2, 1)" : "none",
         willChange: "transform",
         pointerEvents: "none",
@@ -1115,12 +1222,18 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
     : null;
   const userIdentity = useMemo(() => resolveUserIdentity(undefined, "xiaohongshu") ?? resolveUserIdentity(), [ownerUserId]);
   const activeUserAccount = useMemo(
-    () => getActiveXhsUserAccount(ownerUserId),
-    [ownerUserId, coreBucket, accountsBucket],
+    () =>
+      externalPerspective
+        ? resolvedPerspectiveCtx.activeAccount
+        : getActiveXhsUserAccount(ownerUserId),
+    [externalPerspective, resolvedPerspectiveCtx.activeAccount, ownerUserId, coreBucket, accountsBucket],
   );
   const userAccounts = useMemo(
-    () => listXhsUserAccounts(ownerUserId),
-    [ownerUserId, coreBucket, accountsBucket],
+    () =>
+      externalPerspective
+        ? resolvedPerspectiveCtx.actorAccounts
+        : listXhsUserAccounts(ownerUserId),
+    [externalPerspective, resolvedPerspectiveCtx.actorAccounts, ownerUserId, coreBucket, accountsBucket],
   );
   const viewingAccount = useMemo(
     () => (viewingAccountId ? accountsBucket.accounts[viewingAccountId] ?? null : null),
@@ -1231,15 +1344,61 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
     return null;
   }
 
-  function syncV2BucketsFromStorage(targetOwnerId?: string) {
-    const uid = targetOwnerId || resolveCurrentXhsOwnerUserId();
+  function syncV2BucketsFromStorage(targetOwnerId?: string, explicitPerspective?: XhsActorPerspective) {
+    const activePersp = explicitPerspective ?? (externalPerspective ?? undefined);
+    const uid = activePersp
+      ? (activePersp.kind === "user" ? activePersp.ownerUserId : activePersp.observerOwnerUserId)
+      : (targetOwnerId || resolveCurrentXhsOwnerUserId());
     setOwnerUserId(uid);
     const nextCore = loadXhsCoreBucket(uid);
+    const nextLive = loadXhsLiveBucket(uid);
+    const nextEconomy = loadXhsEconomyBucket(uid);
+
+    if (activePersp) {
+      const snap = loadXhsPerspectiveSnapshot(activePersp);
+      const baseState = loadXiaohongshuState(uid);
+      const activeAcc = snap.context.activeAccount;
+      const nextProfile = activeAcc
+        ? {
+            nickname: activeAcc.nickname,
+            handle: activeAcc.xhsId,
+            ipLocation: activeAcc.ipLocation,
+            signature: activeAcc.bio,
+            gender: activeAcc.gender || "♀",
+            followingCount: snap.socialBucket.socialGraph.following.length,
+            followerCount: snap.socialBucket.socialGraph.followers.length,
+            likedAndSavedCount: snap.ownNotes.reduce((sum, n) => sum + n.likeCount + n.saveCount, 0),
+            avatar: activeAcc.avatar,
+            avatarAssetId: activeAcc.avatarAssetId,
+            coverImageAssetId: activeAcc.coverImageAssetId,
+          }
+        : baseState.profile;
+      const nextState: XiaohongshuState = {
+        ...baseState,
+        profile: nextProfile,
+        notes: snap.contentBucket.notes,
+        feedHiddenNoteIds: snap.contentBucket.feedHiddenNoteIds,
+        notifications: snap.contentBucket.notifications,
+        userInteractions: snap.contentBucket.userInteractions,
+        socialGraph: snap.socialBucket.socialGraph,
+        updatedAt: snap.contentBucket.updatedAt,
+      };
+      setCoreBucket(nextCore);
+      setAccountsBucket(snap.accountsBucket);
+      setContentBucket(snap.contentBucket);
+      setSocialBucket(snap.socialBucket);
+      setLiveBucket(nextLive);
+      setEconomyBucket(nextEconomy);
+      setWorldConfig(snap.worldConfig);
+      setState(nextState);
+      setProfileDraft(nextState.profile);
+      setSettingsDraft(nextState.settings);
+      return;
+    }
+
     const nextAccounts = loadXhsAccountsBucket(uid);
     const nextContent = loadXhsContentBucket(uid);
     const nextSocial = loadXhsSocialBucket(uid);
-    const nextLive = loadXhsLiveBucket(uid);
-    const nextEconomy = loadXhsEconomyBucket(uid);
     const nextWorldCfg = loadCurrentXhsWorldConfigForOwner(uid);
     const nextState = loadXiaohongshuState(uid);
     setCoreBucket(nextCore);
@@ -1373,6 +1532,23 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
   }
 
   function handleStartDmWithAccount(account: XhsAccountProfile) {
+    if (externalPerspective) {
+      const res = getOrCreateDmThreadForPerspective(effectivePerspective, account.id);
+      if (!res.ok || !res.thread) {
+        onNotice?.(res.error || "无法发起私信");
+        return;
+      }
+      syncV2BucketsFromStorage(ownerUserId);
+      setSelectedNoteId(null);
+      setViewingAccountId(null);
+      setSearchPageOpen(false);
+      setActiveLiveRoomId(null);
+      setMessagePanel(null);
+      setSelectedDmThreadId(null);
+      setSelectedTab("messages");
+      setActiveDmThreadV2Id(res.thread.id);
+      return;
+    }
     const thread = getOrCreateDmThreadV2(ownerUserId, account.id, activeUserAccount?.id);
     syncV2BucketsFromStorage(ownerUserId);
     setSelectedNoteId(null);
@@ -1404,6 +1580,22 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
   }
 
   function handleToggleFollowXhsAccount(account: XhsAccountProfile) {
+    if (externalPerspective) {
+      const res = toggleFollowAccountForPerspective(effectivePerspective, account);
+      if (!res.ok) {
+        onNotice?.(res.error || "无法关注该账号");
+        return;
+      }
+      onProxyAction?.({
+        kind: "toggle_follow",
+        targetAccountId: account.id,
+        targetName: account.nickname,
+        following: res.following,
+      });
+      syncV2BucketsFromStorage(ownerUserId);
+      onNotice?.(res.following ? `已关注 ${account.nickname}` : `已取消关注 ${account.nickname}`);
+      return;
+    }
     if (isOwnXhsAccountForUser(account, ownerUserId)) {
       onNotice?.("不能关注自己的账号");
       return;
@@ -1543,6 +1735,13 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
   function handleOpenMessagePanel(panel: XiaohongshuMessagePanel) {
     setSelectedDmThreadId(null);
     setMessagePanel(panel);
+    if (externalPerspective) {
+      const types: XiaohongshuNotification["type"][] =
+        panel === "engagement" ? ["like", "save"] : [panel];
+      markNotificationsReadForPerspective(effectivePerspective, types);
+      syncV2BucketsFromStorage(ownerUserId);
+      return;
+    }
     setState((current) => {
       let hasUnread = false;
       const notifications = current.notifications.map((notice) => {
@@ -1688,21 +1887,88 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
     setCharacters(loadCharacters());
   }, []);
 
+  // 外部 perspective 变化时同步重拉该视角的全部数据（严格隔离不串号）
+  useEffect(() => {
+    if (!externalPerspective) return;
+    syncV2BucketsFromStorage(undefined, externalPerspective);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    externalPerspective?.kind,
+    externalPerspective?.kind === "user" ? externalPerspective.ownerUserId : externalPerspective?.characterId,
+    externalPerspective?.kind === "character" ? externalPerspective.observerOwnerUserId : "",
+    externalPerspective?.worldviewId,
+    externalPerspective?.accountId,
+  ]);
+
+  // 反查手机受控导航回显：外层 AI 执行动作时同步切换对应 Tab / 详情 / 私信 / 粉丝群 / 主页
+  useEffect(() => {
+    if (!controlledView) return;
+    if (controlledView.tab) setSelectedTab(controlledView.tab);
+    if (controlledView.homeFeedTab) setHomeFeedTab(controlledView.homeFeedTab);
+    if (controlledView.profileTab) setProfileTab(controlledView.profileTab);
+    if (controlledView.noteId !== undefined) setSelectedNoteId(controlledView.noteId);
+    if (controlledView.dmThreadId !== undefined) setActiveDmThreadV2Id(controlledView.dmThreadId);
+    if (controlledView.fanGroupId !== undefined) {
+      if (controlledView.fanGroupId) {
+        setFanGroupInitialId(controlledView.fanGroupId);
+        setFanGroupsOpen(true);
+      } else {
+        setFanGroupsOpen(false);
+      }
+    }
+    if (controlledView.viewingAccountId !== undefined) setViewingAccountId(controlledView.viewingAccountId);
+    if (controlledView.socialGraphTab !== undefined) setSocialGraphTab(controlledView.socialGraphTab);
+    if (controlledView.searchQuery !== undefined) {
+      if (controlledView.searchQuery) {
+        setSearchInitialQuery(controlledView.searchQuery);
+        setSearchPageOpen(true);
+      } else {
+        setSearchPageOpen(false);
+      }
+    }
+    syncV2BucketsFromStorage(ownerUserIdRef.current, externalPerspective);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    controlledView?.seq,
+    controlledView?.tab,
+    controlledView?.homeFeedTab,
+    controlledView?.profileTab,
+    controlledView?.noteId,
+    controlledView?.dmThreadId,
+    controlledView?.fanGroupId,
+    controlledView?.viewingAccountId,
+    controlledView?.socialGraphTab,
+    controlledView?.searchQuery,
+    controlledView?.activeAccountId,
+  ]);
+
   useEffect(() => {
     const handleExternalUpdate = (event?: Event) => {
-      const detail = (event as CustomEvent<{ scope?: "world" | "user"; ownerUserId?: string; worldviewId?: string }> | undefined)?.detail;
+      const detail = (event as CustomEvent<{
+        scope?: "world" | "user" | "character";
+        ownerUserId?: string;
+        characterId?: string;
+        worldviewId?: string;
+      }> | undefined)?.detail;
+      const activePersp = perspectiveRef.current;
       const currentUid = ownerUserIdRef.current;
-      const currentWorldId = resolveXhsWorldviewIdForOwner(currentUid);
+      const currentWorldId = activePersp.worldviewId || resolveXhsWorldviewIdForOwner(currentUid);
       if (detail?.scope === "world") {
         // 同服世界变更：只要命中当前 worldviewId 就实时同步
         if (detail.worldviewId && detail.worldviewId !== currentWorldId) return;
+      } else if (detail?.scope === "character") {
+        if (activePersp.kind !== "character" || (detail.characterId && detail.characterId !== activePersp.characterId)) {
+          return;
+        }
       } else if (detail?.ownerUserId && detail.ownerUserId !== currentUid) {
-        // 另一主用户的私有桶变更不干扰当前活跃用户
+        // 另一主用户的私有桶变更不干扰当前活跃视角
         return;
       }
-      syncV2BucketsFromStorage(currentUid);
+      syncV2BucketsFromStorage(currentUid, externalPerspective);
     };
     const handleActiveUserChange = () => {
+      // 外部显式锁定视角（如查角色手机 / 反查绑定用户手机）严禁被全局切号劫持
+      if (externalPerspective) return;
       const nextUid = resolveCurrentXhsOwnerUserId();
       syncV2BucketsFromStorage(nextUid);
       setSelectedNoteId(null);
@@ -1727,7 +1993,8 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
       window.removeEventListener(XHS_V2_UPDATED_EVENT, handleExternalUpdate);
       window.removeEventListener(ACTIVE_USER_UPDATED_EVENT, handleActiveUserChange);
     };
-  }, []);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [externalPerspective]);
 
   useEffect(() => {
     setProfileTopbarVisible(false);
@@ -1872,7 +2139,20 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
       const saved = await compressAndSaveXhsImage(file, { maxWidth: 400, maxHeight: 400, quality: 0.85 });
       setImageMap(prev => ({ ...prev, [saved.assetId]: saved.previewUrl }));
       setProfileDraft(prev => ({ ...prev, avatarAssetId: saved.assetId, avatar: saved.previewUrl }));
-      if (coreBucket.activeUserAccountId) {
+      if (externalPerspective) {
+        const res = updateActorAccountProfileForPerspective(effectivePerspective, {
+          avatarAssetId: saved.assetId,
+        });
+        if (res.ok && res.account) {
+          onProxyAction?.({
+            kind: "edit_profile",
+            accountId: res.account.id,
+            accountNickname: res.account.nickname,
+            summary: "更换了头像",
+          });
+          syncV2BucketsFromStorage(ownerUserId);
+        }
+      } else if (coreBucket.activeUserAccountId) {
         updateXhsUserAccountProfile(ownerUserId, coreBucket.activeUserAccountId, {
           avatarAssetId: saved.assetId,
         });
@@ -1885,6 +2165,31 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
   }
 
   function handleSaveProfile() {
+    if (externalPerspective) {
+      const res = updateActorAccountProfileForPerspective(effectivePerspective, {
+        nickname: profileDraft.nickname,
+        xhsId: profileDraft.handle,
+        ipLocation: profileDraft.ipLocation,
+        bio: profileDraft.signature,
+        gender: profileDraft.gender,
+        avatarAssetId: profileDraft.avatarAssetId,
+        coverImageAssetId: profileDraft.coverImageAssetId,
+      });
+      if (!res.ok || !res.account) {
+        onNotice?.(res.error || "保存资料失败");
+        return;
+      }
+      onProxyAction?.({
+        kind: "edit_profile",
+        accountId: res.account.id,
+        accountNickname: res.account.nickname,
+        summary: `修改了资料（昵称：${res.account.nickname}，IP：${res.account.ipLocation}，签名：${res.account.bio.slice(0, 40)}）`,
+      });
+      syncV2BucketsFromStorage(ownerUserId);
+      setProfileOpen(false);
+      onNotice?.("资料已保存");
+      return;
+    }
     if (coreBucket.activeUserAccountId) {
       const res = updateXhsUserAccountProfile(ownerUserId, coreBucket.activeUserAccountId, {
         nickname: profileDraft.nickname,
@@ -2034,7 +2339,20 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
           const preview = URL.createObjectURL(blob);
           setImageMap(prev => ({ ...prev, [assetId]: preview }));
           setProfileDraft(prev => ({ ...prev, coverImageAssetId: assetId }));
-          if (coreBucket.activeUserAccountId) {
+          if (externalPerspective) {
+            const res = updateActorAccountProfileForPerspective(effectivePerspective, {
+              coverImageAssetId: assetId,
+            });
+            if (res.ok && res.account) {
+              onProxyAction?.({
+                kind: "edit_profile",
+                accountId: res.account.id,
+                accountNickname: res.account.nickname,
+                summary: "更换了主页封面图",
+              });
+              syncV2BucketsFromStorage(ownerUserId);
+            }
+          } else if (coreBucket.activeUserAccountId) {
             updateXhsUserAccountProfile(ownerUserId, coreBucket.activeUserAccountId, {
               coverImageAssetId: assetId,
             });
@@ -2081,29 +2399,65 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
         }
       : { ...draft, tags: parsedTags };
 
-    const userNote = createUserXiaohongshuNote(
-      postInput,
-      state.profile,
-      {
+    let publishedNote: XhsNoteV2;
+    let settingsForReaction = state.settings;
+    if (externalPerspective) {
+      const pubRes = publishNoteForPerspective(effectivePerspective, {
         type: isVideo ? "video" : "post",
+        title: postInput.title,
+        body: postInput.body,
+        tags: parsedTags,
+        postInput,
         ...(isVideo
           ? {
               videoDescription: videoDraft.videoDescription.trim() || finalizedScript?.scenes[0]?.visualDesc,
               videoScript: finalizedScript,
+              coverImageAssetId: videoDraft.coverAssetId,
             }
           : {}),
         visibility: draftVisibility,
         commentPermission: draftCommentPermission,
-      },
-    );
-    const saved = saveXiaohongshuState(
-      {
-        ...state,
-        notes: [userNote, ...state.notes],
-      },
-      reqOwner,
-    );
-    setState(saved);
+      });
+      if (!pubRes.ok || !pubRes.note) {
+        onNotice?.(pubRes.error || "发布失败");
+        return;
+      }
+      publishedNote = pubRes.note;
+      onProxyAction?.({
+        kind: "publish_note",
+        noteId: publishedNote.id,
+        noteType: isVideo ? "video" : "post",
+        title: publishedNote.title,
+        accountNickname: publishedNote.authorName,
+      });
+      syncV2BucketsFromStorage(reqOwner);
+    } else {
+      const userNote = createUserXiaohongshuNote(
+        postInput,
+        state.profile,
+        {
+          type: isVideo ? "video" : "post",
+          ...(isVideo
+            ? {
+                videoDescription: videoDraft.videoDescription.trim() || finalizedScript?.scenes[0]?.visualDesc,
+                videoScript: finalizedScript,
+              }
+            : {}),
+          visibility: draftVisibility,
+          commentPermission: draftCommentPermission,
+        },
+      );
+      const saved = saveXiaohongshuState(
+        {
+          ...state,
+          notes: [userNote, ...state.notes],
+        },
+        reqOwner,
+      );
+      setState(saved);
+      publishedNote = userNote;
+      settingsForReaction = saved.settings;
+    }
     setComposeOpen(false);
     setComposePermSheetOpen(false);
     setComposeMode("post");
@@ -2119,20 +2473,37 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
         : (isVideo ? "视频笔记已发布，可见范围内的网友和角色正在后台赶来互动" : "笔记已发布，可见范围内的网友和角色正在后台赶来互动"),
     );
 
-    try {
-      await startXhsPostReactionTask({
-        ownerUserId: reqOwner,
-        activeUserAccountId: coreBucket.activeUserAccountId,
-        note: userNote,
-        settings: saved.settings,
-      });
-    } catch (err) {
-      if (!mountedRef.current || !visibleRef.current || ownerUserIdRef.current !== reqOwner) return;
-      handleGenerationError(err, "笔记已发布，但生成评论互动失败。");
+    if (!isCharacterPerspective) {
+      try {
+        await startXhsPostReactionTask({
+          ownerUserId: reqOwner,
+          activeUserAccountId: currentViewerAccountId,
+          note: publishedNote,
+          settings: settingsForReaction,
+        });
+      } catch (err) {
+        if (!mountedRef.current || !visibleRef.current || ownerUserIdRef.current !== reqOwner) return;
+        handleGenerationError(err, "笔记已发布，但生成评论互动失败。");
+      }
     }
   }
 
   function handleToggleLike(note: XiaohongshuNote) {
+    if (externalPerspective) {
+      const res = toggleNoteLikeForPerspective(effectivePerspective, note.id);
+      if (!res.ok) {
+        onNotice?.(res.error || "点赞失败");
+        return;
+      }
+      onProxyAction?.({
+        kind: "toggle_like",
+        noteId: note.id,
+        title: note.title || note.body.slice(0, 24) || "笔记",
+        liked: res.liked,
+      });
+      syncV2BucketsFromStorage(ownerUserId);
+      return;
+    }
     setState((current) => {
       let nextLiked = false;
       const notes = current.notes.map((item) => {
@@ -2168,6 +2539,21 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
   }
 
   function handleToggleSave(note: XiaohongshuNote) {
+    if (externalPerspective) {
+      const res = toggleNoteSaveForPerspective(effectivePerspective, note.id);
+      if (!res.ok) {
+        onNotice?.(res.error || "收藏失败");
+        return;
+      }
+      onProxyAction?.({
+        kind: "toggle_save",
+        noteId: note.id,
+        title: note.title || note.body.slice(0, 24) || "笔记",
+        saved: res.saved,
+      });
+      syncV2BucketsFromStorage(ownerUserId);
+      return;
+    }
     setState((current) => {
       let nextSaved = false;
       const notes = current.notes.map((item) => {
@@ -2232,6 +2618,11 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
   }
 
   function handleVoteComment(comment: XiaohongshuComment, vote: "like" | "dislike") {
+    if (externalPerspective) {
+      toggleCommentVoteForPerspective(effectivePerspective, comment.noteId, comment.id, vote);
+      syncV2BucketsFromStorage(ownerUserId);
+      return;
+    }
     setState((current) => saveXiaohongshuState({
       ...current,
       notes: current.notes.map((note) => {
@@ -2284,6 +2675,39 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
       : undefined;
     const mentionCharacter = options.mentionCharacter ?? findMentionCharacterInText(text);
     const commentTextForModel = text || (chosenSticker ? `[表情包:${chosenSticker.name}]` : "");
+
+    if (externalPerspective) {
+      const addRes = addCommentForPerspective(effectivePerspective, {
+        noteId: targetNoteId,
+        text,
+        stickerName: chosenSticker?.name,
+        stickerUrl: chosenSticker?.url,
+        replyTo: target?.authorName,
+        replyToCommentId: target?.id,
+      });
+      if (!addRes.ok || !addRes.comment) {
+        onNotice?.(addRes.error || "发表评论失败");
+        return;
+      }
+      onProxyAction?.({
+        kind: "add_comment",
+        noteId: targetNoteId,
+        title: selectedNote.title || selectedNote.body.slice(0, 24) || "笔记",
+        commentId: addRes.comment.id,
+        text: text || (chosenSticker ? `[表情:${chosenSticker.name}]` : ""),
+        replyTo: target?.authorName,
+      });
+      syncV2BucketsFromStorage(reqOwner);
+      setCommentDraft("");
+      setPendingCommentSticker(null);
+      setCommentComposerFocused(false);
+      setCommentEmojiOpen(false);
+      setCommentMentionOpen(false);
+      setReplyTarget(null);
+      onNotice?.("评论已发送");
+      return;
+    }
+
     const userComment = makeXiaohongshuComment({
       noteId: targetNoteId,
       authorType: "user",
@@ -2400,11 +2824,21 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
   }
 
   function handleDeleteComment(comment: XiaohongshuComment) {
-    const res = deleteXhsCommentV2(ownerUserId, comment.noteId, comment.id);
+    const noteTitle = state.notes.find(n => n.id === comment.noteId)?.title || "笔记";
+    const res = externalPerspective
+      ? deleteCommentForPerspective(effectivePerspective, comment.noteId, comment.id)
+      : deleteXhsCommentV2(ownerUserId, comment.noteId, comment.id);
     if (!res.ok) {
       onNotice?.(res.error || "无法删除该评论");
       return;
     }
+    onProxyAction?.({
+      kind: "delete_comment",
+      noteId: comment.noteId,
+      title: noteTitle,
+      commentId: comment.id,
+      text: comment.text,
+    });
     syncV2BucketsFromStorage(ownerUserId);
     if (replyTarget && (res.deletedIds?.includes(replyTarget.id) || replyTarget.id === comment.id)) {
       setReplyTarget(null);
@@ -2413,11 +2847,19 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
   }
 
   function handleDeleteNote(noteId: string) {
-    const res = deleteXhsNoteV2(ownerUserId, noteId);
+    const noteTitle = state.notes.find(n => n.id === noteId)?.title || "笔记";
+    const res = externalPerspective
+      ? deleteNoteForPerspective(effectivePerspective, noteId)
+      : deleteXhsNoteV2(ownerUserId, noteId);
     if (!res.ok) {
       onNotice?.(res.error || "无法删除该笔记");
       return;
     }
+    onProxyAction?.({
+      kind: "delete_note",
+      noteId,
+      title: noteTitle,
+    });
     syncV2BucketsFromStorage(ownerUserId);
     setNoteManageTargetId(null);
     setSelectedNoteId(null);
@@ -2436,11 +2878,16 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
 
   function handleClearAllContent() {
     const visibleFeedIds = new Set([...discoverNotes, ...nearbyNotes, ...videoNotes].map(note => note.id));
-    visibleFeedIds.forEach(noteId => deleteXiaohongshuProjectionEventsForNote(noteId));
-    setState((current) => saveXiaohongshuState({
-      ...current,
-      feedHiddenNoteIds: Array.from(new Set([...current.feedHiddenNoteIds, ...visibleFeedIds])),
-    }));
+    if (externalPerspective) {
+      visibleFeedIds.forEach(noteId => hideFeedNoteForPerspective(effectivePerspective, noteId));
+      syncV2BucketsFromStorage(ownerUserId);
+    } else {
+      visibleFeedIds.forEach(noteId => deleteXiaohongshuProjectionEventsForNote(noteId));
+      setState((current) => saveXiaohongshuState({
+        ...current,
+        feedHiddenNoteIds: Array.from(new Set([...current.feedHiddenNoteIds, ...visibleFeedIds])),
+      }));
+    }
     if (selectedNoteId && visibleFeedIds.has(selectedNoteId)) {
       setSelectedNoteId(null);
       setVideoCommentsOpen(false);
@@ -2461,8 +2908,15 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
     } else if (deleteTarget.type === "comment") {
       handleDeleteComment(deleteTarget.comment);
     } else if (deleteTarget.type === "dm_v2") {
-      const res = deleteDmThreadV2(ownerUserId, deleteTarget.threadId);
+      const res = externalPerspective
+        ? deleteDmThreadForPerspective(effectivePerspective, deleteTarget.threadId)
+        : deleteDmThreadV2(ownerUserId, deleteTarget.threadId);
       if (res.ok) {
+        onProxyAction?.({
+          kind: "delete_dm_thread",
+          threadId: deleteTarget.threadId,
+          peerName: deleteTarget.peerName,
+        });
         if (activeDmThreadV2Id === deleteTarget.threadId) setActiveDmThreadV2Id(null);
         syncV2BucketsFromStorage(ownerUserId);
         onNotice?.(deleteTarget.isCrossUser ? "已删除该私信会话（不影响对方历史）" : "已删除私信会话");
@@ -2617,6 +3071,9 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
     setSelectedNoteId(noteId);
     setCommentEmojiOpen(false);
     setCommentMentionOpen(false);
+    if (isCharacterPerspective) {
+      recordViewedNoteForPerspective(effectivePerspective, noteId);
+    }
   }
 
   function handleShareNote(note: XiaohongshuNote) {
@@ -2779,7 +3236,9 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
                 </button>
               ) : null}
               <time>{formatTime(note.createdAt)}</time>
-              {canUserDeleteNoteV2(ownerUserId, note) ? (
+              {(externalPerspective
+                ? canActorDeleteNoteForPerspective(effectivePerspective, note)
+                : canUserDeleteNoteV2(ownerUserId, note)) ? (
                 <button
                   type="button"
                   className="xhs-delete-note-btn xhs-video-delete-note-btn"
@@ -2896,7 +3355,7 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
     );
   }
 
-  if (!coreBucket.registered) {
+  if (!isCharacterPerspective && !coreBucket.registered) {
     return (
       <XhsOnboardingView
         ownerUserId={ownerUserId}
@@ -2907,8 +3366,16 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
     );
   }
 
+  const rootClassName = [
+    "xhs-app",
+    "cp-xhs-module",
+    embedded ? "xhs-app--embedded" : "",
+    embedded === "checkphone" ? "xhs-app--embedded-checkphone" : "",
+    embedded === "reverse" ? "xhs-app--embedded-reverse" : "",
+  ].filter(Boolean).join(" ");
+
   return (
-    <section className="xhs-app cp-xhs-module">
+    <section className={rootClassName}>
       {selectedTab !== "profile" && !selectedNote && !selectedDmThread && !activeDmThreadV2 ? (
         <header className="cp-xhs-appbar xhs-appbar">
           <button
@@ -2977,30 +3444,48 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
                     aria-hidden="true"
                   />
                   <div className="xhs-header-more-menu" role="menu">
-                    <button
-                      type="button"
-                      role="menuitem"
-                      onClick={() => {
-                        setHeaderMoreOpen(false);
-                        setWalletModalTab("recharge");
-                      }}
-                    >
-                      <Coins size={15} />
-                      <span>薯币钱包</span>
-                      <em>Lv.{economyBucket.wealthLevel} · {economyBucket.coins}币</em>
-                    </button>
-                    <button
-                      type="button"
-                      role="menuitem"
-                      onClick={() => {
-                        setHeaderMoreOpen(false);
-                        setWorldviewOpen(true);
-                      }}
-                    >
-                      <Globe2 size={15} />
-                      <span>世界观生态</span>
-                      <em>{coreBucket.worldview.mode === "custom" ? coreBucket.worldview.customWorld.name : "默认"}</em>
-                    </button>
+                    {walletMode !== "hidden" ? (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setHeaderMoreOpen(false);
+                          setWalletModalTab(walletMode === "readonly" ? "ledger" : "recharge");
+                        }}
+                      >
+                        <Coins size={15} />
+                        <span>{walletMode === "readonly" ? "薯币钱包（只读）" : "薯币钱包"}</span>
+                        <em>Lv.{economyBucket.wealthLevel} · {economyBucket.coins}币</em>
+                      </button>
+                    ) : null}
+                    {extraHeaderMenuAction ? (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setHeaderMoreOpen(false);
+                          extraHeaderMenuAction.onClick();
+                        }}
+                      >
+                        <Globe2 size={15} />
+                        <span>{extraHeaderMenuAction.label}</span>
+                        {extraHeaderMenuAction.subLabel ? <em>{extraHeaderMenuAction.subLabel}</em> : null}
+                      </button>
+                    ) : null}
+                    {!embedded ? (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setHeaderMoreOpen(false);
+                          setWorldviewOpen(true);
+                        }}
+                      >
+                        <Globe2 size={15} />
+                        <span>世界观生态</span>
+                        <em>{coreBucket.worldview.mode === "custom" ? coreBucket.worldview.customWorld.name : "默认"}</em>
+                      </button>
+                    ) : null}
                     <button
                       type="button"
                       role="menuitem"
@@ -3013,19 +3498,21 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
                       <RotateCw size={15} />
                       <span>{feedRefreshing ? "信息流刷新中..." : "刷新信息流"}</span>
                     </button>
-                    <button
-                      type="button"
-                      role="menuitem"
-                      className="is-danger"
-                      onClick={() => {
-                        setHeaderMoreOpen(false);
-                        requestFeedAction("clear");
-                      }}
-                      disabled={feedRefreshing || state.notes.length === 0}
-                    >
-                      <Trash2 size={15} />
-                      <span>清空内容</span>
-                    </button>
+                    {!isReverseEmbedded ? (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className="is-danger"
+                        onClick={() => {
+                          setHeaderMoreOpen(false);
+                          requestFeedAction("clear");
+                        }}
+                        disabled={feedRefreshing || state.notes.length === 0}
+                      >
+                        <Trash2 size={15} />
+                        <span>清空内容</span>
+                      </button>
+                    ) : null}
                   </div>
                 </>
               ) : null}
@@ -3101,6 +3588,7 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
         {activeDmThreadV2 && activeDmPeerV2 && activeUserAccount ? (
           <XhsDmThreadView
             ownerUserId={ownerUserId}
+            perspective={externalPerspective}
             thread={activeDmThreadV2}
             peerAccount={activeDmPeerV2}
             userAccount={activeUserAccount}
@@ -3112,6 +3600,7 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
             onOpenPeerProfile={(acc) => setViewingAccountId(acc.id)}
             onStickerCatalogUpdated={refreshStickerUrlMap}
             onDataChanged={() => syncV2BucketsFromStorage(ownerUserId)}
+            onProxyAction={onProxyAction}
             onBack={() => setActiveDmThreadV2Id(null)}
             onNotice={onNotice}
           />
@@ -3263,7 +3752,11 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
                       getAvatar={getCommentAvatar}
                       stickerUrlMap={stickerUrlMap}
                       canReply={selectedNoteCanComment}
-                      canDeleteComment={comment => canUserDeleteCommentV2(ownerUserId, selectedNote, comment)}
+                      canDeleteComment={comment =>
+                        externalPerspective
+                          ? canActorDeleteCommentForPerspective(effectivePerspective, selectedNote, comment)
+                          : canUserDeleteCommentV2(ownerUserId, selectedNote, comment)
+                      }
                       onReply={comment => setReplyTarget(comment)}
                       onDeleteComment={requestDeleteComment}
                       onVoteComment={handleVoteComment}
@@ -3442,7 +3935,11 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
                     getAvatar={getCommentAvatar}
                     stickerUrlMap={stickerUrlMap}
                     canReply={selectedNoteCanComment}
-                    canDeleteComment={comment => canUserDeleteCommentV2(ownerUserId, selectedNote, comment)}
+                    canDeleteComment={comment =>
+                        externalPerspective
+                          ? canActorDeleteCommentForPerspective(effectivePerspective, selectedNote, comment)
+                          : canUserDeleteCommentV2(ownerUserId, selectedNote, comment)
+                      }
                     onReply={comment => setReplyTarget(comment)}
                     onDeleteComment={requestDeleteComment}
                     onVoteComment={handleVoteComment}
@@ -3529,6 +4026,8 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
                 imageMap={imageMap}
                 chatUserAvatarUrl={userIdentity?.avatarUrl}
                 activeUserAccount={activeUserAccount}
+                walletMode={walletMode}
+                disableStartLive={isCharacterPerspective || isReverseEmbedded}
                 onEnterRoom={(room) => {
                   syncV2BucketsFromStorage(ownerUserId);
                   setActiveLiveRoomId(room.id);
@@ -3864,6 +4363,8 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
                       <h3>{state.profile.nickname}<ChevronDown size={16} strokeWidth={2.3} /></h3>
                       {activeUserAccount?.kind === "user_alt" ? (
                         <em className="xhs-profile-alt-tag">小号</em>
+                      ) : activeUserAccount?.kind === "character_alt" ? (
+                        <em className="xhs-profile-alt-tag">马甲</em>
                       ) : null}
                     </button>
                     <span>小红书号：{state.profile.handle}</span>
@@ -3903,18 +4404,47 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
                   </button>
                 </div>
                 <div className="cp-xhs-profile-tools">
-                  <button type="button" className="xhs-profile-tool-btn" onClick={() => setWalletModalTab("recharge")}>
-                    <strong>薯币钱包</strong>
-                    <span>Lv.{economyBucket.wealthLevel} · {economyBucket.coins}币</span>
-                  </button>
+                  {walletMode !== "hidden" ? (
+                    <button
+                      type="button"
+                      className="xhs-profile-tool-btn"
+                      onClick={() => setWalletModalTab(walletMode === "readonly" ? "ledger" : "recharge")}
+                    >
+                      <strong>{walletMode === "readonly" ? "薯币钱包（只读）" : "薯币钱包"}</strong>
+                      <span>Lv.{economyBucket.wealthLevel} · {economyBucket.coins}币</span>
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="xhs-profile-tool-btn"
+                      onClick={() => setSocialGraphTab("blocked")}
+                    >
+                      <strong>黑名单管理</strong>
+                      <span>{(socialBucket.blockedAccountIds ?? []).length} 个已拉黑</span>
+                    </button>
+                  )}
                   <button type="button" className="xhs-profile-tool-btn" onClick={() => setAccountSwitcherOpen(true)}>
-                    <strong>多号切换</strong>
+                    <strong>{isCharacterPerspective ? "大号 / 马甲" : "多号切换"}</strong>
                     <span>{userAccounts.length} 个账号</span>
                   </button>
-                  <button type="button" className="xhs-profile-tool-btn" onClick={() => setWorldviewOpen(true)}>
-                    <strong>世界观生态</strong>
-                    <span>{coreBucket.worldview.mode === "custom" ? coreBucket.worldview.customWorld.name : "默认现实"}</span>
-                  </button>
+                  {!embedded ? (
+                    <button type="button" className="xhs-profile-tool-btn" onClick={() => setWorldviewOpen(true)}>
+                      <strong>世界观生态</strong>
+                      <span>{coreBucket.worldview.mode === "custom" ? coreBucket.worldview.customWorld.name : "默认现实"}</span>
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="xhs-profile-tool-btn"
+                      onClick={() => {
+                        setFanGroupInitialId(null);
+                        setFanGroupsOpen(true);
+                      }}
+                    >
+                      <strong>粉丝群</strong>
+                      <span>{socialBucket.fanGroups.length} 个群聊</span>
+                    </button>
+                  )}
                   <button type="button" className="xhs-profile-tool-btn" onClick={() => setCharacterCircleOpen(true)}>
                     <strong>搜号 / 角色圈</strong>
                     <span>按需探索 TA</span>
@@ -4754,10 +5284,15 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
           showDeleteAction={true}
           title="笔记权限与管理"
           onSave={({ visibility, commentPermission }) => {
-            const res = updateXhsNotePermissionsV2(ownerUserId, managingNote.id, {
-              visibility,
-              commentPermission,
-            });
+            const res = externalPerspective
+              ? updateNotePermissionsForPerspective(effectivePerspective, managingNote.id, {
+                  visibility,
+                  commentPermission,
+                })
+              : updateXhsNotePermissionsV2(ownerUserId, managingNote.id, {
+                  visibility,
+                  commentPermission,
+                });
             setNoteManageTargetId(null);
             if (!res.ok) {
               onNotice?.(res.error || "更新权限失败");
@@ -4814,8 +5349,10 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
       {accountSwitcherOpen ? (
         <XhsAccountSwitcherModal
           ownerUserId={ownerUserId}
+          perspective={externalPerspective}
+          allowCreateAlt={!isCharacterPerspective && !isReverseEmbedded}
           userAccounts={userAccounts}
-          activeAccountId={coreBucket.activeUserAccountId}
+          activeAccountId={currentViewerAccountId}
           imageMap={imageMap}
           chatUserAvatarUrl={userIdentity?.avatarUrl}
           onAvatarAssetCreated={(assetId, previewUrl) => {
@@ -4881,6 +5418,7 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
       {fanGroupsOpen && activeUserAccount ? (
         <XhsFanGroupSheet
           ownerUserId={ownerUserId}
+          perspective={externalPerspective}
           socialBucket={socialBucket}
           accountsBucket={accountsBucket}
           activeUserAccount={activeUserAccount}
@@ -4906,6 +5444,7 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
           }}
           onStickerCatalogUpdated={refreshStickerUrlMap}
           onDataChanged={() => syncV2BucketsFromStorage(ownerUserId)}
+          onProxyAction={onProxyAction}
           onClose={() => setFanGroupsOpen(false)}
           onNotice={onNotice}
         />
@@ -4914,6 +5453,7 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
       {socialGraphTab ? (
         <XhsSocialGraphModal
           ownerUserId={ownerUserId}
+          perspective={externalPerspective}
           initialTab={socialGraphTab}
           socialBucket={socialBucket}
           accountsBucket={accountsBucket}
@@ -4930,6 +5470,7 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
             });
           }}
           onDataChanged={() => syncV2BucketsFromStorage(ownerUserId)}
+          onProxyAction={onProxyAction}
           onClose={() => setSocialGraphTab(null)}
           onNotice={onNotice}
         />
@@ -4946,11 +5487,15 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
           chatUserAvatarUrl={userIdentity?.avatarUrl}
           characters={characters}
           appVisible={visible}
+          disableGifting={isCharacterPerspective || Boolean(embedded)}
           onExit={() => {
             setActiveLiveRoomId(null);
             syncV2BucketsFromStorage(ownerUserId);
           }}
-          onOpenWallet={(tab) => setWalletModalTab(tab || "recharge")}
+          onOpenWallet={(tab) => {
+            if (walletMode === "hidden") return;
+            setWalletModalTab(walletMode === "readonly" ? "ledger" : (tab || "recharge"));
+          }}
           onOpenActorProfile={(actor) => {
             void openAnyActorProfile({
               accountId: actor.accountId,
@@ -4966,13 +5511,14 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
       {viewingAccount ? (
         <XhsAccountProfileSheet
           ownerUserId={ownerUserId}
+          perspective={externalPerspective}
           account={viewingAccount}
           characters={characters}
           imageMap={imageMap}
           chatUserAvatarUrl={isOwnXhsAccountForUser(viewingAccount, ownerUserId) ? userIdentity?.avatarUrl : undefined}
           isFollowing={isFollowingXhsAccountProfile(viewingAccount)}
-          isOwnAccount={isOwnXhsAccountForUser(viewingAccount, ownerUserId)}
-          debugRevealMasks={coreBucket.debug.revealHiddenMasksInDebug}
+          isOwnAccount={ownAccountIdSet.has(viewingAccount.id)}
+          debugRevealMasks={!isCharacterPerspective && coreBucket.debug.revealHiddenMasksInDebug}
           regenerating={viewingCharRegenerating}
           onToggleFollow={handleToggleFollowXhsAccount}
           onStartDm={handleStartDmWithAccount}
@@ -4988,15 +5534,17 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
           }}
           onRegenerateCharacter={(charId) => void handleRegenerateCharacterAccount(charId)}
           onAccountUpdated={() => syncV2BucketsFromStorage(ownerUserId)}
+          onProxyAction={onProxyAction}
           onClose={() => setViewingAccountId(null)}
           onNotice={onNotice}
         />
       ) : null}
 
-      {walletModalTab ? (
+      {walletModalTab && walletMode !== "hidden" ? (
         <XhsEconomyWalletModal
           ownerUserId={ownerUserId}
-          initialTab={walletModalTab}
+          initialTab={walletMode === "readonly" ? "ledger" : walletModalTab}
+          readOnly={walletMode === "readonly"}
           onClose={() => setWalletModalTab(null)}
           onUpdated={() => syncV2BucketsFromStorage(ownerUserId)}
           onNotice={onNotice}

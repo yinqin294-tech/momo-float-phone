@@ -55,6 +55,9 @@ type Props = {
   imageMap?: Record<string, string>;
   chatUserAvatarUrl?: string;
   activeUserAccount: XhsAccountProfile | null;
+  /** 嵌入式场景隔离：查角色手机隐藏钱包与开播入口；反查手机只读钱包不消费 */
+  walletMode?: "full" | "readonly" | "hidden";
+  disableStartLive?: boolean;
   onEnterRoom: (room: XhsLiveRoomV2) => void;
   onOpenHostProfile?: (room: XhsLiveRoomV2) => void;
   onOpenWallet: (tab?: "recharge" | "withdraw" | "ledger") => void;
@@ -92,6 +95,8 @@ export function XhsLivePlaza({
   imageMap,
   chatUserAvatarUrl,
   activeUserAccount,
+  walletMode = "full",
+  disableStartLive = false,
   onEnterRoom,
   onOpenHostProfile,
   onOpenWallet,
@@ -263,35 +268,45 @@ export function XhsLivePlaza({
           自己当主播开播赚钱（实时弹幕、连麦 PK、抽人上麦、发福袋），或围观角色/路人直播间刷礼冲榜。
         </p>
 
-        <div className="xhs-live-plaza-cta-row">
-          {activeUserLiveRoom ? (
-            <button
-              type="button"
-              className="xhs-live-primary-cta"
-              onClick={() => onEnterRoom(activeUserLiveRoom)}
-            >
-              <Radio size={15} />
-              回到我的直播间（{activeUserLiveRoom.viewerCount}人）
-            </button>
-          ) : (
-            <button
-              type="button"
-              className="xhs-live-primary-cta"
-              onClick={() => setSetupOpen(true)}
-            >
-              <Video size={15} />
-              我要开播
-            </button>
-          )}
-          <button
-            type="button"
-            className="xhs-live-secondary-cta"
-            onClick={() => onOpenWallet(withdrawableCny > 0 ? "withdraw" : "recharge")}
-          >
-            <Coins size={14} />
-            {withdrawableCny > 0 ? `提现 ¥${withdrawableCny}` : "薯币钱包"}
-          </button>
-        </div>
+        {(!disableStartLive || walletMode !== "hidden") ? (
+          <div className="xhs-live-plaza-cta-row">
+            {!disableStartLive ? (
+              activeUserLiveRoom ? (
+                <button
+                  type="button"
+                  className="xhs-live-primary-cta"
+                  onClick={() => onEnterRoom(activeUserLiveRoom)}
+                >
+                  <Radio size={15} />
+                  回到我的直播间（{activeUserLiveRoom.viewerCount}人）
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="xhs-live-primary-cta"
+                  onClick={() => setSetupOpen(true)}
+                >
+                  <Video size={15} />
+                  我要开播
+                </button>
+              )
+            ) : null}
+            {walletMode !== "hidden" ? (
+              <button
+                type="button"
+                className="xhs-live-secondary-cta"
+                onClick={() => onOpenWallet(walletMode === "readonly" ? "ledger" : (withdrawableCny > 0 ? "withdraw" : "recharge"))}
+              >
+                <Coins size={14} />
+                {walletMode === "readonly"
+                  ? "查看薯币钱包（只读）"
+                  : withdrawableCny > 0
+                    ? `提现 ¥${withdrawableCny}`
+                    : "薯币钱包"}
+              </button>
+            ) : null}
+          </div>
+        ) : null}
       </div>
 
       {/* 在线直播间列表标题栏 */}

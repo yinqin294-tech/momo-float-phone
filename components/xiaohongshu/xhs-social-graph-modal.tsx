@@ -10,10 +10,16 @@ import {
   resolveXhsActorAvatar,
   unblockXhsAccount,
 } from "@/lib/xiaohongshu-v2-storage";
-import type { XhsAccountProfile, XhsAccountsBucket, XhsSocialBucket } from "@/lib/xiaohongshu-v2-types";
+import {
+  listBlockedAccountsForPerspective,
+  toggleBlockAccountForPerspective,
+  type XhsProxyActionEvent,
+} from "@/lib/xiaohongshu-perspective";
+import type { XhsAccountProfile, XhsAccountsBucket, XhsActorPerspective, XhsSocialBucket } from "@/lib/xiaohongshu-v2-types";
 
 type XhsSocialGraphModalProps = {
   ownerUserId: string;
+  perspective?: XhsActorPerspective;
   initialTab: "following" | "followers" | "mutual" | "blocked";
   socialBucket: XhsSocialBucket;
   accountsBucket: XhsAccountsBucket;
@@ -23,12 +29,14 @@ type XhsSocialGraphModalProps = {
   onOpenAccountProfile: (account: XhsAccountProfile) => void;
   onOpenNpcByName: (name: string, accountId?: string, authorType?: "character" | "npc", authorId?: string) => void;
   onDataChanged: () => void;
+  onProxyAction?: (action: XhsProxyActionEvent) => void;
   onClose: () => void;
   onNotice?: (message: string) => void;
 };
 
 export function XhsSocialGraphModal({
   ownerUserId,
+  perspective,
   initialTab,
   socialBucket,
   accountsBucket,
@@ -38,6 +46,7 @@ export function XhsSocialGraphModal({
   onOpenAccountProfile,
   onOpenNpcByName,
   onDataChanged,
+  onProxyAction,
   onClose,
   onNotice,
 }: XhsSocialGraphModalProps) {
@@ -54,8 +63,8 @@ export function XhsSocialGraphModal({
     [following, followerKeySet],
   );
   const blockedList = useMemo(
-    () => listBlockedXhsAccounts(ownerUserId),
-    [ownerUserId, socialBucket.updatedAt, accountsBucket.updatedAt],
+    () => (perspective ? listBlockedAccountsForPerspective(perspective) : listBlockedXhsAccounts(ownerUserId)),
+    [perspective, ownerUserId, socialBucket.updatedAt, accountsBucket.updatedAt],
   );
 
   function resolveAndOpen(entry: { type: string; id: string; name: string }) {
@@ -148,7 +157,17 @@ export function XhsSocialGraphModal({
                       type="button"
                       className="xhs-v3-unblock-btn"
                       onClick={() => {
-                        unblockXhsAccount(ownerUserId, account.id);
+                        if (perspective) {
+                          toggleBlockAccountForPerspective(perspective, account.id, false);
+                          onProxyAction?.({
+                            kind: "toggle_block",
+                            targetAccountId: account.id,
+                            targetName: account.nickname,
+                            blocked: false,
+                          });
+                        } else {
+                          unblockXhsAccount(ownerUserId, account.id);
+                        }
                         onDataChanged();
                         onNotice?.(`已解除拉黑 ${account.nickname}`);
                       }}

@@ -12,11 +12,14 @@ import {
   resolveXhsAccountAvatar,
   switchActiveXhsUserAccount,
 } from "@/lib/xiaohongshu-v2-storage";
-import { XHS_V2_DEFAULT_AVATARS, type XhsAccountProfile } from "@/lib/xiaohongshu-v2-types";
+import { switchActorAccountForPerspective } from "@/lib/xiaohongshu-perspective";
+import { XHS_V2_DEFAULT_AVATARS, type XhsAccountProfile, type XhsActorPerspective } from "@/lib/xiaohongshu-v2-types";
 import { XhsGenderIcon, resolveXhsGenderKind } from "./xhs-gender-badge";
 
 type XhsAccountSwitcherModalProps = {
   ownerUserId: string;
+  perspective?: XhsActorPerspective;
+  allowCreateAlt?: boolean;
   userAccounts: XhsAccountProfile[];
   activeAccountId: string | null;
   imageMap?: Record<string, string>;
@@ -29,6 +32,8 @@ type XhsAccountSwitcherModalProps = {
 
 export function XhsAccountSwitcherModal({
   ownerUserId,
+  perspective,
+  allowCreateAlt = true,
   userAccounts,
   activeAccountId,
   imageMap,
@@ -38,6 +43,8 @@ export function XhsAccountSwitcherModal({
   onClose,
   onNotice,
 }: XhsAccountSwitcherModalProps) {
+  const isCharacterPerspective = perspective?.kind === "character";
+  const canCreateAlt = allowCreateAlt && !isCharacterPerspective;
   const [creating, setCreating] = useState(false);
   const [nickname, setNickname] = useState("");
   const [xhsIdInput, setXhsIdInput] = useState("");
@@ -80,7 +87,15 @@ export function XhsAccountSwitcherModal({
       onClose();
       return;
     }
-    switchActiveXhsUserAccount(ownerUserId, account.id);
+    if (perspective) {
+      const res = switchActorAccountForPerspective(perspective, account.id);
+      if (!res.ok) {
+        onNotice?.(res.error || "切换账号失败");
+        return;
+      }
+    } else {
+      switchActiveXhsUserAccount(ownerUserId, account.id);
+    }
     onUpdated();
     onNotice?.(`已切换至「${account.nickname}」`);
     onClose();
@@ -132,7 +147,7 @@ export function XhsAccountSwitcherModal({
         aria-label="切换账号与管理小号"
       >
         <header className="xhs-profile-edit-header">
-          <strong>切换账号 / 小号管理</strong>
+          <strong>{isCharacterPerspective ? "切换账号 / 隐藏马甲" : "切换账号 / 小号管理"}</strong>
           <button type="button" className="xhs-sheet-close-btn" onClick={onClose} aria-label="关闭">×</button>
         </header>
 
@@ -140,6 +155,14 @@ export function XhsAccountSwitcherModal({
           <div className="xhs-v2-account-list">
             {userAccounts.map((acc) => {
               const isActive = acc.id === activeAccountId;
+              const kindLabel =
+                acc.kind === "character_main"
+                  ? "大号"
+                  : acc.kind === "character_alt"
+                    ? "马甲"
+                    : acc.kind === "user_main"
+                      ? "主号"
+                      : "小号";
               return (
                 <div key={acc.id} className={`xhs-v2-account-row ${isActive ? "is-active" : ""}`}>
                   <button
@@ -156,14 +179,14 @@ export function XhsAccountSwitcherModal({
                       <div>
                         <strong>{acc.nickname}</strong>
                         <span className="xhs-v2-kind-pill">
-                          {acc.kind === "user_main" ? "主号" : "小号"}
+                          {kindLabel}
                         </span>
                       </div>
                       <em>小红书号：{acc.xhsId} · IP {acc.ipLocation}</em>
                     </div>
                     {isActive ? <Check size={16} className="xhs-v2-active-check" /> : null}
                   </button>
-                  {acc.kind === "user_alt" ? (
+                  {canCreateAlt && acc.kind === "user_alt" ? (
                     <button
                       type="button"
                       className="xhs-v2-saved-del"
@@ -178,7 +201,7 @@ export function XhsAccountSwitcherModal({
             })}
           </div>
 
-          {!creating ? (
+          {!canCreateAlt ? null : !creating ? (
             <button
               type="button"
               className="xhs-v2-ghost-btn"

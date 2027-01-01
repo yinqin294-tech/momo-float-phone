@@ -21,11 +21,20 @@ import {
   resolveXhsAccountAvatar,
   setDmThreadAllowAiAutoReplyV2,
 } from "@/lib/xiaohongshu-v2-storage";
-import type { XhsAccountProfile, XhsDmThreadV2 } from "@/lib/xiaohongshu-v2-types";
+import {
+  deleteDmMessageForPerspective,
+  deleteDmThreadForPerspective,
+  evaluateDmSendPermissionForPerspective,
+  markDmThreadReadForPerspective,
+  sendDmMessageForPerspective,
+  type XhsProxyActionEvent,
+} from "@/lib/xiaohongshu-perspective";
+import type { XhsAccountProfile, XhsActorPerspective, XhsDmThreadV2 } from "@/lib/xiaohongshu-v2-types";
 import { XhsStickerMessageBody, XhsStickerPicker } from "./xhs-sticker-picker";
 
 type XhsDmThreadViewProps = {
   ownerUserId: string;
+  perspective?: XhsActorPerspective;
   thread: XhsDmThreadV2;
   peerAccount: XhsAccountProfile;
   userAccount: XhsAccountProfile;
@@ -37,6 +46,7 @@ type XhsDmThreadViewProps = {
   onOpenPeerProfile: (account: XhsAccountProfile) => void;
   onStickerCatalogUpdated: () => void;
   onDataChanged: () => void;
+  onProxyAction?: (action: XhsProxyActionEvent) => void;
   onBack: () => void;
   onNotice?: (message: string) => void;
 };
@@ -49,6 +59,7 @@ function formatMsgTime(iso: string): string {
 
 export function XhsDmThreadView({
   ownerUserId,
+  perspective,
   thread,
   peerAccount,
   userAccount,
@@ -60,9 +71,11 @@ export function XhsDmThreadView({
   onOpenPeerProfile,
   onStickerCatalogUpdated,
   onDataChanged,
+  onProxyAction,
   onBack,
   onNotice,
 }: XhsDmThreadViewProps) {
+  const isCharacterPerspective = perspective?.kind === "character";
   const peerAvatar = useMemo(
     () => resolveXhsAccountAvatar(peerAccount, characters, { imageMap, chatUserAvatarUrl }),
     [peerAccount, characters, imageMap, chatUserAvatarUrl],
@@ -83,14 +96,15 @@ export function XhsDmThreadView({
   useEffect(() => {
     mountedRef.current = true;
     const unregister = registerOpenXhsDmV2Thread(ownerUserId, thread.id);
-    markDmThreadReadV2(ownerUserId, thread.id);
+    if (perspective) markDmThreadReadForPerspective(perspective, thread.id);
+    else markDmThreadReadV2(ownerUserId, thread.id);
     onDataChanged();
     return () => {
       mountedRef.current = false;
       unregister();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [ownerUserId, thread.id]);
+  }, [ownerUserId, thread.id, perspective?.kind, perspective?.kind === "character" ? perspective.characterId : ""]);
 
   useEffect(() => {
     if (listRef.current) {
@@ -98,12 +112,15 @@ export function XhsDmThreadView({
     }
   }, [thread.messages.length]);
 
-  const isCrossUserPeer = isOtherUserXhsAccount(peerAccount, ownerUserId);
+  const isCrossUserPeer = !isCharacterPerspective && isOtherUserXhsAccount(peerAccount, ownerUserId);
   const allowAiAutoReply = thread.allowAiAutoReply === true;
 
   const permission = useMemo(
-    () => evaluateDmSendPermission(ownerUserId, thread, peerAccount),
-    [ownerUserId, thread, peerAccount],
+    () =>
+      perspective
+        ? evaluateDmSendPermissionForPerspective(perspective, thread, peerAccount)
+        : evaluateDmSendPermission(ownerUserId, thread, peerAccount),
+    [perspective, ownerUserId, thread, peerAccount],
   );
 
   function handleToggleAllowAiReply() {
@@ -123,13 +140,32 @@ export function XhsDmThreadView({
     const stickerUrl = override?.stickerUrl;
     if (!text && !stickerName) return;
 
-    appendDmMessageV2(ownerUserId, thread.id, {
-      senderAccountId: userAccount.id,
-      isFromUser: true,
-      text,
-      stickerName,
-      stickerUrl,
-    });
+    if (perspective) {
+      const res = sendDmMessageForPerspective(perspective, thread.id, {
+        text,
+        stickerName,
+        stickerUrl,
+      });
+      if (!res.ok) {
+        onNotice?.(res.error || "发送私信失败");
+        return;
+      }
+      onProxyAction?.({
+        kind: "send_dm",
+        threadId: thread.id,
+        peerAccountId: peerAccount.id,
+        peerName: peerAccount.nickname,
+        text: text || (stickerName ? `[表情:${stickerName}]` : ""),
+      });
+    } else {
+      appendDmMessageV2(ownerUserId, thread.id, {
+        senderAccountId: userAccount.id,
+        isFromUser: true,
+        text,
+        stickerName,
+        stickerUrl,
+      });
+    }
     if (override?.text === undefined) setDraft("");
     setPickerOpen(false);
     setSelectedMsgIdForAction(null);
@@ -179,23 +215,38 @@ export function XhsDmThreadView({
   }
 
   function handleDeleteMessage(messageId: string) {
-    const res = deleteDmMessageV2(ownerUserId, thread.id, messageId);
+    const res = perspective
+      ? deleteDmMessageForPerspective(perspective, thread.id, messageId)
+      : deleteDmMessageV2(ownerUserId, thread.id, messageId);
     setSelectedMsgIdForAction(null);
     if (!res.ok) {
       onNotice?.(res.error || "无法删除该消息");
       return;
     }
+    onProxyAction?.({
+      kind: "delete_dm_message",
+      threadId: thread.id,
+      peerName: peerAccount.nickname,
+      messageId,
+    });
     onDataChanged();
     onNotice?.(isCrossUserPeer ? "已删除该条消息（仅对你自己隐藏）" : "已删除一条消息");
   }
 
   function handleConfirmDeleteThread() {
-    const res = deleteDmThreadV2(ownerUserId, thread.id);
+    const res = perspective
+      ? deleteDmThreadForPerspective(perspective, thread.id)
+      : deleteDmThreadV2(ownerUserId, thread.id);
     setConfirmDeleteThreadOpen(false);
     if (!res.ok) {
       onNotice?.(res.error || "删除会话失败");
       return;
     }
+    onProxyAction?.({
+      kind: "delete_dm_thread",
+      threadId: thread.id,
+      peerName: peerAccount.nickname,
+    });
     onDataChanged();
     onNotice?.(isCrossUserPeer ? "已删除该私信会话（不影响对方历史记录）" : "已删除私信会话");
     onBack();

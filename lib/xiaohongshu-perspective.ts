@@ -2438,6 +2438,48 @@ export function markNotificationsReadForPerspective(
   }));
 }
 
+// ── 查手机留痕回调事件 & 反查手机受控导航协议 ────────────────────────────────
+
+/**
+ * 查角色手机时由用户代角色执行的实质写操作事件：
+ * - 仅在真实落盘修改世界共享池或角色私有桶后触发；
+ * - 单纯浏览、切换大号或查看隐藏马甲严禁触发此回调。
+ */
+export type XhsProxyActionEvent =
+  | { kind: "edit_profile"; accountId: string; accountNickname: string; summary: string }
+  | { kind: "publish_note"; noteId: string; noteType: "post" | "video"; title: string; accountNickname: string }
+  | { kind: "delete_note"; noteId: string; title: string }
+  | { kind: "toggle_like"; noteId: string; title: string; liked: boolean }
+  | { kind: "toggle_save"; noteId: string; title: string; saved: boolean }
+  | { kind: "add_comment"; noteId: string; title: string; commentId: string; text: string; replyTo?: string }
+  | { kind: "delete_comment"; noteId: string; title: string; commentId: string; text: string }
+  | { kind: "send_dm"; threadId: string; peerAccountId: string; peerName: string; text: string }
+  | { kind: "delete_dm_message"; threadId: string; peerName: string; messageId: string }
+  | { kind: "delete_dm_thread"; threadId: string; peerName: string }
+  | { kind: "send_fan_group_message"; groupId: string; groupName: string; text: string }
+  | { kind: "leave_fan_group"; groupId: string; groupName: string }
+  | { kind: "dissolve_fan_group"; groupId: string; groupName: string }
+  | { kind: "toggle_follow"; targetAccountId: string; targetName: string; following: boolean }
+  | { kind: "toggle_block"; targetAccountId: string; targetName: string; blocked: boolean };
+
+/**
+ * 反查手机受控视图状态（由外层 AI 执行引擎实时驱动小红书界面回显）：
+ * - 每次 `seq` 变化（或受控字段变更）同步切换对应页面与高亮聚焦项。
+ */
+export type XhsControlledView = {
+  seq?: number;
+  tab?: "home" | "video" | "messages" | "profile";
+  homeFeedTab?: "follow" | "discover" | "video" | "live";
+  profileTab?: "notes" | "comments" | "saved" | "liked";
+  noteId?: string | null;
+  dmThreadId?: string | null;
+  fanGroupId?: string | null;
+  viewingAccountId?: string | null;
+  socialGraphTab?: "following" | "followers" | "mutual" | "blocked" | null;
+  searchQuery?: string | null;
+  activeAccountId?: string | null;
+};
+
 // ── 对外复导出便于单点引入 ───────────────────────────────────────────────────
 
 export { canUserCreateFanGroup, isOtherUserXhsAccount };

@@ -123,8 +123,7 @@
   right: 12px;
   padding: 4px 10px;
   border-radius: 999px;
-  background: rgba(0, 0, 0, 0.55);
-  backdrop-filter: blur(4px);
+  background: rgba(0, 0, 0, 0.68);
   color: #ffffff;
   font-size: calc(12px * var(--app-text-scale, 1));
   font-weight: 550;
@@ -11931,4 +11930,83 @@ button.xhs-bg-pill:active {
   inset: 0;
   z-index: 220;
   background: #0a0b0e;
+}
+
+/* ============================================================================
+   嵌入式容器适配（查角色手机 embedded="checkphone" / 反查用户手机 embedded="reverse"）
+   - 严禁弹窗/遮罩/播放器逃出手机框：容器内一律 position: absolute; inset: 0
+   - 高度上限改用容器百分比替代 dvh/vh，适配 .cp-fullscreen-inner 与 .rp-stage
+   - 兼容经典浅/暗主题与轻液态玻璃（ice / pearl / obsidian）
+   ============================================================================ */
+
+.xhs-app--embedded {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  overflow: hidden;
+  isolation: isolate;
+}
+
+.xhs-app--embedded .xhs-header-more-backdrop,
+.xhs-app--embedded .xhs-video-preview-overlay,
+.xhs-app--embedded .xhs-modal-backdrop,
+.xhs-app--embedded .xhs-fullscreen-profile,
+.xhs-app--embedded .xhs-interaction-settings-shell,
+.xhs-app--embedded .xhs-search-page,
+.xhs-app--embedded .xhs-live-room-overlay {
+  position: absolute;
+  inset: 0;
+}
+
+.xhs-app--embedded .xhs-publish-sheet {
+  width: min(720px, 95%);
+  max-height: 90%;
+}
+
+.xhs-app--embedded .xhs-detail-sheet,
+.xhs-app--embedded .xhs-form-sheet,
+.xhs-app--embedded .xhs-profile-edit-sheet,
+.xhs-app--embedded .xhs-v2-sheet,
+.xhs-app--embedded .xhs-perm-sheet,
+.xhs-app--embedded .xhs-live-settings-sheet,
+.xhs-app--embedded .xhs-confirm-sheet {
+  width: min(520px, 96%);
+  max-height: 92%;
+}
+
+.xhs-app--embedded .xhs-dm-thread-page,
+.xhs-app--embedded .xhs-fan-group-sheet {
+  height: 100%;
+  max-height: 100%;
+}
+
+/* 查角色手机（.cp-fullscreen-inner）：尊重父容器安全区变量，不重复累加 */
+.xhs-app--embedded-checkphone {
+  --cp-appbar-safe-top: var(--page-header-safe-top, env(safe-area-inset-top, 0px));
+  --cp-appbar-safe-top-tight: var(--page-header-safe-top, env(safe-area-inset-top, 0px));
+}
+
+/* 反查用户手机（.rp-stage 外层已有 .rp-top 与 .rp-bottom）：归零重复顶底安全区 */
+.xhs-app--embedded-reverse {
+  --cp-appbar-safe-top: 0px;
+  --cp-appbar-safe-top-tight: 0px;
+  --safe-area-top: 0px;
+  --page-header-safe-top: 0px;
+}
+
+.xhs-app--embedded-reverse .cp-xhs-tabbar,
+.xhs-app--embedded-reverse .xhs-tabbar {
+  padding-bottom: 6px;
+}
+
+.xhs-app--embedded-reverse .xhs-detail-bottom-bar,
+.xhs-app--embedded-reverse .xhs-dm-input-bar,
+.xhs-app--embedded-reverse .xhs-profile-edit-footer {
+  padding-bottom: 10px;
+}
+
+.xhs-app--embedded-reverse .xhs-interaction-settings-shell .page-header,
+.xhs-app--embedded-reverse .page-shell-header {
+  padding-top: 8px;
 }

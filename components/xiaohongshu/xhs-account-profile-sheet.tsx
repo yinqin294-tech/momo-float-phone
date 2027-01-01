@@ -34,11 +34,17 @@ import {
   setCharacterLiveOverrideInWorld,
   unblockXhsAccount,
 } from "@/lib/xiaohongshu-v2-storage";
-import type { XhsAccountProfile, XhsCharacterLiveOverride, XhsNoteV2 } from "@/lib/xiaohongshu-v2-types";
+import {
+  isAccountBlockedForPerspective,
+  toggleBlockAccountForPerspective,
+  type XhsProxyActionEvent,
+} from "@/lib/xiaohongshu-perspective";
+import type { XhsAccountProfile, XhsActorPerspective, XhsCharacterLiveOverride, XhsNoteV2 } from "@/lib/xiaohongshu-v2-types";
 import { XhsGenderPill } from "./xhs-gender-badge";
 
 type XhsAccountProfileSheetProps = {
   ownerUserId: string;
+  perspective?: XhsActorPerspective;
   account: XhsAccountProfile;
   characters: Character[];
   imageMap?: Record<string, string>;
@@ -53,6 +59,7 @@ type XhsAccountProfileSheetProps = {
   onOpenNote: (noteId: string) => void;
   onRegenerateCharacter?: (characterId: string) => void;
   onAccountUpdated?: () => void;
+  onProxyAction?: (action: XhsProxyActionEvent) => void;
   onClose: () => void;
   onNotice?: (message: string) => void;
 };
@@ -67,6 +74,7 @@ function formatCompact(value: number): string {
 
 export function XhsAccountProfileSheet({
   ownerUserId,
+  perspective,
   account,
   characters,
   imageMap,
@@ -81,13 +89,17 @@ export function XhsAccountProfileSheet({
   onOpenNote,
   onRegenerateCharacter,
   onAccountUpdated,
+  onProxyAction,
   onClose,
   onNotice,
 }: XhsAccountProfileSheetProps) {
   const [menuOpen, setMenuOpen] = useState(false);
   const [activeTab, setActiveTab] = useState<ProfileSubTab>("notes");
+  const isCharacterPerspective = perspective?.kind === "character";
   const hiddenMask = isXhsAccountHiddenMask(account, ownerUserId);
-  const isBlocked = isXhsAccountBlocked(ownerUserId, account.id);
+  const isBlocked = perspective
+    ? isAccountBlockedForPerspective(perspective, account.id)
+    : isXhsAccountBlocked(ownerUserId, account.id);
   const ownedFanGroup = useMemo(
     () => findActiveOwnedFanGroupV2(ownerUserId, account.id),
     [ownerUserId, account.id],
@@ -108,10 +120,10 @@ export function XhsAccountProfileSheet({
 
   const coverUrl = account.coverImageAssetId ? imageMap?.[account.coverImageAssetId] : undefined;
 
-  // 严禁对未掉马的隐藏马甲展示「重新生成」或真实角色归属，彻底杜绝穿帮剧透
-  const canShowRegenerate = Boolean(linkedCharacter && !hiddenMask && onRegenerateCharacter);
-  const canShowDebugExpose = Boolean(debugRevealMasks && hiddenMask && linkedCharacter);
-  const canConfigureLiveWillingness = Boolean(linkedCharacter && !hiddenMask);
+  // 严禁对未掉马的隐藏马甲展示「重新生成」或真实角色归属，彻底杜绝穿帮剧透；角色视角下同时隐藏调试掉马按钮
+  const canShowRegenerate = Boolean(!isCharacterPerspective && linkedCharacter && !hiddenMask && onRegenerateCharacter);
+  const canShowDebugExpose = Boolean(!isCharacterPerspective && debugRevealMasks && hiddenMask && linkedCharacter);
+  const canConfigureLiveWillingness = Boolean(!isCharacterPerspective && linkedCharacter && !hiddenMask);
   const worldviewId = resolveXhsWorldviewIdForOwner(ownerUserId);
   const [liveOverride, setLiveOverride] = useState<XhsCharacterLiveOverride>(() =>
     linkedCharacter ? getCharacterLiveOverrideInWorld(worldviewId, linkedCharacter.id) : "auto",
@@ -153,6 +165,23 @@ export function XhsAccountProfileSheet({
   );
 
   function handleToggleBlock() {
+    if (perspective) {
+      const res = toggleBlockAccountForPerspective(perspective, account.id);
+      if (!res.ok) {
+        onNotice?.(res.error || "操作失败");
+        return;
+      }
+      onProxyAction?.({
+        kind: "toggle_block",
+        targetAccountId: account.id,
+        targetName: account.nickname,
+        blocked: res.blocked,
+      });
+      onNotice?.(res.blocked ? "已拉黑该用户" : "已解除拉黑");
+      onAccountUpdated?.();
+      if (res.blocked) onClose();
+      return;
+    }
     if (isXhsAccountBlocked(ownerUserId, account.id)) {
       unblockXhsAccount(ownerUserId, account.id);
       onNotice?.("已解除拉黑");

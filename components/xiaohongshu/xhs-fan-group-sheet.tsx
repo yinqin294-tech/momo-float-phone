@@ -38,11 +38,19 @@ import {
   resolveXhsActorAvatar,
   syncFanGroupActivitySnapshotV2,
 } from "@/lib/xiaohongshu-v2-storage";
-import type { XhsAccountProfile, XhsAccountsBucket, XhsFanGroupV2, XhsSocialBucket } from "@/lib/xiaohongshu-v2-types";
+import {
+  dissolveFanGroupForPerspective,
+  joinFanGroupForPerspective,
+  leaveFanGroupForPerspective,
+  sendFanGroupMessageForPerspective,
+  type XhsProxyActionEvent,
+} from "@/lib/xiaohongshu-perspective";
+import type { XhsAccountProfile, XhsAccountsBucket, XhsActorPerspective, XhsFanGroupV2, XhsSocialBucket } from "@/lib/xiaohongshu-v2-types";
 import { XhsStickerMessageBody, XhsStickerPicker } from "./xhs-sticker-picker";
 
 type XhsFanGroupSheetProps = {
   ownerUserId: string;
+  perspective?: XhsActorPerspective;
   socialBucket: XhsSocialBucket;
   accountsBucket: XhsAccountsBucket;
   activeUserAccount: XhsAccountProfile;
@@ -57,12 +65,14 @@ type XhsFanGroupSheetProps = {
   onOpenNpcByName: (name: string, accountId?: string, contextSnippet?: string) => void;
   onStickerCatalogUpdated: () => void;
   onDataChanged: () => void;
+  onProxyAction?: (action: XhsProxyActionEvent) => void;
   onClose: () => void;
   onNotice?: (message: string) => void;
 };
 
 export function XhsFanGroupSheet({
   ownerUserId,
+  perspective,
   socialBucket,
   accountsBucket,
   activeUserAccount,
@@ -77,6 +87,7 @@ export function XhsFanGroupSheet({
   onOpenNpcByName,
   onStickerCatalogUpdated,
   onDataChanged,
+  onProxyAction,
   onClose,
   onNotice,
 }: XhsFanGroupSheetProps) {
@@ -110,8 +121,12 @@ export function XhsFanGroupSheet({
     if (!activeGroup) return false;
     if (activeGroup.ownerAccountId === activeUserAccount.id) return true;
     const ownerAcc = accountsBucket.accounts[activeGroup.ownerAccountId];
-    return Boolean(ownerAcc && isOwnXhsAccountForUser(ownerAcc, ownerUserId));
-  }, [activeGroup, activeUserAccount.id, accountsBucket.accounts, ownerUserId]);
+    if (!ownerAcc) return false;
+    if (perspective?.kind === "character") {
+      return ownerAcc.linkedCharacterId === perspective.characterId;
+    }
+    return isOwnXhsAccountForUser(ownerAcc, ownerUserId);
+  }, [activeGroup, activeUserAccount.id, accountsBucket.accounts, ownerUserId, perspective]);
   const fanGroupTask = useXhsBgTask(activeGroup ? xhsBgFanGroupKey(ownerUserId, activeGroup.id) : null);
   const generating = fanGroupTask?.status === "running";
 
@@ -200,15 +215,33 @@ export function XhsFanGroupSheet({
     const stickerUrl = override?.stickerUrl;
     if (!text && !stickerName) return;
 
-    appendFanGroupMessagesV2(ownerUserId, activeGroup.id, [
-      {
-        senderAccountId: activeUserAccount.id,
-        senderName: activeUserAccount.nickname,
+    if (perspective) {
+      const res = sendFanGroupMessageForPerspective(perspective, activeGroup.id, {
         text,
         stickerName,
         stickerUrl,
-      },
-    ]);
+      });
+      if (!res.ok) {
+        onNotice?.(res.error || "发送群消息失败");
+        return;
+      }
+      onProxyAction?.({
+        kind: "send_fan_group_message",
+        groupId: activeGroup.id,
+        groupName: activeGroup.name,
+        text: text || (stickerName ? `[表情:${stickerName}]` : ""),
+      });
+    } else {
+      appendFanGroupMessagesV2(ownerUserId, activeGroup.id, [
+        {
+          senderAccountId: activeUserAccount.id,
+          senderName: activeUserAccount.nickname,
+          text,
+          stickerName,
+          stickerUrl,
+        },
+      ]);
+    }
     if (override?.text === undefined) setDraft("");
     setPickerOpen(false);
     setPlusOpen(false);
@@ -529,7 +562,9 @@ export function XhsFanGroupSheet({
                   type="button"
                   className="xhs-onboarding-primary-btn"
                   onClick={() => {
-                    const res = joinFanGroupV2(ownerUserId, activeGroup.id);
+                    const res = perspective
+                      ? joinFanGroupForPerspective(perspective, activeGroup.id)
+                      : joinFanGroupV2(ownerUserId, activeGroup.id);
                     if (!res.ok) {
                       onNotice?.(res.error || "入群失败");
                       return;
@@ -759,22 +794,36 @@ export function XhsFanGroupSheet({
                 onClick={() => {
                   const groupName = activeGroup.name;
                   if (pendingGroupAction === "dissolve") {
-                    const res = dissolveFanGroupV2(ownerUserId, activeGroup.id);
+                    const res = perspective
+                      ? dissolveFanGroupForPerspective(perspective, activeGroup.id)
+                      : dissolveFanGroupV2(ownerUserId, activeGroup.id);
                     setPendingGroupAction(null);
                     if (!res.ok) {
                       onNotice?.(res.error || "解散失败");
                       return;
                     }
+                    onProxyAction?.({
+                      kind: "dissolve_fan_group",
+                      groupId: activeGroup.id,
+                      groupName,
+                    });
                     setActiveGroupId(null);
                     onDataChanged();
                     onNotice?.(`已解散粉丝群「${groupName}」`);
                   } else {
-                    const res = leaveFanGroupV2(ownerUserId, activeGroup.id);
+                    const res = perspective
+                      ? leaveFanGroupForPerspective(perspective, activeGroup.id)
+                      : leaveFanGroupV2(ownerUserId, activeGroup.id);
                     setPendingGroupAction(null);
                     if (!res.ok) {
                       onNotice?.(res.error || "退群失败");
                       return;
                     }
+                    onProxyAction?.({
+                      kind: "leave_fan_group",
+                      groupId: activeGroup.id,
+                      groupName,
+                    });
                     setActiveGroupId(null);
                     onDataChanged();
                     onNotice?.(`已退出「${groupName}」`);
