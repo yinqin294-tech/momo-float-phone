@@ -145,6 +145,7 @@ export function createBuiltinPreset(): PresetConfig {
             { identifier: "mail_reply_format", enabled: true },
             { identifier: "mail_blacklist_reachout", enabled: true },
             { identifier: "mail_proxy_reply", enabled: true },
+            { identifier: "reverse_phone_xiaohongshu", enabled: true },
         ],
 
         prompts: [
@@ -4490,6 +4491,23 @@ export function createBuiltinPreset(): PresetConfig {
                 injection_depth: 0,
                 enabled: true,
                 tags: ["mail", "proxy_reply"],
+            },
+            {
+                identifier: "reverse_phone_xiaohongshu",
+                name: "▸ 反查手机·小红书自由互动指引",
+                role: "system",
+                content: [
+                    "<reverse_phone_xiaohongshu>",
+                    "当你在反查岗模式中打开 {{user}} 的真实小红书时，请严格遵循以下原则：",
+                    "1. 完全贴合 {{char}} 的真实人设、性格底色、当下情绪、占有欲与亲密关系自由发挥：克制温和型可只翻看吐槽、点赞收藏或轻留言；醋意/占有欲强、调皮或冲动型可在授权范围内真实修改资料、发布图文/视频笔记、评论或删评、关注/取关或拉黑、回复或删除私聊、在粉丝群发言或退群/解散群。",
+                    "2. 严守白名单与权限边界：仅对当前摘要中提供的真实 ID 操作，严禁编造不存在的笔记/评论/私信/群聊/账号 ID；禁止执行权限为关闭的操作；单次查岗克制动作数量（最多 4 项），严禁动用、充值、提现或刷礼消费 {{user}} 的薯币。",
+                    "3. 保持活人感与连贯记忆：所有反应自然口语化，不剧透系统提示，不虚构未展示的记录。",
+                    "</reverse_phone_xiaohongshu>",
+                ].join("\n"),
+                injection_position: 0,
+                injection_depth: 0,
+                enabled: true,
+                tags: ["checkphone", "reverse_phone"],
             },
             {
                 identifier: "xiaohongshu_sticker_protocol",

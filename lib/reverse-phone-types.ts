@@ -81,6 +81,95 @@ export type ReverseMailReplyProposal = {
   body: string;
   subject?: string;
 };
+export type ReverseXiaohongshuActionProposal =
+  | {
+      kind: "edit_profile";
+      accountId?: string;
+      nickname?: string;
+      bio?: string;
+      ipLocation?: string;
+      gender?: string;
+      speech?: string;
+    }
+  | {
+      kind: "publish_note";
+      noteType?: "post" | "video";
+      title: string;
+      body: string;
+      tags?: string[];
+      videoScenes?: Array<{ visualDesc: string; subtitle: string; cameraAction?: string }>;
+      bgmTitle?: string;
+      speech?: string;
+    }
+  | {
+      kind: "toggle_like";
+      noteId: string;
+      speech?: string;
+    }
+  | {
+      kind: "toggle_save";
+      noteId: string;
+      speech?: string;
+    }
+  | {
+      kind: "add_comment";
+      noteId: string;
+      text: string;
+      replyToCommentId?: string;
+      speech?: string;
+    }
+  | {
+      kind: "delete_comment";
+      noteId: string;
+      commentId: string;
+      speech?: string;
+    }
+  | {
+      kind: "toggle_follow";
+      accountId: string;
+      follow: boolean;
+      speech?: string;
+    }
+  | {
+      kind: "toggle_block";
+      accountId: string;
+      block: boolean;
+      speech?: string;
+    }
+  | {
+      kind: "send_dm";
+      threadId?: string;
+      peerAccountId?: string;
+      text: string;
+      speech?: string;
+    }
+  | {
+      kind: "delete_dm_message";
+      threadId: string;
+      messageId: string;
+      speech?: string;
+    }
+  | {
+      kind: "delete_dm_thread";
+      threadId: string;
+      speech?: string;
+    }
+  | {
+      kind: "send_fan_group_message";
+      groupId: string;
+      text: string;
+      speech?: string;
+    }
+  | {
+      kind: "leave_fan_group";
+      groupId: string;
+      speech?: string;
+    }
+  | {
+      kind: "dissolve_fan_group";
+      groupId: string;
+      speech?: string;
+    };
 export type ReverseResult = {
   navigation?: ReverseResult;
   expanded?: ReverseResult;
@@ -92,6 +181,7 @@ export type ReverseResult = {
   transfer?: ReverseTransferProposal;
   mailReply?: ReverseMailReplyProposal;
   mailReplies?: ReverseMailReplyProposal[];
+  xhsActions?: ReverseXiaohongshuActionProposal[];
   payCartIds?: string[];
   payOrderIds?: string[];
   farewell?: string;

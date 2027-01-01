@@ -1900,7 +1900,7 @@ export function XiaohongshuApp({
     externalPerspective?.accountId,
   ]);
 
-  // 反查手机受控导航回显：外层 AI 执行动作时同步切换对应 Tab / 详情 / 私信 / 粉丝群 / 主页
+  // 反查手机受控导航回显：外层 AI 执行动作时同步切换对应 Tab / 详情 / 私信 / 粉丝群 / 主页 / 小号
   useEffect(() => {
     if (!controlledView) return;
     if (controlledView.tab) setSelectedTab(controlledView.tab);
@@ -1926,7 +1926,11 @@ export function XiaohongshuApp({
         setSearchPageOpen(false);
       }
     }
-    syncV2BucketsFromStorage(ownerUserIdRef.current, externalPerspective);
+    const nextPerspective =
+      externalPerspective && controlledView.activeAccountId
+        ? { ...externalPerspective, accountId: controlledView.activeAccountId }
+        : externalPerspective;
+    syncV2BucketsFromStorage(ownerUserIdRef.current, nextPerspective);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     controlledView?.seq,

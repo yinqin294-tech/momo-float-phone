@@ -15,10 +15,12 @@ import { chatDb } from "@/lib/chat-db";
 import { hydrateReadingStorage, loadBooks } from "@/lib/reading-storage";
 import { formatCnyInt } from "@/lib/account-storage";
 import { executeReverseMailProxyReply, loadReverseCharacterFundsSummary, loadReverseShoppingViewForScope, loadReverseUserFinanceSummaryForScope, loadReverseUserMailSummaryForScope, recoverReversePayments, reverseAllowedSessions, reverseCharacterFunds, sendReverseMessage, renameReverseContact, transferReverseCharacterToUser, payReverseCart } from "@/lib/reverse-phone-actions";
+import { MAX_REVERSE_XHS_WRITE_ACTIONS, executeReverseXhsAction, loadReverseUserXhsSummaryForScope, resolveControlledViewForXhsAction } from "@/lib/reverse-phone-xhs-actions";
 import { requestReverseSection, requestReverseChat } from "@/lib/reverse-phone-engine";
 import { allowedReverseApps, appendReverseEvent, assertReverseScope, checkReverseCharacterBinding, createReverseSession, loadReverseSession, loadReverseSessionSummaries, loadReverseSettings, loadUserBrowser, rememberReverseSession, resolveReversePermissions, reverseId, saveReverseSession } from "@/lib/reverse-phone-storage";
 import { REVERSE_APPS, type ChatDecision, type ReverseApp, type ReverseChatControl, type ReverseResult, type ReverseScope, type ReverseSession, type ReverseTask } from "@/lib/reverse-phone-types";
 import type { XhsControlledView } from "@/lib/xiaohongshu-perspective";
+import { loadXhsCoreBucket } from "@/lib/xiaohongshu-v2-storage";
 
 export type ReverseScreen = {
   app: "desktop" | ReverseApp;
@@ -204,8 +206,13 @@ export function useReversePhone(scope: ReverseScope, host: RefObject<HTMLDivElem
     if (task.kind === "app") { setScreen({ app: "desktop" }); await settle(signal); }
     if (task.kind === "desktop") {
       setScreen({ app: "desktop" }); await settle(signal);
-      // 批次 4 暂未解除 reverse-phone-engine.ts 小红书禁令与 AI 执行器，先排除 xiaohongshu 排程（批次 5 正式接通）
-      const apps = allowedReverseApps(character.id, scope).filter(app => app !== "xiaohongshu");
+      const bindingCheck = checkReverseCharacterBinding(character.id, scope);
+      const boundXhsRegistered = Boolean(bindingCheck.ok && bindingCheck.boundUserId && loadXhsCoreBucket(bindingCheck.boundUserId).registered);
+      const apps = allowedReverseApps(character.id, scope).filter(app => {
+        if (app !== "xiaohongshu") return true;
+        if (p.modes.xiaohongshu === "locked") return true;
+        return bindingCheck.ok && boundXhsRegistered;
+      });
       await event("view", `我看到了${scope.userName}的手机桌面。`, `${task.id}:view`);
       const result = await section(character, task, "desktop", { 用户: scope.userName, 应用: apps.map(id => ({ id, name: REVERSE_APPS[id] })) }, signal);
       await showSpeech(result.reaction, signal, `${task.id}:speech`);
@@ -523,9 +530,165 @@ export function useReversePhone(scope: ReverseScope, host: RefObject<HTMLDivElem
       }
       setScreen({ app: "mail" }); await settle(signal);
     } else if (task.app === "xiaohongshu") {
-      // 批次 4 占位兜底：避免历史/手动任务误入 reading 分支；批次 5 将在此接通完整小红书 AI 决策与执行闭环
-      await taskState(task.id, "skipped");
-      return;
+      await tap("app:xiaohongshu", signal);
+      let xhsViewSeq = 1;
+      const pushXhsView = (patch: Omit<XhsControlledView, "seq">) => {
+        xhsViewSeq += 1;
+        setScreen({
+          app: "xiaohongshu",
+          xhsView: { ...patch, seq: xhsViewSeq },
+        });
+      };
+      pushXhsView({
+        tab: "home",
+        homeFeedTab: "discover",
+        noteId: null,
+        dmThreadId: null,
+        fanGroupId: null,
+        viewingAccountId: null,
+        socialGraphTab: null,
+      });
+      await settle(signal);
+
+      const inspectedScope = latest.current?.scope ?? scope;
+      const xhsSummary = loadReverseUserXhsSummaryForScope(character.id, inspectedScope, { background: isBackground });
+      if (!xhsSummary.registered) {
+        await event("view", `我点开了${inspectedScope.userName}的小红书，但TA还没有开通小红书账号。`, `${task.id}:view`);
+        const emptyResult = await section(character, task, "xiaohongshu", {
+          被查用户: inspectedScope.userName,
+          状态: "用户尚未开通小红书账号",
+        }, signal);
+        await showSpeech(emptyResult.reaction, signal, `${task.id}:speech`);
+      } else {
+        const activeAcc = xhsSummary.accounts.find(a => a.isActive) ?? xhsSummary.accounts[0];
+        await event(
+          "view",
+          `我打开了${inspectedScope.userName}的小红书（账号「${activeAcc?.nickname || inspectedScope.userName}」，共 ${xhsSummary.accounts.length} 个号），看到个人笔记 ${xhsSummary.ownNotes.length} 篇、动态笔记 ${xhsSummary.feedNotes.length} 篇、近期私信 ${xhsSummary.dmThreads.length} 条、粉丝群 ${xhsSummary.fanGroups.length} 个、关注 ${xhsSummary.following.length} 人、黑名单 ${xhsSummary.blocked.length} 人。`,
+          `${task.id}:view`,
+        );
+
+        const data = {
+          被查用户: inspectedScope.userName,
+          权限: {
+            修改资料: p.xiaohongshu.editProfile,
+            发布笔记: p.xiaohongshu.publishNote,
+            发表评论: p.xiaohongshu.comment,
+            关注取关: p.xiaohongshu.follow,
+            回复私聊群聊: p.xiaohongshu.message,
+            高危操作_删评删私信拉黑退群解散群: p.xiaohongshu.dangerous,
+            薯币钱包: "只读禁止充值提现打赏",
+          },
+          主小号资料: xhsSummary.accounts,
+          用户近期发布的笔记: xhsSummary.ownNotes,
+          近期信息流与互动笔记: xhsSummary.feedNotes,
+          近期私信会话: xhsSummary.dmThreads,
+          已加入或自建粉丝群: xhsSummary.fanGroups,
+          关注列表: xhsSummary.following,
+          黑名单列表: xhsSummary.blocked,
+          单次最多写操作数: MAX_REVERSE_XHS_WRITE_ACTIONS,
+        };
+
+        const result = await section(character, task, "xiaohongshu", data, signal);
+        await showSpeech(result.reaction, signal, `${task.id}:speech`);
+
+        // 1) 按 steps 联动嵌入式小红书页面逐项翻看（带定时截帧回放）
+        for (const [index, step] of (result.steps ?? []).slice(0, 8).entries()) {
+          throwIfAborted(signal);
+          const target = step.target.trim();
+          let matchedView: Omit<XhsControlledView, "seq"> | null = null;
+          if (target === "profile") {
+            matchedView = { tab: "profile", profileTab: "notes", noteId: null, dmThreadId: null, fanGroupId: null, viewingAccountId: null, socialGraphTab: null };
+          } else if (target === "messages") {
+            matchedView = { tab: "messages", noteId: null, dmThreadId: null, fanGroupId: null, viewingAccountId: null, socialGraphTab: null };
+          } else if (target === "social:following") {
+            matchedView = { tab: "profile", noteId: null, dmThreadId: null, fanGroupId: null, viewingAccountId: null, socialGraphTab: "following" };
+          } else if (target === "social:blocked") {
+            matchedView = { tab: "profile", noteId: null, dmThreadId: null, fanGroupId: null, viewingAccountId: null, socialGraphTab: "blocked" };
+          } else if (target.startsWith("note:")) {
+            const noteId = target.slice(5);
+            if (xhsSummary.whitelist.noteIds.has(noteId)) {
+              matchedView = { tab: "home", noteId, dmThreadId: null, fanGroupId: null, viewingAccountId: null, socialGraphTab: null };
+            }
+          } else if (target.startsWith("dm:")) {
+            const threadId = target.slice(3);
+            if (xhsSummary.whitelist.dmThreadIds.has(threadId)) {
+              matchedView = { tab: "messages", noteId: null, dmThreadId: threadId, fanGroupId: null, viewingAccountId: null, socialGraphTab: null };
+            }
+          } else if (target.startsWith("group:")) {
+            const groupId = target.slice(6);
+            if (xhsSummary.whitelist.fanGroupIds.has(groupId)) {
+              matchedView = { tab: "messages", noteId: null, dmThreadId: null, fanGroupId: groupId, viewingAccountId: null, socialGraphTab: null };
+            }
+          } else if (target.startsWith("account:")) {
+            const accId = target.slice(8);
+            if (xhsSummary.whitelist.accountIds.has(accId)) {
+              matchedView = { tab: "profile", noteId: null, dmThreadId: null, fanGroupId: null, viewingAccountId: accId, socialGraphTab: null };
+            }
+          }
+          if (!matchedView) continue;
+          pushXhsView(matchedView);
+          await delay(1200, signal);
+          await showSpeech(step.speech, signal, `${task.id}:step:${index}`);
+        }
+
+        // 2) 依次幂等执行最多 4 个小红书真实写操作并实时联动刷新画面
+        const actions = (result.xhsActions ?? []).slice(0, MAX_REVERSE_XHS_WRITE_ACTIONS);
+        for (const [actIdx, action] of actions.entries()) {
+          throwIfAborted(signal);
+          const preView = resolveControlledViewForXhsAction(action, xhsSummary);
+          pushXhsView(preView);
+          await delay(900, signal);
+          const opId = `${latest.current!.id}:${task.id}:xhs_act:${actIdx}`;
+          const execRes = await executeReverseXhsAction({
+            character,
+            scope: inspectedScope,
+            summary: xhsSummary,
+            action,
+            operationId: opId,
+            background: isBackground,
+          });
+          if (execRes.ok) {
+            if (execRes.controlledViewPatch) {
+              pushXhsView(execRes.controlledViewPatch);
+            } else {
+              pushXhsView(preView);
+            }
+            await delay(850, signal);
+            await event("action", execRes.summaryText, opId);
+            setToast(execRes.summaryText.replace(/^\[小红书代操作\]\s*/, "").slice(0, 60));
+            if (action.speech) {
+              await showSpeech(action.speech, signal, `${task.id}:xhs_act_speech:${actIdx}`);
+            }
+          } else if (execRes.denied) {
+            await event(
+              "control",
+              `我想在${inspectedScope.userName}的小红书执行操作，但${execRes.error || "对应权限已关闭"}。`,
+              `${opId}:denied`,
+            );
+          } else if (execRes.error) {
+            await event(
+              "control",
+              `我想在${inspectedScope.userName}的小红书执行操作，但未能生效：${execRes.error}`,
+              `${opId}:fail`,
+            );
+          }
+        }
+
+        if (result.farewell) {
+          pushXhsView({
+            tab: "profile",
+            profileTab: "notes",
+            noteId: null,
+            dmThreadId: null,
+            fanGroupId: null,
+            viewingAccountId: null,
+            socialGraphTab: null,
+          });
+          await delay(600, signal);
+          await showSpeech(result.farewell, signal, `${task.id}:xhs_farewell`);
+        }
+      }
+      setScreen({ app: "xiaohongshu" }); await settle(signal);
     } else if (task.app) {
       const app = task.app; await tap(`app:${app}`, signal);
       const sectionName = app === "shopping" ? (p.shopping.cart ? "cart" : p.shopping.orders ? "orders" : "favorites") : app === "browser" ? (p.browser.history ? "history" : "bookmarks") : "shelf";

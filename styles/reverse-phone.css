@@ -210,6 +210,51 @@
   margin-left: 8px;
   vertical-align: middle;
 }
+.rp-xhs-proxy-card {
+  margin: 8px 0;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: #fff1f2;
+  border: 1px solid #fecdd3;
+  color: #9f1239;
+  font-size: 12px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+.rp-xhs-proxy-card p {
+  margin: 6px 0 0;
+  color: #881337;
+  white-space: pre-wrap;
+}
+.rp-xhs-proxy-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: #ffe4e6;
+  border: 1px solid #fda4af;
+  color: #be123c;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1.4;
+}
+[data-theme="dark"] .rp-xhs-proxy-card,
+.dark .rp-xhs-proxy-card {
+  background: rgba(190, 18, 60, 0.16);
+  border-color: rgba(251, 113, 133, 0.35);
+  color: #fecdd3;
+}
+[data-theme="dark"] .rp-xhs-proxy-card p,
+.dark .rp-xhs-proxy-card p {
+  color: #ffe4e6;
+}
+[data-theme="dark"] .rp-xhs-proxy-badge,
+.dark .rp-xhs-proxy-badge {
+  background: rgba(225, 29, 72, 0.24);
+  border-color: rgba(251, 113, 133, 0.4);
+  color: #fda4af;
+}
 
 /* 查岗记录卡片底部操作区样式优化 */
 .rp-history-actions {
