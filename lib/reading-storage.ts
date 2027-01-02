@@ -4,6 +4,7 @@ import Dexie from "dexie";
 import type { Book, BookChapter, ReadingProgress, ReadingAnnotation } from "./reading-types";
 import { kvGet, kvSet, registerKvMigration } from "./kv-db";
 import { DEFAULT_READING_BILINGUAL_PROMPT } from "./bilingual-prompt-defaults";
+import { estimateValueBytes } from "./data-management/serializers";
 
 // ── Database ──
 
@@ -407,4 +408,139 @@ export async function cleanupLegacyReadingRawFiles(): Promise<{ cleanedCount: nu
     } catch {
         return { cleanedCount: 0, freedBytes: 0 };
     }
+}
+
+export type ReadingStorageBreakdown = {
+    annotationCount: number;
+    annotationBytes: number;
+    bookCount: number;
+    chapterCount: number;
+    pdfRawCount: number;
+    libraryBytes: number;
+    deletableRawCount: number;
+    deletableRawBytes: number;
+};
+
+/** 精细统计阅读存储占用：区分「AI 伴读批注与可删缓存」与「已导入书籍正文及 PDF 原文」。 */
+export async function getReadingStorageBreakdown(): Promise<ReadingStorageBreakdown> {
+    if (typeof window === "undefined" || typeof indexedDB === "undefined") {
+        return {
+            annotationCount: 0,
+            annotationBytes: 0,
+            bookCount: 0,
+            chapterCount: 0,
+            pdfRawCount: 0,
+            libraryBytes: 0,
+            deletableRawCount: 0,
+            deletableRawBytes: 0,
+        };
+    }
+
+    const [books, rawSummaries] = await Promise.all([
+        db.books.toArray().catch(() => [] as Book[]),
+        listRawFileSummaries().catch(() => [] as Array<{ bookId: string; bytes: number }>),
+    ]);
+
+    const pdfBookIds = new Set(books.filter((book) => book.format === "pdf").map((book) => book.id));
+    let libraryBytes = 0;
+    for (const book of books) libraryBytes += estimateValueBytes(book);
+
+    let chapterCount = 0;
+    await db.chapters.each((chapter) => {
+        chapterCount += 1;
+        libraryBytes += estimateValueBytes(chapter);
+    }).catch(() => undefined);
+
+    await db.progress.each((progress) => {
+        libraryBytes += estimateValueBytes(progress);
+    }).catch(() => undefined);
+
+    let annotationCount = 0;
+    let annotationBytes = 0;
+    await db.annotations.each((annot) => {
+        annotationCount += 1;
+        annotationBytes += estimateValueBytes(annot);
+    }).catch(() => undefined);
+
+    let pdfRawCount = 0;
+    let deletableRawCount = 0;
+    let deletableRawBytes = 0;
+    const rawIdsInMainStore = new Set<string>();
+    for (const item of rawSummaries) {
+        if (item.bytes > 0) rawIdsInMainStore.add(item.bookId);
+        if (pdfBookIds.has(item.bookId)) {
+            pdfRawCount += 1;
+            libraryBytes += item.bytes;
+        } else {
+            deletableRawCount += 1;
+            deletableRawBytes += item.bytes;
+        }
+    }
+
+    // 统计遗留 reading-db.rawFiles 中无对应 PDF 书或重复的冗余副本
+    await db.rawFiles.each((row) => {
+        const size = row.data instanceof Blob ? row.data.size : 0;
+        if (pdfBookIds.has(row.bookId) && !rawIdsInMainStore.has(row.bookId)) {
+            pdfRawCount += 1;
+            libraryBytes += size;
+        } else {
+            deletableRawCount += 1;
+            deletableRawBytes += size;
+        }
+    }).catch(() => undefined);
+
+    return {
+        annotationCount,
+        annotationBytes,
+        bookCount: books.length,
+        chapterCount,
+        pdfRawCount,
+        libraryBytes,
+        deletableRawCount,
+        deletableRawBytes,
+    };
+}
+
+/** 按时间清理阅读 AI 伴读批注（严格保留书籍、正文、进度、PDF 原文与外观设置）。 */
+export async function clearReadingAnnotationsBefore(cutoffMs: number): Promise<{ cleared: number; freedBytes: number }> {
+    const all = await db.annotations.toArray().catch(() => [] as ReadingAnnotation[]);
+    const toDeleteIds: string[] = [];
+    let freedBytes = 0;
+    for (const annot of all) {
+        const ts = annot.createdAt ? Date.parse(annot.createdAt) : Number.NaN;
+        const shouldDelete = !Number.isFinite(cutoffMs) || !Number.isFinite(ts) || ts < cutoffMs;
+        if (shouldDelete) {
+            toDeleteIds.push(annot.id);
+            freedBytes += estimateValueBytes(annot);
+        }
+    }
+    if (toDeleteIds.length > 0) {
+        await db.annotations.bulkDelete(toDeleteIds).catch(() => undefined);
+        _annotationsCache.clear();
+    }
+    return { cleared: toDeleteIds.length, freedBytes };
+}
+
+/** 清空全部本地导入书籍（书籍、章节正文、进度、批注与全部 PDF/原始文件；保留阅读外观/字体与伴读配置）。 */
+export async function clearAllReadingBooks(): Promise<{ cleared: number; freedBytes: number }> {
+    const breakdown = await getReadingStorageBreakdown();
+    const rawSummaries = await listRawFileSummaries().catch(() => []);
+    await Promise.all([
+        db.books.clear().catch(() => undefined),
+        db.chapters.clear().catch(() => undefined),
+        db.progress.clear().catch(() => undefined),
+        db.annotations.clear().catch(() => undefined),
+        db.rawFiles.clear().catch(() => undefined),
+    ]);
+    for (const item of rawSummaries) {
+        await deleteRawFile(item.bookId).catch(() => undefined);
+    }
+    _booksCache = [];
+    _chaptersCache.clear();
+    _progressCache.clear();
+    _annotationsCache.clear();
+    return {
+        cleared: breakdown.bookCount,
+        freedBytes: breakdown.libraryBytes + breakdown.annotationBytes + breakdown.deletableRawBytes,
+    };
 }

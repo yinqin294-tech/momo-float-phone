@@ -1,6 +1,7 @@
 import Dexie from "dexie";
 import { CHECKPHONE_APP_SPECS, type CheckPhoneAppId, type CheckPhoneManifest, type CheckPhoneSnapshot } from "./checkphone-config";
-import { kvGet, kvRemove, kvSet, registerDynamicPrefix } from "./kv-db";
+import { kvEstimatePrefixDiskBytes, kvGet, kvKeysWithPrefix, kvRemove, kvSet, registerDynamicPrefix } from "./kv-db";
+import { estimateValueBytes } from "./data-management/serializers";
 import { formatPromptTimestamp } from "./prompt-time";
 
 type CheckPhoneManifestRow = CheckPhoneManifest;
@@ -275,17 +276,19 @@ export async function clearPhoneSnapshot(characterId: string, appId: CheckPhoneA
 
 export async function getCheckPhoneSnapshotStats(): Promise<{ count: number; bytes: number }> {
   await hydrateCheckPhoneStorage();
-  const [manifests, snapshots] = await Promise.all([
+  const [manifests, snapshots, unreadDiskMap] = await Promise.all([
     db.manifests.toArray().catch(() => [] as CheckPhoneManifest[]),
     db.snapshots.toArray().catch(() => [] as CheckPhoneSnapshot[]),
+    kvEstimatePrefixDiskBytes(CHECKPHONE_UNREAD_PREFIX).catch(() => new Map<string, number>()),
   ]);
   let bytes = 0;
-  for (const row of manifests) bytes += JSON.stringify(row).length * 2;
-  for (const row of snapshots) bytes += JSON.stringify(row).length * 2;
-  return { count: manifests.length + snapshots.length, bytes };
+  for (const row of manifests) bytes += estimateValueBytes(row);
+  for (const row of snapshots) bytes += estimateValueBytes(row);
+  for (const entryBytes of unreadDiskMap.values()) bytes += entryBytes;
+  return { count: manifests.length + snapshots.length + unreadDiskMap.size, bytes };
 }
 
-/** 清理全部查手机快照与桌面缓存（保留已写入的查手机短期记忆事件）。 */
+/** 清理全部查手机快照、桌面缓存与未读红点缓存（严格保留 ai_phone_checkphone_events_* 与短期记忆）。 */
 export async function clearAllCheckPhoneSnapshots(): Promise<{ cleared: number; freedBytes: number }> {
   const stats = await getCheckPhoneSnapshotStats();
   manifestCache.clear();
@@ -294,6 +297,9 @@ export async function clearAllCheckPhoneSnapshots(): Promise<{ cleared: number; 
     db.manifests.clear().catch(() => undefined),
     db.snapshots.clear().catch(() => undefined),
   ]);
+  for (const key of kvKeysWithPrefix(CHECKPHONE_UNREAD_PREFIX)) {
+    kvRemove(key);
+  }
   return { cleared: stats.count, freedBytes: stats.bytes };
 }
 

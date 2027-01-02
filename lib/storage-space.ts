@@ -12,7 +12,15 @@ import {
 import { loadChatOfflineTurns, saveChatOfflineTurns } from "./chat-offline-storage";
 import { estimateValueBytes } from "./data-management/serializers";
 import { collectRoomImageRefs, listDwellingLayouts, saveDwellingLayout } from "./dwelling-storage";
-import { kvGet, kvKeysWithPrefix, kvRemove, kvSet } from "./kv-db";
+import {
+  isKvHydrated,
+  kvEstimateDiskBytesByKeys,
+  kvEstimatePrefixDiskBytes,
+  kvGet,
+  kvKeysWithPrefix,
+  kvRemove,
+  kvSet,
+} from "./kv-db";
 import { flushAccountStorage, listAllAccountIds, loadAccountHot, saveAccountHot } from "./account-storage";
 import { loadOwnerCalendarPlans, removeEmptyCalendarWeekPlan, replaceCalendarWeekItems } from "./calendar-storage";
 import { loadCharacters } from "./character-storage";
@@ -20,6 +28,12 @@ import { FIN_SMS_DEDUP_PREFIX, flushFinanceStorage } from "./finance-storage";
 import { loadIntelStore, saveIntelStore } from "./intel-storage";
 import { listAllLifeStateCharacterIds, loadCharacterLifeState, saveCharacterLifeState } from "./life-engine-storage";
 import { isPermanentCalendarItem } from "./life-memory-bridge";
+import { clearHistoricalMailRecords, getCleanableMailStorageStats } from "./mail-storage";
+import {
+  clearAllNovelLibrary,
+  clearNovelDiscoveryPitchesCache,
+  getNovelLibraryStorageStats,
+} from "./novel-storage";
 import {
   SHOP_ACCOUNT_PREFIX,
   SHOP_CACHE_KEY,
@@ -42,6 +56,7 @@ import {
   isChatXiaohongshuShareImage,
   listThemeAssetSummaries,
   scanAllStorageStrings,
+  scanOrphanThemeAssets,
   scannableSlice,
 } from "./media-maintenance";
 import {
@@ -54,13 +69,42 @@ import {
 import { momentsDb } from "./moments-db";
 import { deleteMomentPost, hydrateMomentsStorage, loadMomentPosts, updateMomentPost } from "./moments-storage";
 import { deleteTrack, getAudioBlob, loadAllTracks } from "./music-storage";
-import { deleteRawFile, hydrateReadingStorage, listRawFileSummaries, loadBooks } from "./reading-storage";
+import {
+  cleanupLegacyReadingRawFiles,
+  clearAllReadingBooks,
+  clearReadingAnnotationsBefore,
+  deleteRawFile,
+  getReadingStorageBreakdown,
+  hydrateReadingStorage,
+  listRawFileSummaries,
+  loadBooks,
+} from "./reading-storage";
 import { loadXiaohongshuState, saveXiaohongshuState } from "./xiaohongshu-storage";
+import type {
+  XhsCharacterPrivateBucket,
+  XhsContentBucket,
+  XhsCoreBucket,
+  XhsLiveBucket,
+  XhsLiveRoomRecord,
+  XhsNoteV2,
+  XhsSocialBucket,
+  XhsUserPrivateBucket,
+} from "./xiaohongshu-v2-types";
+import {
+  XHS_V2_CHAR_PREFIX,
+  XHS_V2_WORLD_PREFIX,
+  emitXhsV2ScopedUpdate,
+  loadXhsWorldRegistry,
+} from "./xiaohongshu-v2-world";
 import { deleteDiaryEntry, loadDiaryEntries } from "./diary-entry-storage";
 import { clearStoryMessagesBefore, getStoryMessagesStats } from "./story-storage";
 import {
+  REVERSE_PREFIX,
+  cleanupOrphanReverseMedia,
+  clearReverseSessionReplayFrames,
   deleteReverseSession,
-  estimateReverseSessionBytes,
+  estimateReverseSessionDiskBytes,
+  estimateReverseStorageDiskBreakdown,
   listAllReverseSessionIds,
   loadReverseSession,
 } from "./reverse-phone-storage";
@@ -103,7 +147,9 @@ export type StorageCategoryId =
   | "local_music"
   | "dwelling_images"
   | "theme_assets"
+  | "reverse_phone_replays"
   | "reading_raw_files"
+  | "reading_library"
   | "orphan_media"
   | "chat_records"
   | "story_records"
@@ -111,6 +157,8 @@ export type StorageCategoryId =
   | "checkphone_snapshots"
   | "moments_records"
   | "xiaohongshu_records"
+  | "xiaohongshu_legacy_backup"
+  | "mail_records"
   | "diary_records"
   | "vn_records"
   | "facing_records"
@@ -126,6 +174,14 @@ export type StorageCategoryId =
 
 export type StorageCategoryGroup = "media" | "app_records";
 
+export type StorageSubCategoryStat = {
+  id: string;
+  label: string;
+  description?: string;
+  bytes: number;
+  count: number;
+};
+
 export type StorageCategoryStat = {
   id: StorageCategoryId;
   group: StorageCategoryGroup;
@@ -135,6 +191,18 @@ export type StorageCategoryStat = {
   count: number;
   /** 支持「保留最近 N 天」粒度（按内容创建/最近使用时间） */
   supportsKeepDays: boolean;
+  /** 可选补充说明（如主题总素材体积供参考） */
+  note?: string;
+  /** 高危操作警示（弹窗内以醒目样式展示，防误删） */
+  dangerWarning?: string;
+  /** 可选分项明细（弹窗内支持用户独立勾选要清理的子项） */
+  subStats?: StorageSubCategoryStat[];
+};
+
+export type StorageClearOptions = {
+  keepDays?: number;
+  /** 当类别带有 subStats（如阅读书库与同人文）时，指定勾选要清理的子项 ID */
+  subKeys?: string[];
 };
 
 export type StorageClearResult = {
@@ -173,8 +241,8 @@ const CATEGORY_META: Record<StorageCategoryId, { group: StorageCategoryGroup; la
   },
   xiaohongshu_images: {
     group: "media",
-    label: "小红书图片",
-    description: "小红书笔记里的真实图片。清理后笔记文字保留。",
+    label: "小红书 V2 图片与直播画面",
+    description: "全部世界共享池笔记的单图/多图与已结束直播间画面。清理后保留笔记文字、直播回顾、账号头像、主页封面与自定义礼物图。",
     supportsKeepDays: true,
   },
   local_music: {
@@ -191,14 +259,26 @@ const CATEGORY_META: Record<StorageCategoryId, { group: StorageCategoryGroup; la
   },
   theme_assets: {
     group: "media",
-    label: "主题素材",
-    description: "壁纸、字体、图标等素材总占用。清理只删除确定无引用的旧素材，正在使用的不受影响。",
+    label: "桌面与主题 · 闲置美化素材",
+    description: "仅展示并清理确定脱离当前界面、全部已保存主题预设及业务引用的孤儿壁纸/图标/旧字体/图片，绝不影响正在使用的美化方案。",
     supportsKeepDays: false,
   },
-  reading_raw_files: {
+  reverse_phone_replays: {
     group: "media",
-    label: "阅读原始文件",
-    description: "TXT/EPUB 导入后的原始文件（章节已单独入库，删除不影响阅读）。PDF 需要原文才能阅读，会自动保留。",
+    label: "反查手机 · 仅清理回放画面帧",
+    description: "仅清理反查手机回放画面帧与冻结图片（体积大头），完整保留全部查岗文字过程、任务明细、短期记忆、权限设置与浏览器记录。",
+    supportsKeepDays: true,
+  },
+  reading_raw_files: {
+    group: "app_records",
+    label: "阅读 · AI 伴读批注与导入缓存",
+    description: "清理 AI 伴读批注（支持按天数保留）、非 PDF/孤儿原始文件、导入诊断缓存与同人文刷书单缓存。绝对保护全部已导入书籍、章节正文、进度、PDF 原文、同人文作品与阅读外观/字体。",
+    supportsKeepDays: true,
+  },
+  reading_library: {
+    group: "app_records",
+    label: "阅读 · 已导入书籍与同人文库",
+    description: "本地书架已导入的 TXT/EPUB/PDF 书籍正文及 PDF 原文，与同人文小说库（AiPhoneNovelDB）。点击清理后可分开勾选，防误删珍藏书目。",
     supportsKeepDays: false,
   },
   orphan_media: {
@@ -221,14 +301,14 @@ const CATEGORY_META: Record<StorageCategoryId, { group: StorageCategoryGroup; la
   },
   reverse_phone_records: {
     group: "app_records",
-    label: "反查手机（查岗）记录",
-    description: "角色查岗（含聊天/钱包/金融/购物）的历史记录与回放画面帧（体积较大）。清理前会确保内容已写入角色短期记忆。",
+    label: "反查手机 · 彻底清理查岗历史",
+    description: "角色查岗（含聊天/邮箱/小红书/钱包/金融/购物/收藏/浏览器/阅读）的历史记录、文字过程、回放画面帧与过期回执。清理前会确保写入角色短期记忆，严格保留权限设置与浏览器记录。",
     supportsKeepDays: true,
   },
   checkphone_snapshots: {
     group: "app_records",
-    label: "查手机快照",
-    description: "偷看角色手机生成的桌面与各 APP 快照。清理前会自动保留查手机短期记忆，下次查看会重新生成。",
+    label: "查手机快照与缓存",
+    description: "偷看角色手机生成的桌面清单、各 APP 快照与红点未读缓存。清理前已自动沉淀短期记忆并保留留痕事件，下次打开会自动重建。",
     supportsKeepDays: false,
   },
   moments_records: {
@@ -239,8 +319,20 @@ const CATEGORY_META: Record<StorageCategoryId, { group: StorageCategoryGroup; la
   },
   xiaohongshu_records: {
     group: "app_records",
-    label: "小红书笔记记录",
-    description: "历史小红书笔记和评论。清理前会自动沉淀进独立短期记忆，保留账号配置。",
+    label: "小红书 V2 内容与互动记录",
+    description: "全部世界共享池的笔记/评论/热搜、私聊、粉丝群消息、已结束直播间及全用户/角色私有桶的通知、搜索历史与浏览足迹。清理前沉淀短期记忆，严格保留账号档案、马甲掉马状态、关注、黑名单、世界观与经济账本核心资产。",
+    supportsKeepDays: true,
+  },
+  xiaohongshu_legacy_backup: {
+    group: "app_records",
+    label: "小红书历史迁移残留（旧版 V1 & 老单用户桶）",
+    description: "仅清理迁移后留存的历史回滚副本，不影响当前小红书 V2 任何数据（仅在确认世界共享池迁移完成且非空时开放清理）。",
+    supportsKeepDays: false,
+  },
+  mail_records: {
+    group: "app_records",
+    label: "邮箱记录（历史已读非星标邮件）",
+    description: "已读且非星标的历史邮件线索与过期去重缓存。清理前会自动沉淀短期记忆，完整保留邮箱账号配置、星标邮件、未读邮件与草稿。",
     supportsKeepDays: true,
   },
   diary_records: {
@@ -337,8 +429,305 @@ function listShopAccountStorageIds(): string[] {
   return ids;
 }
 
-function makeStat(id: StorageCategoryId, bytes: number, count: number): StorageCategoryStat {
-  return { id, ...CATEGORY_META[id], bytes, count };
+function makeStat(
+  id: StorageCategoryId,
+  bytes: number,
+  count: number,
+  extra?: Partial<Pick<StorageCategoryStat, "description" | "note" | "dangerWarning" | "subStats">>,
+): StorageCategoryStat {
+  return { id, ...CATEGORY_META[id], ...extra, bytes, count };
+}
+
+function formatCompactSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  const units = ["B", "KB", "MB", "GB"];
+  let value = bytes;
+  let idx = 0;
+  while (value >= 1024 && idx < units.length - 1) {
+    value /= 1024;
+    idx += 1;
+  }
+  return `${value >= 10 || idx === 0 ? value.toFixed(0) : value.toFixed(1)} ${units[idx]}`;
+}
+
+const READING_DIAG_KV_KEYS = ["reading-import-diagnostic-v1", "reading_import_diag_v1"] as const;
+const XHS_LEGACY_V1_KEY = "ai_phone_xiaohongshu_state_v1";
+const XHS_LEGACY_OWNER_BUCKETS = new Set(["accounts", "content", "social", "live"]);
+
+function collectXhsNoteAssetIds(note: Pick<XhsNoteV2, "imageAssetId" | "imageAssetIds">): string[] {
+  const ids = new Set<string>();
+  if (typeof note.imageAssetId === "string" && note.imageAssetId.trim()) {
+    ids.add(note.imageAssetId.trim());
+  }
+  if (Array.isArray(note.imageAssetIds)) {
+    for (const item of note.imageAssetIds) {
+      if (typeof item === "string" && item.trim()) ids.add(item.trim());
+    }
+  }
+  return Array.from(ids);
+}
+
+function parseJsonSafe<T>(raw: string | null): T | null {
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return null;
+  }
+}
+
+/** 扫描确认已完成世界共享池迁移且世界池非空的历史只读回滚副本键（绝不含当前 V2 世界池、core/private/economy）。 */
+function collectCleanableXhsLegacyKeys(): string[] {
+  if (typeof window === "undefined" || !isKvHydrated()) return [];
+  const allXhsKeys = kvKeysWithPrefix("xhs:v2:");
+  if (allXhsKeys.length === 0) return [];
+
+  // 1. 验证至少存在一个非空的世界共享池（accounts 或 content 非空）
+  let hasNonEmptyWorldPool = false;
+  for (const key of allXhsKeys) {
+    if (!key.startsWith(XHS_V2_WORLD_PREFIX)) continue;
+    if (key.endsWith(":accounts")) {
+      const bucket = parseJsonSafe<{ accounts?: Record<string, unknown> }>(kvGet(key));
+      if (bucket?.accounts && Object.keys(bucket.accounts).length > 0) {
+        hasNonEmptyWorldPool = true;
+        break;
+      }
+    } else if (key.endsWith(":content")) {
+      const bucket = parseJsonSafe<{ notes?: unknown[] }>(kvGet(key));
+      if (Array.isArray(bucket?.notes) && bucket.notes.length > 0) {
+        hasNonEmptyWorldPool = true;
+        break;
+      }
+    }
+  }
+  if (!hasNonEmptyWorldPool) return [];
+
+  const registry = loadXhsWorldRegistry();
+  const migratedSet = new Set(registry.migratedOwnerUserIds);
+  const eligible: string[] = [];
+
+  // 2. 旧单用户桶：仅当 ownerId 已登记在 migratedOwnerUserIds 中，且键为 accounts/content/social/live
+  let anyMigratedFromV1 = false;
+  for (const key of allXhsKeys) {
+    if (key.startsWith(XHS_V2_WORLD_PREFIX) || key.startsWith(XHS_V2_CHAR_PREFIX)) continue;
+    const rest = key.slice("xhs:v2:".length);
+    const sep = rest.indexOf(":");
+    if (sep <= 0) continue;
+    const ownerId = rest.slice(0, sep);
+    const bucket = rest.slice(sep + 1);
+    if (!ownerId || ownerId === "world" || ownerId === "char") continue;
+    if (bucket === "core") {
+      const core = parseJsonSafe<Partial<XhsCoreBucket>>(kvGet(key));
+      if (core?.migratedFromLegacyV1) anyMigratedFromV1 = true;
+      continue;
+    }
+    if (XHS_LEGACY_OWNER_BUCKETS.has(bucket) && migratedSet.has(ownerId)) {
+      eligible.push(key);
+    }
+  }
+
+  // 3. 旧版 V1 键：确认已迁移且世界池非空时才允许清理
+  if (kvGet(XHS_LEGACY_V1_KEY) && (anyMigratedFromV1 || migratedSet.size > 0)) {
+    eligible.push(XHS_LEGACY_V1_KEY);
+  }
+
+  return eligible;
+}
+
+/** 扫描小红书 V2 全生态（全部世界共享池 + 全用户/角色私有桶），按真实落盘字节折算可清理记录与媒体占用。 */
+async function scanXiaohongshuV2Space(
+  themeBytesById: Map<string, number>,
+  mediaBytesById: Map<string, number>,
+): Promise<{
+  recordBytes: number;
+  recordCount: number;
+  imageBytes: number;
+  imageCount: number;
+  legacyBytes: number;
+  legacyCount: number;
+}> {
+  const allWorldKeys = kvKeysWithPrefix(XHS_V2_WORLD_PREFIX);
+  const allV2Keys = kvKeysWithPrefix("xhs:v2:");
+  const privateKeys = allV2Keys.filter((key) => {
+    if (key.startsWith(XHS_V2_WORLD_PREFIX)) return false;
+    return key.endsWith(":private");
+  });
+
+  const legacyKeys = collectCleanableXhsLegacyKeys();
+  const keysToMeasure = Array.from(new Set([...allWorldKeys, ...privateKeys, ...legacyKeys]));
+  const diskBytesMap = keysToMeasure.length > 0
+    ? await kvEstimateDiskBytesByKeys(keysToMeasure).catch(() => new Map<string, number>())
+    : new Map<string, number>();
+
+  let legacyBytes = 0;
+  for (const key of legacyKeys) {
+    legacyBytes += diskBytesMap.get(key) ?? estimateValueBytes(kvGet(key) ?? "");
+  }
+
+  let recordBytes = 0;
+  let recordCount = 0;
+  let imageBytes = 0;
+  let imageCount = 0;
+  const seenThemeAssets = new Set<string>();
+  const seenMediaRefs = new Set<string>();
+
+  const hasWorldContentOrLive = allWorldKeys.some(
+    (k) => k.endsWith(":content") || k.endsWith(":social") || k.endsWith(":live"),
+  );
+
+  if (hasWorldContentOrLive) {
+    for (const key of allWorldKeys) {
+      const raw = kvGet(key);
+      if (!raw) continue;
+      const diskBytes = diskBytesMap.get(key) ?? estimateValueBytes(raw);
+      const rawEst = Math.max(1, estimateValueBytes(raw));
+      const ratio = Math.min(1, diskBytes / rawEst);
+
+      if (key.endsWith(":content")) {
+        const bucket = parseJsonSafe<Partial<XhsContentBucket>>(raw);
+        if (!bucket) continue;
+        const notes = Array.isArray(bucket.notes) ? bucket.notes : [];
+        const hotTrends = Array.isArray(bucket.hotTrends) ? bucket.hotTrends : [];
+        const notifications = Array.isArray(bucket.notifications) ? bucket.notifications : [];
+        const searchHistory = Array.isArray(bucket.searchHistory) ? bucket.searchHistory : [];
+        let cleanablePlain = 0;
+        for (const note of notes) {
+          recordCount += 1;
+          cleanablePlain += estimateValueBytes(note);
+          for (const assetId of collectXhsNoteAssetIds(note)) {
+            if (seenThemeAssets.has(assetId)) continue;
+            const b = themeBytesById.get(assetId) ?? 0;
+            if (b > 0) {
+              seenThemeAssets.add(assetId);
+              imageBytes += b;
+              imageCount += 1;
+            }
+          }
+        }
+        if (hotTrends.length > 0) {
+          recordCount += hotTrends.length;
+          cleanablePlain += estimateValueBytes(hotTrends);
+        }
+        if (notifications.length > 0) {
+          recordCount += notifications.length;
+          cleanablePlain += estimateValueBytes(notifications);
+        }
+        if (searchHistory.length > 0) {
+          recordCount += searchHistory.length;
+          cleanablePlain += estimateValueBytes(searchHistory);
+        }
+        recordBytes += Math.min(diskBytes, Math.round(cleanablePlain * ratio));
+      } else if (key.endsWith(":social")) {
+        const bucket = parseJsonSafe<Partial<XhsSocialBucket>>(raw);
+        if (!bucket) continue;
+        let cleanablePlain = 0;
+        const dmThreads = Array.isArray(bucket.dmThreads) ? bucket.dmThreads : [];
+        for (const thread of dmThreads) {
+          recordCount += Math.max(1, thread.messages?.length ?? 0);
+          cleanablePlain += estimateValueBytes(thread);
+        }
+        const fanGroups = Array.isArray(bucket.fanGroups) ? bucket.fanGroups : [];
+        for (const group of fanGroups) {
+          if (group.dissolved) {
+            recordCount += 1 + (group.messages?.length ?? 0);
+            cleanablePlain += estimateValueBytes(group);
+          } else if (Array.isArray(group.messages) && group.messages.length > 0) {
+            recordCount += group.messages.length;
+            cleanablePlain += estimateValueBytes(group.messages);
+          }
+        }
+        recordBytes += Math.min(diskBytes, Math.round(cleanablePlain * ratio));
+      } else if (key.endsWith(":live")) {
+        const bucket = parseJsonSafe<Partial<XhsLiveBucket>>(raw);
+        if (!bucket || !Array.isArray(bucket.rooms)) continue;
+        let cleanablePlain = 0;
+        for (const room of bucket.rooms) {
+          // 严格跳过正在进行的直播间
+          if (room.status !== "ended") continue;
+          recordCount += 1;
+          cleanablePlain += estimateValueBytes(room);
+          if (room.stageMediaRef && isMediaStoreRef(room.stageMediaRef) && !seenMediaRefs.has(room.stageMediaRef)) {
+            const b = mediaRefBytes(room.stageMediaRef, new Set(), mediaBytesById);
+            if (b > 0) {
+              seenMediaRefs.add(room.stageMediaRef);
+              imageBytes += b;
+              imageCount += 1;
+            }
+          }
+          if (Array.isArray(room.stageMediaHistory)) {
+            for (const item of room.stageMediaHistory) {
+              if (!item?.mediaRef || !isMediaStoreRef(item.mediaRef) || seenMediaRefs.has(item.mediaRef)) continue;
+              const b = mediaRefBytes(item.mediaRef, new Set(), mediaBytesById);
+              if (b > 0) {
+                seenMediaRefs.add(item.mediaRef);
+                imageBytes += b;
+                imageCount += 1;
+              }
+            }
+          }
+          if (room.stageImageAssetId && !seenThemeAssets.has(room.stageImageAssetId)) {
+            const b = themeBytesById.get(room.stageImageAssetId) ?? 0;
+            if (b > 0) {
+              seenThemeAssets.add(room.stageImageAssetId);
+              imageBytes += b;
+              imageCount += 1;
+            }
+          }
+        }
+        recordBytes += Math.min(diskBytes, Math.round(cleanablePlain * ratio));
+      }
+    }
+
+    // 用户私有桶与角色私有桶：统计通知、搜索历史、角色浏览足迹
+    for (const key of privateKeys) {
+      const raw = kvGet(key);
+      if (!raw) continue;
+      const diskBytes = diskBytesMap.get(key) ?? estimateValueBytes(raw);
+      const rawEst = Math.max(1, estimateValueBytes(raw));
+      const ratio = Math.min(1, diskBytes / rawEst);
+      const bucket = parseJsonSafe<Partial<XhsUserPrivateBucket & XhsCharacterPrivateBucket>>(raw);
+      if (!bucket) continue;
+      let cleanablePlain = 0;
+      if (Array.isArray(bucket.notifications) && bucket.notifications.length > 0) {
+        recordCount += bucket.notifications.length;
+        cleanablePlain += estimateValueBytes(bucket.notifications);
+      }
+      if (Array.isArray(bucket.searchHistory) && bucket.searchHistory.length > 0) {
+        recordCount += bucket.searchHistory.length;
+        cleanablePlain += estimateValueBytes(bucket.searchHistory);
+      }
+      if (Array.isArray(bucket.viewedNoteIds) && bucket.viewedNoteIds.length > 0) {
+        recordCount += bucket.viewedNoteIds.length;
+        cleanablePlain += estimateValueBytes(bucket.viewedNoteIds);
+      }
+      recordBytes += Math.min(diskBytes, Math.round(cleanablePlain * ratio));
+    }
+  } else {
+    // 兼容尚未迁入 V2 世界池的极老存档
+    const xhsState = loadXiaohongshuState();
+    for (const note of xhsState.notes) {
+      recordBytes += estimateValueBytes(note);
+      recordCount += 1;
+      for (const assetId of collectXhsNoteAssetIds(note)) {
+        if (seenThemeAssets.has(assetId)) continue;
+        const b = themeBytesById.get(assetId) ?? 0;
+        if (b > 0) {
+          seenThemeAssets.add(assetId);
+          imageBytes += b;
+          imageCount += 1;
+        }
+      }
+    }
+  }
+
+  return {
+    recordBytes,
+    recordCount,
+    imageBytes,
+    imageCount,
+    legacyBytes,
+    legacyCount: legacyKeys.length,
+  };
 }
 
 // ── 聊天媒体归类 ──
@@ -413,10 +802,21 @@ async function collectOrphanMedia(): Promise<Array<{ id: string; bytes: number }
 export async function scanStorageSpace(onProgress?: (detail: string) => void): Promise<StorageCategoryStat[]> {
   const stats: StorageCategoryStat[] = [];
 
-  onProgress?.("统计主题素材…");
+  onProgress?.("扫描主题素材与闲置孤儿…");
   const themeSummaries = await listThemeAssetSummaries().catch(() => []);
   const themeBytesById = new Map(themeSummaries.map((item) => [item.id, item.bytes] as const));
-  stats.push(makeStat("theme_assets", themeSummaries.reduce((sum, item) => sum + item.bytes, 0), themeSummaries.length));
+  const orphanThemeScan = await scanOrphanThemeAssets({ minAgeMs: 0 }).catch(() => ({
+    totalCount: themeSummaries.length,
+    totalBytes: themeSummaries.reduce((sum, item) => sum + item.bytes, 0),
+    orphanCount: 0,
+    orphanBytes: 0,
+    orphans: [],
+  }));
+  stats.push(makeStat("theme_assets", orphanThemeScan.orphanBytes, orphanThemeScan.orphanCount, {
+    note: orphanThemeScan.totalBytes > 0
+      ? `主题素材库总占用 ${formatCompactSize(orphanThemeScan.totalBytes)}（共 ${orphanThemeScan.totalCount} 项，含壁纸/图标/字体/表情包/漫卷/社交配图），正在使用与已保存预设受完全保护`
+      : undefined,
+  }));
 
   onProgress?.("统计聊天媒体…");
   const mediaSummaries = await listMediaCacheSummaries().catch(() => []);
@@ -432,7 +832,7 @@ export async function scanStorageSpace(onProgress?: (detail: string) => void): P
   // 语音条的 dataURL 音频动辄数 MB，重度用户曾因此进数据管理页即 OOM 闪退）
   await chatDb.messages.each((message) => {
     chatRecordCount += 1;
-    const rawMediaLen = message.mediaUrl?.startsWith("data:") ? message.mediaUrl.length * 2 : 0;
+    const rawMediaLen = message.mediaUrl?.startsWith("data:") ? estimateValueBytes(message.mediaUrl) : 0;
     chatRecordBytes += Math.max(0, estimateValueBytes(message) - rawMediaLen);
     const kind = chatMediaClass(message);
     if (!kind) return;
@@ -441,10 +841,11 @@ export async function scanStorageSpace(onProgress?: (detail: string) => void): P
     chatTotals[kind].bytes += bytes;
     chatTotals[kind].count += 1;
   }).catch(() => undefined);
-  for (const key of kvKeysWithPrefix("ai_phone_chat_offline_turns:")) {
+  const offlineTurnsDiskMap = await kvEstimatePrefixDiskBytes("ai_phone_chat_offline_turns:").catch(() => new Map<string, number>());
+  for (const [key, diskBytes] of offlineTurnsDiskMap.entries()) {
+    chatRecordBytes += diskBytes;
     const raw = kvGet(key);
     if (!raw) continue;
-    chatRecordBytes += raw.length * 2;
     try {
       const parsed = JSON.parse(raw);
       if (Array.isArray(parsed)) chatRecordCount += parsed.length;
@@ -464,7 +865,7 @@ export async function scanStorageSpace(onProgress?: (detail: string) => void): P
   // 同聊天：游标逐条，避免整表二次进内存
   await momentsDb.posts.each((post) => {
     momentsRecordCount += 1;
-    const rawPhotoLen = post.photoUrl?.startsWith("data:") ? post.photoUrl.length * 2 : 0;
+    const rawPhotoLen = post.photoUrl?.startsWith("data:") ? estimateValueBytes(post.photoUrl) : 0;
     momentsRecordBytes += Math.max(0, estimateValueBytes(post) - rawPhotoLen);
     if (!post.photoUrl) return;
     const assetId = themeAssetIdFromUrl(post.photoUrl);
@@ -481,21 +882,14 @@ export async function scanStorageSpace(onProgress?: (detail: string) => void): P
   stats.push(makeStat("moments_images", momentsBytes, momentsCount));
   stats.push(makeStat("moments_records", momentsRecordBytes, momentsRecordCount));
 
-  onProgress?.("统计小红书数据…");
-  const xhsState = loadXiaohongshuState();
-  let xhsBytes = 0;
-  let xhsCount = 0;
-  let xhsRecordBytes = 0;
-  for (const note of xhsState.notes) {
-    xhsRecordBytes += estimateValueBytes(note);
-    if (!note.imageAssetId) continue;
-    const bytes = themeBytesById.get(note.imageAssetId) ?? 0;
-    if (bytes <= 0) continue;
-    xhsBytes += bytes;
-    xhsCount += 1;
-  }
-  stats.push(makeStat("xiaohongshu_images", xhsBytes, xhsCount));
-  stats.push(makeStat("xiaohongshu_records", xhsRecordBytes, xhsState.notes.length));
+  onProgress?.("统计小红书 V2 全生态与邮箱…");
+  const xhsSpace = await scanXiaohongshuV2Space(themeBytesById, mediaBytesById);
+  stats.push(makeStat("xiaohongshu_images", xhsSpace.imageBytes, xhsSpace.imageCount));
+  stats.push(makeStat("xiaohongshu_records", xhsSpace.recordBytes, xhsSpace.recordCount));
+  stats.push(makeStat("xiaohongshu_legacy_backup", xhsSpace.legacyBytes, xhsSpace.legacyCount));
+
+  const mailStats = await getCleanableMailStorageStats().catch(() => ({ threadCount: 0, messageCount: 0, bytes: 0 }));
+  stats.push(makeStat("mail_records", mailStats.bytes, Math.max(mailStats.messageCount, mailStats.threadCount)));
 
   onProgress?.("统计本地音乐…");
   const tracks = await loadAllTracks().catch(() => []);
@@ -524,22 +918,100 @@ export async function scanStorageSpace(onProgress?: (detail: string) => void): P
   }
   stats.push(makeStat("dwelling_images", dwellingBytes, dwellingCount));
 
-  onProgress?.("统计阅读原始文件…");
-  const deletableRawFiles = await listDeletableRawFiles();
+  onProgress?.("统计阅读书库、批注与同人文…");
+  const [readingBreakdown, novelStats, readingDiagDiskMap] = await Promise.all([
+    getReadingStorageBreakdown().catch(() => ({
+      annotationCount: 0,
+      annotationBytes: 0,
+      bookCount: 0,
+      chapterCount: 0,
+      pdfRawCount: 0,
+      libraryBytes: 0,
+      deletableRawCount: 0,
+      deletableRawBytes: 0,
+    })),
+    getNovelLibraryStorageStats().catch(() => ({
+      novelCount: 0,
+      chapterCount: 0,
+      commentCount: 0,
+      libraryBytes: 0,
+      discoveryPitchCount: 0,
+      discoveryPitchBytes: 0,
+    })),
+    kvEstimateDiskBytesByKeys([...READING_DIAG_KV_KEYS]).catch(() => new Map<string, number>()),
+  ]);
+  let readingDiagBytes = 0;
+  let readingDiagCount = 0;
+  for (const key of READING_DIAG_KV_KEYS) {
+    if (kvGet(key)) {
+      readingDiagCount += 1;
+      readingDiagBytes += readingDiagDiskMap.get(key) ?? estimateValueBytes(kvGet(key) ?? "");
+    }
+  }
   stats.push(makeStat(
     "reading_raw_files",
-    deletableRawFiles.reduce((sum, item) => sum + item.bytes, 0),
-    deletableRawFiles.length,
+    readingBreakdown.annotationBytes + readingBreakdown.deletableRawBytes + readingDiagBytes + novelStats.discoveryPitchBytes,
+    readingBreakdown.annotationCount + readingBreakdown.deletableRawCount + readingDiagCount + novelStats.discoveryPitchCount,
+  ));
+  stats.push(makeStat(
+    "reading_library",
+    readingBreakdown.libraryBytes + novelStats.libraryBytes,
+    readingBreakdown.bookCount + novelStats.novelCount,
+    {
+      dangerWarning: "高危操作：删除后已导入的本地书籍正文/PDF 原文或同人文作品无法恢复（仅保留阅读外观、自定义字体与标签池配置）。建议先在下方导出备份。",
+      subStats: [
+        {
+          id: "books",
+          label: "清空本地导入书籍",
+          description: `TXT / EPUB / PDF 书籍正文、进度与 PDF 原文（${readingBreakdown.bookCount} 本）`,
+          bytes: readingBreakdown.libraryBytes,
+          count: readingBreakdown.bookCount,
+        },
+        {
+          id: "novels",
+          label: "清空同人文与小说库",
+          description: `AiPhoneNovelDB 全部同人文作品、章节与评论（${novelStats.novelCount} 本）`,
+          bytes: novelStats.libraryBytes,
+          count: novelStats.novelCount,
+        },
+      ],
+    },
   ));
 
   onProgress?.("统计剧情与玩法数据…");
   const storyStats = await getStoryMessagesStats().catch(() => ({ count: 0, bytes: 0 }));
   stats.push(makeStat("story_records", storyStats.bytes, storyStats.count));
 
-  const reverseIds = listAllReverseSessionIds();
-  let reverseBytes = 0;
-  for (const id of reverseIds) reverseBytes += estimateReverseSessionBytes(id);
-  stats.push(makeStat("reverse_phone_records", reverseBytes, reverseIds.length));
+  const reverseBreakdown = await estimateReverseStorageDiskBreakdown().catch(() => ({
+    sessionCount: 0,
+    replaySessionCount: 0,
+    textBytes: 0,
+    replayHtmlBytes: 0,
+    referencedMediaCount: 0,
+    referencedMediaBytes: 0,
+    orphanMediaCount: 0,
+    orphanMediaBytes: 0,
+    replayTotalBytes: 0,
+    opReceiptCount: 0,
+    opReceiptBytes: 0,
+    settingsAndBrowserBytes: 0,
+    totalBytes: 0,
+  }));
+  stats.push(makeStat(
+    "reverse_phone_replays",
+    reverseBreakdown.replayTotalBytes,
+    reverseBreakdown.replaySessionCount > 0 ? reverseBreakdown.replaySessionCount : reverseBreakdown.orphanMediaCount,
+    {
+      note: reverseBreakdown.orphanMediaCount > 0
+        ? `含 ${reverseBreakdown.orphanMediaCount} 张孤儿回放图（约 ${formatCompactSize(reverseBreakdown.orphanMediaBytes)}）`
+        : undefined,
+    },
+  ));
+  stats.push(makeStat(
+    "reverse_phone_records",
+    reverseBreakdown.textBytes + reverseBreakdown.replayTotalBytes + reverseBreakdown.opReceiptBytes,
+    reverseBreakdown.sessionCount,
+  ));
 
   const checkPhoneStats = await getCheckPhoneSnapshotStats().catch(() => ({ count: 0, bytes: 0 }));
   stats.push(makeStat("checkphone_snapshots", checkPhoneStats.bytes, checkPhoneStats.count));
@@ -554,13 +1026,10 @@ export async function scanStorageSpace(onProgress?: (detail: string) => void): P
   const vnStats = await getVnMessagesStats().catch(() => ({ count: 0, bytes: 0 }));
   stats.push(makeStat("vn_records", vnStats.bytes, vnStats.count));
 
-  const facingKeys = kvKeysWithPrefix(FACING_MEETING_PREFIX);
+  const facingDiskMap = await kvEstimatePrefixDiskBytes(FACING_MEETING_PREFIX).catch(() => new Map<string, number>());
   let facingBytes = 0;
-  for (const key of facingKeys) {
-    const raw = kvGet(key);
-    if (raw) facingBytes += raw.length * 2;
-  }
-  stats.push(makeStat("facing_records", facingBytes, facingKeys.length));
+  for (const b of facingDiskMap.values()) facingBytes += b;
+  stats.push(makeStat("facing_records", facingBytes, facingDiskMap.size));
 
   const mapStats = await getMapStorageStats().catch(() => ({ count: 0, bytes: 0 }));
   stats.push(makeStat("map_records", mapStats.bytes, mapStats.count));
@@ -634,7 +1103,8 @@ export async function scanStorageSpace(onProgress?: (detail: string) => void): P
       + Object.keys(cache.serviceThreads).length;
     if (cacheItems > 0) {
       shopCount += cacheItems;
-      shopBytes += estimateValueBytes(cache);
+      const cacheDiskMap = await kvEstimateDiskBytesByKeys([SHOP_CACHE_KEY]).catch(() => new Map<string, number>());
+      shopBytes += cacheDiskMap.get(SHOP_CACHE_KEY) ?? estimateValueBytes(cache);
     }
     const todayIso = new Date().toISOString().slice(0, 10);
     for (const acctId of listShopAccountStorageIds()) {
@@ -666,10 +1136,11 @@ export async function scanStorageSpace(onProgress?: (detail: string) => void): P
         shopBytes += estimateValueBytes(ev);
       }
     }
-    for (const key of kvKeysWithPrefix(SHOP_SMS_DEDUP_PREFIX)) {
+    const shopSmsDiskMap = await kvEstimatePrefixDiskBytes(SHOP_SMS_DEDUP_PREFIX).catch(() => new Map<string, number>());
+    for (const [key, diskBytes] of shopSmsDiskMap.entries()) {
+      shopBytes += diskBytes;
       const raw = kvGet(key);
-      if (!raw) continue;
-      shopBytes += estimateValueBytes(raw);
+      if (!raw) { shopCount += 1; continue; }
       try {
         const parsed = JSON.parse(raw);
         shopCount += Array.isArray(parsed) ? parsed.length : 1;
@@ -716,16 +1187,18 @@ export async function scanStorageSpace(onProgress?: (detail: string) => void): P
         }
       }
     }
-    for (const key of kvKeysWithPrefix(FIN_COMPANY_DETAIL_PREFIX)) {
-      const raw = kvGet(key);
-      if (!raw) continue;
+    const [finCoDiskMap, finSmsDiskMap] = await Promise.all([
+      kvEstimatePrefixDiskBytes(FIN_COMPANY_DETAIL_PREFIX).catch(() => new Map<string, number>()),
+      kvEstimatePrefixDiskBytes(FIN_SMS_DEDUP_PREFIX).catch(() => new Map<string, number>()),
+    ]);
+    for (const diskBytes of finCoDiskMap.values()) {
       financeLogCount += 1;
-      financeLogBytes += estimateValueBytes(raw);
+      financeLogBytes += diskBytes;
     }
-    for (const key of kvKeysWithPrefix(FIN_SMS_DEDUP_PREFIX)) {
+    for (const [key, diskBytes] of finSmsDiskMap.entries()) {
+      financeLogBytes += diskBytes;
       const raw = kvGet(key);
-      if (!raw) continue;
-      financeLogBytes += estimateValueBytes(raw);
+      if (!raw) { financeLogCount += 1; continue; }
       try {
         const parsed = JSON.parse(raw);
         financeLogCount += Array.isArray(parsed) ? parsed.length : 1;
@@ -907,25 +1380,124 @@ async function clearMomentsImages(keepDays?: number): Promise<StorageClearResult
 async function clearXiaohongshuImages(keepDays?: number): Promise<StorageClearResult> {
   const cutoff = cutoffMs(keepDays);
   const nowIso = new Date().toISOString();
-  let state = loadXiaohongshuState();
+  const worldKeys = kvKeysWithPrefix(XHS_V2_WORLD_PREFIX);
+  const hasWorldContentOrLive = worldKeys.some((k) => k.endsWith(":content") || k.endsWith(":live"));
+
   let cleared = 0;
-  for (const note of state.notes) {
-    if (!note.imageAssetId) continue;
-    if (!isBeforeCutoff(note.createdAt, cutoff)) continue;
-    state = {
-      ...state,
-      notes: state.notes.map((item) => (item.id === note.id
-        ? { ...item, imageAssetId: undefined, imageCleanedAt: nowIso, updatedAt: nowIso }
-        : item)),
-    };
-    cleared += 1;
-  }
   let freedBytes = 0;
-  if (cleared > 0) {
-    saveXiaohongshuState(state);
-    if (typeof window !== "undefined") window.dispatchEvent(new CustomEvent("xiaohongshu-updated"));
+  let strippedThemeAssets = false;
+  const touchedWorldIds = new Set<string>();
+
+  if (hasWorldContentOrLive) {
+    for (const key of worldKeys) {
+      const match = /^xhs:v2:world:([^:]+):(content|live)$/.exec(key);
+      if (!match) continue;
+      const [, worldviewId, kind] = match;
+      const raw = kvGet(key);
+      if (!raw) continue;
+
+      if (kind === "content") {
+        const bucket = parseJsonSafe<XhsContentBucket>(raw);
+        if (!bucket || !Array.isArray(bucket.notes)) continue;
+        let changed = false;
+        const nextNotes = bucket.notes.map((note) => {
+          const assetIds = collectXhsNoteAssetIds(note);
+          if (assetIds.length === 0) return note;
+          if (!isBeforeCutoff(note.createdAt, cutoff)) return note;
+          changed = true;
+          strippedThemeAssets = true;
+          cleared += assetIds.length;
+          return {
+            ...note,
+            imageAssetId: undefined,
+            imageAssetIds: undefined,
+            imageCleanedAt: nowIso,
+            updatedAt: nowIso,
+          };
+        });
+        if (changed) {
+          kvSet(key, JSON.stringify({ ...bucket, notes: nextNotes, updatedAt: nowIso }));
+          touchedWorldIds.add(worldviewId);
+        }
+      } else if (kind === "live") {
+        const bucket = parseJsonSafe<XhsLiveBucket>(raw);
+        if (!bucket || !Array.isArray(bucket.rooms)) continue;
+        let changed = false;
+        const nextRooms: XhsLiveRoomRecord[] = [];
+        for (const room of bucket.rooms) {
+          // 严格跳过正在进行的直播间；仅清理已结束直播间画面
+          if (room.status !== "ended" || !isBeforeCutoff(room.endedAt || room.startedAt, cutoff)) {
+            nextRooms.push(room);
+            continue;
+          }
+          const mediaRefs = new Set<string>();
+          if (room.stageMediaRef && isMediaStoreRef(room.stageMediaRef)) {
+            mediaRefs.add(room.stageMediaRef);
+          }
+          if (Array.isArray(room.stageMediaHistory)) {
+            for (const item of room.stageMediaHistory) {
+              if (item?.mediaRef && isMediaStoreRef(item.mediaRef)) mediaRefs.add(item.mediaRef);
+            }
+          }
+          const hasStageAsset = Boolean(room.stageImageAssetId);
+          if (mediaRefs.size === 0 && !hasStageAsset) {
+            nextRooms.push(room);
+            continue;
+          }
+          for (const ref of mediaRefs) {
+            const stored = await loadMediaBlob(ref).catch(() => null);
+            freedBytes += stored?.blob.size ?? 0;
+            await deleteMediaRef(ref).catch(() => undefined);
+            cleared += 1;
+          }
+          if (hasStageAsset) {
+            strippedThemeAssets = true;
+            cleared += 1;
+          }
+          changed = true;
+          nextRooms.push({
+            ...room,
+            stageMediaRef: undefined,
+            stageMediaHistory: undefined,
+            stageImageAssetId: undefined,
+          });
+        }
+        if (changed) {
+          kvSet(key, JSON.stringify({ ...bucket, rooms: nextRooms, updatedAt: nowIso }));
+          touchedWorldIds.add(worldviewId);
+        }
+      }
+    }
+  } else {
+    // 兼容极老未迁入 V2 世界池的存档
+    let state = loadXiaohongshuState();
+    let changed = false;
+    for (const note of state.notes) {
+      const assetIds = collectXhsNoteAssetIds(note);
+      if (assetIds.length === 0) continue;
+      if (!isBeforeCutoff(note.createdAt, cutoff)) continue;
+      state = {
+        ...state,
+        notes: state.notes.map((item) => (item.id === note.id
+          ? { ...item, imageAssetId: undefined, imageAssetIds: undefined, imageCleanedAt: nowIso, updatedAt: nowIso }
+          : item)),
+      };
+      cleared += assetIds.length;
+      strippedThemeAssets = true;
+      changed = true;
+    }
+    if (changed) saveXiaohongshuState(state);
+  }
+
+  if (strippedThemeAssets) {
     const orphan = await cleanupOrphanThemeAssets().catch(() => ({ deletedAssets: 0, freedBytes: 0 }));
-    freedBytes = orphan.freedBytes;
+    freedBytes += orphan.freedBytes;
+  }
+  if (cleared > 0 && typeof window !== "undefined") {
+    for (const worldviewId of touchedWorldIds) {
+      emitXhsV2ScopedUpdate({ scope: "world", worldviewId });
+    }
+    window.dispatchEvent(new CustomEvent("xiaohongshu-updated"));
   }
   return { cleared, freedBytes };
 }
@@ -983,10 +1555,20 @@ async function listDeletableRawFiles(): Promise<Array<{ bookId: string; bytes: n
   return summaries.filter((item) => !pdfBookIds.has(item.bookId));
 }
 
-async function clearReadingRawFiles(): Promise<StorageClearResult> {
-  const deletable = await listDeletableRawFiles();
+async function clearReadingRawFiles(keepDays?: number): Promise<StorageClearResult> {
+  const cutoff = cutoffMs(keepDays);
+  await preserveBeforeAppRecordClear();
+
   let cleared = 0;
   let freedBytes = 0;
+
+  // 1. 按天数清理 AI 伴读批注（严格保留书籍、章节正文、阅读进度与 PDF 原文）
+  const annotRes = await clearReadingAnnotationsBefore(cutoff).catch(() => ({ cleared: 0, freedBytes: 0 }));
+  cleared += annotRes.cleared;
+  freedBytes += annotRes.freedBytes;
+
+  // 2. 清理非 PDF / 孤儿原始文件（保留全部 PDF 原文）
+  const deletable = await listDeletableRawFiles();
   for (const item of deletable) {
     try {
       await deleteRawFile(item.bookId);
@@ -995,6 +1577,46 @@ async function clearReadingRawFiles(): Promise<StorageClearResult> {
     }
     cleared += 1;
     freedBytes += item.bytes;
+  }
+
+  // 3. 安全清理遗留 reading-db.rawFiles 冗余副本（无对应 PDF 书或与 reading-raw-files 重复）
+  const legacyRawRes = await cleanupLegacyReadingRawFiles().catch(() => ({ cleanedCount: 0, freedBytes: 0 }));
+  cleared += legacyRawRes.cleanedCount;
+  freedBytes += legacyRawRes.freedBytes;
+
+  // 4. 清理阅读导入诊断缓存
+  const diagDiskMap = await kvEstimateDiskBytesByKeys([...READING_DIAG_KV_KEYS]).catch(() => new Map<string, number>());
+  for (const key of READING_DIAG_KV_KEYS) {
+    const raw = kvGet(key);
+    if (!raw) continue;
+    freedBytes += diagDiskMap.get(key) ?? estimateValueBytes(raw);
+    kvRemove(key);
+    cleared += 1;
+  }
+
+  // 5. 清理同人文刷书单缓存（保留全部同人文作品、章节、评论与标签池）
+  const pitchRes = clearNovelDiscoveryPitchesCache();
+  cleared += pitchRes.cleared;
+  freedBytes += pitchRes.freedBytes;
+
+  return { cleared, freedBytes };
+}
+
+async function clearReadingLibrary(subKeys?: string[]): Promise<StorageClearResult> {
+  const targets = new Set(subKeys && subKeys.length > 0 ? subKeys : ["books", "novels"]);
+  await preserveBeforeAppRecordClear();
+
+  let cleared = 0;
+  let freedBytes = 0;
+  if (targets.has("books")) {
+    const res = await clearAllReadingBooks().catch(() => ({ cleared: 0, freedBytes: 0 }));
+    cleared += res.cleared;
+    freedBytes += res.freedBytes;
+  }
+  if (targets.has("novels")) {
+    const res = await clearAllNovelLibrary().catch(() => ({ cleared: 0, freedBytes: 0 }));
+    cleared += res.cleared;
+    freedBytes += res.freedBytes;
   }
   return { cleared, freedBytes };
 }
@@ -1064,6 +1686,34 @@ async function clearStoryRecords(keepDays?: number): Promise<StorageClearResult>
   return clearStoryMessagesBefore(cutoff, { preserveShortTermMemory: true });
 }
 
+async function clearReversePhoneReplays(keepDays?: number): Promise<StorageClearResult> {
+  const cutoff = cutoffMs(keepDays);
+  const ids = listAllReverseSessionIds();
+  let cleared = 0;
+  let freedBytes = 0;
+  for (const id of ids) {
+    const session = loadReverseSession(id, false);
+    if (!isBeforeCutoff(session?.updatedAt || session?.createdAt, cutoff)) continue;
+    const res = await clearReverseSessionReplayFrames(id, { skipOrphanCleanup: true }).catch(() => ({
+      cleared: false,
+      freedBytes: 0,
+      orphanMediaDeleted: 0,
+      orphanMediaFreedBytes: 0,
+    }));
+    if (res.cleared) {
+      cleared += 1;
+      freedBytes += res.freedBytes;
+    }
+  }
+  // 统一回收不再被任何回放引用的冻结图片 media:*（存在活跃查岗 lease 时自动保护跳过）
+  const orphanRes = await cleanupOrphanReverseMedia().catch(() => ({ deletedCount: 0, freedBytes: 0 }));
+  freedBytes += orphanRes.freedBytes;
+  if (cleared === 0 && orphanRes.deletedCount > 0) {
+    cleared += orphanRes.deletedCount;
+  }
+  return { cleared, freedBytes };
+}
+
 async function clearReversePhoneRecords(keepDays?: number): Promise<StorageClearResult> {
   const cutoff = cutoffMs(keepDays);
   const ids = listAllReverseSessionIds();
@@ -1072,13 +1722,43 @@ async function clearReversePhoneRecords(keepDays?: number): Promise<StorageClear
   for (const id of ids) {
     const session = loadReverseSession(id, false);
     if (!isBeforeCutoff(session?.updatedAt || session?.createdAt, cutoff)) continue;
-    const bytes = estimateReverseSessionBytes(id);
-    const removed = await deleteReverseSession(id).catch(() => false);
+    const disk = await estimateReverseSessionDiskBytes(id).catch(() => ({
+      textBytes: 0,
+      replayHtmlBytes: 0,
+      mediaBytes: 0,
+      totalBytes: 0,
+    }));
+    const removed = await deleteReverseSession(id, { skipOrphanCleanup: true }).catch(() => false);
     if (removed) {
       cleared += 1;
-      freedBytes += bytes;
+      freedBytes += disk.textBytes + disk.replayHtmlBytes;
     }
   }
+
+  // 统一联动回收孤儿冻结图片 media:*（存在活跃查岗 lease 时自动跳过防误删）
+  const orphanRes = await cleanupOrphanReverseMedia().catch(() => ({ deletedCount: 0, freedBytes: 0 }));
+  freedBytes += orphanRes.freedBytes;
+
+  // 清理对应时间范围内的过期小红书幂等操作回执 xhs_op:*（严禁触碰 settings:* 与 browser:*）
+  const xhsOpKeys = kvKeysWithPrefix(`${REVERSE_PREFIX}xhs_op:`);
+  const expiredOpKeys: string[] = [];
+  for (const key of xhsOpKeys) {
+    const raw = kvGet(key);
+    if (!raw) continue;
+    const parsed = parseJsonSafe<{ at?: string }>(raw);
+    if (isBeforeCutoff(parsed?.at, cutoff)) {
+      expiredOpKeys.push(key);
+    }
+  }
+  if (expiredOpKeys.length > 0) {
+    const diskMap = await kvEstimateDiskBytesByKeys(expiredOpKeys).catch(() => new Map<string, number>());
+    for (const key of expiredOpKeys) {
+      freedBytes += diskMap.get(key) ?? estimateValueBytes(kvGet(key) ?? "");
+      kvRemove(key);
+    }
+    if (cleared === 0) cleared += expiredOpKeys.length;
+  }
+
   return { cleared, freedBytes };
 }
 
@@ -1114,30 +1794,346 @@ async function clearMomentsRecords(keepDays?: number): Promise<StorageClearResul
 
 async function clearXiaohongshuRecords(keepDays?: number): Promise<StorageClearResult> {
   const cutoff = cutoffMs(keepDays);
+  const nowIso = new Date().toISOString();
   await preserveBeforeAppRecordClear();
-  const state = loadXiaohongshuState();
-  const kept: typeof state.notes = [];
+
+  const worldKeys = kvKeysWithPrefix(XHS_V2_WORLD_PREFIX);
+  const hasWorldBuckets = worldKeys.some((k) => k.endsWith(":content") || k.endsWith(":social") || k.endsWith(":live"));
+
   let cleared = 0;
   let freedBytes = 0;
-  let hadAssets = false;
-  for (const note of state.notes) {
-    if (isBeforeCutoff(note.createdAt, cutoff)) {
-      freedBytes += estimateValueBytes(note);
-      if (note.imageAssetId || note.imageAssetIds?.length) hadAssets = true;
-      cleared += 1;
-    } else {
-      kept.push(note);
+  let strippedThemeAssets = false;
+  const touchedWorldIds = new Set<string>();
+  const touchedUserIds = new Set<string>();
+  const touchedCharIds = new Set<string>();
+  const deletedNoteIds = new Set<string>();
+
+  if (hasWorldBuckets) {
+    const allV2Keys = kvKeysWithPrefix("xhs:v2:");
+    const privateKeys = allV2Keys.filter((k) => !k.startsWith(XHS_V2_WORLD_PREFIX) && k.endsWith(":private"));
+    const beforeDiskMap = await kvEstimateDiskBytesByKeys([...worldKeys, ...privateKeys]).catch(
+      () => new Map<string, number>(),
+    );
+
+    // 1) 清理全部世界共享池：notes/评论/热搜、dmThreads、fanGroups 消息、已结束 live rooms
+    // 严禁触碰 accounts（账号档案/马甲掉马状态）、config（世界观与自动配置）、followEdges、blockedAccountIds 与 economy
+    for (const key of worldKeys) {
+      const match = /^xhs:v2:world:([^:]+):(content|social|live)$/.exec(key);
+      if (!match) continue;
+      const [, worldviewId, kind] = match;
+      const raw = kvGet(key);
+      if (!raw) continue;
+      const beforeDisk = beforeDiskMap.get(key) ?? estimateValueBytes(raw);
+      const beforePlain = Math.max(1, estimateValueBytes(raw));
+      const diskRatio = Math.min(1, beforeDisk / beforePlain);
+
+      if (kind === "content") {
+        const bucket = parseJsonSafe<XhsContentBucket>(raw);
+        if (!bucket) continue;
+        let changed = false;
+        const notes = Array.isArray(bucket.notes) ? bucket.notes : [];
+        const keptNotes: XhsNoteV2[] = [];
+        for (const note of notes) {
+          if (isBeforeCutoff(note.createdAt, cutoff)) {
+            deletedNoteIds.add(note.id);
+            if (collectXhsNoteAssetIds(note).length > 0) strippedThemeAssets = true;
+            cleared += 1;
+            changed = true;
+          } else {
+            keptNotes.push(note);
+          }
+        }
+        const hotTrends = Array.isArray(bucket.hotTrends) ? bucket.hotTrends : [];
+        const keptTrends = hotTrends.filter((trend) => {
+          if (isBeforeCutoff(trend.updatedAt, cutoff)) {
+            cleared += 1;
+            changed = true;
+            return false;
+          }
+          return true;
+        });
+        const notifications = Array.isArray(bucket.notifications) ? bucket.notifications : [];
+        const keptNotifications = notifications.filter((n) => {
+          if (isBeforeCutoff(n.createdAt, cutoff)) {
+            cleared += 1;
+            changed = true;
+            return false;
+          }
+          return true;
+        });
+        const searchHistory = Array.isArray(bucket.searchHistory) ? bucket.searchHistory : [];
+        const clearSearch = !Number.isFinite(cutoff) && searchHistory.length > 0;
+        if (clearSearch) {
+          cleared += searchHistory.length;
+          changed = true;
+        }
+        if (changed) {
+          const nextBucket: XhsContentBucket = {
+            ...bucket,
+            notes: keptNotes,
+            hotTrends: keptTrends,
+            notifications: keptNotifications,
+            ...(clearSearch ? { searchHistory: [] } : {}),
+            updatedAt: nowIso,
+          };
+          const nextRaw = JSON.stringify(nextBucket);
+          kvSet(key, nextRaw);
+          freedBytes += Math.max(0, Math.round((beforePlain - estimateValueBytes(nextRaw)) * diskRatio));
+          touchedWorldIds.add(worldviewId);
+        }
+      } else if (kind === "social") {
+        const bucket = parseJsonSafe<XhsSocialBucket>(raw);
+        if (!bucket) continue;
+        let changed = false;
+        const dmThreads = Array.isArray(bucket.dmThreads) ? bucket.dmThreads : [];
+        const keptThreads = dmThreads.flatMap((thread) => {
+          const msgs = Array.isArray(thread.messages) ? thread.messages : [];
+          const keptMsgs = msgs.filter((msg) => {
+            if (isBeforeCutoff(msg.createdAt, cutoff)) {
+              cleared += 1;
+              changed = true;
+              return false;
+            }
+            return true;
+          });
+          if (keptMsgs.length === 0 && isBeforeCutoff(thread.updatedAt, cutoff)) {
+            if (msgs.length === 0) cleared += 1;
+            changed = true;
+            return [];
+          }
+          if (keptMsgs.length !== msgs.length) {
+            return [{ ...thread, messages: keptMsgs, unreadCount: 0, updatedAt: nowIso }];
+          }
+          return [thread];
+        });
+
+        const fanGroups = Array.isArray(bucket.fanGroups) ? bucket.fanGroups : [];
+        const keptGroups = fanGroups.flatMap((group) => {
+          if (group.dissolved && isBeforeCutoff(group.dissolvedAt || group.updatedAt, cutoff)) {
+            cleared += 1 + (group.messages?.length ?? 0);
+            changed = true;
+            return [];
+          }
+          const msgs = Array.isArray(group.messages) ? group.messages : [];
+          const keptMsgs = msgs.filter((msg) => {
+            if (isBeforeCutoff(msg.createdAt, cutoff)) {
+              cleared += 1;
+              changed = true;
+              return false;
+            }
+            return true;
+          });
+          if (keptMsgs.length !== msgs.length) {
+            return [{ ...group, messages: keptMsgs, updatedAt: nowIso }];
+          }
+          return [group];
+        });
+
+        if (changed) {
+          // 严格保留 socialGraph（关注关系/粉丝）、followEdges、blockedAccountIds
+          const nextBucket: XhsSocialBucket = {
+            ...bucket,
+            dmThreads: keptThreads,
+            fanGroups: keptGroups,
+            updatedAt: nowIso,
+          };
+          const nextRaw = JSON.stringify(nextBucket);
+          kvSet(key, nextRaw);
+          freedBytes += Math.max(0, Math.round((beforePlain - estimateValueBytes(nextRaw)) * diskRatio));
+          touchedWorldIds.add(worldviewId);
+        }
+      } else if (kind === "live") {
+        const bucket = parseJsonSafe<XhsLiveBucket>(raw);
+        if (!bucket || !Array.isArray(bucket.rooms)) continue;
+        let changed = false;
+        const keptRooms: XhsLiveRoomRecord[] = [];
+        for (const room of bucket.rooms) {
+          // 严格跳过正在直播的房间，仅清理已结束直播间
+          if (room.status !== "ended" || !isBeforeCutoff(room.endedAt || room.startedAt, cutoff)) {
+            keptRooms.push(room);
+            continue;
+          }
+          const mediaRefs = new Set<string>();
+          if (room.stageMediaRef && isMediaStoreRef(room.stageMediaRef)) mediaRefs.add(room.stageMediaRef);
+          if (Array.isArray(room.stageMediaHistory)) {
+            for (const item of room.stageMediaHistory) {
+              if (item?.mediaRef && isMediaStoreRef(item.mediaRef)) mediaRefs.add(item.mediaRef);
+            }
+          }
+          for (const ref of mediaRefs) {
+            const stored = await loadMediaBlob(ref).catch(() => null);
+            freedBytes += stored?.blob.size ?? 0;
+            await deleteMediaRef(ref).catch(() => undefined);
+          }
+          if (room.stageImageAssetId) strippedThemeAssets = true;
+          cleared += 1;
+          changed = true;
+        }
+        if (changed) {
+          const keptIds = new Set(keptRooms.map((r) => r.id));
+          const nextBucket: XhsLiveBucket = {
+            ...bucket,
+            activeRoomId: bucket.activeRoomId && keptIds.has(bucket.activeRoomId) ? bucket.activeRoomId : null,
+            rooms: keptRooms,
+            updatedAt: nowIso,
+          };
+          const nextRaw = JSON.stringify(nextBucket);
+          kvSet(key, nextRaw);
+          freedBytes += Math.max(0, Math.round((beforePlain - estimateValueBytes(nextRaw)) * diskRatio));
+          touchedWorldIds.add(worldviewId);
+        }
+      }
+    }
+
+    // 2) 清理全部用户私有桶与角色私有桶的通知、搜索历史与浏览足迹（严格保留黑名单、已退群、直播偏好、activeAccountId）
+    for (const key of privateKeys) {
+      const raw = kvGet(key);
+      if (!raw) continue;
+      const beforeDisk = beforeDiskMap.get(key) ?? estimateValueBytes(raw);
+      const beforePlain = Math.max(1, estimateValueBytes(raw));
+      const diskRatio = Math.min(1, beforeDisk / beforePlain);
+      const isCharPrivate = key.startsWith(XHS_V2_CHAR_PREFIX);
+
+      const bucket = parseJsonSafe<Partial<XhsUserPrivateBucket & XhsCharacterPrivateBucket>>(raw);
+      if (!bucket) continue;
+      let changed = false;
+
+      const notifications = Array.isArray(bucket.notifications) ? bucket.notifications : [];
+      const keptNotifications = notifications.filter((item) => {
+        if (isBeforeCutoff(item.createdAt, cutoff)) {
+          cleared += 1;
+          changed = true;
+          return false;
+        }
+        return true;
+      });
+
+      const searchHistory = Array.isArray(bucket.searchHistory) ? bucket.searchHistory : [];
+      const clearSearch = searchHistory.length > 0 && (!Number.isFinite(cutoff) || isBeforeCutoff(bucket.updatedAt, cutoff));
+      if (clearSearch) {
+        cleared += searchHistory.length;
+        changed = true;
+      }
+
+      const viewedNoteIds = Array.isArray(bucket.viewedNoteIds) ? bucket.viewedNoteIds : [];
+      let nextViewedNoteIds = viewedNoteIds;
+      if (isCharPrivate && viewedNoteIds.length > 0) {
+        if (!Number.isFinite(cutoff) || isBeforeCutoff(bucket.updatedAt, cutoff)) {
+          cleared += viewedNoteIds.length;
+          nextViewedNoteIds = [];
+          changed = true;
+        } else if (deletedNoteIds.size > 0) {
+          const filtered = viewedNoteIds.filter((id) => !deletedNoteIds.has(id));
+          if (filtered.length !== viewedNoteIds.length) {
+            nextViewedNoteIds = filtered;
+            changed = true;
+          }
+        }
+      }
+
+      let nextFeedHidden = bucket.feedHiddenNoteIds;
+      if (Array.isArray(bucket.feedHiddenNoteIds) && deletedNoteIds.size > 0) {
+        const filtered = bucket.feedHiddenNoteIds.filter((id) => !deletedNoteIds.has(id));
+        if (filtered.length !== bucket.feedHiddenNoteIds.length) {
+          nextFeedHidden = filtered;
+          changed = true;
+        }
+      }
+
+      let nextInteractions = bucket.userInteractions;
+      if (bucket.userInteractions && deletedNoteIds.size > 0) {
+        const liked = (bucket.userInteractions.likedNoteIds ?? []).filter((id) => !deletedNoteIds.has(id));
+        const saved = (bucket.userInteractions.savedNoteIds ?? []).filter((id) => !deletedNoteIds.has(id));
+        const commented = (bucket.userInteractions.commentedNoteIds ?? []).filter((id) => !deletedNoteIds.has(id));
+        if (
+          liked.length !== (bucket.userInteractions.likedNoteIds ?? []).length
+          || saved.length !== (bucket.userInteractions.savedNoteIds ?? []).length
+          || commented.length !== (bucket.userInteractions.commentedNoteIds ?? []).length
+        ) {
+          nextInteractions = {
+            ...bucket.userInteractions,
+            likedNoteIds: liked,
+            savedNoteIds: saved,
+            commentedNoteIds: commented,
+          };
+          changed = true;
+        }
+      }
+
+      if (changed) {
+        const nextBucket = {
+          ...bucket,
+          notifications: keptNotifications,
+          ...(clearSearch ? { searchHistory: [] } : {}),
+          ...(isCharPrivate ? { viewedNoteIds: nextViewedNoteIds } : {}),
+          ...(nextFeedHidden ? { feedHiddenNoteIds: nextFeedHidden } : {}),
+          ...(nextInteractions ? { userInteractions: nextInteractions } : {}),
+          updatedAt: nowIso,
+        };
+        const nextRaw = JSON.stringify(nextBucket);
+        kvSet(key, nextRaw);
+        freedBytes += Math.max(0, Math.round((beforePlain - estimateValueBytes(nextRaw)) * diskRatio));
+        if (isCharPrivate && typeof bucket.characterId === "string" && bucket.characterId) {
+          touchedCharIds.add(bucket.characterId);
+        } else if (!isCharPrivate && typeof bucket.ownerUserId === "string" && bucket.ownerUserId) {
+          touchedUserIds.add(bucket.ownerUserId);
+        }
+      }
+    }
+  } else {
+    // 兼容极老未迁入 V2 世界池的存档
+    const state = loadXiaohongshuState();
+    const kept: typeof state.notes = [];
+    for (const note of state.notes) {
+      if (isBeforeCutoff(note.createdAt, cutoff)) {
+        freedBytes += estimateValueBytes(note);
+        if (collectXhsNoteAssetIds(note).length > 0) strippedThemeAssets = true;
+        cleared += 1;
+      } else {
+        kept.push(note);
+      }
+    }
+    if (cleared > 0) {
+      saveXiaohongshuState({ ...state, notes: kept });
     }
   }
-  if (cleared > 0) {
-    saveXiaohongshuState({ ...state, notes: kept });
-    if (hadAssets) {
-      const orphan = await cleanupOrphanThemeAssets().catch(() => ({ deletedAssets: 0, freedBytes: 0 }));
-      freedBytes += orphan.freedBytes;
+
+  if (strippedThemeAssets) {
+    const orphan = await cleanupOrphanThemeAssets().catch(() => ({ deletedAssets: 0, freedBytes: 0 }));
+    freedBytes += orphan.freedBytes;
+  }
+  if (cleared > 0 && typeof window !== "undefined") {
+    for (const worldviewId of touchedWorldIds) {
+      emitXhsV2ScopedUpdate({ scope: "world", worldviewId });
     }
-    if (typeof window !== "undefined") window.dispatchEvent(new CustomEvent("xiaohongshu-updated"));
+    for (const ownerUserId of touchedUserIds) {
+      emitXhsV2ScopedUpdate({ scope: "user", ownerUserId });
+    }
+    for (const characterId of touchedCharIds) {
+      emitXhsV2ScopedUpdate({ scope: "character", characterId });
+    }
+    window.dispatchEvent(new CustomEvent("xiaohongshu-updated"));
   }
   return { cleared, freedBytes };
+}
+
+/** 手动清理确认迁移完成后的小红书历史回滚副本（旧版 V1 键与旧单用户桶），不影响当前 V2 任何数据。 */
+async function clearXiaohongshuLegacyBackup(): Promise<StorageClearResult> {
+  const keys = collectCleanableXhsLegacyKeys();
+  if (keys.length === 0) return { cleared: 0, freedBytes: 0 };
+  const diskMap = await kvEstimateDiskBytesByKeys(keys).catch(() => new Map<string, number>());
+  let freedBytes = 0;
+  for (const key of keys) {
+    freedBytes += diskMap.get(key) ?? estimateValueBytes(kvGet(key) ?? "");
+    kvRemove(key);
+  }
+  return { cleared: keys.length, freedBytes };
+}
+
+async function clearMailRecords(keepDays?: number): Promise<StorageClearResult> {
+  const cutoff = cutoffMs(keepDays);
+  await preserveBeforeAppRecordClear();
+  return clearHistoricalMailRecords(cutoff);
 }
 
 async function clearDiaryRecords(keepDays?: number): Promise<StorageClearResult> {
@@ -1164,6 +2160,7 @@ async function clearVnRecords(keepDays?: number): Promise<StorageClearResult> {
 async function clearFacingRecords(keepDays?: number): Promise<StorageClearResult> {
   const cutoff = cutoffMs(keepDays);
   await preserveBeforeAppRecordClear();
+  const diskMap = await kvEstimatePrefixDiskBytes(FACING_MEETING_PREFIX).catch(() => new Map<string, number>());
   const keys = kvKeysWithPrefix(FACING_MEETING_PREFIX);
   let cleared = 0;
   let freedBytes = 0;
@@ -1176,7 +2173,7 @@ async function clearFacingRecords(keepDays?: number): Promise<StorageClearResult
       ts = meeting.updatedAt || meeting.createdAt;
     } catch { /* corrupt record, allow cleanup */ }
     if (!isBeforeCutoff(ts, cutoff)) continue;
-    freedBytes += raw.length * 2;
+    freedBytes += diskMap.get(key) ?? estimateValueBytes(raw);
     kvRemove(key);
     cleared += 1;
   }
@@ -1287,7 +2284,7 @@ async function clearWorldBuilderRecords(): Promise<StorageClearResult> {
 
 export async function clearStorageCategory(
   id: StorageCategoryId,
-  options: { keepDays?: number } = {},
+  options: StorageClearOptions = {},
 ): Promise<StorageClearResult> {
   switch (id) {
     case "chat_images": return clearChatCategory("image", options.keepDays);
@@ -1301,7 +2298,9 @@ export async function clearStorageCategory(
       const result = await cleanupOrphanThemeAssets();
       return { cleared: result.deletedAssets, freedBytes: result.freedBytes };
     }
-    case "reading_raw_files": return clearReadingRawFiles();
+    case "reverse_phone_replays": return clearReversePhoneReplays(options.keepDays);
+    case "reading_raw_files": return clearReadingRawFiles(options.keepDays);
+    case "reading_library": return clearReadingLibrary(options.subKeys);
     case "orphan_media": return clearOrphanMedia();
     case "chat_records": return clearChatRecords(options.keepDays);
     case "story_records": return clearStoryRecords(options.keepDays);
@@ -1309,6 +2308,8 @@ export async function clearStorageCategory(
     case "checkphone_snapshots": return clearCheckPhoneSnapshotsCategory();
     case "moments_records": return clearMomentsRecords(options.keepDays);
     case "xiaohongshu_records": return clearXiaohongshuRecords(options.keepDays);
+    case "xiaohongshu_legacy_backup": return clearXiaohongshuLegacyBackup();
+    case "mail_records": return clearMailRecords(options.keepDays);
     case "diary_records": return clearDiaryRecords(options.keepDays);
     case "vn_records": return clearVnRecords(options.keepDays);
     case "facing_records": return clearFacingRecords(options.keepDays);

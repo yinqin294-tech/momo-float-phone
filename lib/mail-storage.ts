@@ -6,7 +6,8 @@
 // - 严格遵循多用户隔离（ownerAccountId + ownerUserId + participantIds + CharacterObserver）。
 
 import Dexie from "dexie";
-import { kvGet, kvSet, registerKvMigration } from "./kv-db";
+import { kvEstimateDiskBytesByKeys, kvGet, kvRemove, kvSet, registerKvMigration } from "./kv-db";
+import { estimateValueBytes } from "./data-management/serializers";
 import { loadCharacters } from "./character-storage";
 import { getCharacterWorldGroup } from "./character-world-storage";
 import { loadUserIdentities } from "./settings-storage";
@@ -1181,4 +1182,111 @@ export async function deleteMailMessage(messageId: string): Promise<void> {
     }
   }
   emitMailUpdated({ ownerAccountId: msg.ownerAccountId, threadId: msg.threadId });
+}
+
+function isCleanableHistoricalThread(thread: MailThread): boolean {
+  return !thread.isStarred && thread.unreadCount <= 0 && !thread.hasDraft;
+}
+
+/** 统计可安全清理的历史邮箱记录（已读且非星标、无草稿线索及对应消息 + mail:dedup_v1 去重索引）。 */
+export async function getCleanableMailStorageStats(): Promise<{
+  threadCount: number;
+  messageCount: number;
+  bytes: number;
+}> {
+  if (typeof window === "undefined" || typeof indexedDB === "undefined") {
+    return { threadCount: 0, messageCount: 0, bytes: 0 };
+  }
+  const cleanableThreadIds = new Set<string>();
+  let bytes = 0;
+
+  await mailDb.threads.each((thread) => {
+    if (!isCleanableHistoricalThread(thread)) return;
+    cleanableThreadIds.add(thread.id);
+    bytes += estimateValueBytes(thread);
+  }).catch(() => undefined);
+
+  let messageCount = 0;
+  if (cleanableThreadIds.size > 0) {
+    await mailDb.messages.each((msg) => {
+      if (!cleanableThreadIds.has(msg.threadId)) return;
+      messageCount += 1;
+      bytes += estimateValueBytes(msg);
+    }).catch(() => undefined);
+  }
+
+  const dedupRaw = kvGet(MAIL_DEDUP_KEY);
+  if (dedupRaw) {
+    const diskMap = await kvEstimateDiskBytesByKeys([MAIL_DEDUP_KEY]).catch(() => new Map<string, number>());
+    bytes += diskMap.get(MAIL_DEDUP_KEY) ?? estimateValueBytes(dedupRaw);
+  }
+
+  return {
+    threadCount: cleanableThreadIds.size,
+    messageCount,
+    bytes,
+  };
+}
+
+/**
+ * 按时间清理历史已读且非星标的邮件与线索 + 过期 mail:dedup_v1 去重索引。
+ * 严格保留邮箱账号配置（mail:profiles_v1）、全部星标邮件、未读邮件与草稿。
+ */
+export async function clearHistoricalMailRecords(
+  cutoffMs: number,
+): Promise<{ cleared: number; freedBytes: number }> {
+  if (typeof window === "undefined" || typeof indexedDB === "undefined") {
+    return { cleared: 0, freedBytes: 0 };
+  }
+  const threads = await mailDb.threads.toArray().catch(() => [] as MailThread[]);
+  const targetThreadIds: string[] = [];
+  let freedBytes = 0;
+
+  for (const thread of threads) {
+    if (!isCleanableHistoricalThread(thread)) continue;
+    const basis = thread.updatedAt || thread.createdAt;
+    const ts = basis ? Date.parse(basis) : Number.NaN;
+    const shouldDelete = !Number.isFinite(cutoffMs) || !Number.isFinite(ts) || ts < cutoffMs;
+    if (!shouldDelete) continue;
+    targetThreadIds.push(thread.id);
+    freedBytes += estimateValueBytes(thread);
+  }
+
+  let clearedMessages = 0;
+  if (targetThreadIds.length > 0) {
+    const targetSet = new Set(targetThreadIds);
+    const msgIdsToDelete: string[] = [];
+    await mailDb.messages.each((msg) => {
+      if (!targetSet.has(msg.threadId)) return;
+      msgIdsToDelete.push(msg.id);
+      freedBytes += estimateValueBytes(msg);
+    }).catch(() => undefined);
+    clearedMessages = msgIdsToDelete.length;
+
+    await mailDb.transaction("rw", mailDb.threads, mailDb.messages, async () => {
+      await mailDb.threads.bulkDelete(targetThreadIds);
+      if (msgIdsToDelete.length > 0) {
+        await mailDb.messages.bulkDelete(msgIdsToDelete);
+      }
+    }).catch(() => undefined);
+  }
+
+  // 清理过期去重缓存（全部清理或清理了历史邮件时一并回收，不触碰 mail:profiles_v1）
+  const dedupRaw = kvGet(MAIL_DEDUP_KEY);
+  let clearedDedup = 0;
+  if (dedupRaw && (!Number.isFinite(cutoffMs) || targetThreadIds.length > 0)) {
+    const diskMap = await kvEstimateDiskBytesByKeys([MAIL_DEDUP_KEY]).catch(() => new Map<string, number>());
+    freedBytes += diskMap.get(MAIL_DEDUP_KEY) ?? estimateValueBytes(dedupRaw);
+    kvRemove(MAIL_DEDUP_KEY);
+    clearedDedup = 1;
+  }
+
+  if (targetThreadIds.length > 0 || clearedDedup > 0) {
+    emitMailUpdated();
+  }
+
+  return {
+    cleared: Math.max(clearedMessages, targetThreadIds.length) + (targetThreadIds.length === 0 ? clearedDedup : 0),
+    freedBytes,
+  };
 }

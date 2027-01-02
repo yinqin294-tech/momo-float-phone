@@ -69,7 +69,13 @@ import {
   type MediaMaintenanceConfig,
   type MediaMaintenanceState,
 } from "@/lib/media-maintenance";
-import { clearStorageCategory, scanStorageSpace, type StorageCategoryId, type StorageCategoryStat } from "@/lib/storage-space";
+import {
+  clearStorageCategory,
+  scanStorageSpace,
+  type StorageCategoryId,
+  type StorageCategoryStat,
+  type StorageClearOptions,
+} from "@/lib/storage-space";
 import {
   formatStorageOptimizeResult,
   loadStorageOptimizeState,
@@ -396,6 +402,7 @@ export function DataManagement({ onNotice }: DataManagementProps) {
   const [spaceScanDetail, setSpaceScanDetail] = useState<string | null>(null);
   const [spaceClearPending, setSpaceClearPending] = useState<StorageCategoryStat | null>(null);
   const [spaceClearRange, setSpaceClearRange] = useState<number>(30);
+  const [spaceClearSubKeys, setSpaceClearSubKeys] = useState<string[]>([]);
   const [showEmptySpaceItems, setShowEmptySpaceItems] = useState(false);
 
   useEffect(() => {
@@ -669,8 +676,12 @@ export function DataManagement({ onNotice }: DataManagementProps) {
     }
   };
 
-  const executeStorageClear = (categoryId: StorageCategoryId, label: string, keepDays?: number) => runAction("空间清理中", async () => {
-    const result = await clearStorageCategory(categoryId, { keepDays });
+  const executeStorageClear = (
+    categoryId: StorageCategoryId,
+    label: string,
+    options: StorageClearOptions = {},
+  ) => runAction("空间清理中", async () => {
+    const result = await clearStorageCategory(categoryId, options);
     // 清理完成后自动重扫并刷新顶部模块占比，让列表反映真实占用
     void rescanStorageSpace(true);
     void inspectData().then(setSnapshot).catch(() => undefined);
@@ -768,7 +779,7 @@ export function DataManagement({ onNotice }: DataManagementProps) {
             <div className="menu-label-group">
               <span className="menu-label">数据一键瘦身（不删内容）</span>
               <span className="menu-desc">
-                保留全部核心业务、资金资产、聊天、商品卡片、主题与回滚备份，仅优化存储格式与清理过期冗余缓存：静态图片转 WebP 并去重、主题素材转原生 Blob、内联大图外置、钱包/金融/购物/世界与情报等文本记录启用无损 gzip 落盘压缩（GIF/SVG/APNG 动图原样保留）。
+                保留全部正在使用的内容、资金资产、主题预设、商品卡片与小红书历史回滚副本：静态图转 WebP、桌面小组件/主题预设/桌宠/音乐背景与小红书 V2 残留内联图外置去重、反查手机回放帧压图并回收孤儿图、阅读背景图转 WebP 与旧表去冗余、24 小时宽限安全回收无引用孤儿主题素材，并对大文本 KV 启用无损 gzip 落盘压缩（GIF/SVG/APNG/动图 WebP 原样保留）。
               </span>
             </div>
           </div>
@@ -987,7 +998,7 @@ export function DataManagement({ onNotice }: DataManagementProps) {
                   ? (spaceScanDetail ?? "扫描中…")
                   : spaceStats
                     ? `共约 ${formatBytes(spaceStats.reduce((sum, item) => sum + item.bytes, 0))}。各软件记录清理前会自动沉淀进独立短期记忆，删除本体不会丢失记忆。`
-                    : "扫描各软件记录（聊天、剧情、钱包与金融、新版购物、情报、世界与突发事件、反查手机等）与多媒体占用，按需自主清理"}
+                    : "扫描各软件记录（聊天、小红书 V2、邮箱、阅读与同人文、查手机、反查手机、剧情、钱包与金融、新版购物、情报、世界与日程等）与多媒体真实落盘占用，按需自主清理"}
               </span>
             </div>
             <div className="menu-right data-inline-actions">
@@ -1011,17 +1022,46 @@ export function DataManagement({ onNotice }: DataManagementProps) {
             const renderStatRow = (stat: StorageCategoryStat) => (
               <div key={stat.id} className="menu-item data-readonly-item">
                 <div className="menu-label-group">
-                  <span className="menu-label">
-                    {stat.label} · {formatBytes(stat.bytes)}{stat.count > 0 ? `（${stat.count} 项）` : ""}
+                  <span className="menu-label" style={{ display: "inline-flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                    <span>
+                      {stat.label} · {formatBytes(stat.bytes)}{stat.count > 0 ? `（${stat.count} 项）` : ""}
+                    </span>
+                    {stat.dangerWarning && (
+                      <span
+                        className="ts-11"
+                        style={{
+                          padding: "1px 6px",
+                          borderRadius: 999,
+                          background: "rgba(229, 72, 77, 0.14)",
+                          color: "#E5484D",
+                          fontWeight: 600,
+                          lineHeight: 1.4,
+                        }}
+                      >
+                        高危
+                      </span>
+                    )}
                   </span>
                   <span className="menu-desc">{stat.description}</span>
+                  {stat.note && (
+                    <span className="menu-desc" style={{ opacity: 0.78, marginTop: 2 }}>
+                      {stat.note}
+                    </span>
+                  )}
                 </div>
                 <div className="menu-right data-inline-actions">
                   <button
                     type="button"
-                    className="ui-btn ui-btn-outline py-1 px-3 ts-12"
+                    className={`ui-btn ${stat.dangerWarning ? "ui-btn-danger" : "ui-btn-outline"} py-1 px-3 ts-12`}
                     onClick={() => {
                       setSpaceClearRange(30);
+                      setSpaceClearSubKeys(
+                        stat.subStats?.length
+                          ? (stat.dangerWarning
+                              ? []
+                              : stat.subStats.filter((sub) => sub.bytes > 0 || sub.count > 0).map((sub) => sub.id))
+                          : [],
+                      );
                       setSpaceClearPending(stat);
                     }}
                     disabled={Boolean(busy) || spaceScanning || (stat.bytes === 0 && stat.count === 0)}
@@ -1033,6 +1073,14 @@ export function DataManagement({ onNotice }: DataManagementProps) {
             );
             return (
               <>
+                {visibleStats.length === 0 && (
+                  <div className="menu-item data-readonly-item">
+                    <div className="menu-label-group">
+                      <span className="menu-label">暂无待清理项目</span>
+                      <span className="menu-desc">当前没有可清理的软件历史记录或冗余素材缓存，可点击下方「展开全部」查看全部类目占用。</span>
+                    </div>
+                  </div>
+                )}
                 {appStats.length > 0 && (
                   <>
                     <div className="menu-item data-readonly-item">
@@ -1284,58 +1332,139 @@ export function DataManagement({ onNotice }: DataManagementProps) {
         </div>
       </div>
 
-      {spaceClearPending && (
-        <div className="modal-overlay" data-ui="modal" onClick={() => { if (!busy) setSpaceClearPending(null); }}>
-          <div className="modal-dialog data-import-modal" data-ui="modal-dialog" onClick={(e) => e.stopPropagation()}>
-            <div className="modal-header" data-ui="modal-header">
-              <h3 className="modal-title">清理{spaceClearPending.label}</h3>
-            </div>
-            <div className="modal-body" data-ui="modal-body" style={{ textAlign: "left", width: "100%" }}>
-              <p className="menu-desc" style={{ marginBottom: 12 }}>
-                当前占用 {formatBytes(spaceClearPending.bytes)}（{spaceClearPending.count} 项）。{spaceClearPending.description}
-              </p>
-              {spaceClearPending.supportsKeepDays ? (
-                <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                  {[
-                    { value: 30, label: "清理 30 天前的内容", note: "最近 30 天的保留" },
-                    { value: 7, label: "清理 7 天前的内容", note: "最近 7 天的保留" },
-                    { value: 0, label: "全部清理", note: "该类内容全部删除" },
-                  ].map((option) => (
-                    <button
-                      key={option.value}
-                      type="button"
-                      className={`ui-btn ${spaceClearRange === option.value ? "ui-btn-primary" : "ui-btn-outline"}`}
-                      style={{ width: "100%", justifyContent: "space-between", whiteSpace: "nowrap" }}
-                      onClick={() => setSpaceClearRange(option.value)}
-                    >
-                      <span>{option.label}</span>
-                      <span className="ts-12" style={{ opacity: 0.7 }}>{option.note}</span>
-                    </button>
-                  ))}
-                </div>
-              ) : (
-                <p className="menu-desc">该类别将整体清理。建议先做一次备份。</p>
-              )}
-            </div>
-            <div className="modal-footer" data-ui="modal-footer" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-              <button
-                type="button"
-                className="ui-btn ui-btn-danger"
-                style={{ width: "100%", whiteSpace: "nowrap" }}
-                onClick={() => {
-                  const stat = spaceClearPending;
-                  setSpaceClearPending(null);
-                  void executeStorageClear(stat.id, stat.label, stat.supportsKeepDays ? spaceClearRange : undefined);
-                }}
-                disabled={Boolean(busy)}
-              >
-                <Trash2 size={16} /> 确认清理
-              </button>
-              <button type="button" className="ui-btn ui-btn-outline" style={{ width: "100%", whiteSpace: "nowrap" }} onClick={() => setSpaceClearPending(null)} disabled={Boolean(busy)}>取消</button>
+      {spaceClearPending && (() => {
+        const hasSubStats = Boolean(spaceClearPending.subStats && spaceClearPending.subStats.length > 0);
+        const subSelectedCount = hasSubStats ? spaceClearSubKeys.length : 1;
+        const selectedSubBytes = hasSubStats
+          ? (spaceClearPending.subStats ?? [])
+              .filter((sub) => spaceClearSubKeys.includes(sub.id))
+              .reduce((sum, sub) => sum + sub.bytes, 0)
+          : spaceClearPending.bytes;
+        const canConfirmClear = !busy && (!hasSubStats || subSelectedCount > 0);
+        return (
+          <div className="modal-overlay" data-ui="modal" onClick={() => { if (!busy) setSpaceClearPending(null); }}>
+            <div className="modal-dialog data-import-modal" data-ui="modal-dialog" onClick={(e) => e.stopPropagation()}>
+              <div className="modal-header" data-ui="modal-header">
+                <h3 className="modal-title">清理{spaceClearPending.label}</h3>
+              </div>
+              <div className="modal-body" data-ui="modal-body" style={{ textAlign: "left", width: "100%" }}>
+                {spaceClearPending.dangerWarning && (
+                  <div className="data-danger-alert" role="note" style={{ marginBottom: 12 }}>
+                    <span className="data-danger-icon" aria-hidden="true">
+                      <AlertTriangle size={16} strokeWidth={2.1} />
+                    </span>
+                    <div className="data-danger-copy">
+                      <span>防误删警示</span>
+                      <p>{spaceClearPending.dangerWarning}</p>
+                    </div>
+                  </div>
+                )}
+                <p className="menu-desc" style={{ marginBottom: spaceClearPending.note ? 6 : 12 }}>
+                  当前占用 {formatBytes(spaceClearPending.bytes)}（{spaceClearPending.count} 项）。{spaceClearPending.description}
+                </p>
+                {spaceClearPending.note && (
+                  <p className="menu-desc" style={{ marginBottom: 12, opacity: 0.78 }}>
+                    {spaceClearPending.note}
+                  </p>
+                )}
+                {hasSubStats ? (
+                  <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                    {(spaceClearPending.subStats ?? []).map((sub) => {
+                      const isEmpty = sub.bytes === 0 && sub.count === 0;
+                      const checked = spaceClearSubKeys.includes(sub.id);
+                      return (
+                        <button
+                          key={sub.id}
+                          type="button"
+                          role="checkbox"
+                          aria-checked={checked}
+                          disabled={isEmpty}
+                          className={`ui-btn ${checked ? "ui-btn-danger" : "ui-btn-outline"}`}
+                          style={{
+                            width: "100%",
+                            justifyContent: "space-between",
+                            alignItems: "center",
+                            textAlign: "left",
+                            padding: "10px 12px",
+                            gap: 10,
+                            opacity: isEmpty ? 0.48 : 1,
+                          }}
+                          onClick={() => {
+                            if (isEmpty) return;
+                            setSpaceClearSubKeys((prev) =>
+                              prev.includes(sub.id) ? prev.filter((id) => id !== sub.id) : [...prev, sub.id],
+                            );
+                          }}
+                        >
+                          <span style={{ display: "flex", flexDirection: "column", gap: 2, minWidth: 0 }}>
+                            <span style={{ fontWeight: 600 }}>
+                              {checked ? "☑ " : "☐ "}{sub.label}
+                            </span>
+                            {sub.description && (
+                              <span className="ts-12" style={{ opacity: 0.78, whiteSpace: "normal" }}>
+                                {sub.description}
+                              </span>
+                            )}
+                          </span>
+                          <span className="ts-12" style={{ flexShrink: 0, fontWeight: 600 }}>
+                            {formatBytes(sub.bytes)}
+                          </span>
+                        </button>
+                      );
+                    })}
+                    <p className="menu-desc" style={{ marginTop: 2 }}>
+                      {subSelectedCount > 0
+                        ? `已勾选 ${subSelectedCount} 项，预计释放约 ${formatBytes(selectedSubBytes)}。`
+                        : "请先勾选至少一个需要清空的子项。"}
+                    </p>
+                  </div>
+                ) : spaceClearPending.supportsKeepDays ? (
+                  <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                    {[
+                      { value: 30, label: "清理 30 天前的内容", note: "最近 30 天的保留" },
+                      { value: 7, label: "清理 7 天前的内容", note: "最近 7 天的保留" },
+                      { value: 0, label: "全部清理", note: "该类内容全部删除" },
+                    ].map((option) => (
+                      <button
+                        key={option.value}
+                        type="button"
+                        className={`ui-btn ${spaceClearRange === option.value ? "ui-btn-primary" : "ui-btn-outline"}`}
+                        style={{ width: "100%", justifyContent: "space-between", whiteSpace: "nowrap" }}
+                        onClick={() => setSpaceClearRange(option.value)}
+                      >
+                        <span>{option.label}</span>
+                        <span className="ts-12" style={{ opacity: 0.7 }}>{option.note}</span>
+                      </button>
+                    ))}
+                  </div>
+                ) : (
+                  <p className="menu-desc">该类别将整体清理。建议先做一次备份。</p>
+                )}
+              </div>
+              <div className="modal-footer" data-ui="modal-footer" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                <button
+                  type="button"
+                  className="ui-btn ui-btn-danger"
+                  style={{ width: "100%", whiteSpace: "nowrap" }}
+                  onClick={() => {
+                    const stat = spaceClearPending;
+                    const chosenSubKeys = hasSubStats ? [...spaceClearSubKeys] : undefined;
+                    setSpaceClearPending(null);
+                    void executeStorageClear(stat.id, stat.label, {
+                      keepDays: stat.supportsKeepDays ? spaceClearRange : undefined,
+                      subKeys: chosenSubKeys,
+                    });
+                  }}
+                  disabled={!canConfirmClear}
+                >
+                  <Trash2 size={16} /> {hasSubStats && subSelectedCount === 0 ? "请先勾选要清理的项目" : "确认清理"}
+                </button>
+                <button type="button" className="ui-btn ui-btn-outline" style={{ width: "100%", whiteSpace: "nowrap" }} onClick={() => setSpaceClearPending(null)} disabled={Boolean(busy)}>取消</button>
+              </div>
             </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {pendingExport && (
         <div className="modal-overlay" data-ui="modal" onClick={() => { if (!exportSaving) setPendingExport(null); }}>
@@ -1471,7 +1600,7 @@ export function DataManagement({ onNotice }: DataManagementProps) {
                   ? `覆盖导入会用备份中的数据覆盖已选模块：${confirmRequest.labels}。建议先导出当前数据。是否继续？`
                   : `将合并导入以下模块：${confirmRequest.labels}。列表型数据会按 ID 去重合并，同 ID 项以备份为准。是否继续？`
                 : confirmRequest.type === "lossless-optimize"
-                  ? "本次瘦身不删除任何核心业务、账户资金、银行卡、聊天商品卡片快照或回滚备份，仅执行：静态图转 WebP、主题素材转原生 Blob、内联大图外置、清理已过期商城浏览缓存与 7 天前短信去重索引、对钱包/金融/购物/世界与情报等文本记录做无损 gzip 落盘压缩（GIF/SVG/APNG 动图原样保留）。数据较多时可能需要数十秒，期间请勿关闭页面。是否开始？"
+                  ? "本次瘦身不删除任何正在使用的内容、账户资金、银行卡、已保存主题预设、聊天商品卡片快照或小红书历史回滚副本，仅执行：静态图转 WebP、主题素材转原生 Blob、桌面小组件/主题预设/桌宠/音乐背景与小红书 V2 残留内联图外置去重、反查手机回放帧压图并回收孤儿图、阅读背景图瘦身与旧表去冗余、24 小时宽限安全回收无引用孤儿主题素材、清理过期缓存与对大文本 KV 启用无损 gzip 落盘压缩（GIF/SVG/APNG/动图 WebP 原样保留）。数据较多时可能需要数十秒，期间请勿关闭页面。是否开始？"
                   : confirmRequest.type === "media-maintenance"
                     ? "将按规则压缩/清理过期动态媒体：4 天以上压缩图片，7 天以上清理聊天图片、朋友圈/小红书真实图和本地音乐，并清理确定无引用的旧主题素材。壁纸、图标、dock、字体等仍在引用的常驻资源不会删除。是否继续？"
                     : confirmRequest.type === "orphan-theme"

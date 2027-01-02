@@ -6,6 +6,7 @@
 
 import Dexie from "dexie";
 import { kvGet, kvSet, registerKvMigration } from "./kv-db";
+import { estimateValueBytes } from "./data-management/serializers";
 import { getActiveChatActor } from "./chat-scope-storage";
 import { loadUserIdentities } from "./settings-storage";
 import { makeUserEntityId, extractRawUserId } from "./entity-id";
@@ -511,4 +512,87 @@ export async function deleteNovelComment(
   await novelDb.comments.delete(commentId);
   emitNovelUpdated({ ownerUserId: owner, novelId: existing.novelId });
   return true;
+}
+
+export type NovelStorageStats = {
+  novelCount: number;
+  chapterCount: number;
+  commentCount: number;
+  libraryBytes: number;
+  discoveryPitchCount: number;
+  discoveryPitchBytes: number;
+};
+
+/** 统计同人文库（AiPhoneNovelDB）与刷书单缓存（lastDiscoveryPitches）真实占用。 */
+export async function getNovelLibraryStorageStats(): Promise<NovelStorageStats> {
+  let novelCount = 0;
+  let chapterCount = 0;
+  let commentCount = 0;
+  let libraryBytes = 0;
+
+  if (typeof window !== "undefined" && typeof indexedDB !== "undefined") {
+    await novelDb.novels.each((row) => {
+      novelCount += 1;
+      libraryBytes += estimateValueBytes(row);
+    }).catch(() => undefined);
+    await novelDb.chapters.each((row) => {
+      chapterCount += 1;
+      libraryBytes += estimateValueBytes(row);
+    }).catch(() => undefined);
+    await novelDb.comments.each((row) => {
+      commentCount += 1;
+      libraryBytes += estimateValueBytes(row);
+    }).catch(() => undefined);
+  }
+
+  let discoveryPitchCount = 0;
+  let discoveryPitchBytes = 0;
+  const cfgMap = loadAllConfigsMap();
+  for (const cfg of Object.values(cfgMap)) {
+    if (Array.isArray(cfg?.lastDiscoveryPitches) && cfg.lastDiscoveryPitches.length > 0) {
+      discoveryPitchCount += cfg.lastDiscoveryPitches.length;
+      discoveryPitchBytes += estimateValueBytes(cfg.lastDiscoveryPitches);
+    }
+  }
+
+  return {
+    novelCount,
+    chapterCount,
+    commentCount,
+    libraryBytes,
+    discoveryPitchCount,
+    discoveryPitchBytes,
+  };
+}
+
+/** 仅清理同人文刷书单缓存（lastDiscoveryPitches），保留全部同人文作品、标签池与阅读偏好。 */
+export function clearNovelDiscoveryPitchesCache(): { cleared: number; freedBytes: number } {
+  const cfgMap = loadAllConfigsMap();
+  let cleared = 0;
+  let freedBytes = 0;
+  let changed = false;
+  for (const [owner, cfg] of Object.entries(cfgMap)) {
+    if (Array.isArray(cfg?.lastDiscoveryPitches) && cfg.lastDiscoveryPitches.length > 0) {
+      cleared += cfg.lastDiscoveryPitches.length;
+      freedBytes += estimateValueBytes(cfg.lastDiscoveryPitches);
+      cfgMap[owner] = { ...cfg, lastDiscoveryPitches: undefined };
+      changed = true;
+    }
+  }
+  if (changed) {
+    saveAllConfigsMap(cfgMap);
+  }
+  return { cleared, freedBytes };
+}
+
+/** 清空全部同人文与小说库（AiPhoneNovelDB 书籍、章节、评论；保留用户标签池与外观偏好）。 */
+export async function clearAllNovelLibrary(): Promise<{ cleared: number; freedBytes: number }> {
+  const stats = await getNovelLibraryStorageStats();
+  await Promise.all([
+    novelDb.novels.clear().catch(() => undefined),
+    novelDb.chapters.clear().catch(() => undefined),
+    novelDb.comments.clear().catch(() => undefined),
+  ]);
+  emitNovelUpdated();
+  return { cleared: stats.novelCount, freedBytes: stats.libraryBytes };
 }
