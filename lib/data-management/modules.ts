@@ -153,6 +153,7 @@ const PRIMARY_DATA_MODULES: DataModuleDefinition[] = [
     sources: [
       { type: "indexeddb", dbName: "AiPhoneMascotDB", label: "桌宠聊天" },
       { type: "indexeddb", dbName: "ai_phone_theme_db_v1", label: "主题素材库" },
+      { type: "indexeddb", dbName: "AiPhoneStickerEmbeddingDB", label: "表情包语义向量" },
       {
         type: "kv",
         label: "桌面与主题配置",
@@ -165,8 +166,10 @@ const PRIMARY_DATA_MODULES: DataModuleDefinition[] = [
           "ai_phone_widgets_v1",
           "ai_phone_diy_templates_v1",
           "ai_phone_theme_profile_v1",
+          "ai_phone_theme_presets_v1",
           "css-schemes-v1",
           "chat-app-custom-css",
+          "chat-night-mode-v1",
           "music-custom-css",
           "calendar-custom-css",
           "moments_cover_asset_v1",
@@ -175,6 +178,7 @@ const PRIMARY_DATA_MODULES: DataModuleDefinition[] = [
           "moments_identity_profiles_v1",
           "ai_phone_sticker_packs_v1",
           "ai_phone_sticker_assign_v1",
+          "ai_phone_sticker_embedding_cfg_v1",
           "ai_phone_mascot_settings_v1",
           "ai_phone_css_assets_v1",
           "music-custom-bg-v1",
@@ -205,6 +209,7 @@ const PRIMARY_DATA_MODULES: DataModuleDefinition[] = [
           "note_wall_events_",
           "ai_phone_interview_magazine_events_",
           "ai_phone_cocreate_events_",
+          "ai_phone_checkphone_events_",
         ],
       },
       {
@@ -399,6 +404,7 @@ const PRIMARY_DATA_MODULES: DataModuleDefinition[] = [
           "music-user-recent",
           "reading-import-diagnostic-v1",
           "reading_import_diag_v1",
+          "reading-chat-float-pos-v1",
           "ai_phone_music_sync_v1",
           "ai_phone_custom_apps_v1",
           "ai_phone_custom_app_icon_styles_v1",
@@ -508,7 +514,16 @@ const PRIMARY_DATA_MODULES: DataModuleDefinition[] = [
           "mixology_builtin_version_v1",
           "mixology_profile_v1",
         ],
-        prefixes: ["ai_phone_reverse_v1:", "ai_phone_facing_map_v1:", "ai_phone_facing_meeting_v1:", "map_world_theme_", "map_adventure_summary_", "ai_phone_black_market_theater_events_", "ai_phone_story_input_draft_v1_"],
+        prefixes: [
+          "ai_phone_reverse_v1:",
+          "ai_phone_checkphone_unread_",
+          "ai_phone_facing_map_v1:",
+          "ai_phone_facing_meeting_v1:",
+          "map_world_theme_",
+          "map_adventure_summary_",
+          "ai_phone_black_market_theater_events_",
+          "ai_phone_story_input_draft_v1_",
+        ],
       },
     ],
   },
@@ -546,4 +561,22 @@ export function getDataModule(id: DataModuleId): DataModuleDefinition | undefine
 
 export function getLightModuleIds(): DataModuleId[] {
   return DATA_MODULES.filter((module) => !module.large).map((module) => module.id);
+}
+
+/**
+ * 解析单条 KV 键当前归属的模块 ID。
+ * 用于向后兼容老备份导入：旧备份中曾经掉进 cache 模块的键（如主题预设、查手机事件等），
+ * 当用户按模块只导入对应业务模块时，仍能自动从旧备份的 cache 载荷中认领恢复。
+ */
+export function resolveKvModuleId(key: string): DataModuleId {
+  for (const dataModule of PRIMARY_DATA_MODULES) {
+    for (const source of dataModule.sources) {
+      if (source.type !== "kv") continue;
+      if (source.excludeKeys?.includes(key)) continue;
+      if (source.excludePrefixes?.some((prefix) => key.startsWith(prefix))) continue;
+      if (source.keys?.includes(key)) return dataModule.id;
+      if (source.prefixes?.some((prefix) => key.startsWith(prefix))) return dataModule.id;
+    }
+  }
+  return "cache";
 }

@@ -5,12 +5,13 @@ import { updateChatMessage, type ChatMessage } from "./chat-storage";
 import { DATA_MODULES } from "./data-management/modules";
 import { estimateValueBytes } from "./data-management/serializers";
 import { openIndexedDbAtLeast } from "./idb-open";
-import { hydrateKvDb, isKvHydrated, kvEntries, kvGet, kvSet, registerKvMigration } from "./kv-db";
+import { hydrateKvDb, isKvHydrated, kvEntries, kvGet, kvKeysWithPrefix, kvSet, registerKvMigration } from "./kv-db";
 import { deleteMediaRef, isMediaStoreRef, loadMediaBlob, storeMediaBlob } from "./media-cache-storage";
 import { getAudioBlob, deleteTrack, loadAllTracks } from "./music-storage";
 import { momentsDb } from "./moments-db";
 import { hydrateMomentsStorage, updateMomentPost } from "./moments-storage";
 import { compressRasterToWebp } from "./storage-compression";
+import { readThemePresets } from "./theme-preset-storage";
 import {
   collectThemeAssetIds,
   deleteThemeAsset,
@@ -23,6 +24,8 @@ import {
 } from "./theme-storage";
 import { loadXiaohongshuState, saveXiaohongshuState } from "./xiaohongshu-storage";
 import type { XiaohongshuNote, XiaohongshuState } from "./xiaohongshu-types";
+import type { XhsLiveRoomRecord, XhsNoteV2 } from "./xiaohongshu-v2-types";
+import { XHS_V2_WORLD_PREFIX, emitXhsV2ScopedUpdate } from "./xiaohongshu-v2-world";
 
 export type MediaMaintenanceConfig = {
   enabled: boolean;
@@ -398,43 +401,273 @@ function updateXiaohongshuStateNotes(
   };
 }
 
-async function runXiaohongshuImageMaintenance(result: MediaMaintenanceResult, nowMs: number, nowIso: string): Promise<void> {
-  let state = loadXiaohongshuState();
-  let changed = false;
+function collectNoteAssetIds(note: Pick<XiaohongshuNote, "imageAssetId" | "imageAssetIds">): string[] {
+  const ids = new Set<string>();
+  if (note.imageAssetId) ids.add(note.imageAssetId);
+  if (Array.isArray(note.imageAssetIds)) {
+    for (const id of note.imageAssetIds) {
+      if (typeof id === "string" && id.trim()) ids.add(id.trim());
+    }
+  }
+  return Array.from(ids);
+}
 
-  for (const note of state.notes) {
-    // 多图帖子把全部图片一起清理/压缩；旧单图帖子只有 imageAssetId
-    const assetIds = note.imageAssetIds?.length
-      ? note.imageAssetIds
-      : (note.imageAssetId ? [note.imageAssetId] : []);
-    if (assetIds.length === 0) continue;
-    if (isOlderThan(note.createdAt, CLEAN_AFTER_MS, nowMs)) {
-      state = updateXiaohongshuStateNotes(state, item =>
-        item.id === note.id
-          ? { ...item, imageAssetId: undefined, imageAssetIds: undefined, imageCleanedAt: nowIso, updatedAt: nowIso }
-          : item
-      );
-      result.xiaohongshuImagesCleaned += 1;
-      changed = true;
+function extractXhsWorldviewIdFromKey(key: string, suffix: ":content" | ":live"): string | null {
+  if (!key.startsWith(XHS_V2_WORLD_PREFIX) || !key.endsWith(suffix)) return null;
+  const worldviewId = key.slice(XHS_V2_WORLD_PREFIX.length, -suffix.length);
+  return worldviewId && !worldviewId.includes(":") ? worldviewId : null;
+}
+
+async function compressMediaStoreImageRef(ref: string): Promise<{ nextRef: string; changed: boolean; freedBytes: number }> {
+  if (!isMediaStoreRef(ref)) return { nextRef: ref, changed: false, freedBytes: 0 };
+  const stored = await loadMediaBlob(ref).catch(() => null);
+  if (!stored || stored.category !== "image" || !stored.blob.size) {
+    return { nextRef: ref, changed: false, freedBytes: 0 };
+  }
+  const compressed = await compressImageBlob(stored.blob).catch(() => null);
+  if (!compressed || compressed.size >= stored.blob.size) {
+    return { nextRef: ref, changed: false, freedBytes: 0 };
+  }
+  const nextRef = await storeMediaBlob(compressed, compressed.type || stored.mimeType || "image/webp", "image");
+  if (nextRef !== ref) {
+    await deleteMediaRef(ref).catch(() => undefined);
+  }
+  return {
+    nextRef,
+    changed: true,
+    freedBytes: Math.max(0, stored.blob.size - compressed.size),
+  };
+}
+
+async function runXiaohongshuImageMaintenance(result: MediaMaintenanceResult, nowMs: number, nowIso: string): Promise<void> {
+  const worldKeys = kvKeysWithPrefix(XHS_V2_WORLD_PREFIX);
+  const contentKeys = worldKeys.filter((key) => extractXhsWorldviewIdFromKey(key, ":content") !== null);
+  const liveKeys = worldKeys.filter((key) => extractXhsWorldviewIdFromKey(key, ":live") !== null);
+
+  let anyV2Updated = false;
+
+  // 1) 全部小红书 V2 世界共享池内容桶（覆盖全部多图笔记 imageAssetIds + 单图 imageAssetId；绝不触碰账号头像/封面/礼物图）
+  for (const key of contentKeys) {
+    const worldviewId = extractXhsWorldviewIdFromKey(key, ":content");
+    if (!worldviewId) continue;
+    const raw = kvGet(key);
+    if (!raw) continue;
+    let parsed: { notes?: XhsNoteV2[]; hotTrends?: unknown[]; updatedAt?: string } | null = null;
+    try {
+      parsed = JSON.parse(raw) as { notes?: XhsNoteV2[]; hotTrends?: unknown[]; updatedAt?: string };
+    } catch {
       continue;
     }
-    if (note.imageCompressedAt || !isOlderThan(note.createdAt, COMPRESS_AFTER_MS, nowMs)) continue;
-    let anyCompressed = false;
-    for (const assetId of assetIds) {
-      const compressed = await compressThemeAssetById(assetId).catch(() => ({ changed: false, freedBytes: 0 }));
-      result.freedBytes += compressed.freedBytes;
-      if (compressed.changed) anyCompressed = true;
+    if (!parsed || !Array.isArray(parsed.notes) || parsed.notes.length === 0) continue;
+
+    let bucketChanged = false;
+    const nextNotes: XhsNoteV2[] = [];
+    for (const note of parsed.notes) {
+      const assetIds = collectNoteAssetIds(note);
+      if (assetIds.length === 0) {
+        nextNotes.push(note);
+        continue;
+      }
+      if (isOlderThan(note.createdAt, CLEAN_AFTER_MS, nowMs)) {
+        nextNotes.push({
+          ...note,
+          imageAssetId: undefined,
+          imageAssetIds: undefined,
+          imageCleanedAt: nowIso,
+          updatedAt: nowIso,
+        });
+        result.xiaohongshuImagesCleaned += 1;
+        bucketChanged = true;
+        continue;
+      }
+      if (note.imageCompressedAt || !isOlderThan(note.createdAt, COMPRESS_AFTER_MS, nowMs)) {
+        nextNotes.push(note);
+        continue;
+      }
+      let anyCompressed = false;
+      for (const assetId of assetIds) {
+        const compressed = await compressThemeAssetById(assetId).catch(() => ({ changed: false, freedBytes: 0 }));
+        result.freedBytes += compressed.freedBytes;
+        if (compressed.changed) anyCompressed = true;
+      }
+      nextNotes.push({
+        ...note,
+        imageCompressedAt: nowIso,
+        updatedAt: nowIso,
+      });
+      if (anyCompressed) result.xiaohongshuImagesCompressed += 1;
+      bucketChanged = true;
     }
-    state = updateXiaohongshuStateNotes(state, item =>
-      item.id === note.id ? { ...item, imageCompressedAt: nowIso, updatedAt: nowIso } : item
-    );
-    if (anyCompressed) result.xiaohongshuImagesCompressed += 1;
-    changed = true;
+
+    if (bucketChanged) {
+      kvSet(key, JSON.stringify({ ...parsed, notes: nextNotes, updatedAt: nowIso }));
+      emitXhsV2ScopedUpdate({ scope: "world", worldviewId, bucket: "content" });
+      anyV2Updated = true;
+    }
   }
 
-  if (changed) {
-    saveXiaohongshuState(state);
+  // 2) 全部小红书 V2 世界共享池直播桶（仅处理已结束直播间的生图缓存与舞台封面；绝不触碰进行中直播间与经济账本）
+  for (const key of liveKeys) {
+    const worldviewId = extractXhsWorldviewIdFromKey(key, ":live");
+    if (!worldviewId) continue;
+    const raw = kvGet(key);
+    if (!raw) continue;
+    let parsed: { activeRoomId?: string | null; rooms?: XhsLiveRoomRecord[]; updatedAt?: string } | null = null;
+    try {
+      parsed = JSON.parse(raw) as { activeRoomId?: string | null; rooms?: XhsLiveRoomRecord[]; updatedAt?: string };
+    } catch {
+      continue;
+    }
+    if (!parsed || !Array.isArray(parsed.rooms) || parsed.rooms.length === 0) continue;
+
+    let bucketChanged = false;
+    const deletedRefs = new Set<string>();
+    const nextRooms: XhsLiveRoomRecord[] = [];
+    for (const room of parsed.rooms) {
+      if (room.status !== "ended") {
+        nextRooms.push(room);
+        continue;
+      }
+      const basis = room.endedAt || room.startedAt;
+      const hasMedia = Boolean(
+        room.stageImageAssetId
+        || room.stageMediaRef
+        || (room.stageMediaHistory && room.stageMediaHistory.length > 0),
+      );
+      if (!hasMedia) {
+        nextRooms.push(room);
+        continue;
+      }
+      if (isOlderThan(basis, CLEAN_AFTER_MS, nowMs)) {
+        if (room.stageMediaRef) {
+          result.freedBytes += await deleteMediaRefWithSize(room.stageMediaRef, deletedRefs).catch(() => 0);
+        }
+        for (const item of room.stageMediaHistory ?? []) {
+          if (item?.mediaRef) {
+            result.freedBytes += await deleteMediaRefWithSize(item.mediaRef, deletedRefs).catch(() => 0);
+          }
+        }
+        nextRooms.push({
+          ...room,
+          stageImageAssetId: undefined,
+          stageMediaRef: undefined,
+          stageMediaHistory: undefined,
+        });
+        result.xiaohongshuImagesCleaned += 1;
+        bucketChanged = true;
+        continue;
+      }
+      if (!isOlderThan(basis, COMPRESS_AFTER_MS, nowMs)) {
+        nextRooms.push(room);
+        continue;
+      }
+      let roomChanged = false;
+      let nextStageMediaRef = room.stageMediaRef;
+      let nextStageHistory = room.stageMediaHistory;
+      if (room.stageImageAssetId) {
+        const compressed = await compressThemeAssetById(room.stageImageAssetId).catch(() => ({ changed: false, freedBytes: 0 }));
+        result.freedBytes += compressed.freedBytes;
+        if (compressed.changed) roomChanged = true;
+      }
+      if (room.stageMediaRef && isMediaStoreRef(room.stageMediaRef)) {
+        const compacted = await compressMediaStoreImageRef(room.stageMediaRef).catch(() => ({
+          nextRef: room.stageMediaRef!,
+          changed: false,
+          freedBytes: 0,
+        }));
+        if (compacted.changed) {
+          nextStageMediaRef = compacted.nextRef;
+          result.freedBytes += compacted.freedBytes;
+          roomChanged = true;
+        }
+      }
+      if (Array.isArray(room.stageMediaHistory) && room.stageMediaHistory.length > 0) {
+        const updatedHistory: NonNullable<XhsLiveRoomRecord["stageMediaHistory"]> = [];
+        let historyChanged = false;
+        for (const item of room.stageMediaHistory) {
+          if (!item?.mediaRef || !isMediaStoreRef(item.mediaRef)) {
+            updatedHistory.push(item);
+            continue;
+          }
+          const compacted = await compressMediaStoreImageRef(item.mediaRef).catch(() => ({
+            nextRef: item.mediaRef,
+            changed: false,
+            freedBytes: 0,
+          }));
+          if (compacted.changed) {
+            updatedHistory.push({ ...item, mediaRef: compacted.nextRef });
+            result.freedBytes += compacted.freedBytes;
+            historyChanged = true;
+          } else {
+            updatedHistory.push(item);
+          }
+        }
+        if (historyChanged) {
+          nextStageHistory = updatedHistory;
+          roomChanged = true;
+        }
+      }
+      if (roomChanged) {
+        nextRooms.push({
+          ...room,
+          stageMediaRef: nextStageMediaRef,
+          stageMediaHistory: nextStageHistory,
+        });
+        result.xiaohongshuImagesCompressed += 1;
+        bucketChanged = true;
+      } else {
+        nextRooms.push(room);
+      }
+    }
+
+    if (bucketChanged) {
+      kvSet(key, JSON.stringify({ ...parsed, rooms: nextRooms, updatedAt: nowIso }));
+      emitXhsV2ScopedUpdate({ scope: "world", worldviewId, bucket: "live" });
+      anyV2Updated = true;
+    }
+  }
+
+  if (anyV2Updated) {
     window.dispatchEvent(new CustomEvent("xiaohongshu-updated"));
+    return;
+  }
+
+  // 兜底：尚无 V2 世界池键的极老存档，沿用兼容层处理
+  if (contentKeys.length === 0 && liveKeys.length === 0) {
+    let state = loadXiaohongshuState();
+    let changed = false;
+
+    for (const note of state.notes) {
+      const assetIds = collectNoteAssetIds(note);
+      if (assetIds.length === 0) continue;
+      if (isOlderThan(note.createdAt, CLEAN_AFTER_MS, nowMs)) {
+        state = updateXiaohongshuStateNotes(state, item =>
+          item.id === note.id
+            ? { ...item, imageAssetId: undefined, imageAssetIds: undefined, imageCleanedAt: nowIso, updatedAt: nowIso }
+            : item
+        );
+        result.xiaohongshuImagesCleaned += 1;
+        changed = true;
+        continue;
+      }
+      if (note.imageCompressedAt || !isOlderThan(note.createdAt, COMPRESS_AFTER_MS, nowMs)) continue;
+      let anyCompressed = false;
+      for (const assetId of assetIds) {
+        const compressed = await compressThemeAssetById(assetId).catch(() => ({ changed: false, freedBytes: 0 }));
+        result.freedBytes += compressed.freedBytes;
+        if (compressed.changed) anyCompressed = true;
+      }
+      state = updateXiaohongshuStateNotes(state, item =>
+        item.id === note.id ? { ...item, imageCompressedAt: nowIso, updatedAt: nowIso } : item
+      );
+      if (anyCompressed) result.xiaohongshuImagesCompressed += 1;
+      changed = true;
+    }
+
+    if (changed) {
+      saveXiaohongshuState(state);
+      window.dispatchEvent(new CustomEvent("xiaohongshu-updated"));
+    }
   }
 }
 
@@ -486,7 +719,15 @@ async function openExistingDb(name: string): Promise<IDBDatabase | null> {
   });
 }
 
-export type ThemeAssetSummary = { id: string; bytes: number };
+export type ThemeAssetSummary = {
+  id: string;
+  bytes: number;
+  type?: string;
+  updatedAt?: string;
+};
+
+/** 孤儿主题素材默认安全宽限期：24 小时内刚上传的素材在自动维护/一键瘦身中不误删 */
+export const ORPHAN_THEME_GRACE_MS = 24 * 60 * 60 * 1000;
 
 /** 用游标逐条读取，只保留 id 和字节数——getAll() 会把所有素材的完整
  *  dataUrl（壁纸/VN 场景可达数百 MB）一次性载入内存，手机上会 OOM 假死。 */
@@ -514,7 +755,12 @@ export async function listThemeAssetSummaries(): Promise<ThemeAssetSummary[]> {
           const bytes = record.blob instanceof Blob && record.blob.size > 0
             ? record.blob.size
             : estimateValueBytes(record.dataUrl);
-          summaries.push({ id: record.id, bytes });
+          summaries.push({
+            id: record.id,
+            bytes,
+            ...(typeof record.type === "string" ? { type: record.type } : {}),
+            ...(typeof record.updatedAt === "string" ? { updatedAt: record.updatedAt } : {}),
+          });
         }
         cursor.continue();
       };
@@ -527,8 +773,8 @@ export async function listThemeAssetSummaries(): Promise<ThemeAssetSummary[]> {
   }
 }
 
-const THEME_ASSET_ID_RE = /(?:wallpaper|icon_skin|dock_skin|font|bg|chat_bg|sticker|vn_scene|vn_sprite)_[A-Za-z0-9_-]+/g;
-const ASSET_URL_RE = /asset:\/\/([A-Za-z0-9_-]+)/g;
+const THEME_ASSET_ID_RE = /(?:wallpaper|icon_skin|dock_skin|font|bg|chat_bg|chat_sound|sticker|vn_scene|vn_sprite|facing_media)_[A-Za-z0-9_-]+/g;
+const ASSET_URL_RE = /(?:asset|theme-asset):\/\/([A-Za-z0-9_-]+)/g;
 
 /** base64 载荷（字符集 A-Za-z0-9+/=）不可能含 "_" 或 ":"，上面两个正则永远
  *  不会在其中命中。聊天/素材里的 data URL 动辄数 MB，跳过载荷只扫头部，
@@ -655,36 +901,88 @@ async function collectReferencedThemeAssetIds(knownIds: Set<string>): Promise<Se
     if (knownIds.has(id)) referenced.add(id);
   }
 
+  // 显式收集所有已保存主题预设的素材引用，双重保护绝不误删备用预设里的壁纸/图标/字体/dock
+  for (const preset of readThemePresets()) {
+    for (const id of collectThemeAssetIds(preset.themeProfile)) {
+      if (knownIds.has(id)) referenced.add(id);
+    }
+  }
+
   await scanAllStorageStrings((value) => scanStringForAssetIds(value, knownIds, referenced), [THEME_DB_NAME]);
 
   return referenced;
 }
 
-export async function cleanupOrphanThemeAssets(): Promise<OrphanThemeCleanupResult> {
-  if (!hasBrowserApi()) return { deletedAssets: 0, freedBytes: 0 };
+export type OrphanThemeScanResult = {
+  totalCount: number;
+  totalBytes: number;
+  orphanCount: number;
+  orphanBytes: number;
+  orphans: ThemeAssetSummary[];
+};
 
-  // 孤儿判定的安全性完全依赖"扫到了所有引用"。表情包/壁纸/字体等的引用都记在
-  // kv 里，而 kvEntries() 读的是内存缓存——自动维护在启动 45 秒后就会跑，慢设备
-  // 上 kv 可能还没水合完，此时扫描是空的，全部素材都会被误判成孤儿一波删光
-  // （用户实报：133 个表情包名字都在、图全没了）。未水合宁可跳过本次清理。
+/**
+ * 只读扫描确定无任何当前界面/已保存预设/小组件/DIY模板/小红书V2/业务引用的孤儿主题素材。
+ * 内置 kv 水合校验、理智检查（referenced.size === 0 时返回空集）及可选宽限期保护。
+ */
+export async function scanOrphanThemeAssets(options?: { minAgeMs?: number }): Promise<OrphanThemeScanResult> {
+  if (!hasBrowserApi()) {
+    return { totalCount: 0, totalBytes: 0, orphanCount: 0, orphanBytes: 0, orphans: [] };
+  }
+
   await hydrateKvDb().catch(() => {});
-  if (!isKvHydrated()) return { deletedAssets: 0, freedBytes: 0 };
+  if (!isKvHydrated()) {
+    return { totalCount: 0, totalBytes: 0, orphanCount: 0, orphanBytes: 0, orphans: [] };
+  }
 
   const summaries = await listThemeAssetSummaries();
-  if (summaries.length === 0) return { deletedAssets: 0, freedBytes: 0 };
+  const totalCount = summaries.length;
+  const totalBytes = summaries.reduce((sum, item) => sum + item.bytes, 0);
+  if (totalCount === 0) {
+    return { totalCount: 0, totalBytes: 0, orphanCount: 0, orphanBytes: 0, orphans: [] };
+  }
+
   const knownIds = new Set(summaries.map(summary => summary.id));
   const referenced = await collectReferencedThemeAssetIds(knownIds);
 
   // 理智检查：素材库非空但一条引用都没扫到，几乎必然是扫描侧出了问题
   // （存储读取异常、缓存为空等），而不是用户真把所有主题内容都删了。
-  // 误删不可恢复，这种情况放弃本次清理。
-  if (referenced.size === 0) return { deletedAssets: 0, freedBytes: 0 };
+  // 误删不可恢复，这种情况放弃本次判定。
+  if (referenced.size === 0) {
+    return { totalCount, totalBytes, orphanCount: 0, orphanBytes: 0, orphans: [] };
+  }
+
+  const minAgeMs = options?.minAgeMs ?? 0;
+  const nowMs = Date.now();
+  const orphans = summaries.filter((summary) => {
+    if (referenced.has(summary.id)) return false;
+    if (minAgeMs > 0 && summary.updatedAt) {
+      const updatedMs = Date.parse(summary.updatedAt);
+      if (Number.isFinite(updatedMs) && nowMs - updatedMs < minAgeMs) {
+        return false;
+      }
+    }
+    return true;
+  });
+
+  const orphanBytes = orphans.reduce((sum, item) => sum + item.bytes, 0);
+  return {
+    totalCount,
+    totalBytes,
+    orphanCount: orphans.length,
+    orphanBytes,
+    orphans,
+  };
+}
+
+export async function cleanupOrphanThemeAssets(options?: { minAgeMs?: number }): Promise<OrphanThemeCleanupResult> {
+  const scan = await scanOrphanThemeAssets(options);
+  if (scan.orphans.length === 0) return { deletedAssets: 0, freedBytes: 0 };
 
   let deletedAssets = 0;
   let freedBytes = 0;
 
-  for (const summary of summaries) {
-    if (referenced.has(summary.id)) continue;
+  for (const summary of scan.orphans) {
     // 单个删除失败不中断整批，跳过即可（下次清理还会再见到它）
     try {
       await deleteThemeAsset(summary.id);
@@ -759,7 +1057,7 @@ export async function runMediaMaintenance(options: { force?: boolean; auto?: boo
       await runMomentImageMaintenance(result, nowMs, startedAt);
       await runXiaohongshuImageMaintenance(result, nowMs, startedAt);
       await runMusicMaintenance(result, nowMs);
-      const orphan = await cleanupOrphanThemeAssets();
+      const orphan = await cleanupOrphanThemeAssets({ minAgeMs: ORPHAN_THEME_GRACE_MS });
       result.deletedAssets = orphan.deletedAssets;
       result.freedBytes += orphan.freedBytes;
       result.finishedAt = new Date().toISOString();

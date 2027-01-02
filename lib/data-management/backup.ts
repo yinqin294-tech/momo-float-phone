@@ -2,7 +2,7 @@ import JSZip from "jszip";
 import { downloadFile, type DownloadFileOptions } from "../download-utils";
 import { sha256BlobHex } from "../sha256-stream";
 import { createFavoriteExportTransform, type FavoriteExportEntity } from "../favorites-transfer";
-import { CLOUD_CREDENTIAL_KV_KEYS, DATA_MODULES } from "./modules";
+import { CLOUD_CREDENTIAL_KV_KEYS, DATA_MODULES, resolveKvModuleId } from "./modules";
 import { keepResidentImage, makeContentImagePlan, prepareContentImageKv, prepareContentImageRecord, type ContentImagePlan } from "../image-backup-plan";
 import type { ImageBackupSelection } from "../image-backup-sources";
 import { clearSource, exportSource, importSource, inspectSource } from "./idb";
@@ -591,7 +591,19 @@ export async function importBackupBlob(blob: Blob, moduleIds?: DataModuleId[], o
       // Older archives kept favorites inside social. Keep restoring those archives,
       // and allow the Favorites app to extract just its own records from them.
       const legacySocialSelected = isFavorites && modulePayload.moduleId === "social" && selected?.has("social");
-      if (selected && !selected.has(effectiveModuleId) && !legacySocialSelected) continue;
+      let effectivePayload: SourceBackup = sourcePayload;
+      if (selected && !selected.has(effectiveModuleId) && !legacySocialSelected) {
+        // Older archives may have placed newly-classified keys (e.g. theme presets,
+        // checkphone events) inside the catch-all "cache" KV payload. Reclaim those
+        // records when the user restores only the target owning module.
+        if (modulePayload.moduleId === "cache" && sourcePayload.type === "kv") {
+          const reclaimed = sourcePayload.records.filter((record) => selected.has(resolveKvModuleId(record.key)));
+          if (reclaimed.length === 0) continue;
+          effectivePayload = { type: "kv", records: reclaimed };
+        } else {
+          continue;
+        }
+      }
       if (effectiveModuleId === "favorites" && (!isFavorites || sourcePayload.stores.some(store => store.name !== "items" || store.keyPath !== "id" || store.autoIncrement))) {
         total.errors.push("收藏备份包含不支持的数据源，已跳过");
         continue;
@@ -601,7 +613,7 @@ export async function importBackupBlob(blob: Blob, moduleIds?: DataModuleId[], o
         if (!media) throw new Error("收藏媒体缺失或损坏，未写入该条收藏");
         return media;
       } : resolver;
-      const result = await importSource(sourcePayload, Boolean(options.overwrite), sourceResolver);
+      const result = await importSource(effectivePayload, Boolean(options.overwrite), sourceResolver);
       total.added += result.added;
       total.skipped += result.skipped;
       total.overwritten += result.overwritten;

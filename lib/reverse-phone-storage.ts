@@ -1,8 +1,9 @@
 import { loadChatScope, resolveChatScopeUserIdentity, resolveStrictCharacterBoundUserId } from "./chat-scope-storage";
 import { findChatAltAccount } from "./chat-alt-account-storage";
 import { loadUserIdentities } from "./settings-storage";
-import { kvGet, kvRemove, kvSet, kvKeysWithPrefix, kvUpdatePersisted, kvUpdatePersistedEntries, registerDynamicPrefix } from "./kv-db";
+import { kvEstimateDiskBytesByKeys, kvEstimatePrefixDiskBytes, kvGet, kvRemove, kvSet, kvKeysWithPrefix, kvUpdatePersisted, kvUpdatePersistedEntries, registerDynamicPrefix } from "./kv-db";
 import { importShortMemories, persistShortMemoryChanges } from "./short-term-memory-records";
+import { estimateKvEntryDiskBytes } from "./storage-compression";
 import { REVERSE_APPS, type BrowserEntry, type ReverseEvent, type ReverseOverride, type ReversePermissions, type ReverseScope, type ReverseSession, type ReverseSettings } from "./reverse-phone-types";
 
 export const REVERSE_PREFIX = "ai_phone_reverse_v1:";
@@ -358,30 +359,301 @@ export function createReverseSession(character: { id: string; name: string; avat
 }
 export function allowedReverseApps(characterId: string, scope: ReverseScope) { const permissions = resolveReversePermissions(characterId, scope); return (Object.keys(REVERSE_APPS) as Array<keyof typeof REVERSE_APPS>).filter(app => permissions.modes[app] !== "hidden"); }
 
+const REVERSE_MEDIA_PREFIX = REVERSE_PREFIX + "media:";
+const REVERSE_MEDIA_REF_RE = /reverse-media:\/\/([a-f0-9]{64})/g;
+
+export type ReverseSessionDiskBytes = {
+  textBytes: number;
+  replayHtmlBytes: number;
+  mediaBytes: number;
+  totalBytes: number;
+};
+
+export type ReverseStorageDiskBreakdown = {
+  sessionCount: number;
+  replaySessionCount: number;
+  textBytes: number;
+  replayHtmlBytes: number;
+  referencedMediaCount: number;
+  referencedMediaBytes: number;
+  orphanMediaCount: number;
+  orphanMediaBytes: number;
+  /** 清理全部回放帧（replay:* + 冻结 media:*）可释放的真实落盘字节 */
+  replayTotalBytes: number;
+  opReceiptCount: number;
+  opReceiptBytes: number;
+  settingsAndBrowserBytes: number;
+  totalBytes: number;
+};
+
 export function listAllReverseSessionIds(): string[] {
   const prefix = REVERSE_PREFIX + "session:";
   return kvKeysWithPrefix(prefix).map(key => key.slice(prefix.length)).filter(Boolean);
 }
 
+/** 是否存在正在进行中的查岗租约锁（活跃期间禁止自动回收 media:* 孤儿，防止误删正在录制的画面） */
+export function hasActiveReverseLease(now = Date.now()): boolean {
+  for (const key of kvKeysWithPrefix(REVERSE_PREFIX + "lease:")) {
+    const lease = readReverseJson<{ until?: number } | null>(kvGet(key), null);
+    if (lease && typeof lease.until === "number" && lease.until > now) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function extractReverseMediaHashes(raw: string | null): string[] {
+  if (!raw || !raw.includes("reverse-media://")) return [];
+  const hashes = new Set<string>();
+  REVERSE_MEDIA_REF_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = REVERSE_MEDIA_REF_RE.exec(raw)) !== null) {
+    if (match[1]) hashes.add(match[1]);
+  }
+  return Array.from(hashes);
+}
+
+export function collectReferencedReverseMediaHashes(): Set<string> {
+  const referenced = new Set<string>();
+  for (const key of kvKeysWithPrefix(REVERSE_PREFIX + "replay:")) {
+    for (const hash of extractReverseMediaHashes(kvGet(key))) {
+      referenced.add(hash);
+    }
+  }
+  // 兼容极老未拆分 replay 的内联 session 记录
+  for (const key of kvKeysWithPrefix(REVERSE_PREFIX + "session:")) {
+    for (const hash of extractReverseMediaHashes(kvGet(key))) {
+      referenced.add(hash);
+    }
+  }
+  return referenced;
+}
+
+/**
+ * 回收已无任何回放引用的孤儿冻结图片（ai_phone_reverse_v1:media:*）。
+ * 若当前存在活跃查岗 lease，默认安全跳过防误删正在录制的帧图片。
+ */
+export async function cleanupOrphanReverseMedia(
+  options?: { force?: boolean },
+): Promise<{ deletedCount: number; freedBytes: number; skippedDueToActiveLease?: boolean }> {
+  if (!options?.force && hasActiveReverseLease()) {
+    return { deletedCount: 0, freedBytes: 0, skippedDueToActiveLease: true };
+  }
+  const allMediaKeys = kvKeysWithPrefix(REVERSE_MEDIA_PREFIX);
+  if (allMediaKeys.length === 0) {
+    return { deletedCount: 0, freedBytes: 0 };
+  }
+  const referenced = collectReferencedReverseMediaHashes();
+  const orphanKeys = allMediaKeys.filter((key) => {
+    const hash = key.slice(REVERSE_MEDIA_PREFIX.length);
+    return !referenced.has(hash);
+  });
+  if (orphanKeys.length === 0) {
+    return { deletedCount: 0, freedBytes: 0 };
+  }
+  const diskBytesMap = await kvEstimateDiskBytesByKeys(orphanKeys);
+  let freedBytes = 0;
+  for (const key of orphanKeys) {
+    freedBytes += diskBytesMap.get(key) ?? estimateKvEntryDiskBytes({ key, value: kvGet(key) ?? "" });
+    kvRemove(key);
+  }
+  return { deletedCount: orphanKeys.length, freedBytes };
+}
+
+/**
+ * 同步估算单条反查手机会话字节数（UTF-8 口径，向下兼容同步调用方）。
+ * 如需与 Module Breakdown 完全一致的真实落盘（gzip 后 + 关联 media:*）字节，请使用 estimateReverseSessionDiskBytes / estimateReverseStorageDiskBreakdown。
+ */
 export function estimateReverseSessionBytes(id: string): number {
   let bytes = 0;
   for (const key of [sessionKey(id), replayKey(id), summaryKey(id)]) {
     const raw = kvGet(key);
-    if (raw) bytes += raw.length * 2;
+    if (raw) bytes += estimateKvEntryDiskBytes({ key, value: raw });
   }
   const suffix = ":" + id;
   for (const key of kvKeysWithPrefix(REVERSE_PREFIX + "receipt:")) {
     if (!key.endsWith(suffix)) continue;
     const raw = kvGet(key);
-    if (raw) bytes += raw.length * 2;
+    if (raw) bytes += estimateKvEntryDiskBytes({ key, value: raw });
+  }
+  const mediaHashes = new Set<string>([
+    ...extractReverseMediaHashes(kvGet(replayKey(id))),
+    ...extractReverseMediaHashes(kvGet(sessionKey(id))),
+  ]);
+  for (const hash of mediaHashes) {
+    const mediaKey = REVERSE_MEDIA_PREFIX + hash;
+    const raw = kvGet(mediaKey);
+    if (raw) bytes += estimateKvEntryDiskBytes({ key: mediaKey, value: raw });
   }
   return bytes;
 }
 
+/** 异步精准统计单条反查会话在 IndexedDB 中的真实落盘字节（区分文字记录、回放 HTML 与冻结图片）。 */
+export async function estimateReverseSessionDiskBytes(id: string): Promise<ReverseSessionDiskBytes> {
+  const suffix = ":" + id;
+  const receiptKeys = kvKeysWithPrefix(REVERSE_PREFIX + "receipt:").filter((key) => key.endsWith(suffix));
+  const mediaHashes = new Set<string>([
+    ...extractReverseMediaHashes(kvGet(replayKey(id))),
+    ...extractReverseMediaHashes(kvGet(sessionKey(id))),
+  ]);
+  const mediaKeys = Array.from(mediaHashes).map((hash) => REVERSE_MEDIA_PREFIX + hash);
+  const textKeys = [sessionKey(id), summaryKey(id), ...receiptKeys];
+  const rKey = replayKey(id);
+  const diskMap = await kvEstimateDiskBytesByKeys([...textKeys, rKey, ...mediaKeys]);
+
+  let textBytes = 0;
+  for (const key of textKeys) textBytes += diskMap.get(key) ?? 0;
+  const replayHtmlBytes = diskMap.get(rKey) ?? 0;
+  let mediaBytes = 0;
+  for (const key of mediaKeys) mediaBytes += diskMap.get(key) ?? 0;
+
+  return {
+    textBytes,
+    replayHtmlBytes,
+    mediaBytes,
+    totalBytes: textBytes + replayHtmlBytes + mediaBytes,
+  };
+}
+
+/** 异步精准统计全量反查手机在 IndexedDB 中的真实落盘拆分（与顶部 Module Breakdown 口径 100% 对齐）。 */
+export async function estimateReverseStorageDiskBreakdown(): Promise<ReverseStorageDiskBreakdown> {
+  const diskMap = await kvEstimatePrefixDiskBytes(REVERSE_PREFIX);
+  const referencedMedia = collectReferencedReverseMediaHashes();
+  const sessionIds = listAllReverseSessionIds();
+
+  let textBytes = 0;
+  let replayHtmlBytes = 0;
+  let replaySessionCount = 0;
+  let referencedMediaCount = 0;
+  let referencedMediaBytes = 0;
+  let orphanMediaCount = 0;
+  let orphanMediaBytes = 0;
+  let opReceiptCount = 0;
+  let opReceiptBytes = 0;
+  let settingsAndBrowserBytes = 0;
+  let totalBytes = 0;
+
+  for (const [key, bytes] of diskMap.entries()) {
+    totalBytes += bytes;
+    const rest = key.slice(REVERSE_PREFIX.length);
+    if (rest.startsWith("session:") || rest.startsWith("summary:") || rest.startsWith("receipt:")) {
+      textBytes += bytes;
+    } else if (rest.startsWith("replay:")) {
+      replayHtmlBytes += bytes;
+      const raw = kvGet(key);
+      if (raw && raw !== "[]" && raw !== "null") {
+        replaySessionCount += 1;
+      }
+    } else if (rest.startsWith("media:")) {
+      const hash = rest.slice("media:".length);
+      if (referencedMedia.has(hash)) {
+        referencedMediaCount += 1;
+        referencedMediaBytes += bytes;
+      } else {
+        orphanMediaCount += 1;
+        orphanMediaBytes += bytes;
+      }
+    } else if (rest.startsWith("xhs_op:")) {
+      opReceiptCount += 1;
+      opReceiptBytes += bytes;
+    } else {
+      settingsAndBrowserBytes += bytes;
+    }
+  }
+
+  return {
+    sessionCount: sessionIds.length,
+    replaySessionCount,
+    textBytes,
+    replayHtmlBytes,
+    referencedMediaCount,
+    referencedMediaBytes,
+    orphanMediaCount,
+    orphanMediaBytes,
+    replayTotalBytes: replayHtmlBytes + referencedMediaBytes + orphanMediaBytes,
+    opReceiptCount,
+    opReceiptBytes,
+    settingsAndBrowserBytes,
+    totalBytes,
+  };
+}
+
+/**
+ * 仅清理单条反查手机记录的回放画面帧（replay:* 与随之变成孤儿的冻结图片 media:*），
+ * 完整保留查岗文字记录（events）、任务（tasks）、已读状态（receipt）与角色短期记忆。
+ */
+export async function clearReverseSessionReplayFrames(
+  id: string,
+  options?: { skipOrphanCleanup?: boolean },
+): Promise<{ cleared: boolean; freedBytes: number; orphanMediaDeleted: number; orphanMediaFreedBytes: number }> {
+  if (!id) {
+    return { cleared: false, freedBytes: 0, orphanMediaDeleted: 0, orphanMediaFreedBytes: 0 };
+  }
+  const sKey = sessionKey(id);
+  const rKey = replayKey(id);
+  const sumKey = summaryKey(id);
+  const record = loadReverseSession(id, false);
+  const rawReplay = kvGet(rKey);
+  const rawSession = kvGet(sKey);
+  const hasInlineReplay = Boolean(rawSession && /"replay"\s*:\s*\[/.test(rawSession));
+  const hasReplayData = Boolean((rawReplay && rawReplay !== "[]" && rawReplay !== "null") || hasInlineReplay || (record?.replayFrameCount ?? 0) > 0);
+
+  if (!hasReplayData) {
+    return { cleared: false, freedBytes: 0, orphanMediaDeleted: 0, orphanMediaFreedBytes: 0 };
+  }
+
+  if (record && record.events.length > 0) {
+    await rememberReverseSession(record).catch(() => undefined);
+  }
+
+  const beforeMap = await kvEstimateDiskBytesByKeys([rKey, sKey]);
+  const replayDiskBefore = beforeMap.get(rKey) ?? 0;
+
+  if (rawReplay !== null) {
+    kvRemove(rKey);
+  }
+
+  if (rawSession !== null) {
+    await kvUpdatePersistedEntries({
+      [sKey]: (raw) => {
+        const current = readReverseJson<ReverseSession | null>(raw, null);
+        if (!current) return raw ?? "null";
+        return JSON.stringify({ ...withoutReplay(current), replayFrameCount: 0 });
+      },
+      [sumKey]: (raw) => {
+        const current = readReverseJson<ReverseSession | null>(raw, null);
+        if (current) return JSON.stringify({ ...withoutReplay(current), replayFrameCount: 0 });
+        if (record) return JSON.stringify({ ...sessionSummary(record), replayFrameCount: 0 });
+        return raw ?? "null";
+      },
+    });
+  }
+
+  let orphanMediaDeleted = 0;
+  let orphanMediaFreedBytes = 0;
+  if (!options?.skipOrphanCleanup) {
+    const orphanRes = await cleanupOrphanReverseMedia().catch(() => ({ deletedCount: 0, freedBytes: 0 }));
+    orphanMediaDeleted = orphanRes.deletedCount;
+    orphanMediaFreedBytes = orphanRes.freedBytes;
+  }
+
+  announceRecords();
+  return {
+    cleared: true,
+    freedBytes: replayDiskBefore + orphanMediaFreedBytes,
+    orphanMediaDeleted,
+    orphanMediaFreedBytes,
+  };
+}
+
 /**
  * 删除单条反查手机（查岗）记录与回放帧；删除前先确保本次查岗内容已写入角色独立短期记忆，不丢失记忆。
+ * 删除后自动联动回收已无其他回放引用的孤儿冻结图片（ai_phone_reverse_v1:media:*），活跃查岗期间自动跳过防误删。
  */
-export async function deleteReverseSession(id: string): Promise<boolean> {
+export async function deleteReverseSession(
+  id: string,
+  options?: { skipOrphanCleanup?: boolean },
+): Promise<boolean> {
   if (!id) return false;
   const record = loadReverseSession(id, false);
   if (record && record.events.length > 0) {
@@ -394,6 +666,9 @@ export async function deleteReverseSession(id: string): Promise<boolean> {
   const suffix = ":" + id;
   for (const key of kvKeysWithPrefix(REVERSE_PREFIX + "receipt:")) {
     if (key.endsWith(suffix)) kvRemove(key);
+  }
+  if (!options?.skipOrphanCleanup) {
+    await cleanupOrphanReverseMedia().catch(() => undefined);
   }
   if (existed) announceRecords();
   return existed;

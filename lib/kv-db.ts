@@ -280,6 +280,61 @@ export function kvEntries(): Array<{ key: string; value: string }> {
     return Array.from(_cache.entries()).map(([key, value]) => ({ key, value }));
 }
 
+/**
+ * 统计指定键列表在 IndexedDB 中的真实落盘字节数（不解压 gzip 条目）。
+ * 尚未异步落盘的新增/修改键以内存缓存估算值兜底，确保与 Module Breakdown 统计口径一致。
+ */
+export async function kvEstimateDiskBytesByKeys(keys: string[]): Promise<Map<string, number>> {
+    const uniqueKeys = Array.from(new Set(keys.filter(Boolean)));
+    const result = new Map<string, number>();
+    if (uniqueKeys.length === 0 || typeof window === "undefined") return result;
+    try {
+        const rows = await kvDb.entries.bulkGet(uniqueKeys);
+        for (let i = 0; i < uniqueKeys.length; i += 1) {
+            const key = uniqueKeys[i];
+            const row = rows[i];
+            if (row) {
+                result.set(key, estimateKvEntryDiskBytes(row));
+            } else {
+                const cached = _cache.get(key);
+                if (cached !== undefined) {
+                    result.set(key, estimateKvEntryDiskBytes({ key, value: cached }));
+                }
+            }
+        }
+    } catch {
+        for (const key of uniqueKeys) {
+            const cached = _cache.get(key);
+            if (cached !== undefined) {
+                result.set(key, estimateKvEntryDiskBytes({ key, value: cached }));
+            }
+        }
+    }
+    return result;
+}
+
+/**
+ * 统计指定前缀下全部 KV 键在 IndexedDB 中的真实落盘字节数（不解压 gzip 条目）。
+ */
+export async function kvEstimatePrefixDiskBytes(prefix: string): Promise<Map<string, number>> {
+    const result = new Map<string, number>();
+    if (!prefix || typeof window === "undefined") return result;
+    try {
+        const rows = await kvDb.entries.where("key").startsWith(prefix).toArray();
+        for (const row of rows) {
+            result.set(row.key, estimateKvEntryDiskBytes(row));
+        }
+    } catch {
+        // IndexedDB 不可用时退回内存缓存估算
+    }
+    for (const [key, value] of _cache.entries()) {
+        if (key.startsWith(prefix) && !result.has(key)) {
+            result.set(key, estimateKvEntryDiskBytes({ key, value }));
+        }
+    }
+    return result;
+}
+
 // 后台手记调度需跨标签页检查已保存的内容和抢占任务。
 export async function kvReadPersisted(key: string): Promise<string | null> {
     const raw = await kvDb.entries.get(key);

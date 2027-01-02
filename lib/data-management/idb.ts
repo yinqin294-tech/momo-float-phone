@@ -521,6 +521,16 @@ export async function inspectSource(source: DataSource): Promise<SourceStats> {
         const request = store.openCursor();
         let storeRecords = 0;
         let storeBytes = 0;
+        const isThemeAssetsStore = source.dbName === "ai_phone_theme_db_v1" && storeName === "assets";
+        const themeBuckets: Record<
+          "desktop_ui" | "sticker" | "vn_facing" | "social_chat",
+          { label: string; records: number; bytes: number }
+        > = {
+          desktop_ui: { label: "桌面壁纸/图标/字体", records: 0, bytes: 0 },
+          sticker: { label: "表情包", records: 0, bytes: 0 },
+          vn_facing: { label: "漫卷与面对面素材", records: 0, bytes: 0 },
+          social_chat: { label: "社交与聊天配图", records: 0, bytes: 0 },
+        };
 
         await new Promise<void>((resolve, reject) => {
           request.onsuccess = () => {
@@ -530,7 +540,23 @@ export async function inspectSource(source: DataSource): Promise<SourceStats> {
               return;
             }
             storeRecords += 1;
-            storeBytes += estimateValueBytes(cursor.primaryKey) + estimateValueBytes(cursor.value);
+            const entryBytes = estimateValueBytes(cursor.primaryKey) + estimateValueBytes(cursor.value);
+            storeBytes += entryBytes;
+            if (isThemeAssetsStore) {
+              const rawType = isRecord(cursor.value) && typeof cursor.value.type === "string"
+                ? cursor.value.type
+                : "";
+              const bucketKey: keyof typeof themeBuckets =
+                rawType === "sticker"
+                  ? "sticker"
+                  : rawType === "vn_scene" || rawType === "vn_sprite" || rawType === "facing_media"
+                    ? "vn_facing"
+                    : rawType === "chat_bg" || rawType === "chat_sound"
+                      ? "social_chat"
+                      : "desktop_ui";
+              themeBuckets[bucketKey].records += 1;
+              themeBuckets[bucketKey].bytes += entryBytes;
+            }
             cursor.continue();
           };
           request.onerror = () => reject(request.error);
@@ -540,12 +566,24 @@ export async function inspectSource(source: DataSource): Promise<SourceStats> {
 
         records += storeRecords;
         bytes += storeBytes;
-        details?.push({
-          id: `${source.dbName}/${storeName}`,
-          label: `${source.label ?? source.dbName} / ${storeName}`,
-          records: storeRecords,
-          bytes: storeBytes,
-        });
+        if (isThemeAssetsStore) {
+          for (const [bucketId, stat] of Object.entries(themeBuckets)) {
+            if (stat.records <= 0 && stat.bytes <= 0) continue;
+            details?.push({
+              id: `${source.dbName}/${storeName}/${bucketId}`,
+              label: stat.label,
+              records: stat.records,
+              bytes: stat.bytes,
+            });
+          }
+        } else {
+          details?.push({
+            id: `${source.dbName}/${storeName}`,
+            label: `${source.label ?? source.dbName} / ${storeName}`,
+            records: storeRecords,
+            bytes: storeBytes,
+          });
+        }
       }
 
       return { records, bytes, details };
