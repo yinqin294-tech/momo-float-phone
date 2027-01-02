@@ -1193,6 +1193,7 @@ function TextScalePage({
     const file = e.target.files?.[0];
     if (!file) return;
     e.target.value = "";
+    const previousFontAssetId = draft.fontAssetId;
     try {
       console.log("[Font] uploading:", file.name, file.size, file.type);
       const assetId = await saveThemeAssetFromBlob(file, "font");
@@ -1202,6 +1203,10 @@ function TextScalePage({
       console.log("[Font] applying theme, fontAssetId:", next.fontAssetId, "fontFamily:", next.fontFamily);
       onDraftChange(next);
       await onApply(next);
+      // 替换字体后安全尝试回收旧字体资产（deleteThemeAsset 内置预设引用/收藏/refCount 校验，绝不误删已保存预设的字体）
+      if (previousFontAssetId && previousFontAssetId !== assetId && next.fontAssetId !== previousFontAssetId) {
+        await deleteThemeAsset(previousFontAssetId).catch(() => undefined);
+      }
       onNotice("字体已上传：" + file.name);
     } catch (err) {
       console.error("[Font] upload failed:", err);

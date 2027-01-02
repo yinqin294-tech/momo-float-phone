@@ -313,10 +313,37 @@ function collectDIYTemplateAssetIds(templates: DIYWidgetTemplate[]): string[] {
   return templates.map((template) => template.bgAssetId).filter((id): id is string => Boolean(id));
 }
 
-function collectPackageAssetIds(themeProfile: ThemeProfile, diyTemplates: DIYWidgetTemplate[]): string[] {
+function collectWidgetConfigAssetIds(widgets: WidgetInstance[]): string[] {
+  const ids = new Set<string>();
+  const scan = (val: unknown) => {
+    if (typeof val === "string") {
+      const match = /^(?:asset|theme-asset):\/\/([A-Za-z0-9_-]+)$/i.exec(val.trim());
+      if (match?.[1]) ids.add(match[1]);
+      return;
+    }
+    if (Array.isArray(val)) {
+      val.forEach(scan);
+      return;
+    }
+    if (val && typeof val === "object") {
+      Object.values(val as Record<string, unknown>).forEach(scan);
+    }
+  };
+  for (const widget of widgets) {
+    if (widget.config) scan(widget.config);
+  }
+  return Array.from(ids);
+}
+
+function collectPackageAssetIds(
+  themeProfile: ThemeProfile,
+  diyTemplates: DIYWidgetTemplate[],
+  widgets: WidgetInstance[] = [],
+): string[] {
   return Array.from(new Set([
     ...collectThemeAssetIds(themeProfile),
-    ...collectDIYTemplateAssetIds(diyTemplates)
+    ...collectDIYTemplateAssetIds(diyTemplates),
+    ...collectWidgetConfigAssetIds(widgets),
   ]));
 }
 
@@ -398,7 +425,8 @@ export async function createThemePackageBlob(input: CreateThemePackageInput): Pr
   const zip = new JSZip();
   const themeProfile = normalizeThemeProfile(input.themeProfile);
   const diyTemplates = loadDIYTemplates();
-  const assetRecords = await readThemeAssetRecords(collectPackageAssetIds(themeProfile, diyTemplates));
+  const normalizedWidgets = normalizeWidgets(input.widgets);
+  const assetRecords = await readThemeAssetRecords(collectPackageAssetIds(themeProfile, diyTemplates, normalizedWidgets));
   const assets = assetRecords.map((record, index) => ({
     id: record.id,
     type: record.type,

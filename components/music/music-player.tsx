@@ -25,7 +25,14 @@ import { getListeningRoom } from "@/lib/listen-together";
 import { ListeningPlayerPresence, useListeningPresence } from "./listening-presence";
 import MusicCommentsPage from "./music-comments";
 import MusicArtistPage from "./music-artist";
-import { loadMusicBg, playerBgStyle, MUSIC_BG_EVENT, type MusicBgConfig } from "@/lib/music-bg";
+import {
+    loadMusicBg,
+    playerBgStyle,
+    resolveMusicBgConfig,
+    resolveMusicBgSync,
+    MUSIC_BG_EVENT,
+    type MusicBgConfig,
+} from "@/lib/music-bg";
 import {
     loadMusicThemeMode, resolveMusicTheme, MUSIC_THEME_EVENT, type ResolvedMusicTheme,
 } from "@/lib/music-theme";
@@ -83,6 +90,7 @@ export default function MusicPlayer() {
     const [artistView, setArtistView] = useState<{ id: number; name: string } | null>(null);
     const [palette, setPalette] = useState<CoverPalette>(DEFAULT_COVER_PALETTE);
     const [bgCfg, setBgCfg] = useState<MusicBgConfig>(() => loadMusicBg());
+    const [resolvedBgCfg, setResolvedBgCfg] = useState<MusicBgConfig>(() => resolveMusicBgSync(loadMusicBg()));
     const [resolvedTheme, setResolvedTheme] = useState<ResolvedMusicTheme>(() => resolveMusicTheme(loadMusicThemeMode()));
 
     useEffect(() => {
@@ -109,6 +117,15 @@ export default function MusicPlayer() {
         window.addEventListener(MUSIC_BG_EVENT, handleBgChange);
         return () => window.removeEventListener(MUSIC_BG_EVENT, handleBgChange);
     }, []);
+
+    useEffect(() => {
+        let cancelled = false;
+        setResolvedBgCfg(resolveMusicBgSync(bgCfg));
+        void resolveMusicBgConfig(bgCfg).then((resolved) => {
+            if (!cancelled) setResolvedBgCfg(resolved);
+        });
+        return () => { cancelled = true; };
+    }, [bgCfg]);
 
     const [lyricFontSize, setLyricFontSize] = useState<number>(() => {
         const stored = parseInt((typeof window !== "undefined" && kvGet("music-lyric-font-size")) || "15", 10);
@@ -482,7 +499,7 @@ export default function MusicPlayer() {
 
     const hasLyrics = parsedLyrics.length > 0;
     const modeInfo = PLAY_MODE_ICONS[player.playMode];
-    const customBg = playerBgStyle(bgCfg, resolvedTheme);
+    const customBg = playerBgStyle(resolvedBgCfg, resolvedTheme);
     const ambientVars = {
         "--mp-c1": palette[0],
         "--mp-c2": palette[1],

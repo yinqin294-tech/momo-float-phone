@@ -355,3 +355,56 @@ export async function loadRawFileBlob(bookId: string): Promise<Blob | null> {
         return null;
     }
 }
+
+/**
+ * 安全清理遗留的 `reading-db.rawFiles`（v3 旧表）记录：
+ * - 若对应 PDF 书仍存在且 `reading-raw-files` 尚无副本，先无损迁移至 `reading-raw-files`；
+ * - 对已无对应 PDF 书、非 PDF 书、或与 `reading-raw-files` 重复的遗留记录安全删除并释放空间。
+ */
+export async function cleanupLegacyReadingRawFiles(): Promise<{ cleanedCount: number; freedBytes: number }> {
+    if (typeof window === "undefined" || typeof indexedDB === "undefined") {
+        return { cleanedCount: 0, freedBytes: 0 };
+    }
+    try {
+        const legacyRows = await db.rawFiles.toArray();
+        if (legacyRows.length === 0) return { cleanedCount: 0, freedBytes: 0 };
+
+        const books = await db.books.toArray();
+        const pdfBookIds = new Set(
+            books
+                .filter((book) => book.format === "pdf")
+                .map((book) => book.id),
+        );
+        const existingRawSummaries = await listRawFileSummaries();
+        const existingRawIds = new Set(
+            existingRawSummaries
+                .filter((item) => item.bytes > 0)
+                .map((item) => item.bookId),
+        );
+
+        let cleanedCount = 0;
+        let freedBytes = 0;
+        for (const row of legacyRows) {
+            const bookId = row.bookId;
+            const blobSize = row.data instanceof Blob ? row.data.size : 0;
+            if (pdfBookIds.has(bookId) && !existingRawIds.has(bookId) && row.data instanceof Blob && blobSize > 0) {
+                // 该 PDF 书仅存在于遗留表：先无损迁移到 reading-raw-files，确认写妥后再删旧记录（净体积不变，但消除双表冗余）
+                try {
+                    await saveRawFile(bookId, row.data);
+                    await db.rawFiles.delete(bookId);
+                    existingRawIds.add(bookId);
+                } catch {
+                    // 迁移失败时保留旧记录，绝不丢书
+                }
+                continue;
+            }
+            // 已无对应 PDF 书、或与 reading-raw-files 重复：安全删除旧表副本
+            await db.rawFiles.delete(bookId);
+            cleanedCount += 1;
+            freedBytes += blobSize;
+        }
+        return { cleanedCount, freedBytes };
+    } catch {
+        return { cleanedCount: 0, freedBytes: 0 };
+    }
+}

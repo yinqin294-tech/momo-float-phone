@@ -5,10 +5,30 @@ import { chatDb } from "./chat-db";
 import { hydrateChatStorage, updateChatMessage } from "./chat-storage";
 import { estimateValueBytes } from "./data-management/serializers";
 import { FIN_SMS_DEDUP_PREFIX, flushFinanceStorage } from "./finance-storage";
-import { compressExistingKvEntries, hydrateKvDb, kvGet, kvKeysWithPrefix, kvRemove, kvSet, registerKvMigration } from "./kv-db";
+import {
+  compressExistingKvEntries,
+  hydrateKvDb,
+  kvEstimateDiskBytesByKeys,
+  kvGet,
+  kvKeysWithPrefix,
+  kvRemove,
+  kvSet,
+  registerKvMigration,
+} from "./kv-db";
+import { MASCOT_SETTINGS_KEY, loadMascotSettings, saveMascotSettings } from "./mascot-settings";
 import { optimizeExistingMediaCacheImages, storeMediaBlob } from "./media-cache-storage";
+import { ORPHAN_THEME_GRACE_MS, cleanupOrphanThemeAssets } from "./media-maintenance";
 import { momentsDb } from "./moments-db";
 import { hydrateMomentsStorage, updateMomentPost } from "./moments-storage";
+import { MUSIC_BG_EVENT } from "./music-bg";
+import { loadReadingBackground, saveReadingBackground } from "./reading-appearance";
+import { cleanupLegacyReadingRawFiles } from "./reading-storage";
+import {
+  REVERSE_PREFIX,
+  cleanupOrphanReverseMedia,
+  collectReferencedReverseMediaHashes,
+  hasActiveReverseLease,
+} from "./reverse-phone-storage";
 import {
   SHOP_ACCOUNT_PREFIX,
   SHOP_CACHE_KEY,
@@ -17,11 +37,20 @@ import {
   flushShopStorage,
   pruneShopCacheSafely,
 } from "./shop-storage";
-import { dataUrlToBlobChunked } from "./storage-compression";
+import {
+  blobToDataUrlSafe,
+  compressRasterToWebp,
+  dataUrlToBlobChunked,
+  estimateKvEntryDiskBytes,
+  isAnimatedImageBinary,
+  type CompressImageOptions,
+} from "./storage-compression";
 import { optimizeExistingThemeAssets, saveThemeAssetFromBlob } from "./theme-storage";
+import type { ThemeAssetType } from "./theme-types";
+import { XHS_V2_WORLD_PREFIX, emitXhsV2ScopedUpdate } from "./xiaohongshu-v2-world";
 
 export type StorageOptimizeProgress = {
-  stage: "theme" | "media" | "inline" | "cache" | "kv" | "done";
+  stage: "theme" | "media" | "inline" | "app_deep" | "orphan" | "reverse" | "cache" | "kv" | "done";
   detail: string;
   percent: number;
 };
@@ -36,6 +65,21 @@ export type StorageOptimizeResult = {
   mediaFreedBytes: number;
   inlineImagesExtracted: number;
   inlineFreedBytes: number;
+  widgetAndPresetImagesExtracted?: number;
+  widgetAndPresetFreedBytes?: number;
+  orphanThemeAssetsDeleted?: number;
+  orphanThemeFreedBytes?: number;
+  reverseMediaCompressed?: number;
+  reverseMediaFreedBytes?: number;
+  reverseOrphanMediaDeleted?: number;
+  reverseOrphanMediaFreedBytes?: number;
+  reverseExpiredKeysCleaned?: number;
+  xhsInlineImagesExtracted?: number;
+  xhsInlineFreedBytes?: number;
+  readingBgCompressed?: number;
+  readingBgFreedBytes?: number;
+  readingLegacyRawCleaned?: number;
+  readingLegacyRawFreedBytes?: number;
   redundantCacheCleaned?: number;
   redundantCacheFreedBytes?: number;
   kvEntriesCompressed: number;
@@ -224,6 +268,14 @@ export function formatStorageOptimizeResult(result: StorageOptimizeResult): stri
     + result.themeImagesCompressed
     + result.mediaImagesCompressed
     + result.inlineImagesExtracted
+    + (result.widgetAndPresetImagesExtracted ?? 0)
+    + (result.orphanThemeAssetsDeleted ?? 0)
+    + (result.reverseMediaCompressed ?? 0)
+    + (result.reverseOrphanMediaDeleted ?? 0)
+    + (result.reverseExpiredKeysCleaned ?? 0)
+    + (result.xhsInlineImagesExtracted ?? 0)
+    + (result.readingBgCompressed ?? 0)
+    + (result.readingLegacyRawCleaned ?? 0)
     + (result.redundantCacheCleaned ?? 0)
     + result.kvEntriesCompressed;
   if (actions === 0 && result.totalFreedBytes === 0) {
@@ -239,6 +291,28 @@ export function formatStorageOptimizeResult(result: StorageOptimizeResult): stri
   if (result.inlineImagesExtracted > 0) {
     parts.push(`聊天/朋友圈内联大图外置 ${result.inlineImagesExtracted} 张`);
   }
+  if ((result.widgetAndPresetImagesExtracted ?? 0) > 0) {
+    parts.push(`小组件/预设/桌宠/音乐背景外置去重 ${result.widgetAndPresetImagesExtracted} 张`);
+  }
+  if ((result.orphanThemeAssetsDeleted ?? 0) > 0) {
+    parts.push(`回收闲置孤儿主题素材 ${result.orphanThemeAssetsDeleted} 项`);
+  }
+  if ((result.reverseMediaCompressed ?? 0) > 0 || (result.reverseOrphanMediaDeleted ?? 0) > 0 || (result.reverseExpiredKeysCleaned ?? 0) > 0) {
+    const revSub: string[] = [];
+    if ((result.reverseMediaCompressed ?? 0) > 0) revSub.push(`回放图压 WebP ${result.reverseMediaCompressed} 张`);
+    if ((result.reverseOrphanMediaDeleted ?? 0) > 0) revSub.push(`孤儿回放图回收 ${result.reverseOrphanMediaDeleted} 张`);
+    if ((result.reverseExpiredKeysCleaned ?? 0) > 0) revSub.push(`过期回执/锁 ${result.reverseExpiredKeysCleaned} 项`);
+    parts.push(`反查手机：${revSub.join("、")}`);
+  }
+  if ((result.xhsInlineImagesExtracted ?? 0) > 0) {
+    parts.push(`小红书 V2 残留内联图外置 ${result.xhsInlineImagesExtracted} 张`);
+  }
+  if ((result.readingBgCompressed ?? 0) > 0 || (result.readingLegacyRawCleaned ?? 0) > 0) {
+    const readSub: string[] = [];
+    if ((result.readingBgCompressed ?? 0) > 0) readSub.push(`背景图转 WebP ${result.readingBgCompressed} 张`);
+    if ((result.readingLegacyRawCleaned ?? 0) > 0) readSub.push(`遗留旧表副本 ${result.readingLegacyRawCleaned} 项`);
+    parts.push(`阅读：${readSub.join("、")}`);
+  }
   if ((result.redundantCacheCleaned ?? 0) > 0) {
     parts.push(`过期冗余缓存清理 ${result.redundantCacheCleaned} 项`);
   }
@@ -253,6 +327,507 @@ function isLargeInlineImage(value: unknown): value is string {
   return typeof value === "string"
     && value.length >= INLINE_IMAGE_MIN_CHARS
     && /^data:image\//i.test(value);
+}
+
+/** 严格跳过 GIF / SVG / APNG 的大体积静态内联图检测（二进制级动图校验另在解码后通过 isAnimatedImageBinary 执行）。 */
+function isStaticLargeInlineImage(value: unknown): value is string {
+  return isLargeInlineImage(value)
+    && !/^data:image\/(?:gif|svg\+xml|apng)/i.test(value);
+}
+
+const WIDGETS_KV_KEY = "ai_phone_widgets_v1";
+const THEME_PRESETS_KV_KEY = "ai_phone_theme_presets_v1";
+const MUSIC_BG_KV_KEY = "music-custom-bg-v1";
+const REVERSE_MEDIA_PREFIX = `${REVERSE_PREFIX}media:`;
+const REVERSE_XHS_OP_PREFIX = `${REVERSE_PREFIX}xhs_op:`;
+const REVERSE_LEASE_PREFIX = `${REVERSE_PREFIX}lease:`;
+const REVERSE_XHS_OP_KEEP_MS = 7 * 86_400_000;
+
+/**
+ * 将单张静态光栅 data:image/ 转为 WebP 并存入 ai_phone_theme_db_v1（自动 SHA-256 去重）。
+ * 严格跳过 GIF / SVG / APNG / 动图 WebP；若解码失败或不是静态光栅图返回 null。
+ */
+async function extractStaticInlineDataUrlToThemeAsset(
+  dataUrl: string,
+  assetType: ThemeAssetType,
+  compressOptions: CompressImageOptions,
+  createdAssetIds: Set<string>,
+): Promise<{ assetId: string; ref: string; freedBytes: number } | null> {
+  if (!isStaticLargeInlineImage(dataUrl)) return null;
+  const beforeBytes = estimateValueBytes(dataUrl);
+  const blob = dataUrlToBlobChunked(dataUrl, "image/png");
+  if (!blob.size) return null;
+  if (await isAnimatedImageBinary(blob)) return null;
+
+  const optimized = await compressRasterToWebp(blob, compressOptions).catch(() => null);
+  const finalBlob = optimized?.changed && optimized.blob.size > 0 ? optimized.blob : blob;
+  const assetId = await saveThemeAssetFromBlob(finalBlob, assetType);
+  const ref = `asset://${assetId}`;
+  const isDuplicateInPass = createdAssetIds.has(assetId);
+  createdAssetIds.add(assetId);
+  const addedBytes = isDuplicateInPass ? 0 : finalBlob.size;
+  const freedBytes = Math.max(0, beforeBytes - ref.length - addedBytes);
+  return { assetId, ref, freedBytes };
+}
+
+/**
+ * 阶段 A：扫描桌面小组件、主题预设、桌宠设置、音乐自定义背景中的 >= 16KB 静态内联 Base64 图片，
+ * 转 WebP 后通过 saveThemeAssetFromBlob 外置并按 SHA-256 去重，回写短引用 `asset://<id>`。
+ */
+async function optimizeWidgetPresetMascotMusicImages(
+  onProgress?: (detail: string) => void,
+): Promise<{ extractedCount: number; freedBytes: number }> {
+  let extractedCount = 0;
+  let freedBytes = 0;
+  const createdAssetIds = new Set<string>();
+
+  // 1. 桌面小组件（ai_phone_widgets_v1）
+  onProgress?.("正在扫描桌面小组件内联图片…");
+  const widgetsRaw = kvGet(WIDGETS_KV_KEY);
+  if (widgetsRaw && widgetsRaw.includes("data:image/")) {
+    try {
+      const parsed = JSON.parse(widgetsRaw) as unknown;
+      if (Array.isArray(parsed)) {
+        let changed = false;
+        let ops = 0;
+        for (const item of parsed) {
+          if (!item || typeof item !== "object") continue;
+          const config = (item as { config?: unknown }).config;
+          if (!config || typeof config !== "object" || Array.isArray(config)) continue;
+          const record = config as Record<string, unknown>;
+          for (const [key, val] of Object.entries(record)) {
+            if (!isStaticLargeInlineImage(val)) continue;
+            try {
+              const res = await extractStaticInlineDataUrlToThemeAsset(
+                val,
+                "bg",
+                { maxSide: 800, quality: 0.84, targetMaxBytes: 350 * 1024 },
+                createdAssetIds,
+              );
+              if (res) {
+                record[key] = res.ref;
+                changed = true;
+                extractedCount += 1;
+                freedBytes += res.freedBytes;
+              }
+            } catch { /* 单张失败保持原图 */ }
+            ops += 1;
+            if (ops % 4 === 0) await new Promise((resolve) => setTimeout(resolve, 0));
+          }
+        }
+        if (changed) {
+          kvSet(WIDGETS_KV_KEY, JSON.stringify(parsed));
+        }
+      }
+    } catch { /* ignore */ }
+  }
+
+  // 2. 已保存主题预设（ai_phone_theme_presets_v1）中的小组件内联图（跨预设自动 SHA-256 去重）
+  onProgress?.("正在扫描主题预设小组件内联图片…");
+  const presetsRaw = kvGet(THEME_PRESETS_KV_KEY);
+  if (presetsRaw && presetsRaw.includes("data:image/")) {
+    try {
+      const parsed = JSON.parse(presetsRaw) as unknown;
+      if (Array.isArray(parsed)) {
+        let changed = false;
+        let ops = 0;
+        for (const preset of parsed) {
+          if (!preset || typeof preset !== "object") continue;
+          const widgets = (preset as { widgets?: unknown }).widgets;
+          if (!Array.isArray(widgets)) continue;
+          for (const widget of widgets) {
+            if (!widget || typeof widget !== "object") continue;
+            const config = (widget as { config?: unknown }).config;
+            if (!config || typeof config !== "object" || Array.isArray(config)) continue;
+            const record = config as Record<string, unknown>;
+            for (const [key, val] of Object.entries(record)) {
+              if (!isStaticLargeInlineImage(val)) continue;
+              try {
+                const res = await extractStaticInlineDataUrlToThemeAsset(
+                  val,
+                  "bg",
+                  { maxSide: 800, quality: 0.84, targetMaxBytes: 350 * 1024 },
+                  createdAssetIds,
+                );
+                if (res) {
+                  record[key] = res.ref;
+                  changed = true;
+                  extractedCount += 1;
+                  freedBytes += res.freedBytes;
+                }
+              } catch { /* 单张失败保持原图 */ }
+              ops += 1;
+              if (ops % 4 === 0) await new Promise((resolve) => setTimeout(resolve, 0));
+            }
+          }
+        }
+        if (changed) {
+          kvSet(THEME_PRESETS_KV_KEY, JSON.stringify(parsed));
+        }
+      }
+    } catch { /* ignore */ }
+  }
+
+  // 3. 桌宠设置（ai_phone_mascot_settings_v1）：仅检查 avatarImage 与 chatBackgroundImage
+  onProgress?.("正在扫描桌宠头像与聊天背景…");
+  const mascotRaw = kvGet(MASCOT_SETTINGS_KEY);
+  if (mascotRaw && mascotRaw.includes("data:image/")) {
+    try {
+      const settings = loadMascotSettings();
+      const next = { ...settings };
+      let changed = false;
+      if (isStaticLargeInlineImage(next.avatarImage)) {
+        const res = await extractStaticInlineDataUrlToThemeAsset(
+          next.avatarImage,
+          "chat_bg",
+          { maxSide: 768, quality: 0.84, targetMaxBytes: 300 * 1024 },
+          createdAssetIds,
+        ).catch(() => null);
+        if (res) {
+          next.avatarImage = res.ref;
+          changed = true;
+          extractedCount += 1;
+          freedBytes += res.freedBytes;
+        }
+      }
+      if (isStaticLargeInlineImage(next.chatBackgroundImage)) {
+        const res = await extractStaticInlineDataUrlToThemeAsset(
+          next.chatBackgroundImage,
+          "chat_bg",
+          { profile: "wallpaper" },
+          createdAssetIds,
+        ).catch(() => null);
+        if (res) {
+          next.chatBackgroundImage = res.ref;
+          changed = true;
+          extractedCount += 1;
+          freedBytes += res.freedBytes;
+        }
+      }
+      if (changed) {
+        saveMascotSettings(next);
+      }
+    } catch { /* ignore */ }
+  }
+
+  // 4. 音乐自定义背景（music-custom-bg-v1）：仅检查 image 与 playerImage
+  onProgress?.("正在扫描音乐自定义背景图…");
+  const musicBgRaw = kvGet(MUSIC_BG_KV_KEY);
+  if (musicBgRaw && musicBgRaw.includes("data:image/")) {
+    try {
+      const parsed = JSON.parse(musicBgRaw) as Record<string, unknown>;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        let changed = false;
+        for (const field of ["image", "playerImage"] as const) {
+          const val = parsed[field];
+          if (!isStaticLargeInlineImage(val)) continue;
+          const res = await extractStaticInlineDataUrlToThemeAsset(
+            val,
+            "bg",
+            { maxSide: 1440, quality: 0.82, targetMaxBytes: 600 * 1024 },
+            createdAssetIds,
+          ).catch(() => null);
+          if (res) {
+            parsed[field] = res.ref;
+            changed = true;
+            extractedCount += 1;
+            freedBytes += res.freedBytes;
+          }
+        }
+        if (changed) {
+          kvSet(MUSIC_BG_KV_KEY, JSON.stringify(parsed));
+          if (typeof window !== "undefined") {
+            window.dispatchEvent(new CustomEvent(MUSIC_BG_EVENT));
+          }
+        }
+      }
+    } catch { /* ignore */ }
+  }
+
+  return { extractedCount, freedBytes };
+}
+
+/**
+ * 阶段 C：反查手机冻结媒体压缩 + 孤儿回收 + 过期幂等回执/租约锁清理。
+ * - 被有效 replay:* 引用的 media:<hash>：静态光栅图按 maxSide=960, quality=0.78 转 WebP，仅缩小 >= 10% 时原地覆写；
+ * - 无活跃查岗 lease 时回收无引用孤儿 media:*；
+ * - 清理 7 天前 xhs_op:* 幂等回执与已过期 lease:*。
+ */
+async function optimizeReversePhoneStorage(
+  onProgress?: (done: number, total: number) => void,
+): Promise<{
+  mediaCompressed: number;
+  mediaFreedBytes: number;
+  orphanMediaDeleted: number;
+  orphanMediaFreedBytes: number;
+  expiredKeysCleaned: number;
+  expiredKeysFreedBytes: number;
+}> {
+  const referencedHashes = Array.from(collectReferencedReverseMediaHashes());
+  let mediaCompressed = 0;
+  let mediaFreedBytes = 0;
+
+  const total = referencedHashes.length;
+  for (let idx = 0; idx < total; idx += 1) {
+    onProgress?.(idx + 1, total);
+    const hash = referencedHashes[idx];
+    const key = `${REVERSE_MEDIA_PREFIX}${hash}`;
+    const raw = kvGet(key);
+    if (!raw || !raw.startsWith("data:image/")) continue;
+    if (/^data:image\/(?:gif|svg\+xml|apng)/i.test(raw)) continue;
+
+    try {
+      const blob = dataUrlToBlobChunked(raw, "image/png");
+      if (!blob.size) continue;
+      if (await isAnimatedImageBinary(blob)) continue;
+
+      const optimized = await compressRasterToWebp(blob, {
+        maxSide: 960,
+        quality: 0.78,
+        minSavingsRatio: 0.1,
+      }).catch(() => null);
+      if (!optimized?.changed || !optimized.blob.size) continue;
+
+      const nextDataUrl = await blobToDataUrlSafe(optimized.blob);
+      // 仅当 Base64 落盘体积净缩小 >= 10% 时原地覆写，不改 <hash> key
+      if (!nextDataUrl || nextDataUrl.length > raw.length * 0.9) continue;
+
+      const beforeBytes = estimateKvEntryDiskBytes({ key, value: raw });
+      const afterBytes = estimateKvEntryDiskBytes({ key, value: nextDataUrl });
+      kvSet(key, nextDataUrl);
+      mediaCompressed += 1;
+      mediaFreedBytes += Math.max(0, beforeBytes - afterBytes);
+    } catch {
+      // 单张失败跳过，原图不动
+    }
+
+    if ((idx + 1) % 4 === 0) {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    }
+  }
+
+  // 无活跃 lease 时回收孤儿 media:*
+  let orphanMediaDeleted = 0;
+  let orphanMediaFreedBytes = 0;
+  if (!hasActiveReverseLease()) {
+    const orphanRes = await cleanupOrphanReverseMedia().catch(() => ({ deletedCount: 0, freedBytes: 0 }));
+    orphanMediaDeleted = orphanRes.deletedCount;
+    orphanMediaFreedBytes = orphanRes.freedBytes;
+  }
+
+  // 清理超过 7 天的过期 xhs_op:* 与已过期 lease:*
+  const now = Date.now();
+  const cutoffMs = now - REVERSE_XHS_OP_KEEP_MS;
+  const expiredKeys: string[] = [];
+
+  for (const key of kvKeysWithPrefix(REVERSE_XHS_OP_PREFIX)) {
+    const raw = kvGet(key);
+    if (!raw) continue;
+    try {
+      const parsed = JSON.parse(raw) as { at?: string } | null;
+      const ts = parsed?.at ? Date.parse(parsed.at) : Number.NaN;
+      if (Number.isFinite(ts) && ts < cutoffMs) {
+        expiredKeys.push(key);
+      }
+    } catch {
+      // 无法解析的损坏回执不冒进删除
+    }
+  }
+
+  for (const key of kvKeysWithPrefix(REVERSE_LEASE_PREFIX)) {
+    const raw = kvGet(key);
+    if (!raw) continue;
+    try {
+      const parsed = JSON.parse(raw) as { until?: number } | null;
+      if (!parsed || (typeof parsed.until === "number" && parsed.until < now)) {
+        expiredKeys.push(key);
+      }
+    } catch {
+      expiredKeys.push(key);
+    }
+  }
+
+  let expiredKeysFreedBytes = 0;
+  if (expiredKeys.length > 0) {
+    const diskMap = await kvEstimateDiskBytesByKeys(expiredKeys).catch(() => new Map<string, number>());
+    for (const key of expiredKeys) {
+      expiredKeysFreedBytes += diskMap.get(key) ?? estimateKvEntryDiskBytes({ key, value: kvGet(key) ?? "" });
+      kvRemove(key);
+    }
+  }
+
+  return {
+    mediaCompressed,
+    mediaFreedBytes,
+    orphanMediaDeleted,
+    orphanMediaFreedBytes,
+    expiredKeysCleaned: expiredKeys.length,
+    expiredKeysFreedBytes,
+  };
+}
+
+/**
+ * 阶段 D1：小红书 V2 世界共享池残留内联图外置瘦身。
+ * 严格约束：
+ * - 仅扫 `xhs:v2:world:<worldId>:accounts`（`account.avatar` 静态大图 → `avatarAssetId` + 清空 `avatar`，三类账号渲染器均已支持）
+ *   与 `xhs:v2:world:<worldId>:content`（仅修正误存 `data:image/` 的 `note.imageAssetId` / `note.imageAssetIds` 为纯 `assetId`）；
+ * - 绝不删除 V1 旧键 `ai_phone_xiaohongshu_state_v1` 与旧单用户桶（策略 A）；
+ * - 绝不触碰 `xhs:v2:<uid>:economy` 资金账本。
+ */
+async function optimizeXiaohongshuV2InlineImages(): Promise<{ extractedCount: number; freedBytes: number }> {
+  let extractedCount = 0;
+  let freedBytes = 0;
+  const createdAssetIds = new Set<string>();
+  const touchedWorldIds = new Set<string>();
+
+  const worldKeys = kvKeysWithPrefix(XHS_V2_WORLD_PREFIX);
+  let ops = 0;
+
+  for (const key of worldKeys) {
+    const suffixMatch = /^xhs:v2:world:([^:]+):(accounts|content)$/.exec(key);
+    if (!suffixMatch) continue;
+    const [, worldviewId, bucketKind] = suffixMatch;
+    const raw = kvGet(key);
+    if (!raw || !raw.includes("data:image/")) continue;
+
+    try {
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      if (!parsed || typeof parsed !== "object") continue;
+
+      if (bucketKind === "accounts") {
+        const accounts = parsed.accounts;
+        if (!accounts || typeof accounts !== "object" || Array.isArray(accounts)) continue;
+        let changed = false;
+        for (const acc of Object.values(accounts as Record<string, Record<string, unknown>>)) {
+          if (!acc || typeof acc !== "object") continue;
+          if (typeof acc.avatarAssetId === "string" && acc.avatarAssetId.trim()) continue;
+          if (!isStaticLargeInlineImage(acc.avatar)) continue;
+          const res = await extractStaticInlineDataUrlToThemeAsset(
+            acc.avatar,
+            "chat_bg",
+            { maxSide: 512, quality: 0.84, targetMaxBytes: 240 * 1024 },
+            createdAssetIds,
+          ).catch(() => null);
+          if (res) {
+            acc.avatarAssetId = res.assetId;
+            acc.avatar = "";
+            changed = true;
+            extractedCount += 1;
+            freedBytes += res.freedBytes;
+          }
+          ops += 1;
+          if (ops % 4 === 0) await new Promise((resolve) => setTimeout(resolve, 0));
+        }
+        if (changed) {
+          parsed.updatedAt = new Date().toISOString();
+          kvSet(key, JSON.stringify(parsed));
+          touchedWorldIds.add(worldviewId);
+        }
+      } else if (bucketKind === "content") {
+        const notes = parsed.notes;
+        if (!Array.isArray(notes)) continue;
+        let changed = false;
+        for (const note of notes as Array<Record<string, unknown>>) {
+          if (!note || typeof note !== "object") continue;
+          if (isStaticLargeInlineImage(note.imageAssetId)) {
+            const res = await extractStaticInlineDataUrlToThemeAsset(
+              note.imageAssetId,
+              "chat_bg",
+              { profile: "content" },
+              createdAssetIds,
+            ).catch(() => null);
+            if (res) {
+              note.imageAssetId = res.assetId;
+              changed = true;
+              extractedCount += 1;
+              freedBytes += res.freedBytes;
+            }
+            ops += 1;
+            if (ops % 4 === 0) await new Promise((resolve) => setTimeout(resolve, 0));
+          }
+          if (Array.isArray(note.imageAssetIds)) {
+            const ids = note.imageAssetIds as unknown[];
+            for (let i = 0; i < ids.length; i += 1) {
+              const item = ids[i];
+              if (!isStaticLargeInlineImage(item)) continue;
+              const res = await extractStaticInlineDataUrlToThemeAsset(
+                item,
+                "chat_bg",
+                { profile: "content" },
+                createdAssetIds,
+              ).catch(() => null);
+              if (res) {
+                ids[i] = res.assetId;
+                changed = true;
+                extractedCount += 1;
+                freedBytes += res.freedBytes;
+              }
+              ops += 1;
+              if (ops % 4 === 0) await new Promise((resolve) => setTimeout(resolve, 0));
+            }
+          }
+        }
+        if (changed) {
+          parsed.updatedAt = new Date().toISOString();
+          kvSet(key, JSON.stringify(parsed));
+          touchedWorldIds.add(worldviewId);
+        }
+      }
+    } catch { /* 单桶失败跳过 */ }
+  }
+
+  for (const worldviewId of touchedWorldIds) {
+    emitXhsV2ScopedUpdate({ scope: "world", worldviewId });
+  }
+
+  return { extractedCount, freedBytes };
+}
+
+/**
+ * 阶段 D2：阅读深度瘦身。
+ * - 将 `reading-appearance-assets` 中的 `shared-background`（非动图）转 WebP 瘦身（保留原长宽比与透明通道）；
+ * - 安全清理已无对应 PDF 书或与 `reading-raw-files` 重复的遗留 `reading-db.rawFiles`。
+ */
+async function optimizeReadingStorage(): Promise<{
+  bgCompressed: number;
+  bgFreedBytes: number;
+  legacyRawCleaned: number;
+  legacyRawFreedBytes: number;
+}> {
+  let bgCompressed = 0;
+  let bgFreedBytes = 0;
+
+  try {
+    const bgBlob = await loadReadingBackground();
+    if (bgBlob && bgBlob.size > 0) {
+      const mime = (bgBlob.type || "").toLowerCase();
+      const isStaticRaster = mime.startsWith("image/")
+        && mime !== "image/gif"
+        && mime !== "image/svg+xml"
+        && mime !== "image/apng"
+        && !(await isAnimatedImageBinary(bgBlob));
+      if (isStaticRaster) {
+        const optimized = await compressRasterToWebp(bgBlob, {
+          profile: "wallpaper",
+          minSavingsRatio: 0.08,
+        }).catch(() => null);
+        if (optimized?.changed && optimized.blob.size > 0 && optimized.blob.size < bgBlob.size) {
+          await saveReadingBackground(optimized.blob);
+          bgCompressed = 1;
+          bgFreedBytes = Math.max(0, bgBlob.size - optimized.blob.size);
+        }
+      }
+    }
+  } catch { /* ignore */ }
+
+  const legacyRes = await cleanupLegacyReadingRawFiles().catch(() => ({ cleanedCount: 0, freedBytes: 0 }));
+
+  return {
+    bgCompressed,
+    bgFreedBytes,
+    legacyRawCleaned: legacyRes.cleanedCount,
+    legacyRawFreedBytes: legacyRes.freedBytes,
+  };
 }
 
 async function optimizeInlineImages(
@@ -281,10 +856,10 @@ async function optimizeInlineImages(
     onProgress?.(done, total);
     try {
       const msg = await chatDb.messages.get(msgId);
-      if (!msg || !isLargeInlineImage(msg.mediaUrl)) continue;
+      if (!msg || !isStaticLargeInlineImage(msg.mediaUrl)) continue;
       const beforeBytes = estimateValueBytes(msg.mediaUrl);
       const blob = dataUrlToBlobChunked(msg.mediaUrl, "image/png");
-      if (!blob.size) continue;
+      if (!blob.size || (await isAnimatedImageBinary(blob))) continue;
       const ref = await storeMediaBlob(blob, blob.type || "image/png", "image");
       const cached = updateChatMessage(msg.id, { mediaUrl: ref });
       await chatDb.messages.put(cached ?? { ...msg, mediaUrl: ref });
@@ -303,10 +878,10 @@ async function optimizeInlineImages(
     onProgress?.(done, total);
     try {
       const post = await momentsDb.posts.get(postId);
-      if (!post || !isLargeInlineImage(post.photoUrl)) continue;
+      if (!post || !isStaticLargeInlineImage(post.photoUrl)) continue;
       const beforeBytes = estimateValueBytes(post.photoUrl);
       const blob = dataUrlToBlobChunked(post.photoUrl, "image/png");
-      if (!blob.size) continue;
+      if (!blob.size || (await isAnimatedImageBinary(blob))) continue;
       const assetId = await saveThemeAssetFromBlob(blob, "chat_bg");
       const nextUrl = `asset://${assetId}`;
       const updated = updateMomentPost(post.id, { photoUrl: nextUrl });
@@ -333,11 +908,15 @@ async function optimizeInlineImages(
 
 /**
  * 全量存量数据无损/保图瘦身：
- * 绝不删除任何聊天记录、图片、主题素材、设置或记忆，仅做格式转换与无损压缩：
+ * 绝不删除任何正在使用的聊天记录、图片、主题预设、资金账本、小红书历史回滚副本或记忆：
  * 1. 主题素材库：Base64 dataUrl → 原生 Blob + 静态图转 WebP + SHA-256 哈希索引
  * 2. 媒体缓存库：静态图转 WebP + SHA-256 哈希索引（保留动图与原 ID）
- * 3. 聊天/朋友圈内联 Base64 大图：转 WebP 外置到媒体库
- * 4. KV 数据库：>= 8KB 明文记录无损 gzip 落盘压缩
+ * 3. 内联大图外置与去重：聊天/朋友圈 + 桌面小组件/主题预设/桌宠/音乐自定义背景静态图转 WebP 外置去重
+ * 4. 小红书 V2 & 阅读深度瘦身：世界池残留静态内联图外置、阅读背景转 WebP、安全清理遗留 reading-db.rawFiles
+ * 5. 主题孤儿素材安全回收：强制 24 小时宽限期 + referenced.size > 0 理智校验 + 全量主题预设保护
+ * 6. 反查手机回放媒体优化：有效冻结图转 WebP（maxSide=960, quality=0.78，仅缩小 >= 10% 覆写）、无活跃租约时回收孤儿 media:*、清理过期 xhs_op:* 与 lease:*
+ * 7. 过期冗余缓存清理：过期商城浏览缓存、7 天前短信去重索引、7 天前归零金融守卫
+ * 8. KV 数据库：>= 2KB 明文记录无损 gzip 落盘压缩
  */
 export async function runLosslessStorageOptimization(
   onProgress?: (progress: StorageOptimizeProgress) => void,
@@ -354,6 +933,23 @@ export async function runLosslessStorageOptimization(
       mediaFreedBytes: 0,
       inlineImagesExtracted: 0,
       inlineFreedBytes: 0,
+      widgetAndPresetImagesExtracted: 0,
+      widgetAndPresetFreedBytes: 0,
+      orphanThemeAssetsDeleted: 0,
+      orphanThemeFreedBytes: 0,
+      reverseMediaCompressed: 0,
+      reverseMediaFreedBytes: 0,
+      reverseOrphanMediaDeleted: 0,
+      reverseOrphanMediaFreedBytes: 0,
+      reverseExpiredKeysCleaned: 0,
+      xhsInlineImagesExtracted: 0,
+      xhsInlineFreedBytes: 0,
+      readingBgCompressed: 0,
+      readingBgFreedBytes: 0,
+      readingLegacyRawCleaned: 0,
+      readingLegacyRawFreedBytes: 0,
+      redundantCacheCleaned: 0,
+      redundantCacheFreedBytes: 0,
       kvEntriesCompressed: 0,
       kvFreedBytes: 0,
       totalFreedBytes: 0,
@@ -372,27 +968,55 @@ export async function runLosslessStorageOptimization(
         onProgress?.({
           stage: "theme",
           detail: `优化主题素材（${done}/${total}）…`,
-          percent: Math.round(5 + ratio * 25),
+          percent: Math.round(5 + ratio * 17),
         });
       });
 
-      onProgress?.({ stage: "media", detail: "正在压缩聊天与剧情媒体图片（转 WebP）…", percent: 30 });
+      onProgress?.({ stage: "media", detail: "正在压缩聊天与剧情媒体图片（转 WebP）…", percent: 22 });
       const mediaRes = await optimizeExistingMediaCacheImages((done, total) => {
         const ratio = total > 0 ? done / total : 1;
         onProgress?.({
           stage: "media",
           detail: `压缩媒体库图片（${done}/${total}）…`,
-          percent: Math.round(30 + ratio * 30),
+          percent: Math.round(22 + ratio * 16),
         });
       });
 
-      onProgress?.({ stage: "inline", detail: "正在外置聊天与朋友圈内联大图…", percent: 60 });
+      onProgress?.({ stage: "inline", detail: "正在外置聊天与朋友圈内联大图…", percent: 38 });
       const inlineRes = await optimizeInlineImages((done, total) => {
         const ratio = total > 0 ? done / total : 1;
         onProgress?.({
           stage: "inline",
-          detail: `外置内联大图（${done}/${total}）…`,
-          percent: Math.round(60 + ratio * 20),
+          detail: `外置聊天/朋友圈大图（${done}/${total}）…`,
+          percent: Math.round(38 + ratio * 10),
+        });
+      });
+
+      onProgress?.({ stage: "inline", detail: "正在外置并去重小组件、主题预设、桌宠与音乐背景图…", percent: 48 });
+      const widgetPresetRes = await optimizeWidgetPresetMascotMusicImages((detail) => {
+        onProgress?.({ stage: "inline", detail, percent: 52 });
+      });
+
+      onProgress?.({ stage: "app_deep", detail: "正在深度瘦身小红书 V2 残留内联图与阅读外观/旧表…", percent: 56 });
+      const xhsRes = await optimizeXiaohongshuV2InlineImages();
+      onProgress?.({ stage: "app_deep", detail: "正在优化阅读背景图与遗留旧表副本…", percent: 62 });
+      const readingRes = await optimizeReadingStorage();
+
+      // 阶段 B：必须在全部内联图外置写回 KV 之后执行，确保新生成的 asset://<id> 全部在引用扫描保护范围内
+      onProgress?.({ stage: "orphan", detail: "正在安全回收确定无引用的闲置主题孤儿素材（保护全部预设）…", percent: 68 });
+      const orphanThemeRes = await cleanupOrphanThemeAssets({ minAgeMs: ORPHAN_THEME_GRACE_MS }).catch(() => ({
+        deletedAssets: 0,
+        freedBytes: 0,
+      }));
+
+      // 阶段 C：反查手机回放媒体 WebP 压缩 + 孤儿回收 + 过期键清理
+      onProgress?.({ stage: "reverse", detail: "正在压缩反查手机回放冻结图片并回收孤儿资源…", percent: 74 });
+      const reverseRes = await optimizeReversePhoneStorage((done, total) => {
+        const ratio = total > 0 ? done / total : 1;
+        onProgress?.({
+          stage: "reverse",
+          detail: `优化反查手机回放媒体（${done}/${total}）…`,
+          percent: Math.round(74 + ratio * 10),
         });
       });
 
@@ -402,22 +1026,30 @@ export async function runLosslessStorageOptimization(
         flushShopStorage();
       } catch { /* ignore flush errors */ }
 
-      onProgress?.({ stage: "cache", detail: "正在清理过期商城/短信去重缓存（保留全部业务与商品卡片）…", percent: 78 });
+      onProgress?.({ stage: "cache", detail: "正在清理过期商城/短信去重缓存（保留全部业务与商品卡片）…", percent: 84 });
       const cacheRes = await cleanupSafeRedundantCaches();
 
-      onProgress?.({ stage: "kv", detail: "正在无损 gzip 压缩钱包、金融、购物、世界与情报等记录…", percent: 84 });
+      onProgress?.({ stage: "kv", detail: "正在无损 gzip 压缩小红书、钱包、金融、购物、世界与情报等记录…", percent: 88 });
       const kvRes = await compressExistingKvEntries((done, total) => {
         const ratio = total > 0 ? done / total : 1;
         onProgress?.({
           stage: "kv",
           detail: `无损压缩 KV 数据（${done}/${total}）…`,
-          percent: Math.round(84 + ratio * 14),
+          percent: Math.round(88 + ratio * 10),
         });
       }, { minBytes: 2048, maxKeepRatio: 0.85 });
 
       const totalFreedBytes = themeRes.freedBytes
         + mediaRes.freedBytes
         + inlineRes.freedBytes
+        + widgetPresetRes.freedBytes
+        + orphanThemeRes.freedBytes
+        + reverseRes.mediaFreedBytes
+        + reverseRes.orphanMediaFreedBytes
+        + reverseRes.expiredKeysFreedBytes
+        + xhsRes.freedBytes
+        + readingRes.bgFreedBytes
+        + readingRes.legacyRawFreedBytes
         + cacheRes.freedBytes
         + kvRes.freedBytes;
 
@@ -431,6 +1063,21 @@ export async function runLosslessStorageOptimization(
         mediaFreedBytes: mediaRes.freedBytes,
         inlineImagesExtracted: inlineRes.extractedCount,
         inlineFreedBytes: inlineRes.freedBytes,
+        widgetAndPresetImagesExtracted: widgetPresetRes.extractedCount,
+        widgetAndPresetFreedBytes: widgetPresetRes.freedBytes,
+        orphanThemeAssetsDeleted: orphanThemeRes.deletedAssets,
+        orphanThemeFreedBytes: orphanThemeRes.freedBytes,
+        reverseMediaCompressed: reverseRes.mediaCompressed,
+        reverseMediaFreedBytes: reverseRes.mediaFreedBytes,
+        reverseOrphanMediaDeleted: reverseRes.orphanMediaDeleted,
+        reverseOrphanMediaFreedBytes: reverseRes.orphanMediaFreedBytes,
+        reverseExpiredKeysCleaned: reverseRes.expiredKeysCleaned,
+        xhsInlineImagesExtracted: xhsRes.extractedCount,
+        xhsInlineFreedBytes: xhsRes.freedBytes,
+        readingBgCompressed: readingRes.bgCompressed,
+        readingBgFreedBytes: readingRes.bgFreedBytes,
+        readingLegacyRawCleaned: readingRes.legacyRawCleaned,
+        readingLegacyRawFreedBytes: readingRes.legacyRawFreedBytes,
         redundantCacheCleaned: cacheRes.cleanedCount,
         redundantCacheFreedBytes: cacheRes.freedBytes,
         kvEntriesCompressed: kvRes.compressedCount,

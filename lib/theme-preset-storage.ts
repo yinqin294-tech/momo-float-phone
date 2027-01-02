@@ -191,6 +191,8 @@ export function deleteThemePreset(id: string): void {
 
 export function themePresetUsesAsset(assetId: string): boolean {
   if (!assetId) return false;
+  const assetRef = `asset://${assetId}`;
+  const themeAssetRef = `theme-asset://${assetId}`;
   return readThemePresets().some((preset) => {
     const profile = preset.themeProfile;
     if (
@@ -201,6 +203,14 @@ export function themePresetUsesAsset(assetId: string): boolean {
       return true;
     }
     if (Object.values(profile.iconSkins).includes(assetId)) return true;
-    return profile.iconSchemes.some((scheme) => Object.values(scheme.iconSkins).includes(assetId));
+    if (profile.iconSchemes.some((scheme) => Object.values(scheme.iconSkins).includes(assetId))) {
+      return true;
+    }
+    return preset.widgets.some((widget) => {
+      if (!widget.config) return false;
+      return Object.values(widget.config).some(
+        (val) => typeof val === "string" && (val === assetId || val === assetRef || val === themeAssetRef),
+      );
+    });
   });
 }

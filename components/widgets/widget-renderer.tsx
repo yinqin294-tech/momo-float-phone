@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { createPortal } from "react-dom";
 import type { WidgetInstance, WidgetType } from "@/lib/widget-types";
 import { WIDGET_SIZE_CELLS, WIDGET_CATALOG } from "@/lib/widget-types";
@@ -8,12 +8,107 @@ import { useMusicPlayerOptional } from "@/lib/music-context";
 import { resolveUserIdentity } from "@/lib/settings-storage";
 import { ContentDialog } from "@/components/ui/modal";
 import { getMascotState, activateMascot, subscribeMascot } from "@/lib/mascot-state";
-import { getMascotSettingsSnapshot, resolveMascotImageRef, subscribeMascotSettings } from "@/lib/mascot-settings";
+import {
+  getInitialMascotImageUrl,
+  getMascotSettingsSnapshot,
+  resolveMascotImageRef,
+  subscribeMascotSettings,
+} from "@/lib/mascot-settings";
 import { loadDIYTemplates } from "@/lib/widget-storage";
 import { DIYWidgetRenderer } from "@/components/widgets/diy-widget-renderer";
+import {
+  extractThemeAssetIdFromRef,
+  getCachedThemeAssetRefUrl,
+  resolveThemeAssetRef,
+  saveThemeAssetFromBlob,
+} from "@/lib/theme-storage";
+import { compressRasterToWebp } from "@/lib/storage-compression";
 
 const DEFAULT_WHITE_IMAGE =
   'data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" width="400" height="400"><rect width="400" height="400" fill="transparent"/></svg>';
+
+/**
+ * 透明解析小组件 config 中的 `asset://<id>` 引用为可渲染 URL，向下 100% 兼容既有 data: / http(s) URL。
+ * 同时返回反向映射，确保子组件在修改文字时展开 `{ ...config, text }` 绝不把解析出的 data URL 写回覆盖原 asset:// 引用。
+ */
+function useResolvedWidgetConfig(rawConfig: Record<string, unknown> | undefined) {
+  const assetRefs = useMemo(() => {
+    const refs: string[] = [];
+    if (!rawConfig) return refs;
+    for (const val of Object.values(rawConfig)) {
+      if (typeof val === "string" && extractThemeAssetIdFromRef(val)) {
+        refs.push(val);
+      }
+    }
+    return refs;
+  }, [rawConfig]);
+
+  const assetRefsKey = assetRefs.join("|");
+  const [resolvedMap, setResolvedMap] = useState<Record<string, string>>(() => {
+    const initial: Record<string, string> = {};
+    for (const ref of assetRefs) {
+      const hit = getCachedThemeAssetRefUrl(ref);
+      if (hit) initial[ref] = hit;
+    }
+    return initial;
+  });
+
+  useEffect(() => {
+    if (assetRefs.length === 0) return;
+    let cancelled = false;
+    const missing = assetRefs.filter((ref) => !resolvedMap[ref]);
+    if (missing.length === 0) return;
+    void Promise.all(
+      missing.map(async (ref) => [ref, await resolveThemeAssetRef(ref)] as const),
+    ).then((pairs) => {
+      if (cancelled) return;
+      setResolvedMap((prev) => {
+        let changed = false;
+        const next = { ...prev };
+        for (const [ref, url] of pairs) {
+          if (url && next[ref] !== url) {
+            next[ref] = url;
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
+    });
+    return () => { cancelled = true; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [assetRefsKey]);
+
+  const resolvedConfig = useMemo(() => {
+    if (!rawConfig || assetRefs.length === 0) return rawConfig;
+    const out: Record<string, unknown> = { ...rawConfig };
+    for (const [key, val] of Object.entries(rawConfig)) {
+      if (typeof val === "string" && extractThemeAssetIdFromRef(val)) {
+        out[key] = resolvedMap[val] ?? getCachedThemeAssetRefUrl(val) ?? "";
+      }
+    }
+    return out;
+  }, [rawConfig, assetRefs.length, resolvedMap]);
+
+  const restoreAssetRefs = useCallback(
+    (patch: Record<string, unknown>): Record<string, unknown> => {
+      if (!rawConfig || assetRefs.length === 0) return patch;
+      const out: Record<string, unknown> = { ...patch };
+      for (const [key, val] of Object.entries(patch)) {
+        const orig = rawConfig[key];
+        if (typeof orig === "string" && extractThemeAssetIdFromRef(orig)) {
+          const resolved = resolvedMap[orig] ?? getCachedThemeAssetRefUrl(orig) ?? "";
+          if (val === resolved) {
+            out[key] = orig;
+          }
+        }
+      }
+      return out;
+    },
+    [rawConfig, assetRefs.length, resolvedMap],
+  );
+
+  return { resolvedConfig, restoreAssetRefs };
+}
 
 type WidgetRendererProps = {
   widget: WidgetInstance;
@@ -31,7 +126,13 @@ export function WidgetRenderer({ widget, preview, onConfigChange }: WidgetRender
   const catalogEntry = WIDGET_CATALOG.find((e) => e.type === widget.type);
   const isFreestyle = catalogEntry?.track === "freestyle" || widget.type.startsWith("diy-");
 
-  const widgetName = catalogEntry?.name || "";
+  const { resolvedConfig, restoreAssetRefs } = useResolvedWidgetConfig(widget.config);
+  const handleConfigChange = useCallback(
+    (widgetId: string, patch: Record<string, unknown>) => {
+      onConfigChange?.(widgetId, restoreAssetRefs(patch));
+    },
+    [onConfigChange, restoreAssetRefs],
+  );
 
   return (
     <div
@@ -53,10 +154,10 @@ export function WidgetRenderer({ widget, preview, onConfigChange }: WidgetRender
         <WidgetContent
           widget={widget}
           type={widget.type}
-          config={widget.config}
+          config={resolvedConfig}
           preview={preview}
           widgetId={widget.id}
-          onConfigChange={onConfigChange}
+          onConfigChange={onConfigChange ? handleConfigChange : undefined}
         />
       </div>
       {!preview && <span className="widget-label">widgets</span>}
@@ -82,7 +183,8 @@ function WidgetContent({
   if (type.startsWith("diy-")) {
      const templates = loadDIYTemplates();
      const t = templates.find(temp => temp.id === type);
-     if (t) return <DIYWidgetRenderer widget={widget} preview={preview} template={t} onConfigChange={onConfigChange} />;
+     const resolvedWidget = config !== widget.config ? { ...widget, config } : widget;
+     if (t) return <DIYWidgetRenderer widget={resolvedWidget} preview={preview} template={t} onConfigChange={onConfigChange} />;
      return <div className="text-gray-400 text-xs p-2 text-center h-full flex items-center">找不到此 DIY 组件</div>;
   }
 
@@ -912,35 +1014,50 @@ function useImageUpload(
 
   function handleFile(e: React.ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
-    if (!file) return;
-
-    const reader = new FileReader();
-    reader.onload = () => {
-      const img = new Image();
-      img.onload = () => {
-        // Resize to max 800px for widget use to support retina displays
-        const maxDim = 800;
-        let w = img.width;
-        let h = img.height;
-        if (w > maxDim || h > maxDim) {
-          const scale = maxDim / Math.max(w, h);
-          w = Math.round(w * scale);
-          h = Math.round(h * scale);
-        }
-        const canvas = document.createElement("canvas");
-        canvas.width = w;
-        canvas.height = h;
-        const ctx = canvas.getContext("2d");
-        if (!ctx) return;
-        ctx.drawImage(img, 0, 0, w, h);
-        const dataUrl = canvas.toDataURL("image/jpeg", 0.85);
-        onConfigChange?.(widgetId, { [configKey]: dataUrl });
-      };
-      img.src = reader.result as string;
-    };
-    reader.readAsDataURL(file);
     // Reset so same file can be re-selected
     e.target.value = "";
+    if (!file) return;
+
+    void (async () => {
+      try {
+        // 静态图先按小组件 Retina 尺寸（800px）转 WebP 压缩（自动跳过 GIF/SVG/APNG），
+        // 再存入 ai_phone_theme_db_v1（自动 SHA-256 去重），仅写短引用 asset://<id> 进 KV
+        const optimized = await compressRasterToWebp(file, {
+          maxSide: 800,
+          quality: 0.84,
+          targetMaxBytes: 350 * 1024,
+        }).catch(() => null);
+        const finalBlob = optimized?.changed && optimized.blob.size > 0 ? optimized.blob : file;
+        const assetId = await saveThemeAssetFromBlob(finalBlob, "bg");
+        onConfigChange?.(widgetId, { [configKey]: `asset://${assetId}` });
+      } catch {
+        // 极端情况下降级为原有压缩 DataURL，确保用户换图操作不失败
+        const reader = new FileReader();
+        reader.onload = () => {
+          const img = new Image();
+          img.onload = () => {
+            const maxDim = 800;
+            let w = img.width;
+            let h = img.height;
+            if (w > maxDim || h > maxDim) {
+              const scale = maxDim / Math.max(w, h);
+              w = Math.round(w * scale);
+              h = Math.round(h * scale);
+            }
+            const canvas = document.createElement("canvas");
+            canvas.width = w;
+            canvas.height = h;
+            const ctx = canvas.getContext("2d");
+            if (!ctx) return;
+            ctx.drawImage(img, 0, 0, w, h);
+            const dataUrl = canvas.toDataURL("image/jpeg", 0.85);
+            onConfigChange?.(widgetId, { [configKey]: dataUrl });
+          };
+          img.src = reader.result as string;
+        };
+        reader.readAsDataURL(file);
+      }
+    })();
   }
 
   const input = (
@@ -1489,7 +1606,7 @@ function MascotWidget() {
   const elRef = useRef<HTMLDivElement>(null);
   const state = useSyncExternalStore(subscribeMascot, getMascotState, () => "widget" as const);
   const mascotSettings = useSyncExternalStore(subscribeMascotSettings, getMascotSettingsSnapshot, getMascotSettingsSnapshot);
-  const [mascotAvatarUrl, setMascotAvatarUrl] = useState(mascotSettings.avatarImage || "/mascot.png");
+  const [mascotAvatarUrl, setMascotAvatarUrl] = useState(() => getInitialMascotImageUrl(mascotSettings.avatarImage, "/mascot.png"));
   const isFloating = state !== "widget";
 
   useEffect(() => {

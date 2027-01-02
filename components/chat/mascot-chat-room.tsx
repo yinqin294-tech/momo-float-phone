@@ -32,6 +32,7 @@ import { getMascotContext, subscribeMascotContext } from "@/lib/mascot-context";
 import {
     DEFAULT_MASCOT_AVATAR,
     DEFAULT_MASCOT_SETTINGS,
+    getInitialMascotImageUrl,
     getMascotSettingsSnapshot,
     resolveMascotImageRef,
     subscribeMascotSettings,
@@ -458,7 +459,7 @@ export function MascotChatRoom({ onBack, onDeleted }: MascotChatRoomProps) {
     const chat = useSyncExternalStore(subscribeMascotChat, getMascotChatSnapshot, getMascotChatSnapshot);
     const settings = useSyncExternalStore(subscribeMascotSettings, getMascotSettingsSnapshot, getMascotSettingsSnapshot);
     const context = useSyncExternalStore(subscribeMascotContext, getMascotContext, getMascotContext);
-    const [avatarUrl, setAvatarUrl] = useState(settings.avatarImage || DEFAULT_MASCOT_AVATAR);
+    const [avatarUrl, setAvatarUrl] = useState(() => getInitialMascotImageUrl(settings.avatarImage, DEFAULT_MASCOT_AVATAR));
     const [backgroundUrl, setBackgroundUrl] = useState("");
     const [inputText, setInputText] = useState("");
     const [pendingImages, setPendingImages] = useState<string[]>([]);

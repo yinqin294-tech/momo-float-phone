@@ -245,9 +245,48 @@ export async function getThemeAssetBlob(id: string): Promise<Blob | null> {
   return themeAssetRecordToBlob(record);
 }
 
+const THEME_ASSET_REF_RE = /^(?:asset|theme-asset):\/\/([A-Za-z0-9_-]+)$/i;
+const resolvedThemeRefCache = new Map<string, string>();
+const RESOLVED_THEME_REF_CACHE_MAX = 96;
+
+/** 从 `asset://<id>` / `theme-asset://<id>` 提取主题素材 ID；非此类引用返回 null。 */
+export function extractThemeAssetIdFromRef(ref: string | null | undefined): string | null {
+  if (typeof ref !== "string") return null;
+  const match = THEME_ASSET_REF_RE.exec(ref.trim());
+  return match?.[1] ?? null;
+}
+
 export async function getThemeAssetDataUrl(id: string): Promise<string | null> {
   const record = await readAssetRecord(id);
   return themeAssetRecordToDataUrl(record);
+}
+
+/** 同步读取已解析缓存（供组件首帧无闪烁渲染）。 */
+export function getCachedThemeAssetRefUrl(ref: string | null | undefined): string | null {
+  if (typeof ref !== "string") return null;
+  const assetId = extractThemeAssetIdFromRef(ref);
+  if (!assetId) return ref;
+  return resolvedThemeRefCache.get(assetId) ?? null;
+}
+
+/** 透明解析 `asset://<id>` / `theme-asset://<id>` 为可渲染 data URL；其他 URL 原样返回。 */
+export async function resolveThemeAssetRef(ref: string | null | undefined): Promise<string> {
+  if (typeof ref !== "string") return "";
+  const trimmed = ref.trim();
+  if (!trimmed) return "";
+  const assetId = extractThemeAssetIdFromRef(trimmed);
+  if (!assetId) return trimmed;
+  const cached = resolvedThemeRefCache.get(assetId);
+  if (cached) return cached;
+  const dataUrl = await getThemeAssetDataUrl(assetId).catch(() => null);
+  if (!dataUrl) return "";
+  resolvedThemeRefCache.set(assetId, dataUrl);
+  while (resolvedThemeRefCache.size > RESOLVED_THEME_REF_CACHE_MAX) {
+    const oldest = resolvedThemeRefCache.keys().next().value;
+    if (oldest) resolvedThemeRefCache.delete(oldest);
+    else break;
+  }
+  return dataUrl;
 }
 
 export async function getThemeAssetMap(ids: string[]): Promise<Record<string, string>> {

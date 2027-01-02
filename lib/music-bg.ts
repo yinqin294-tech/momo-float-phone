@@ -4,6 +4,13 @@
 
 import { kvGet, kvSet, kvRemove, registerKvMigration } from "./kv-db";
 import type { ResolvedMusicTheme } from "./music-theme";
+import { compressRasterToWebp } from "./storage-compression";
+import {
+    extractThemeAssetIdFromRef,
+    getCachedThemeAssetRefUrl,
+    resolveThemeAssetRef,
+    saveThemeAssetFromBlob,
+} from "./theme-storage";
 
 export type MusicPlayerBgMode = "cover" | "follow" | "custom";
 
@@ -96,6 +103,54 @@ export function fileToCompressedDataUrl(file: File, maxDim = 1440, quality = 0.8
     });
 }
 
+/** 上传音乐自定义背景：静态图转 WebP 并存入主题素材库（自动 SHA-256 去重），返回短引用 `asset://<id>`。 */
+export async function uploadMusicBgImage(file: File): Promise<string> {
+    try {
+        const optimized = await compressRasterToWebp(file, {
+            maxSide: 1440,
+            quality: 0.82,
+            targetMaxBytes: 600 * 1024,
+        }).catch(() => null);
+        const finalBlob = optimized?.changed && optimized.blob.size > 0 ? optimized.blob : file;
+        const assetId = await saveThemeAssetFromBlob(finalBlob, "bg");
+        return `asset://${assetId}`;
+    } catch {
+        return fileToCompressedDataUrl(file);
+    }
+}
+
+export function isMusicBgLocalRef(value: string): boolean {
+    const trimmed = value.trim();
+    return trimmed.startsWith("data:") || Boolean(extractThemeAssetIdFromRef(trimmed));
+}
+
+function resolveBgUrlSync(url: string): string {
+    const trimmed = url.trim();
+    if (!trimmed) return "";
+    if (!extractThemeAssetIdFromRef(trimmed)) return trimmed;
+    return getCachedThemeAssetRefUrl(trimmed) ?? "";
+}
+
+/** 同步解析已命中缓存的 `asset://` 引用（供首帧无闪烁且避免向 CSS 传未解析 `asset://`）。 */
+export function resolveMusicBgSync(cfg: MusicBgConfig): MusicBgConfig {
+    const image = resolveBgUrlSync(cfg.image);
+    const playerImage = resolveBgUrlSync(cfg.playerImage);
+    if (image === cfg.image && playerImage === cfg.playerImage) return cfg;
+    return { ...cfg, image, playerImage };
+}
+
+/** 异步透明解析 `asset://` / `theme-asset://` 背景引用为可渲染 URL；普通 URL / data URL 原样保留。 */
+export async function resolveMusicBgConfig(cfg: MusicBgConfig): Promise<MusicBgConfig> {
+    const hasImageRef = Boolean(extractThemeAssetIdFromRef(cfg.image));
+    const hasPlayerRef = Boolean(extractThemeAssetIdFromRef(cfg.playerImage));
+    if (!hasImageRef && !hasPlayerRef) return cfg;
+    const [image, playerImage] = await Promise.all([
+        hasImageRef ? resolveThemeAssetRef(cfg.image) : Promise.resolve(cfg.image),
+        hasPlayerRef ? resolveThemeAssetRef(cfg.playerImage) : Promise.resolve(cfg.playerImage),
+    ]);
+    return { ...cfg, image, playerImage };
+}
+
 type BgInlineStyle = { backgroundImage: string; backgroundSize: "cover"; backgroundPosition: string };
 
 function buildBgStyle(image: string, dimPct: number, boost: number, theme: ResolvedMusicTheme = "dark"): BgInlineStyle {
@@ -111,17 +166,20 @@ function buildBgStyle(image: string, dimPct: number, boost: number, theme: Resol
 
 /** Background style for app pages (home / playlists / mine), or undefined for default. */
 export function appBgStyle(cfg: MusicBgConfig, theme?: ResolvedMusicTheme): BgInlineStyle | undefined {
-    if (!cfg.image) return undefined;
-    return buildBgStyle(cfg.image, cfg.dim, 0, theme);
+    const image = resolveBgUrlSync(cfg.image);
+    if (!image) return undefined;
+    return buildBgStyle(image, cfg.dim, 0, theme);
 }
 
 /** Background style for the full-screen player, or undefined for the cover-palette default. */
 export function playerBgStyle(cfg: MusicBgConfig, theme?: ResolvedMusicTheme): BgInlineStyle | undefined {
-    if (cfg.playerMode === "custom" && cfg.playerImage) {
-        return buildBgStyle(cfg.playerImage, cfg.playerDim, 0.08, theme);
+    if (cfg.playerMode === "custom") {
+        const playerImage = resolveBgUrlSync(cfg.playerImage);
+        if (playerImage) return buildBgStyle(playerImage, cfg.playerDim, 0.08, theme);
     }
-    if (cfg.playerMode === "follow" && cfg.image) {
-        return buildBgStyle(cfg.image, cfg.dim, 0.08, theme);
+    if (cfg.playerMode === "follow") {
+        const image = resolveBgUrlSync(cfg.image);
+        if (image) return buildBgStyle(image, cfg.dim, 0.08, theme);
     }
     return undefined;
 }

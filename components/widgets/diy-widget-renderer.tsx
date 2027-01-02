@@ -1,6 +1,7 @@
 import { useEffect, useState, useRef } from "react";
 import type { WidgetInstance, DIYWidgetTemplate } from "@/lib/widget-types";
-import { getThemeAssetMap } from "@/lib/theme-storage";
+import { extractThemeAssetIdFromRef, getThemeAssetMap, saveThemeAssetFromBlob } from "@/lib/theme-storage";
+import { compressRasterToWebp } from "@/lib/storage-compression";
 
 type Props = {
   widget: WidgetInstance;
@@ -530,7 +531,8 @@ function DIYImageSlot({
   widget: WidgetInstance, slotId: string, top: number, bottom: number, left: number, right: number, preview?: boolean, onConfigChange?: (widgetId: string, config: Record<string, unknown>) => void 
 }) {
   const configKey = `img-${slotId}`;
-  const imageUrl = typeof widget.config?.[configKey] === "string" ? widget.config[configKey] : null;
+  const rawImageUrl = typeof widget.config?.[configKey] === "string" ? widget.config[configKey] : null;
+  const imageUrl = rawImageUrl && !extractThemeAssetIdFromRef(rawImageUrl) ? rawImageUrl : null;
 
   const fileInputRef = useRef<HTMLInputElement>(null);
 
@@ -540,34 +542,47 @@ function DIYImageSlot({
 
   function handleFile(e: React.ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
+    e.target.value = "";
     if (!file) return;
 
-    const reader = new FileReader();
-    reader.onload = () => {
-      const img = new globalThis.Image();
-      img.onload = () => {
-        const maxDim = 800;
-        let w = img.width;
-        let h = img.height;
-        if (w > maxDim || h > maxDim) {
-          const scale = maxDim / Math.max(w, h);
-          w = Math.round(w * scale);
-          h = Math.round(h * scale);
-        }
-        const canvas = document.createElement("canvas");
-        canvas.width = w;
-        canvas.height = h;
-        const ctx = canvas.getContext("2d");
-        if (ctx) {
-          ctx.drawImage(img, 0, 0, w, h);
-          const dataUrl = canvas.toDataURL("image/jpeg", 0.85);
-          onConfigChange?.(widget.id, { [configKey]: dataUrl });
-        }
-      };
-      img.src = reader.result as string;
-    };
-    reader.readAsDataURL(file);
-    e.target.value = "";
+    void (async () => {
+      try {
+        const optimized = await compressRasterToWebp(file, {
+          maxSide: 800,
+          quality: 0.84,
+          targetMaxBytes: 350 * 1024,
+        }).catch(() => null);
+        const finalBlob = optimized?.changed && optimized.blob.size > 0 ? optimized.blob : file;
+        const assetId = await saveThemeAssetFromBlob(finalBlob, "bg");
+        onConfigChange?.(widget.id, { [configKey]: `asset://${assetId}` });
+      } catch {
+        const reader = new FileReader();
+        reader.onload = () => {
+          const img = new globalThis.Image();
+          img.onload = () => {
+            const maxDim = 800;
+            let w = img.width;
+            let h = img.height;
+            if (w > maxDim || h > maxDim) {
+              const scale = maxDim / Math.max(w, h);
+              w = Math.round(w * scale);
+              h = Math.round(h * scale);
+            }
+            const canvas = document.createElement("canvas");
+            canvas.width = w;
+            canvas.height = h;
+            const ctx = canvas.getContext("2d");
+            if (ctx) {
+              ctx.drawImage(img, 0, 0, w, h);
+              const dataUrl = canvas.toDataURL("image/jpeg", 0.85);
+              onConfigChange?.(widget.id, { [configKey]: dataUrl });
+            }
+          };
+          img.src = reader.result as string;
+        };
+        reader.readAsDataURL(file);
+      }
+    })();
   }
 
   return (

@@ -29,6 +29,7 @@ import {
   subscribeMascotChat,
 } from "@/lib/mascot-chat-store";
 import {
+  getInitialMascotImageUrl,
   getMascotSettingsSnapshot,
   resolveMascotImageRef,
   subscribeMascotSettings,
@@ -608,7 +609,7 @@ export function MascotFloat() {
   const mascotDisplayName = mascotSettings.nickname || "AI助手";
   const mascotMessages = mascotChat.messages;
   const isThinking = mascotChat.isThinking;
-  const [mascotAvatarUrl, setMascotAvatarUrl] = useState(mascotSettings.avatarImage || "/mascot.png");
+  const [mascotAvatarUrl, setMascotAvatarUrl] = useState(() => getInitialMascotImageUrl(mascotSettings.avatarImage, "/mascot.png"));
   const [moduleDrawerOpen, setModuleDrawerOpen] = useState(false);
   // 待发送图片（media-store:// 引用列表）
   const [pendingImages, setPendingImages] = useState<string[]>([]);

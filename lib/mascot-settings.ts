@@ -1,5 +1,6 @@
 import { kvGet, kvSet, registerKvMigration } from "./kv-db";
 import { MASCOT_PERSONA } from "./mascot-prompts";
+import { extractThemeAssetIdFromRef, getCachedThemeAssetRefUrl, resolveThemeAssetRef } from "./theme-storage";
 
 export const MASCOT_SETTINGS_KEY = "ai_phone_mascot_settings_v1";
 export const DEFAULT_MASCOT_DISPLAY_NAME = "AI助手";
@@ -96,6 +97,23 @@ export function getMascotPersonaPrompt(): string {
     return settings.personaPrompt.trim() || MASCOT_PERSONA;
 }
 
+/** 同步获取桌宠头像/背景首帧安全 URL（避免把未解析的 asset:// 或裸素材 ID 直接塞进 <img> 导致首帧裂图）。 */
+export function getInitialMascotImageUrl(ref: string | undefined, fallback = DEFAULT_MASCOT_AVATAR): string {
+    const value = (ref || "").trim();
+    if (!value) return fallback;
+    if (
+        value.startsWith("/")
+        || value.startsWith("data:")
+        || value.startsWith("http://")
+        || value.startsWith("https://")
+        || value.startsWith("blob:")
+    ) {
+        return value;
+    }
+    const normalizedRef = extractThemeAssetIdFromRef(value) ? value : `asset://${value}`;
+    return getCachedThemeAssetRefUrl(normalizedRef) || fallback;
+}
+
 export async function resolveMascotImageRef(ref: string | undefined, fallback = DEFAULT_MASCOT_AVATAR): Promise<string> {
     const value = (ref || "").trim();
     if (!value) return fallback;
@@ -108,9 +126,13 @@ export async function resolveMascotImageRef(ref: string | undefined, fallback = 
     ) {
         return value;
     }
+    const assetId = extractThemeAssetIdFromRef(value) ?? value.replace(/^(?:asset|theme-asset):\/\//i, "").trim();
+    if (!assetId) return fallback;
     try {
+        const resolved = await resolveThemeAssetRef(`asset://${assetId}`);
+        if (resolved) return resolved;
         const { getChatImageFromIndexedDB } = await import("./chat-asset-storage");
-        return await getChatImageFromIndexedDB(value) || fallback;
+        return await getChatImageFromIndexedDB(assetId) || fallback;
     } catch {
         return fallback;
     }

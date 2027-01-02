@@ -4206,6 +4206,9 @@ export function resolveXhsAccountAvatar(
       const charAv = sanitizeAvatarSrc(linkedChar?.avatar);
       if (charAv) return charAv;
     }
+    if (account.avatarAssetId && imageMap?.[account.avatarAssetId]) {
+      return imageMap[account.avatarAssetId];
+    }
     const cleanAccAvatar = sanitizeAvatarSrc(account.avatar);
     if (cleanAccAvatar) return cleanAccAvatar;
     return pickXhsDefaultAvatar(hiddenMask ? `mask:${account.id}` : `char:${account.linkedCharacterId}`);

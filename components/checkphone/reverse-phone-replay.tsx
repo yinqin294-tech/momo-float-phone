@@ -9,15 +9,39 @@ import type { ReverseSession } from "@/lib/reverse-phone-types";
 export function sanitizeReverseFrame(html:string) {
   return DOMPurify.sanitize(html,{FORBID_TAGS:["script","iframe","object","embed","audio","video","link","style","form"],FORBID_ATTR:["srcdoc","autoplay"]});
 }
+const REVERSE_REPLAY_IMAGE_OPTIONS = {
+  maxSide: 960,
+  quality: 0.78,
+  targetMaxBytes: 180 * 1024,
+  minSavingsRatio: 0.08,
+} as const;
+
 const frozenMedia=new Map<string,Promise<string>>();
 async function freezeMedia(source:string) {
   const bytes=new TextEncoder().encode(source);
   const hash=Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",bytes))).map(byte=>byte.toString(16).padStart(2,"0")).join("");
   if(frozenMedia.has(hash))return frozenMedia.get(hash)!;
   const promise=(async()=>{
-    const data=source.startsWith("data:")?source:await fetch(source).then(response=>response.blob()).then(blob=>new Promise<string>((resolve,reject)=>{const reader=new FileReader();reader.onload=()=>resolve(String(reader.result));reader.onerror=reject;reader.readAsDataURL(blob);}));
     const key=REVERSE_PREFIX+"media:"+hash;
-    if(!kvGet(key))await kvUpdatePersisted(key,old=>old??data);
+    if(!kvGet(key)){
+      const { blobToDataUrlSafe, compressRasterToWebp, dataUrlToBlobChunked } = await import("@/lib/storage-compression");
+      let data=source;
+      try{
+        const rawBlob=source.startsWith("data:")
+          ? dataUrlToBlobChunked(source, "image/png")
+          : await fetch(source).then(response=>response.blob());
+        const optimized=await compressRasterToWebp(rawBlob, REVERSE_REPLAY_IMAGE_OPTIONS).catch(()=>null);
+        const finalBlob=optimized?.changed && optimized.blob.size>0 ? optimized.blob : rawBlob;
+        if(!source.startsWith("data:") || (optimized?.changed && finalBlob.size>0)){
+          data=await blobToDataUrlSafe(finalBlob);
+        }
+      }catch{
+        if(!source.startsWith("data:")){
+          data=await fetch(source).then(response=>response.blob()).then(blob=>blobToDataUrlSafe(blob));
+        }
+      }
+      await kvUpdatePersisted(key,old=>old??data);
+    }
     return "reverse-media://"+hash;
   })();
   frozenMedia.set(hash,promise);

@@ -28,7 +28,8 @@ import {
 import { clearMusicCloudSyncData } from "@/lib/chat-engine";
 import MusicCommentsPage from "./music-comments";
 import {
-    loadMusicBg, saveMusicBg, clearMusicBg, fileToCompressedDataUrl, appBgStyle,
+    loadMusicBg, saveMusicBg, clearMusicBg, uploadMusicBgImage, appBgStyle,
+    isMusicBgLocalRef, resolveMusicBgConfig, resolveMusicBgSync,
     MUSIC_BG_EVENT, type MusicBgConfig, type MusicPlayerBgMode,
 } from "@/lib/music-bg";
 import ListeningLibrary from "./listening-library";
@@ -62,6 +63,7 @@ export default function MusicApp({ onClose, headerAccessory, initialTogether = f
     const musicToastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const musicLoadingFallbackRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const [bgCfg, setBgCfg] = useState<MusicBgConfig>(() => loadMusicBg());
+    const [resolvedBgCfg, setResolvedBgCfg] = useState<MusicBgConfig>(() => resolveMusicBgSync(loadMusicBg()));
     const [themeMode, setThemeMode] = useState<MusicThemeMode>(() => loadMusicThemeMode());
     const [resolvedTheme, setResolvedTheme] = useState<ResolvedMusicTheme>(() => resolveMusicTheme(loadMusicThemeMode()));
     const player = useMusicControls();
@@ -71,6 +73,15 @@ export default function MusicApp({ onClose, headerAccessory, initialTogether = f
         window.addEventListener(MUSIC_BG_EVENT, handleBgChange);
         return () => window.removeEventListener(MUSIC_BG_EVENT, handleBgChange);
     }, []);
+
+    useEffect(() => {
+        let cancelled = false;
+        setResolvedBgCfg(resolveMusicBgSync(bgCfg));
+        void resolveMusicBgConfig(bgCfg).then((resolved) => {
+            if (!cancelled) setResolvedBgCfg(resolved);
+        });
+        return () => { cancelled = true; };
+    }, [bgCfg]);
 
     useEffect(() => {
         const updateTheme = () => {
@@ -357,7 +368,7 @@ export default function MusicApp({ onClose, headerAccessory, initialTogether = f
             className={`music-app ${privateStyles.app}`}
             data-theme={resolvedTheme}
             data-music-theme={resolvedTheme}
-            style={appBgStyle(bgCfg, resolvedTheme)}
+            style={appBgStyle(resolvedBgCfg, resolvedTheme)}
             {...(player.currentTrack ? { "data-nowbar": "" } : {})}
         >
             {customCss && <SessionCustomCSS css={customCss} scope=".music-app" />}
@@ -1589,15 +1600,25 @@ function MusicSettingsTab({
 
     // Custom background state (app pages + player each have their own image)
     const [bg, setBg] = useState<MusicBgConfig>(() => loadMusicBg());
+    const [resolvedBg, setResolvedBg] = useState<MusicBgConfig>(() => resolveMusicBgSync(loadMusicBg()));
     const [bgMsg, setBgMsg] = useState<string | null>(null);
     const [bgUrlDraft, setBgUrlDraft] = useState(() => {
         const cfg = loadMusicBg();
-        return cfg.image.startsWith("data:") ? "" : cfg.image;
+        return isMusicBgLocalRef(cfg.image) ? "" : cfg.image;
     });
     const [playerUrlDraft, setPlayerUrlDraft] = useState(() => {
         const cfg = loadMusicBg();
-        return cfg.playerImage.startsWith("data:") ? "" : cfg.playerImage;
+        return isMusicBgLocalRef(cfg.playerImage) ? "" : cfg.playerImage;
     });
+
+    useEffect(() => {
+        let cancelled = false;
+        setResolvedBg(resolveMusicBgSync(bg));
+        void resolveMusicBgConfig(bg).then((resolved) => {
+            if (!cancelled) setResolvedBg(resolved);
+        });
+        return () => { cancelled = true; };
+    }, [bg]);
     const [lyricSize, setLyricSize] = useState<number>(() => {
         const stored = parseInt(kvGet("music-lyric-font-size") || "15", 10);
         return Number.isFinite(stored) && stored >= 10 && stored <= 32 ? stored : 15;
@@ -1622,12 +1643,12 @@ function MusicSettingsTab({
         const file = files?.[0];
         if (!file) return;
         try {
-            const dataUrl = await fileToCompressedDataUrl(file);
+            const imageRef = await uploadMusicBgImage(file);
             if (target === "app") {
-                applyBg({ ...bg, image: dataUrl });
+                applyBg({ ...bg, image: imageRef });
                 setBgUrlDraft("");
             } else {
-                applyBg({ ...bg, playerImage: dataUrl, playerMode: "custom" });
+                applyBg({ ...bg, playerImage: imageRef, playerMode: "custom" });
                 setPlayerUrlDraft("");
             }
         } catch (e) {
@@ -1895,7 +1916,7 @@ function MusicSettingsTab({
                     <div className="music-settings-hint">首页/歌单/我的等页面的背景图，上传或粘贴链接即时生效</div>
 
                     {bg.image && (
-                        <div className="music-bg-preview" style={{ backgroundImage: `url("${bg.image}")` }}>
+                        <div className="music-bg-preview" style={resolvedBg.image ? { backgroundImage: `url("${resolvedBg.image}")` } : undefined}>
                             <span style={{ opacity: bg.dim / 100, background: resolveMusicTheme(themeMode) === "light" ? "#f8f7f5" : "#08090e" }} />
                         </div>
                     )}
@@ -1947,7 +1968,7 @@ function MusicSettingsTab({
                     {bg.playerMode === "custom" && (
                         <>
                             {bg.playerImage && (
-                                <div className="music-bg-preview" style={{ backgroundImage: `url("${bg.playerImage}")` }}>
+                                <div className="music-bg-preview" style={resolvedBg.playerImage ? { backgroundImage: `url("${resolvedBg.playerImage}")` } : undefined}>
                                     <span style={{ opacity: bg.playerDim / 100, background: resolveMusicTheme(themeMode) === "light" ? "#f8f7f5" : "#08090e" }} />
                                 </div>
                             )}
