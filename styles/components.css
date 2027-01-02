@@ -2710,12 +2710,34 @@
   padding: 14px 18px 16px;
 }
 
+.data-management-menu .data-pie-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  width: 100%;
+  min-width: 0;
+}
+
 .data-management-menu .data-pie-panel {
   display: grid;
   grid-template-columns: 108px minmax(0, 1fr);
   align-items: center;
   gap: 14px;
   width: 100%;
+}
+
+.data-management-menu .data-pie-legend-col {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.data-management-menu .data-pie-hint {
+  margin: 0;
+  font-size: calc(9.8px*var(--app-text-scale,1));
+  color: color-mix(in srgb, var(--c-text) 78%, transparent);
+  line-height: 1.3;
 }
 
 .data-management-menu .data-pie-chart {
@@ -2779,7 +2801,7 @@
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   min-width: 0;
-  gap: 8px 10px;
+  gap: 6px 8px;
 }
 
 .data-management-menu .data-pie-legend-item {
@@ -2788,9 +2810,26 @@
   align-items: start;
   gap: 2px 7px;
   min-width: 0;
+  padding: 5px 7px;
+  border: 1px solid transparent;
+  border-radius: 10px;
+  background: transparent;
   color: var(--c-text);
   font-size: calc(10.8px*var(--app-text-scale,1));
   line-height: 1.25;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 140ms ease, border-color 140ms ease;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.data-management-menu .data-pie-legend-item:hover {
+  background: color-mix(in srgb, var(--c-text) 6%, transparent);
+}
+
+.data-management-menu .data-pie-legend-item[data-expanded] {
+  background: color-mix(in srgb, var(--icon-color, var(--c-icon-active)) 11%, transparent);
+  border-color: color-mix(in srgb, var(--icon-color, var(--c-icon-active)) 34%, transparent);
 }
 
 .data-management-menu .data-pie-dot {
@@ -2798,6 +2837,15 @@
   height: 8px;
   border-radius: 999px;
   margin-top: 4px;
+  flex-shrink: 0;
+}
+
+.data-management-menu .data-pie-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  min-width: 0;
 }
 
 .data-management-menu .data-pie-name {
@@ -2805,13 +2853,26 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  font-weight: 500;
+  color: var(--c-text-title);
+}
+
+.data-management-menu .data-pie-chevron {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  color: color-mix(in srgb, var(--c-text) 65%, transparent);
+}
+
+.data-management-menu .data-pie-legend-item[data-expanded] .data-pie-chevron {
+  color: var(--icon-color, var(--c-icon-active));
 }
 
 .data-management-menu .data-pie-value {
   grid-column: 2;
   color: var(--c-text-title);
   font-size: calc(9.9px*var(--app-text-scale,1));
-  font-weight: 500;
+  font-weight: 600;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
@@ -2819,11 +2880,155 @@
 .data-management-menu .data-pie-detail {
   grid-column: 2;
   min-width: 0;
-  color: color-mix(in srgb, var(--c-text) 72%, transparent);
+  color: color-mix(in srgb, var(--c-text) 74%, transparent);
   font-size: calc(9px*var(--app-text-scale,1));
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.data-management-menu .data-pie-breakdown {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 13px;
+  border-radius: 14px;
+  background: color-mix(in srgb, var(--c-page-body-bg) 72%, var(--c-panel));
+  border: 1px solid color-mix(in srgb, var(--c-card-border) 55%, transparent);
+}
+
+.data-management-menu .data-pie-breakdown-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.data-management-menu .data-pie-breakdown-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 7px;
+  min-width: 0;
+  font-size: calc(12px*var(--app-text-scale,1));
+  color: var(--c-text-title);
+}
+
+.data-management-menu .data-pie-breakdown-title .data-pie-dot {
+  margin-top: 0;
+}
+
+.data-management-menu .data-pie-breakdown-total {
+  font-size: calc(10.8px*var(--app-text-scale,1));
+  color: var(--c-text);
+  font-variant-numeric: tabular-nums;
+}
+
+.data-management-menu .data-pie-breakdown-close {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px 8px;
+  border: 1px solid color-mix(in srgb, var(--c-card-border) 60%, transparent);
+  border-radius: 999px;
+  background: var(--c-panel);
+  color: var(--c-text);
+  font-size: calc(10.5px*var(--app-text-scale,1));
+  cursor: pointer;
+}
+
+.data-management-menu .data-pie-breakdown-empty {
+  margin: 0;
+  font-size: calc(11.5px*var(--app-text-scale,1));
+  color: var(--c-text);
+}
+
+.data-management-menu .data-pie-breakdown-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.data-management-menu .data-pie-breakdown-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.data-management-menu .data-pie-breakdown-row-top {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.data-management-menu .data-pie-breakdown-label {
+  min-width: 0;
+  flex: 1 1 auto;
+  color: var(--c-text-title);
+  font-size: calc(11.4px*var(--app-text-scale,1));
+  line-height: 1.35;
+  word-break: break-word;
+}
+
+.data-management-menu .data-pie-breakdown-metric {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: baseline;
+  gap: 5px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.data-management-menu .data-pie-breakdown-metric strong {
+  font-size: calc(11.4px*var(--app-text-scale,1));
+  font-weight: 600;
+  color: var(--c-text-title);
+}
+
+.data-management-menu .data-pie-breakdown-metric small {
+  font-size: calc(10px*var(--app-text-scale,1));
+  color: var(--c-text);
+}
+
+.data-management-menu .data-pie-breakdown-track {
+  width: 100%;
+  height: 4px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--c-text) 12%, transparent);
+  overflow: hidden;
+}
+
+.data-management-menu .data-pie-breakdown-fill {
+  height: 100%;
+  border-radius: 999px;
+  transition: width 220ms ease;
+}
+
+.data-management-menu .data-pie-breakdown-more {
+  align-self: center;
+  padding: 5px 12px;
+  border: 1px solid color-mix(in srgb, var(--c-card-border) 60%, transparent);
+  border-radius: 999px;
+  background: var(--c-panel);
+  color: var(--c-text-title);
+  font-size: calc(10.8px*var(--app-text-scale,1));
+  font-weight: 500;
+  cursor: pointer;
+}
+
+@media (max-width: 390px) {
+  .data-management-menu .data-pie-panel {
+    grid-template-columns: 1fr;
+    justify-items: center;
+  }
+  .data-management-menu .data-pie-legend-col {
+    width: 100%;
+  }
 }
 
 .data-management-menu .data-menu-actions {

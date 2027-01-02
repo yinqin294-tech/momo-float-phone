@@ -894,7 +894,7 @@ export async function scanAllStorageStrings(scan: StorageStringScanner, excludeD
   }
 }
 
-async function collectReferencedThemeAssetIds(knownIds: Set<string>): Promise<Set<string>> {
+export async function collectReferencedThemeAssetIds(knownIds: Set<string>): Promise<Set<string>> {
   const referenced = new Set<string>();
 
   for (const id of collectThemeAssetIds(readThemeProfile())) {

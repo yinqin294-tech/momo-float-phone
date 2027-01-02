@@ -1,5 +1,6 @@
 import type {
   ClearResult,
+  DataModuleId,
   DataSource,
   IndexedDbSource,
   IndexedDbSourceBackup,
@@ -421,10 +422,213 @@ async function readKvRecords(source: KvSource): Promise<{ key: string; value: st
   return Array.from(byKey.values()).sort((a, b) => a.key.localeCompare(b.key));
 }
 
-/** 统计 KV 源的真实磁盘占用（不解压 gzip 条目，直接累加落盘字节数）。 */
-async function inspectKvSourceDiskStats(source: KvSource): Promise<SourceStats> {
+function classifyKvDetailBucket(
+  key: string,
+  source: KvSource,
+  moduleId?: DataModuleId,
+): { id: string; label: string } {
+  if (moduleId === "desktop") {
+    if (
+      key === "ai_phone_theme_presets_v1"
+      || key === "ai_phone_widgets_v1"
+      || key === "ai_phone_diy_templates_v1"
+      || key === "ai_phone_theme_profile_v1"
+      || key.startsWith("ai_phone_icon_layout_")
+      || key === "ai_phone_desktop_folders_v1"
+      || key === "ai_phone_dock_layout_v1"
+      || key === "ai_phone_canvas_pan_v2"
+    ) {
+      return { id: "desktop/theme_widgets_kv", label: "主题预设与小组件 KV" };
+    }
+    if (key.startsWith("ai_phone_sticker_")) {
+      return { id: "desktop/sticker_meta_kv", label: "表情包图集索引与配置" };
+    }
+    if (
+      key === "css-schemes-v1"
+      || key === "ai_phone_css_assets_v1"
+      || key === "music-custom-bg-v1"
+      || key.endsWith("-custom-css")
+      || key === "chat-night-mode-v1"
+    ) {
+      return { id: "desktop/css_music_bg_kv", label: "自定义 CSS 与音乐背景" };
+    }
+    if (key === "ai_phone_mascot_settings_v1") {
+      return { id: "desktop/mascot_settings_kv", label: "桌宠设置与外观" };
+    }
+    if (key.startsWith("moments_")) {
+      return { id: "desktop/moments_profile_kv", label: "朋友圈封面与展示资料" };
+    }
+    return { id: "desktop/other_kv", label: source.label ?? "桌面与主题配置" };
+  }
+
+  if (moduleId === "creative") {
+    if (key.startsWith("ai_phone_reverse_v1:")) {
+      const rest = key.slice("ai_phone_reverse_v1:".length);
+      if (rest.startsWith("media:")) {
+        return { id: "creative/reverse_media", label: "反查手机 · 冻结图片 (media:*)" };
+      }
+      if (rest.startsWith("replay:")) {
+        return { id: "creative/reverse_replay", label: "反查手机 · 回放画面帧 (replay:*)" };
+      }
+      if (rest.startsWith("session:") || rest.startsWith("summary:") || rest.startsWith("receipt:")) {
+        return { id: "creative/reverse_text", label: "反查手机 · 查岗文本记录" };
+      }
+      return { id: "creative/reverse_settings", label: "反查手机 · 权限/浏览器与回执" };
+    }
+    if (key.startsWith("ai_phone_checkphone_unread_") || key === "checkphone-settings") {
+      return { id: "creative/checkphone_kv", label: "查手机 · 未读缓存与设置" };
+    }
+    if (key.startsWith("ai_phone_facing_")) {
+      return { id: "creative/facing_kv", label: "面对面（在场）配置与会话" };
+    }
+    if (key.startsWith("ai_phone_story_")) {
+      return { id: "creative/story_kv", label: "剧情方案、开场与草稿" };
+    }
+    if (key.startsWith("ai_phone_vn_")) {
+      return { id: "creative/vn_kv", label: "漫卷场景与立绘索引" };
+    }
+    if (key.startsWith("map_")) {
+      return { id: "creative/map_kv", label: "地图冒险配置与摘要" };
+    }
+    if (key.startsWith("ai_phone_interview_magazine_") || key.startsWith("ai_phone_cocreate_")) {
+      return { id: "creative/interview_cocreate_kv", label: "访谈杂志与共创记录" };
+    }
+    if (key.startsWith("ai_phone_black_market_")) {
+      return { id: "creative/black_market_kv", label: "黑市剧场会话与草稿" };
+    }
+    if (key.startsWith("ai_phone_game_")) {
+      return { id: "creative/game_kv", label: "小游戏存档与草稿" };
+    }
+    if (key.startsWith("mixology_")) {
+      return { id: "creative/mixology_kv", label: "独家特调配方与对局" };
+    }
+    if (key.startsWith("wb-")) {
+      return { id: "creative/world_builder_kv", label: "筑境 3D 配置" };
+    }
+    if (key === "ai_phone_generated_image_products_v1") {
+      return { id: "creative/generated_images_kv", label: "AI 生图产物索引" };
+    }
+    return { id: "creative/other_kv", label: "其他创作玩法配置" };
+  }
+
+  if (moduleId === "social") {
+    if (key.startsWith("xhs:v2:world:")) {
+      return { id: "social/xhs_v2_world", label: "小红书 V2 · 世界共享池" };
+    }
+    if (key.startsWith("xhs:v2:")) {
+      if (key.endsWith(":economy")) {
+        return { id: "social/xhs_v2_economy", label: "小红书 V2 · 经济账本" };
+      }
+      if (
+        key.endsWith(":accounts")
+        || key.endsWith(":content")
+        || key.endsWith(":social")
+        || key.endsWith(":live")
+      ) {
+        return { id: "social/xhs_v2_legacy_owner", label: "小红书 V2 · 历史单用户迁移桶" };
+      }
+      return { id: "social/xhs_v2_private", label: "小红书 V2 · 个人/角色桶与配置" };
+    }
+    if (key === "ai_phone_xiaohongshu_state_v1") {
+      return { id: "social/xhs_v1_legacy", label: "小红书 V1 · 历史回滚副本" };
+    }
+    if (
+      key.startsWith("ai_phone_character_world")
+      || key === "ai_phone_cross_world_relations_v1"
+      || key === "ai_phone_city_distances_v1"
+      || key === "ai_phone_world_graph_settings_v1"
+    ) {
+      return { id: "social/world_graph", label: "城市与角色世界关系图" };
+    }
+    if (key.startsWith("ai_phone_moments_") || key === "ai_phone_character_moments_profiles_v1") {
+      return { id: "social/moments_kv", label: "朋友圈排期与角色资料" };
+    }
+    if (key.startsWith("mail:")) {
+      return { id: "social/mail_kv", label: "邮箱档案与记忆缓存" };
+    }
+    return { id: "social/other_kv", label: "好友申请与社交事件" };
+  }
+
+  if (moduleId === "chat") {
+    if (key.startsWith("ai_phone_chat_offline_turns:")) {
+      return { id: "chat/offline_turns", label: "线下模式回合记录" };
+    }
+    if (key.startsWith("chat_plugin")) {
+      return { id: "chat/plugins", label: "聊天插件与扩展数据" };
+    }
+    if (key.startsWith("ai_phone_group_activities_v1:")) {
+      return { id: "chat/group_activities", label: "群聊活动记录" };
+    }
+    return { id: "chat/settings_kv", label: "聊天设置、小号与待处理状态" };
+  }
+
+  if (moduleId === "apps") {
+    if (key.startsWith("ai_phone_custom_app")) {
+      return { id: "apps/custom_apps_kv", label: "自定义应用与数据" };
+    }
+    if (key.startsWith("ai_phone_reality_bridge_")) {
+      return { id: "apps/reality_bridge_kv", label: "现实桥接规则与动态" };
+    }
+    if (
+      key.startsWith("music-")
+      || key.startsWith("music_")
+      || key.startsWith("ai_phone_music_")
+      || key.startsWith("ai_phone_netease_")
+      || key.startsWith("netease_")
+      || key === "ai_phone_track_playlist_map_v1"
+    ) {
+      return { id: "apps/music_kv", label: "音乐歌单与推荐缓存" };
+    }
+    if (
+      key.startsWith("ai_phone_diary_")
+      || key.startsWith("ai_phone_personal_note")
+      || key.startsWith("personal-note-")
+      || key === "ai_phone_note_peek_preferences_v1"
+    ) {
+      return { id: "apps/diary_notes_kv", label: "日记、手记与便签" };
+    }
+    if (key.startsWith("ai_phone_calendar_") || key.startsWith("ai_phone_menstrual_")) {
+      return { id: "apps/calendar_menstrual_kv", label: "日历计划与经期记录" };
+    }
+    if (key.startsWith("ai_phone_reading_") || key.startsWith("reading") || key === "ai_phone_novel_config_v1") {
+      return { id: "apps/reading_novel_kv", label: "阅读与同人文配置" };
+    }
+    return { id: "apps/other_kv", label: source.label ?? "内容应用配置与缓存" };
+  }
+
+  if (moduleId === "cache" && source.includeAll) {
+    const colonIdx = key.indexOf(":");
+    if (colonIdx > 0 && colonIdx <= 28) {
+      const prefix = key.slice(0, colonIdx);
+      return { id: `cache/prefix/${prefix}`, label: `未分类 KV · ${prefix}:*` };
+    }
+    return { id: `cache/key/${key}`, label: `未分类键 · ${key}` };
+  }
+
+  return {
+    id: `kv/${source.label ?? "selected"}`,
+    label: source.label ?? "键值数据",
+  };
+}
+
+/** 统计 KV 源的真实磁盘占用（不解压 gzip 条目，直接累加落盘字节数），并按业务细项拆解。 */
+async function inspectKvSourceDiskStats(source: KvSource, moduleId?: DataModuleId): Promise<SourceStats> {
   const seenKeys = new Set<string>();
+  const buckets = new Map<string, { id: string; label: string; records: number; bytes: number }>();
   let bytes = 0;
+
+  const addEntry = (key: string, entryBytes: number) => {
+    bytes += entryBytes;
+    const target = classifyKvDetailBucket(key, source, moduleId);
+    const existing = buckets.get(target.id);
+    if (existing) {
+      existing.records += 1;
+      existing.bytes += entryBytes;
+    } else {
+      buckets.set(target.id, { id: target.id, label: target.label, records: 1, bytes: entryBytes });
+    }
+  };
+
   const db = await openDb("AiPhoneKvDB");
   if (db) {
     try {
@@ -438,7 +642,7 @@ async function inspectKvSourceDiskStats(source: KvSource): Promise<SourceStats> 
             const record = cursor.value as { key?: string; value?: unknown };
             if (typeof record?.key === "string" && matchesKey(record.key, source)) {
               seenKeys.add(record.key);
-              bytes += estimateKvEntryDiskBytes(record);
+              addEntry(record.key, estimateKvEntryDiskBytes(record));
             }
             cursor.continue();
           };
@@ -455,18 +659,28 @@ async function inspectKvSourceDiskStats(source: KvSource): Promise<SourceStats> 
   for (const record of kvEntries()) {
     if (matchesKey(record.key, source) && !seenKeys.has(record.key)) {
       seenKeys.add(record.key);
-      bytes += estimateKvEntryDiskBytes(record);
+      addEntry(record.key, estimateKvEntryDiskBytes(record));
     }
   }
+
+  let details = Array.from(buckets.values()).sort((a, b) => b.bytes - a.bytes);
+  // 未分类 cache 键可能很零散，前 8 个单独列出，其余归入「其他未分类键值」
+  if (moduleId === "cache" && source.includeAll && details.length > 8) {
+    const top = details.slice(0, 8);
+    const rest = details.slice(8);
+    top.push({
+      id: "cache/other_kv_rest",
+      label: `其他未分类键值（${rest.length} 组）`,
+      records: rest.reduce((sum, item) => sum + item.records, 0),
+      bytes: rest.reduce((sum, item) => sum + item.bytes, 0),
+    });
+    details = top;
+  }
+
   return {
     records: seenKeys.size,
     bytes,
-    details: [{
-      id: `kv/${source.label ?? "selected"}`,
-      label: source.label ?? "键值数据",
-      records: seenKeys.size,
-      bytes,
-    }],
+    details,
   };
 }
 
@@ -504,7 +718,72 @@ export async function exportSource(
   return exportLocalStorageSource(source, collector);
 }
 
-export async function inspectSource(source: DataSource): Promise<SourceStats> {
+function formatIndexedDbStoreLabel(source: IndexedDbSource, storeName: string, totalStores: number): string {
+  const dbName = source.dbName;
+  if (dbName === "AiPhoneStickerEmbeddingDB") {
+    return "表情包语义向量库";
+  }
+  if (dbName === "AiPhoneMascotDB") {
+    return storeName === "messages" ? "桌宠聊天" : `桌宠聊天 · ${storeName}`;
+  }
+  if (dbName === "AiPhoneChatDB") {
+    if (storeName === "messages") return "聊天记录 · 消息正文";
+    if (storeName === "sessions") return "聊天记录 · 会话列表";
+    if (storeName === "contacts") return "聊天记录 · 联系人";
+  }
+  if (dbName === "AiPhoneMomentsDB") {
+    if (storeName === "posts") return "朋友圈 · 动态帖子";
+    if (storeName === "comments") return "朋友圈 · 评论";
+  }
+  if (dbName === "AiPhoneMailDB") {
+    if (storeName === "messages") return "邮箱 · 邮件正文";
+    if (storeName === "threads") return "邮箱 · 线索索引";
+  }
+  if (dbName === "AiPhoneCheckPhoneDB") {
+    return storeName === "snapshots" ? "查手机快照" : `查手机快照 · ${storeName}`;
+  }
+  if (dbName === "AiPhoneFavoritesDB") {
+    return storeName === "items" ? "收藏记录" : `收藏记录 · ${storeName}`;
+  }
+  if (dbName === "ai_phone_memory_db_v1") {
+    return storeName === "memories" ? "记忆数据库" : `记忆数据库 · ${storeName}`;
+  }
+  if (dbName === "reading-db") {
+    if (storeName === "books") return "阅读 · 书目元数据";
+    if (storeName === "chapters") return "阅读 · 章节正文";
+    if (storeName === "annotations") return "阅读 · AI 伴读批注";
+    if (storeName === "rawFiles") return "阅读 · 遗留旧表原始文件";
+  }
+  if (dbName === "reading-raw-files") {
+    return "阅读 · 原始文件（PDF/原件）";
+  }
+  if (dbName === "reading-appearance-assets") {
+    return "阅读 · 外观背景与字体";
+  }
+  if (dbName === "AiPhoneNovelDB") {
+    if (storeName === "novels") return "同人文 · 作品与简介";
+    if (storeName === "chapters") return "同人文 · 章节正文";
+    if (storeName === "comments") return "同人文 · 读者评论";
+  }
+  if (dbName === "ai_phone_music_db_v1") {
+    if (storeName === "audioBlobs" || storeName === "audio") return "本地音乐 · 音频文件";
+    if (storeName === "tracks") return "本地音乐 · 曲目信息";
+  }
+  if (dbName === "AiPhoneStoryDB") {
+    if (storeName === "messages") return "剧情故事 · 正文消息";
+    if (storeName === "sessions") return "剧情故事 · 会话配置";
+  }
+  if (dbName === "AiPhoneVnDB") {
+    if (storeName === "messages") return "漫卷 · 对话记录";
+    if (storeName === "sessions") return "漫卷 · 会话档案";
+  }
+  if (totalStores === 1 && source.label) {
+    return source.label;
+  }
+  return `${source.label ?? dbName} · ${storeName}`;
+}
+
+export async function inspectSource(source: DataSource, moduleId?: DataModuleId): Promise<SourceStats> {
   if (source.type === "indexeddb") {
     const db = await openDb(source.dbName);
     if (!db) return { records: 0, bytes: 0, details: [] };
@@ -522,14 +801,25 @@ export async function inspectSource(source: DataSource): Promise<SourceStats> {
         let storeRecords = 0;
         let storeBytes = 0;
         const isThemeAssetsStore = source.dbName === "ai_phone_theme_db_v1" && storeName === "assets";
+        const isMediaCacheStore = source.dbName === "AiPhoneMediaCacheDB" && storeName === "entries";
         const themeBuckets: Record<
-          "desktop_ui" | "sticker" | "vn_facing" | "social_chat",
+          "font" | "desktop_ui" | "sticker" | "vn_facing" | "social_chat",
           { label: string; records: number; bytes: number }
         > = {
-          desktop_ui: { label: "桌面壁纸/图标/字体", records: 0, bytes: 0 },
-          sticker: { label: "表情包", records: 0, bytes: 0 },
+          font: { label: "自定义字体", records: 0, bytes: 0 },
+          desktop_ui: { label: "桌面壁纸/图标/Dock", records: 0, bytes: 0 },
+          sticker: { label: "表情包原图", records: 0, bytes: 0 },
           vn_facing: { label: "漫卷与面对面素材", records: 0, bytes: 0 },
           social_chat: { label: "社交与聊天配图", records: 0, bytes: 0 },
+        };
+        const mediaCacheBuckets: Record<
+          "image" | "audio" | "video" | "file",
+          { label: string; records: number; bytes: number }
+        > = {
+          image: { label: "媒体缓存 · 图片", records: 0, bytes: 0 },
+          audio: { label: "媒体缓存 · 语音/音频", records: 0, bytes: 0 },
+          video: { label: "媒体缓存 · 视频", records: 0, bytes: 0 },
+          file: { label: "媒体缓存 · 文件", records: 0, bytes: 0 },
         };
 
         await new Promise<void>((resolve, reject) => {
@@ -547,15 +837,25 @@ export async function inspectSource(source: DataSource): Promise<SourceStats> {
                 ? cursor.value.type
                 : "";
               const bucketKey: keyof typeof themeBuckets =
-                rawType === "sticker"
-                  ? "sticker"
-                  : rawType === "vn_scene" || rawType === "vn_sprite" || rawType === "facing_media"
-                    ? "vn_facing"
-                    : rawType === "chat_bg" || rawType === "chat_sound"
-                      ? "social_chat"
-                      : "desktop_ui";
+                rawType === "font"
+                  ? "font"
+                  : rawType === "sticker"
+                    ? "sticker"
+                    : rawType === "vn_scene" || rawType === "vn_sprite" || rawType === "facing_media"
+                      ? "vn_facing"
+                      : rawType === "chat_bg" || rawType === "chat_sound"
+                        ? "social_chat"
+                        : "desktop_ui";
               themeBuckets[bucketKey].records += 1;
               themeBuckets[bucketKey].bytes += entryBytes;
+            } else if (isMediaCacheStore) {
+              const rawCat = isRecord(cursor.value) && typeof cursor.value.mediaCategory === "string"
+                ? cursor.value.mediaCategory
+                : "";
+              const bucketKey: keyof typeof mediaCacheBuckets =
+                rawCat === "image" || rawCat === "audio" || rawCat === "video" ? rawCat : "file";
+              mediaCacheBuckets[bucketKey].records += 1;
+              mediaCacheBuckets[bucketKey].bytes += entryBytes;
             }
             cursor.continue();
           };
@@ -576,10 +876,20 @@ export async function inspectSource(source: DataSource): Promise<SourceStats> {
               bytes: stat.bytes,
             });
           }
-        } else {
+        } else if (isMediaCacheStore) {
+          for (const [bucketId, stat] of Object.entries(mediaCacheBuckets)) {
+            if (stat.records <= 0 && stat.bytes <= 0) continue;
+            details?.push({
+              id: `${source.dbName}/${storeName}/${bucketId}`,
+              label: stat.label,
+              records: stat.records,
+              bytes: stat.bytes,
+            });
+          }
+        } else if (storeRecords > 0 || storeBytes > 0) {
           details?.push({
             id: `${source.dbName}/${storeName}`,
-            label: `${source.label ?? source.dbName} / ${storeName}`,
+            label: formatIndexedDbStoreLabel(source, storeName, storeNames.length),
             records: storeRecords,
             bytes: storeBytes,
           });
@@ -593,7 +903,7 @@ export async function inspectSource(source: DataSource): Promise<SourceStats> {
   }
 
   if (source.type === "kv") {
-    return inspectKvSourceDiskStats(source);
+    return inspectKvSourceDiskStats(source, moduleId);
   }
 
   const payload = await exportSource(source) as LocalStorageSourceBackup;

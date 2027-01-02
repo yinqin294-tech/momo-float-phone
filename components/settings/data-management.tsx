@@ -225,56 +225,182 @@ function ModuleChipSelector({
   );
 }
 
+const BREAKDOWN_PREVIEW_LIMIT = 8;
+
 function ModulePieChart({ modules, totalBytes }: { modules: ModuleStats[]; totalBytes: number }) {
+  const [expandedModuleId, setExpandedModuleId] = useState<DataModuleId | null>(null);
+  const [showAllDetails, setShowAllDetails] = useState(false);
+
   const radius = 44;
   const circumference = 2 * Math.PI * radius;
   const visibleModules = modules.filter((module) => module.bytes > 0);
+  const expandedModule = useMemo(
+    () => (expandedModuleId ? modules.find((module) => module.moduleId === expandedModuleId) ?? null : null),
+    [expandedModuleId, modules],
+  );
+  const expandedDetails = useMemo(
+    () => (expandedModule?.details ?? []).filter((detail) => detail.bytes > 0 || detail.records > 0),
+    [expandedModule],
+  );
+  const displayedDetails = showAllDetails
+    ? expandedDetails
+    : expandedDetails.slice(0, BREAKDOWN_PREVIEW_LIMIT);
+
+  const handleToggleModule = (moduleId: DataModuleId) => {
+    setShowAllDetails(false);
+    setExpandedModuleId((prev) => (prev === moduleId ? null : moduleId));
+  };
+
   let offset = 0;
 
   return (
-    <div className="data-pie-panel" aria-label="模块数据占比">
-      <div className="data-pie-chart">
-        <svg viewBox="0 0 120 120" role="img" aria-label="模块占比饼图">
-          <circle className="data-pie-track" cx="60" cy="60" r={radius} />
-          {visibleModules.length > 0 ? visibleModules.map((module) => {
-            const length = totalBytes > 0 ? (module.bytes / totalBytes) * circumference : 0;
-            const gap = visibleModules.length > 1 ? Math.min(1.2, length * 0.2) : 0;
-            const dash = Math.max(0, length - gap);
-            const segment = (
-              <circle
-                key={module.moduleId}
-                className="data-pie-segment"
-                cx="60"
-                cy="60"
-                r={radius}
-                stroke={MODULE_ACCENTS[module.moduleId]}
-                strokeDasharray={`${dash} ${circumference - dash}`}
-                strokeDashoffset={-offset}
-              />
-            );
-            offset += length;
-            return segment;
-          }) : null}
-        </svg>
-        <div className="data-pie-center">
-          <span>{formatBytes(totalBytes)}</span>
-          <small>总量</small>
+    <div className="data-pie-wrap" aria-label="模块数据占比与占用透视">
+      <div className="data-pie-panel">
+        <div className="data-pie-chart">
+          <svg viewBox="0 0 120 120" role="img" aria-label="模块占比饼图">
+            <circle className="data-pie-track" cx="60" cy="60" r={radius} />
+            {visibleModules.length > 0 ? visibleModules.map((module) => {
+              const length = totalBytes > 0 ? (module.bytes / totalBytes) * circumference : 0;
+              const gap = visibleModules.length > 1 ? Math.min(1.2, length * 0.2) : 0;
+              const dash = Math.max(0, length - gap);
+              const isActive = expandedModuleId === module.moduleId;
+              const isDimmed = expandedModuleId !== null && !isActive;
+              const segment = (
+                <circle
+                  key={module.moduleId}
+                  className="data-pie-segment"
+                  cx="60"
+                  cy="60"
+                  r={radius}
+                  stroke={MODULE_ACCENTS[module.moduleId]}
+                  strokeDasharray={`${dash} ${circumference - dash}`}
+                  strokeDashoffset={-offset}
+                  style={{
+                    cursor: "pointer",
+                    opacity: isDimmed ? 0.34 : 1,
+                    strokeWidth: isActive ? 19 : 16,
+                    transition: "opacity 160ms ease, stroke-width 160ms ease",
+                  }}
+                  onClick={() => handleToggleModule(module.moduleId)}
+                />
+              );
+              offset += length;
+              return segment;
+            }) : null}
+          </svg>
+          <div className="data-pie-center">
+            <span>{formatBytes(expandedModule ? expandedModule.bytes : totalBytes)}</span>
+            <small>{expandedModule ? `占比 ${expandedModule.percent}%` : "总量"}</small>
+          </div>
+        </div>
+        <div className="data-pie-legend-col">
+          <p className="data-pie-hint">点击任意模块可展开查看具体占用明细</p>
+          <div className="data-pie-legend">
+            {modules.map((module) => {
+              const isExpanded = expandedModuleId === module.moduleId;
+              const topDetail = module.details?.find((detail) => detail.bytes > 0 || detail.records > 0);
+              const nonEmptyCount = module.details?.filter((detail) => detail.bytes > 0 || detail.records > 0).length ?? 0;
+              return (
+                <button
+                  key={module.moduleId}
+                  type="button"
+                  className="data-pie-legend-item"
+                  aria-expanded={isExpanded}
+                  style={iconStyle(MODULE_ACCENTS[module.moduleId])}
+                  {...(isExpanded ? { "data-expanded": "" } : {})}
+                  onClick={() => handleToggleModule(module.moduleId)}
+                >
+                  <span className="data-pie-dot" style={{ background: MODULE_ACCENTS[module.moduleId] }} />
+                  <span className="data-pie-head">
+                    <span className="data-pie-name">{module.label}</span>
+                    <span className="data-pie-chevron" aria-hidden="true">
+                      {isExpanded ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
+                    </span>
+                  </span>
+                  <span className="data-pie-value">{module.percent}% · {formatBytes(module.bytes)}</span>
+                  {topDetail && (
+                    <span className="data-pie-detail">
+                      {topDetail.label} {formatBytes(topDetail.bytes)}
+                      {nonEmptyCount > 1 ? ` · 共${nonEmptyCount}项` : ""}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </div>
         </div>
       </div>
-      <div className="data-pie-legend">
-        {modules.map((module) => (
-          <div key={module.moduleId} className="data-pie-legend-item">
-            <span className="data-pie-dot" style={{ background: MODULE_ACCENTS[module.moduleId] }} />
-            <span className="data-pie-name">{module.label}</span>
-            <span className="data-pie-value">{module.percent}% · {formatBytes(module.bytes)}</span>
-            {module.details && module.details.length > 0 && (
-              <span className="data-pie-detail">
-                {module.details.slice(0, 3).map((detail) => `${detail.label}: ${formatBytes(detail.bytes)}`).join(" / ")}
+
+      {expandedModule && (
+        <div
+          className="data-pie-breakdown"
+          role="region"
+          aria-label={`${expandedModule.label}占用透视明细`}
+          style={iconStyle(MODULE_ACCENTS[expandedModule.moduleId])}
+        >
+          <div className="data-pie-breakdown-head">
+            <div className="data-pie-breakdown-title">
+              <span className="data-pie-dot" style={{ background: MODULE_ACCENTS[expandedModule.moduleId] }} />
+              <strong>{expandedModule.label}</strong>
+              <span className="data-pie-breakdown-total">
+                {formatBytes(expandedModule.bytes)} · 占总存储 {expandedModule.percent}% · {expandedModule.records} 条
               </span>
-            )}
+            </div>
+            <button
+              type="button"
+              className="data-pie-breakdown-close"
+              onClick={() => setExpandedModuleId(null)}
+            >
+              收起 <ChevronUp size={13} />
+            </button>
           </div>
-        ))}
-      </div>
+          {displayedDetails.length === 0 ? (
+            <p className="data-pie-breakdown-empty">该模块当前暂无本地占用数据。</p>
+          ) : (
+            <ul className="data-pie-breakdown-list">
+              {displayedDetails.map((detail) => {
+                const share = expandedModule.bytes > 0
+                  ? Math.min(100, Math.round((detail.bytes / expandedModule.bytes) * 100))
+                  : 0;
+                const barWidth = detail.bytes > 0 ? Math.max(2, share) : 0;
+                return (
+                  <li key={detail.id} className="data-pie-breakdown-row">
+                    <div className="data-pie-breakdown-row-top">
+                      <span className="data-pie-breakdown-label">{detail.label}</span>
+                      <span className="data-pie-breakdown-metric">
+                        <strong>{formatBytes(detail.bytes)}</strong>
+                        <small>
+                          {share}%{detail.records > 0 ? ` · ${detail.records} 项` : ""}
+                        </small>
+                      </span>
+                    </div>
+                    <div className="data-pie-breakdown-track" aria-hidden="true">
+                      <div
+                        className="data-pie-breakdown-fill"
+                        style={{
+                          width: `${barWidth}%`,
+                          background: MODULE_ACCENTS[expandedModule.moduleId],
+                        }}
+                      />
+                    </div>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+          {expandedDetails.length > BREAKDOWN_PREVIEW_LIMIT && (
+            <button
+              type="button"
+              className="data-pie-breakdown-more"
+              onClick={() => setShowAllDetails((prev) => !prev)}
+            >
+              {showAllDetails
+                ? "收起部分细项"
+                : `展开全部 ${expandedDetails.length} 项（还有 ${expandedDetails.length - BREAKDOWN_PREVIEW_LIMIT} 项）`}
+            </button>
+          )}
+        </div>
+      )}
     </div>
   );
 }
@@ -779,7 +905,7 @@ export function DataManagement({ onNotice }: DataManagementProps) {
             <div className="menu-label-group">
               <span className="menu-label">数据一键瘦身（不删内容）</span>
               <span className="menu-desc">
-                保留全部正在使用的内容、资金资产、主题预设、商品卡片与小红书历史回滚副本：静态图转 WebP、桌面小组件/主题预设/桌宠/音乐背景与小红书 V2 残留内联图外置去重、反查手机回放帧压图并回收孤儿图、阅读背景图转 WebP 与旧表去冗余、24 小时宽限安全回收无引用孤儿主题素材，并对大文本 KV 启用无损 gzip 落盘压缩（GIF/SVG/APNG/动图 WebP 原样保留）。
+                保留全部正在使用的内容、资金资产、主题预设、商品卡片与小红书历史回滚副本：静态图转 WebP、存量重复主题素材跨 ID 安全去重合并、桌面小组件/主题预设/桌宠/音乐背景与小红书 V2 残留内联图外置去重、反查手机回放帧压图并回收孤儿图、阅读背景图转 WebP 与旧表去冗余、24 小时宽限安全回收无引用孤儿主题素材，并对大文本 KV 启用无损 gzip 落盘压缩（GIF/SVG/APNG/动图 WebP 原样保留）。
               </span>
             </div>
           </div>
@@ -1600,7 +1726,7 @@ export function DataManagement({ onNotice }: DataManagementProps) {
                   ? `覆盖导入会用备份中的数据覆盖已选模块：${confirmRequest.labels}。建议先导出当前数据。是否继续？`
                   : `将合并导入以下模块：${confirmRequest.labels}。列表型数据会按 ID 去重合并，同 ID 项以备份为准。是否继续？`
                 : confirmRequest.type === "lossless-optimize"
-                  ? "本次瘦身不删除任何正在使用的内容、账户资金、银行卡、已保存主题预设、聊天商品卡片快照或小红书历史回滚副本，仅执行：静态图转 WebP、主题素材转原生 Blob、桌面小组件/主题预设/桌宠/音乐背景与小红书 V2 残留内联图外置去重、反查手机回放帧压图并回收孤儿图、阅读背景图瘦身与旧表去冗余、24 小时宽限安全回收无引用孤儿主题素材、清理过期缓存与对大文本 KV 启用无损 gzip 落盘压缩（GIF/SVG/APNG/动图 WebP 原样保留）。数据较多时可能需要数十秒，期间请勿关闭页面。是否开始？"
+                  ? "本次瘦身不删除任何正在使用的内容、账户资金、银行卡、已保存主题预设、聊天商品卡片快照或小红书历史回滚副本，仅执行：静态图转 WebP、主题素材转原生 Blob、存量相同内容主题素材跨 ID 安全去重合并（重指向引用并经全库二次零引用复扫保护）、桌面小组件/主题预设/桌宠/音乐背景与小红书 V2 残留内联图外置去重、反查手机回放帧压图并回收孤儿图、阅读背景图瘦身与旧表去冗余、24 小时宽限安全回收无引用孤儿主题素材、清理过期缓存与对大文本 KV 启用无损 gzip 落盘压缩（GIF/SVG/APNG/动图 WebP 原样保留）。数据较多时可能需要数十秒，期间请勿关闭页面。是否开始？"
                   : confirmRequest.type === "media-maintenance"
                     ? "将按规则压缩/清理过期动态媒体：4 天以上压缩图片，7 天以上清理聊天图片、朋友圈/小红书真实图和本地音乐，并清理确定无引用的旧主题素材。壁纸、图标、dock、字体等仍在引用的常驻资源不会删除。是否继续？"
                     : confirmRequest.type === "orphan-theme"

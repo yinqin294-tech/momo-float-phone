@@ -2,12 +2,13 @@
 
 import { flushAccountStorage } from "./account-storage";
 import { chatDb } from "./chat-db";
-import { hydrateChatStorage, updateChatMessage } from "./chat-storage";
+import { hydrateChatStorage, loadChatSessions, saveChatSessions, updateChatMessage } from "./chat-storage";
 import { estimateValueBytes } from "./data-management/serializers";
 import { FIN_SMS_DEDUP_PREFIX, flushFinanceStorage } from "./finance-storage";
 import {
   compressExistingKvEntries,
   hydrateKvDb,
+  isKvHydrated,
   kvEstimateDiskBytesByKeys,
   kvGet,
   kvKeysWithPrefix,
@@ -17,7 +18,11 @@ import {
 } from "./kv-db";
 import { MASCOT_SETTINGS_KEY, loadMascotSettings, saveMascotSettings } from "./mascot-settings";
 import { optimizeExistingMediaCacheImages, storeMediaBlob } from "./media-cache-storage";
-import { ORPHAN_THEME_GRACE_MS, cleanupOrphanThemeAssets } from "./media-maintenance";
+import {
+  ORPHAN_THEME_GRACE_MS,
+  cleanupOrphanThemeAssets,
+  collectReferencedThemeAssetIds,
+} from "./media-maintenance";
 import { momentsDb } from "./moments-db";
 import { hydrateMomentsStorage, updateMomentPost } from "./moments-storage";
 import { MUSIC_BG_EVENT } from "./music-bg";
@@ -45,12 +50,18 @@ import {
   isAnimatedImageBinary,
   type CompressImageOptions,
 } from "./storage-compression";
-import { optimizeExistingThemeAssets, saveThemeAssetFromBlob } from "./theme-storage";
+import {
+  listThemeAssetDedupeMetadata,
+  optimizeExistingThemeAssets,
+  purgeUnreferencedDuplicateThemeAssets,
+  saveThemeAssetFromBlob,
+  type ThemeAssetDedupeEntry,
+} from "./theme-storage";
 import type { ThemeAssetType } from "./theme-types";
 import { XHS_V2_WORLD_PREFIX, emitXhsV2ScopedUpdate } from "./xiaohongshu-v2-world";
 
 export type StorageOptimizeProgress = {
-  stage: "theme" | "media" | "inline" | "app_deep" | "orphan" | "reverse" | "cache" | "kv" | "done";
+  stage: "theme" | "theme_dedupe" | "media" | "inline" | "app_deep" | "orphan" | "reverse" | "cache" | "kv" | "done";
   detail: string;
   percent: number;
 };
@@ -61,6 +72,8 @@ export type StorageOptimizeResult = {
   themeMigratedToBlob: number;
   themeImagesCompressed: number;
   themeFreedBytes: number;
+  themeAssetsDeduplicated?: number;
+  themeDedupeFreedBytes?: number;
   mediaImagesCompressed: number;
   mediaFreedBytes: number;
   inlineImagesExtracted: number;
@@ -266,6 +279,7 @@ async function cleanupSafeRedundantCaches(): Promise<{ cleanedCount: number; fre
 export function formatStorageOptimizeResult(result: StorageOptimizeResult): string {
   const actions = result.themeMigratedToBlob
     + result.themeImagesCompressed
+    + (result.themeAssetsDeduplicated ?? 0)
     + result.mediaImagesCompressed
     + result.inlineImagesExtracted
     + (result.widgetAndPresetImagesExtracted ?? 0)
@@ -282,8 +296,12 @@ export function formatStorageOptimizeResult(result: StorageOptimizeResult): stri
     return "当前数据已处于最紧凑状态，无需额外压缩。";
   }
   const parts: string[] = [];
-  if (result.themeMigratedToBlob > 0 || result.themeImagesCompressed > 0) {
-    parts.push(`主题素材：Blob 迁移 ${result.themeMigratedToBlob}、转 WebP ${result.themeImagesCompressed}`);
+  if (result.themeMigratedToBlob > 0 || result.themeImagesCompressed > 0 || (result.themeAssetsDeduplicated ?? 0) > 0) {
+    const themeSub: string[] = [];
+    if (result.themeMigratedToBlob > 0) themeSub.push(`Blob 迁移 ${result.themeMigratedToBlob}`);
+    if (result.themeImagesCompressed > 0) themeSub.push(`转 WebP ${result.themeImagesCompressed}`);
+    if ((result.themeAssetsDeduplicated ?? 0) > 0) themeSub.push(`跨 ID 去重合并 ${result.themeAssetsDeduplicated}`);
+    parts.push(`主题素材：${themeSub.join("、")}`);
   }
   if (result.mediaImagesCompressed > 0) {
     parts.push(`媒体库图片转 WebP ${result.mediaImagesCompressed} 张`);
@@ -906,6 +924,307 @@ async function optimizeInlineImages(
   return { extractedCount, freedBytes };
 }
 
+/** 允许存量跨 ID 内容去重合并的安全主题素材类型（保守跳过 facing_media 与未知类型）。 */
+const SAFE_DEDUPE_THEME_ASSET_TYPES = new Set<ThemeAssetType>([
+  "wallpaper",
+  "icon_skin",
+  "dock_skin",
+  "font",
+  "bg",
+  "sticker",
+  "vn_scene",
+  "vn_sprite",
+  "chat_bg",
+]);
+
+/** 支持安全重指向主题素材 ID 的白名单 KV 键（严禁触碰资金账本与核心安全配置）。 */
+const THEME_ASSET_REWRITE_KV_KEYS = [
+  "ai_phone_theme_profile_v1",
+  "ai_phone_theme_presets_v1",
+  "ai_phone_widgets_v1",
+  "ai_phone_diy_templates_v1",
+  "ai_phone_sticker_packs_v1",
+  "ai_phone_vn_scenes_v1",
+  "ai_phone_vn_sprites_v1",
+  "ai_phone_mascot_settings_v1",
+  "music-custom-bg-v1",
+  "moments_cover_asset_v1",
+  "moments_cover_asset_id",
+  "moments_identity_profiles_v1",
+  "ai_phone_bg_items_v1",
+  "ai_phone_diary_entry_font_asset_v1",
+] as const;
+
+const EMBEDDED_ASSET_REF_RE = /(asset|theme-asset):\/\/([A-Za-z0-9_-]+)/gi;
+
+function rewriteThemeAssetIdString(
+  raw: string,
+  remap: Map<string, string>,
+): { value: string; changed: boolean } {
+  if (!raw || raw.startsWith("data:")) return { value: raw, changed: false };
+  const exact = remap.get(raw);
+  if (exact) return { value: exact, changed: true };
+  if (!raw.includes("://")) return { value: raw, changed: false };
+  let changed = false;
+  EMBEDDED_ASSET_REF_RE.lastIndex = 0;
+  const next = raw.replace(EMBEDDED_ASSET_REF_RE, (full, scheme: string, id: string) => {
+    const mapped = remap.get(id);
+    if (!mapped) return full;
+    changed = true;
+    return `${scheme}://${mapped}`;
+  });
+  return { value: next, changed };
+}
+
+function rewriteThemeAssetRefsDeep(
+  value: unknown,
+  remap: Map<string, string>,
+): { value: unknown; changed: boolean } {
+  if (typeof value === "string") {
+    return rewriteThemeAssetIdString(value, remap);
+  }
+  if (Array.isArray(value)) {
+    let changed = false;
+    const out = value.map((item) => {
+      const res = rewriteThemeAssetRefsDeep(item, remap);
+      if (res.changed) changed = true;
+      return res.value;
+    });
+    return changed ? { value: out, changed: true } : { value, changed: false };
+  }
+  if (value && typeof value === "object") {
+    let changed = false;
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      const res = rewriteThemeAssetRefsDeep(v, remap);
+      if (res.changed) changed = true;
+      out[k] = res.value;
+    }
+    return changed ? { value: out, changed: true } : { value, changed: false };
+  }
+  return { value, changed: false };
+}
+
+/**
+ * 存量主题素材跨 ID 无损去重（双保险门禁）：
+ * 1. 仅按 `(type, contentHash, bytes)` 合并安全白名单类型内完全一致的重复 Blob，保守跳过 `facing_media` 等不确定类型；
+ * 2. 精准重指向白名单 KV（含当前主题配置、全部已保存主题预设、小组件、表情包图集、漫卷素材、小红书 V2 世界池等）
+ *    与白名单 IDB（朋友圈帖子、聊天消息与聊天会话背景）；
+ * 3. 物理删除前执行全库二次零引用复扫（涵盖全部 KV、localStorage 与全部 IDB 含收藏夹与自定义 CSS），
+ *    只删除确认全库 0 引用的重复 ID，任何仍有残留引用的重复 ID 保守跳过，确保零裂图。
+ */
+async function deduplicateExistingThemeAssets(
+  onProgress?: (detail: string) => void,
+): Promise<{ deduplicatedCount: number; freedBytes: number }> {
+  if (typeof window === "undefined") return { deduplicatedCount: 0, freedBytes: 0 };
+  await hydrateKvDb().catch(() => undefined);
+  if (!isKvHydrated()) return { deduplicatedCount: 0, freedBytes: 0 };
+
+  onProgress?.("正在扫描存量主题素材的 SHA-256 重复副本…");
+  const entries = await listThemeAssetDedupeMetadata().catch(() => [] as ThemeAssetDedupeEntry[]);
+  if (entries.length < 2) return { deduplicatedCount: 0, freedBytes: 0 };
+
+  const groups = new Map<string, ThemeAssetDedupeEntry[]>();
+  for (const entry of entries) {
+    if (!SAFE_DEDUPE_THEME_ASSET_TYPES.has(entry.type)) continue;
+    const groupKey = `${entry.type}\0${entry.contentHash}\0${entry.bytes}`;
+    const bucket = groups.get(groupKey);
+    if (bucket) bucket.push(entry);
+    else groups.set(groupKey, [entry]);
+  }
+
+  const remap = new Map<string, string>();
+  const duplicatesByCanonical = new Map<string, string[]>();
+  const allCandidateIds = new Set<string>();
+
+  for (const group of groups.values()) {
+    if (group.length < 2) continue;
+    group.sort((a, b) => {
+      if (b.refCount !== a.refCount) return b.refCount - a.refCount;
+      if (a.updatedAt !== b.updatedAt) return a.updatedAt.localeCompare(b.updatedAt);
+      return a.id.localeCompare(b.id);
+    });
+    const canonical = group[0];
+    const dups = group.slice(1).map((item) => item.id);
+    if (dups.length === 0) continue;
+    allCandidateIds.add(canonical.id);
+    duplicatesByCanonical.set(canonical.id, dups);
+    for (const dupId of dups) {
+      remap.set(dupId, canonical.id);
+      allCandidateIds.add(dupId);
+    }
+  }
+
+  if (remap.size === 0) return { deduplicatedCount: 0, freedBytes: 0 };
+
+  onProgress?.(`发现 ${remap.size} 项重复素材，正在安全重指向引用…`);
+
+  // 1) 重指向白名单 KV 键（含全部已保存主题预设、桌面配置、小组件、表情包、漫卷、桌宠、音乐背景等）
+  let musicBgTouched = false;
+  for (const key of THEME_ASSET_REWRITE_KV_KEYS) {
+    const raw = kvGet(key);
+    if (!raw) continue;
+    try {
+      const parsed = JSON.parse(raw) as unknown;
+      const rewritten = rewriteThemeAssetRefsDeep(parsed, remap);
+      if (!rewritten.changed) continue;
+      let finalValue = rewritten.value;
+      // 主题配置壁纸库重指向后去重，防止出现重复壁纸缩略项
+      if (key === "ai_phone_theme_profile_v1" && finalValue && typeof finalValue === "object" && !Array.isArray(finalValue)) {
+        const profile = finalValue as Record<string, unknown>;
+        if (Array.isArray(profile.wallpaperLibrary)) {
+          profile.wallpaperLibrary = Array.from(new Set(profile.wallpaperLibrary.filter((v): v is string => typeof v === "string" && v.length > 0)));
+        }
+        finalValue = profile;
+      }
+      kvSet(key, JSON.stringify(finalValue));
+      if (key === MUSIC_BG_KV_KEY) musicBgTouched = true;
+    } catch {
+      const rewrittenStr = rewriteThemeAssetIdString(raw, remap);
+      if (rewrittenStr.changed) {
+        kvSet(key, rewrittenStr.value);
+        if (key === MUSIC_BG_KV_KEY) musicBgTouched = true;
+      }
+    }
+  }
+  if (musicBgTouched) {
+    window.dispatchEvent(new CustomEvent(MUSIC_BG_EVENT));
+  }
+
+  // 2) 重指向小红书 V2 世界共享池（仅 accounts / content / live，严禁触碰 economy 与私有桶）
+  const touchedXhsWorlds = new Set<string>();
+  for (const key of kvKeysWithPrefix(XHS_V2_WORLD_PREFIX)) {
+    const match = /^xhs:v2:world:([^:]+):(accounts|content|live)$/.exec(key);
+    if (!match) continue;
+    const [, worldviewId] = match;
+    const raw = kvGet(key);
+    if (!raw) continue;
+    try {
+      const parsed = JSON.parse(raw) as unknown;
+      const rewritten = rewriteThemeAssetRefsDeep(parsed, remap);
+      if (!rewritten.changed) continue;
+      kvSet(key, JSON.stringify(rewritten.value));
+      touchedXhsWorlds.add(worldviewId);
+    } catch { /* ignore */ }
+  }
+  if (touchedXhsWorlds.size > 0) {
+    for (const worldviewId of touchedXhsWorlds) {
+      emitXhsV2ScopedUpdate({ scope: "world", worldviewId });
+    }
+    window.dispatchEvent(new CustomEvent("xiaohongshu-updated"));
+  }
+
+  // 3) 重指向朋友圈帖子配图（同步内存缓存 + IDB）
+  await hydrateMomentsStorage().catch(() => undefined);
+  let momentsTouched = false;
+  const momentPosts = await momentsDb.posts.toArray().catch(() => []);
+  for (const post of momentPosts) {
+    if (!post.photoUrl) continue;
+    const rewritten = rewriteThemeAssetIdString(post.photoUrl, remap);
+    if (!rewritten.changed) continue;
+    const updated = updateMomentPost(post.id, { photoUrl: rewritten.value });
+    await momentsDb.posts.put(updated ?? { ...post, photoUrl: rewritten.value }).catch(() => undefined);
+    momentsTouched = true;
+  }
+  if (momentsTouched) {
+    window.dispatchEvent(new CustomEvent("moments-updated"));
+  }
+
+  // 4) 重指向聊天会话背景与聊天消息内的小红书分享图/配图引用（同步内存缓存 + IDB）
+  await hydrateChatStorage().catch(() => undefined);
+  try {
+    const sessions = loadChatSessions();
+    let sessionsChanged = false;
+    const nextSessions = sessions.map((session) => {
+      let sChanged = false;
+      const next = { ...session };
+      for (const field of ["backgroundImage", "videoBackground", "voiceBackground"] as const) {
+        const val = next[field];
+        if (typeof val !== "string" || !val) continue;
+        const rewritten = rewriteThemeAssetIdString(val, remap);
+        if (rewritten.changed) {
+          next[field] = rewritten.value;
+          sChanged = true;
+        }
+      }
+      if (next.groupVideoBackgrounds && typeof next.groupVideoBackgrounds === "object") {
+        let mapChanged = false;
+        const nextMap: Record<string, string> = {};
+        for (const [k, v] of Object.entries(next.groupVideoBackgrounds)) {
+          const rewritten = rewriteThemeAssetIdString(v, remap);
+          if (rewritten.changed) mapChanged = true;
+          nextMap[k] = rewritten.value;
+        }
+        if (mapChanged) {
+          next.groupVideoBackgrounds = nextMap;
+          sChanged = true;
+        }
+      }
+      if (sChanged) sessionsChanged = true;
+      return sChanged ? next : session;
+    });
+    if (sessionsChanged) {
+      saveChatSessions(nextSessions);
+    }
+  } catch { /* ignore */ }
+
+  const chatMsgPatchIds: Array<{ id: string; mediaUrl?: string; xhsAssetId?: string }> = [];
+  await chatDb.messages.each((msg) => {
+    const urlRes = typeof msg.mediaUrl === "string"
+      ? rewriteThemeAssetIdString(msg.mediaUrl, remap)
+      : { value: "", changed: false };
+    const xhsRaw = msg.mediaData?.xiaohongshuImageAssetId;
+    const xhsRes = typeof xhsRaw === "string"
+      ? rewriteThemeAssetIdString(xhsRaw, remap)
+      : { value: "", changed: false };
+    if (urlRes.changed || xhsRes.changed) {
+      chatMsgPatchIds.push({
+        id: msg.id,
+        ...(urlRes.changed ? { mediaUrl: urlRes.value } : {}),
+        ...(xhsRes.changed ? { xhsAssetId: xhsRes.value } : {}),
+      });
+    }
+  }).catch(() => undefined);
+
+  for (const patch of chatMsgPatchIds) {
+    const msg = await chatDb.messages.get(patch.id).catch(() => undefined);
+    if (!msg) continue;
+    const nextPatch: { mediaUrl?: string; mediaData?: typeof msg.mediaData } = {};
+    if (patch.mediaUrl !== undefined) nextPatch.mediaUrl = patch.mediaUrl;
+    if (patch.xhsAssetId !== undefined) {
+      nextPatch.mediaData = {
+        ...msg.mediaData,
+        xiaohongshuImageAssetId: patch.xhsAssetId,
+      };
+    }
+    const cached = updateChatMessage(msg.id, nextPatch);
+    await chatDb.messages.put(cached ?? { ...msg, ...nextPatch }).catch(() => undefined);
+  }
+
+  // 5) 黄金安全门禁：全库二次零引用复扫（覆盖收藏夹、自定义 CSS、遗留键与全部 IDB）
+  onProgress?.("正在全库二次复扫核验引用安全性…");
+  const stillReferenced = await collectReferencedThemeAssetIds(allCandidateIds).catch(() => null);
+  if (!stillReferenced || stillReferenced.size === 0) {
+    // 理智检查失败时绝不执行任何物理删除
+    return { deduplicatedCount: 0, freedBytes: 0 };
+  }
+
+  let deduplicatedCount = 0;
+  let freedBytes = 0;
+  for (const [canonicalId, dupIds] of duplicatesByCanonical.entries()) {
+    const safeToDelete = dupIds.filter((dupId) => !stillReferenced.has(dupId));
+    if (safeToDelete.length === 0) continue;
+    const res = await purgeUnreferencedDuplicateThemeAssets(canonicalId, safeToDelete).catch(() => ({
+      deletedCount: 0,
+      freedBytes: 0,
+    }));
+    deduplicatedCount += res.deletedCount;
+    freedBytes += res.freedBytes;
+  }
+
+  return { deduplicatedCount, freedBytes };
+}
+
 /**
  * 全量存量数据无损/保图瘦身：
  * 绝不删除任何正在使用的聊天记录、图片、主题预设、资金账本、小红书历史回滚副本或记忆：
@@ -929,6 +1248,8 @@ export async function runLosslessStorageOptimization(
       themeMigratedToBlob: 0,
       themeImagesCompressed: 0,
       themeFreedBytes: 0,
+      themeAssetsDeduplicated: 0,
+      themeDedupeFreedBytes: 0,
       mediaImagesCompressed: 0,
       mediaFreedBytes: 0,
       inlineImagesExtracted: 0,
@@ -1002,8 +1323,14 @@ export async function runLosslessStorageOptimization(
       onProgress?.({ stage: "app_deep", detail: "正在优化阅读背景图与遗留旧表副本…", percent: 62 });
       const readingRes = await optimizeReadingStorage();
 
-      // 阶段 B：必须在全部内联图外置写回 KV 之后执行，确保新生成的 asset://<id> 全部在引用扫描保护范围内
-      onProgress?.({ stage: "orphan", detail: "正在安全回收确定无引用的闲置主题孤儿素材（保护全部预设）…", percent: 68 });
+      // 阶段 A2：存量主题素材跨 ID 内容去重（同类型同 SHA-256 引用重指向 + 全库二次零引用复扫门禁）
+      onProgress?.({ stage: "theme_dedupe", detail: "正在安全合并存量完全相同的重复主题素材…", percent: 65 });
+      const themeDedupeRes = await deduplicateExistingThemeAssets((detail) => {
+        onProgress?.({ stage: "theme_dedupe", detail, percent: 67 });
+      }).catch(() => ({ deduplicatedCount: 0, freedBytes: 0 }));
+
+      // 阶段 B：必须在全部内联图外置与跨 ID 去重写回 KV 之后执行，确保所有有效 asset://<id> 全部在引用扫描保护范围内
+      onProgress?.({ stage: "orphan", detail: "正在安全回收确定无引用的闲置主题孤儿素材（保护全部预设）…", percent: 70 });
       const orphanThemeRes = await cleanupOrphanThemeAssets({ minAgeMs: ORPHAN_THEME_GRACE_MS }).catch(() => ({
         deletedAssets: 0,
         freedBytes: 0,
@@ -1040,6 +1367,7 @@ export async function runLosslessStorageOptimization(
       }, { minBytes: 2048, maxKeepRatio: 0.85 });
 
       const totalFreedBytes = themeRes.freedBytes
+        + themeDedupeRes.freedBytes
         + mediaRes.freedBytes
         + inlineRes.freedBytes
         + widgetPresetRes.freedBytes
@@ -1059,6 +1387,8 @@ export async function runLosslessStorageOptimization(
         themeMigratedToBlob: themeRes.migratedToBlob,
         themeImagesCompressed: themeRes.compressedImages,
         themeFreedBytes: themeRes.freedBytes,
+        themeAssetsDeduplicated: themeDedupeRes.deduplicatedCount,
+        themeDedupeFreedBytes: themeDedupeRes.freedBytes,
         mediaImagesCompressed: mediaRes.compressedCount,
         mediaFreedBytes: mediaRes.freedBytes,
         inlineImagesExtracted: inlineRes.extractedCount,

@@ -525,6 +525,142 @@ export async function optimizeExistingThemeAssets(
   return { migratedToBlob, compressedImages, freedBytes };
 }
 
+export type ThemeAssetDedupeEntry = {
+  id: string;
+  type: ThemeAssetType;
+  contentHash: string;
+  bytes: number;
+  refCount: number;
+  updatedAt: string;
+};
+
+/**
+ * 以游标方式轻量读取具备 contentHash 与原生 Blob 的主题素材元数据，供存量跨 ID 去重分析使用。
+ * 绝不一次性把全部 Blob 载入内存。
+ */
+export async function listThemeAssetDedupeMetadata(): Promise<ThemeAssetDedupeEntry[]> {
+  if (!hasBrowserApi()) return [];
+  const database = await openThemeDb();
+  if (!database || !database.objectStoreNames.contains(THEME_ASSET_STORE)) {
+    database?.close();
+    return [];
+  }
+  try {
+    const tx = database.transaction(THEME_ASSET_STORE, "readonly");
+    const store = tx.objectStore(THEME_ASSET_STORE);
+    const req = store.openCursor();
+    const list: ThemeAssetDedupeEntry[] = [];
+    await new Promise<void>((resolve, reject) => {
+      req.onsuccess = () => {
+        const cursor = req.result;
+        if (!cursor) {
+          resolve();
+          return;
+        }
+        const record = cursor.value as Partial<ThemeAssetRecord> | undefined;
+        if (
+          record?.id
+          && typeof record.type === "string"
+          && typeof record.contentHash === "string"
+          && record.contentHash.length > 0
+          && record.blob instanceof Blob
+          && record.blob.size > 0
+          && !record.dataUrl
+        ) {
+          list.push({
+            id: record.id,
+            type: record.type as ThemeAssetType,
+            contentHash: record.contentHash,
+            bytes: record.blob.size,
+            refCount: typeof record.refCount === "number" && Number.isFinite(record.refCount) && record.refCount >= 1
+              ? Math.floor(record.refCount)
+              : 1,
+            updatedAt: typeof record.updatedAt === "string" ? record.updatedAt : "",
+          });
+        }
+        cursor.continue();
+      };
+      req.onerror = () => reject(req.error);
+      tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error);
+    });
+    return list;
+  } finally {
+    database.close();
+  }
+}
+
+/**
+ * 在调用方已完成引用重指向 + 全库二次零引用复扫确认后，将已确认无引用的重复素材 ID 合并进规范 canonicalId 并物理删除重复 Blob。
+ */
+export async function purgeUnreferencedDuplicateThemeAssets(
+  canonicalId: string,
+  duplicateIds: string[],
+): Promise<{ deletedCount: number; freedBytes: number }> {
+  const uniqueDuplicates = Array.from(new Set(duplicateIds.filter((id) => id && id !== canonicalId)));
+  if (!hasBrowserApi() || !canonicalId || uniqueDuplicates.length === 0) {
+    return { deletedCount: 0, freedBytes: 0 };
+  }
+  const database = await openThemeDb();
+  if (!database || !database.objectStoreNames.contains(THEME_ASSET_STORE)) {
+    database?.close();
+    return { deletedCount: 0, freedBytes: 0 };
+  }
+
+  let deletedCount = 0;
+  let freedBytes = 0;
+  try {
+    const tx = database.transaction(THEME_ASSET_STORE, "readwrite");
+    const store = tx.objectStore(THEME_ASSET_STORE);
+    const canonical = (await runRequest(store.get(canonicalId))) as ThemeAssetRecord | undefined;
+    const canonicalHasContent = Boolean(
+      canonical
+      && ((canonical.blob instanceof Blob && canonical.blob.size > 0) || canonical.dataUrl),
+    );
+    if (!canonical || !canonicalHasContent) {
+      await runTransactionDone(tx);
+      return { deletedCount: 0, freedBytes: 0 };
+    }
+
+    let addedRefCount = 0;
+    for (const dupId of uniqueDuplicates) {
+      const dup = (await runRequest(store.get(dupId))) as ThemeAssetRecord | undefined;
+      if (!dup) continue;
+      // 再次核对同类型、同哈希，绝不误合并异常记录
+      if (
+        dup.type !== canonical.type
+        || !canonical.contentHash
+        || dup.contentHash !== canonical.contentHash
+      ) {
+        continue;
+      }
+      const dupBytes = dup.blob instanceof Blob && dup.blob.size > 0
+        ? dup.blob.size
+        : (typeof dup.dataUrl === "string" ? dup.dataUrl.length : 0);
+      addedRefCount += typeof dup.refCount === "number" && dup.refCount >= 1 ? Math.floor(dup.refCount) : 1;
+      store.delete(dupId);
+      deletedCount += 1;
+      freedBytes += dupBytes;
+      resolvedThemeRefCache.delete(dupId);
+    }
+
+    if (deletedCount > 0) {
+      const baseRefCount = typeof canonical.refCount === "number" && canonical.refCount >= 1
+        ? Math.floor(canonical.refCount)
+        : 1;
+      store.put({
+        ...canonical,
+        refCount: baseRefCount + addedRefCount,
+      });
+    }
+    await runTransactionDone(tx);
+  } finally {
+    database.close();
+  }
+
+  return { deletedCount, freedBytes };
+}
+
 export function readThemeProfile(): ThemeProfile {
   if (!hasLocalStorage()) {
     return { ...DEFAULT_THEME_PROFILE };

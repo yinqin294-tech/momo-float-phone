@@ -112,10 +112,14 @@ export async function inspectData(): Promise<DataSnapshot> {
     let bytes = 0;
     const details: ModuleStats["details"] = [];
     for (const source of dataModule.sources) {
-      const stats = await inspectSource(source);
+      const stats = await inspectSource(source, dataModule.id);
       records += stats.records;
       bytes += stats.bytes;
-      details.push(...(stats.details ?? []));
+      for (const item of stats.details ?? []) {
+        if (item.records > 0 || item.bytes > 0) {
+          details.push(item);
+        }
+      }
     }
     totalBytes += bytes;
     totalRecords += records;

@@ -2,6 +2,7 @@
 // 表情包语义向量化：独立 IndexedDB 缓存 + 批量向量化 + 语义联想/角色回复兜底匹配。
 
 import Dexie from "dexie";
+import { estimateValueBytes } from "./data-management/serializers";
 import { kvGet, kvSet, registerKvMigration } from "./kv-db";
 import { resolveAuxiliaryApiConfig } from "./settings-storage";
 import {
@@ -310,6 +311,20 @@ export function vectorizeStickerNamesInBackground(names: string[]): void {
   const status = getStickerEmbeddingApiStatus();
   if (!status.configured) return;
   void vectorizeStickers(names).catch(() => undefined);
+}
+
+/** 统计表情包语义向量库（AiPhoneStickerEmbeddingDB）真实条目数与估算占用字节（与 Module Breakdown 同口径）。 */
+export async function getStickerEmbeddingStorageStats(): Promise<{ count: number; bytes: number }> {
+  if (typeof window === "undefined") return { count: 0, bytes: 0 };
+  let count = 0;
+  let bytes = 0;
+  await stickerEmbeddingDb.embeddings
+    .each((row) => {
+      count += 1;
+      bytes += estimateValueBytes(row.key) + estimateValueBytes(row);
+    })
+    .catch(() => undefined);
+  return { count, bytes };
 }
 
 export async function clearStickerEmbeddings(): Promise<void> {

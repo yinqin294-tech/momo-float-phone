@@ -125,6 +125,7 @@ import { deleteMixSession, loadMixSessions } from "./mixology/storage";
 import { clearAllScenes, getAllScenes } from "../components/world-builder/scene-db";
 import { clearAllModels, getUserModelsStats } from "../components/world-builder/model-db";
 import { preserveAllShortTermMemoriesForAllCharacters } from "./short-term-memory-snapshot";
+import { clearStickerEmbeddings, getStickerEmbeddingStorageStats } from "./sticker-embedding";
 
 /**
  * 「存储空间」引擎：把本机占用按用户能看懂的内容类别统计出来，并支持
@@ -147,6 +148,7 @@ export type StorageCategoryId =
   | "local_music"
   | "dwelling_images"
   | "theme_assets"
+  | "sticker_embeddings"
   | "reverse_phone_replays"
   | "reading_raw_files"
   | "reading_library"
@@ -261,6 +263,12 @@ const CATEGORY_META: Record<StorageCategoryId, { group: StorageCategoryGroup; la
     group: "media",
     label: "桌面与主题 · 闲置美化素材",
     description: "仅展示并清理确定脱离当前界面、全部已保存主题预设及业务引用的孤儿壁纸/图标/旧字体/图片，绝不影响正在使用的美化方案。",
+    supportsKeepDays: false,
+  },
+  sticker_embeddings: {
+    group: "media",
+    label: "表情包语义向量缓存（AiPhoneStickerEmbeddingDB）",
+    description: "仅清理本地表情包语义向量索引，绝不删除任何表情包图片或图集配置。需要语义联想/角色匹配时，可随时在表情包管理中重新向量化重建。",
     supportsKeepDays: false,
   },
   reverse_phone_replays: {
@@ -817,6 +825,10 @@ export async function scanStorageSpace(onProgress?: (detail: string) => void): P
       ? `主题素材库总占用 ${formatCompactSize(orphanThemeScan.totalBytes)}（共 ${orphanThemeScan.totalCount} 项，含壁纸/图标/字体/表情包/漫卷/社交配图），正在使用与已保存预设受完全保护`
       : undefined,
   }));
+
+  onProgress?.("统计表情包语义向量缓存…");
+  const stickerEmbStats = await getStickerEmbeddingStorageStats().catch(() => ({ count: 0, bytes: 0 }));
+  stats.push(makeStat("sticker_embeddings", stickerEmbStats.bytes, stickerEmbStats.count));
 
   onProgress?.("统计聊天媒体…");
   const mediaSummaries = await listMediaCacheSummaries().catch(() => []);
@@ -2297,6 +2309,11 @@ export async function clearStorageCategory(
     case "theme_assets": {
       const result = await cleanupOrphanThemeAssets();
       return { cleared: result.deletedAssets, freedBytes: result.freedBytes };
+    }
+    case "sticker_embeddings": {
+      const before = await getStickerEmbeddingStorageStats().catch(() => ({ count: 0, bytes: 0 }));
+      await clearStickerEmbeddings();
+      return { cleared: before.count, freedBytes: before.bytes };
     }
     case "reverse_phone_replays": return clearReversePhoneReplays(options.keepDays);
     case "reading_raw_files": return clearReadingRawFiles(options.keepDays);
